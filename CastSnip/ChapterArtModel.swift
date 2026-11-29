@@ -212,7 +212,9 @@ final class ChapterArtModel {
     /// can ask for permission: that happens only when generating.
     func hasKey(_ p: ArtProvider) -> Bool {
         access(keyPath: \.provider)
+        #if os(macOS)   // the environment route is Mac-only; iPad keys live in its own Keychain
         if let k = ProcessInfo.processInfo.environment[p.environmentKey], !k.isEmpty { return true }
+        #endif
         return defaults.bool(forKey: "chapterArt.keySaved.\(p.rawValue)")
     }
 

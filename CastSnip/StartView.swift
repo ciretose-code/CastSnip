@@ -114,7 +114,11 @@ struct StartView: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            #if os(iOS)
+            ImportedListView()
+            #else
             HostTracksDropPane()
+            #endif
             Divider()
             EmptyPodcastView()   // the existing single-file metadata drop target
                 .overlay(alignment: .top) {

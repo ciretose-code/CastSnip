@@ -57,3 +57,42 @@ struct ImportedFilesStoreTests {
         #expect(message.contains("Not enough free space"))
     }
 }
+
+struct ExportsAndRestoreTests {
+    @Test func atomicWriteMovesIntoPlaceAndCleansUpOnFailure() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("exports-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dest = dir.appendingPathComponent("episode.mp3")
+        let out = try await ExportsFolder.writeAtomically(to: dest) { temp in
+            try Data("mp3".utf8).write(to: temp); return temp
+        }
+        #expect(out == dest && FileManager.default.fileExists(atPath: dest.path))
+        // AAC fallback: the writer returns an .m4a beside the temporary name
+        let m4a = try await ExportsFolder.writeAtomically(to: dir.appendingPathComponent("b.mp3")) { temp in
+            let w = temp.deletingPathExtension().appendingPathExtension("m4a")
+            try Data("aac".utf8).write(to: w); return w
+        }
+        #expect(m4a.lastPathComponent == "b.m4a")
+        await #expect(throws: CancellationError.self) {
+            _ = try await ExportsFolder.writeAtomically(to: dir.appendingPathComponent("c.mp3")) { temp in
+                try Data("half".utf8).write(to: temp); throw CancellationError()
+            }
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        #expect(names == ["b.m4a", "episode.mp3"], "no partial file left behind")
+    }
+
+    @Test func restoresTheLastDocumentOnlyWhileItExists() throws {
+        let suite = "restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("restore-\(UUID().uuidString).mp3")
+        try Data("x".utf8).write(to: file)
+        SessionRestore.save(url: file, playhead: 42.5, defaults: defaults)
+        let r = try #require(SessionRestore.load(defaults: defaults))
+        #expect(r.url.path == file.path && r.playhead == 42.5)
+        try FileManager.default.removeItem(at: file)
+        #expect(SessionRestore.load(defaults: defaults) == nil)
+    }
+}

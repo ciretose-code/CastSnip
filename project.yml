@@ -169,13 +169,9 @@ targets:
           - "Info.plist"
           - "Platform/iOS/Info.plist"
           # Not ported yet (later steps of Phase 2)
-          - "ContentView.swift"
-          - "CastSnipApp.swift"
           - "MultitrackEditorView.swift"
           - "TrackLanesView.swift"
           - "WaveformDetailSurface.swift"
-          - "ReleaseCheckManager.swift"
-          - "UpdateSettingsView.swift"
       - path: README.md
         buildPhase: resources
         optional: true
@@ -273,7 +269,6 @@ targets:
           # Mac-only (update checks, AppKit rendering) or not ported yet
           - "ReleaseCheckManagerTests.swift"
           - "EditorPaletteRenderTests.swift"
-          - "DocumentOpenTests.swift"
           - "FileMenuTests.swift"
     dependencies:
       - target: CastSnip-iPad

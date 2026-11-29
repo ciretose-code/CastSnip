@@ -1,0 +1,417 @@
+//
+//  CastSnipApp+Pad.swift
+//  CastSnip (iPad)
+//
+//  The iPad side of the app shell: files arrive by Open in… / Share / the Files picker and
+//  are copied into the Imported list; Save, Encode and Export Chapter Clips write into
+//  Documents/Exports and offer the share sheet; work is saved when the app goes to the
+//  background, and the last episode reopens after the system ends the app.
+//
+
+#if os(iOS)
+import SwiftUI
+import UIKit
+import AVFoundation
+import UniformTypeIdentifiers
+
+/// iPad-only UI state of the app shell.
+@MainActor
+@Observable
+final class PadAppState {
+    var showSettings = false
+    /// The Encode options sheet (format and tags), before encoding.
+    var encodeOptions: EncodeOptions?
+    /// A running job's title and progress (encode, export).
+    var progressTitle: String?
+    var progress: Double = 0
+    /// A short note at the bottom of the window (an import, a background interruption).
+    var note: String?
+
+    struct EncodeOptions: Identifiable {
+        let id = UUID()
+        var format: EncodeFormat
+        var includeTags: Bool
+        var isShowFile: Bool
+        var sourceName: String
+    }
+
+    func show(_ note: String) {
+        self.note = note
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if self.note == note { self.note = nil }
+        }
+    }
+}
+
+extension CastSnipApp {
+    // MARK: Files in
+
+    /// Open in… / Share from another app (Google Drive, Files, Mail): copy into Imported.
+    func receive(_ url: URL) {
+        guard url.isFileURL else { return }
+        do {
+            let copy = try ImportedFilesStore.shared.importFile(url)
+            pad.show("Imported \(copy.lastPathComponent)")
+            // nothing open yet: an MP3 goes straight to the metadata editor
+            if podcastAudioFile.podcast.url == nil, workspace.multitrack == nil, AudioFile.isMP3(copy) {
+                requestOpen(url: copy)
+            }
+        } catch {
+            ImportedFilesStore.shared.lastError = error.localizedDescription
+            pad.show(error.localizedDescription)
+        }
+    }
+
+    /// A file picked or dropped: copy it in (unless it's already ours), then open the copy.
+    func importAndOpen(_ url: URL) {
+        if Self.isOwnFile(url) { request(.open(url)); return }
+        do {
+            request(.open(try ImportedFilesStore.shared.importFile(url)))
+        } catch {
+            podcastAudioFile.errorMessage = error.localizedDescription
+        }
+    }
+
+    /// In the app's own container (Imported, Exports) or bundle: no copy needed.
+    static func isOwnFile(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL.path
+        return path.hasPrefix(docs + "/") || path.hasPrefix(Bundle.main.bundleURL.standardizedFileURL.path + "/")
+    }
+
+    // MARK: Lifecycle
+
+    func sceneChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            // iPadOS may end the app from here: keep what was typed, and where we were.
+            autosave()
+            SessionRestore.save(url: fileURL ?? podcastAudioFile.podcast.url, playhead: SessionRestore.currentPlayhead)
+        case .active:
+            let stopped = BackgroundWork.shared.interrupted
+            BackgroundWork.shared.resumeInterrupted()
+            if !stopped.isEmpty { pad.show("Picked up where you left off: \(stopped.joined(separator: ", ")).") }
+        default:
+            break
+        }
+    }
+
+    /// Metadata edits on the app's own copy of an MP3 are written into it (as Save does).
+    func autosave() {
+        guard podcastAudioFile.hasUnsavedChanges, let url = fileURL ?? podcastAudioFile.podcast.url,
+              Self.isOwnFile(url), podcastAudioFile.canSaveInPlace(to: url) else { return }
+        _ = write(to: url)
+    }
+
+    /// After the system ended the app: reopen the last episode.
+    func restoreSession() {
+        guard fileURL == nil, podcastAudioFile.podcast.url == nil, let last = SessionRestore.load() else { return }
+        SessionRestore.pendingPlayhead = last.playhead
+        applyOpen(last.url)
+    }
+
+    // MARK: Save, Save As
+
+    /// Save: tags into the file when it's an MP3 (after the long-silence check); otherwise
+    /// Encode. `done(true)` once written.
+    func padSave(done: @escaping (Bool) -> Void) {
+        if let multitrack = workspace.multitrack { multitrack.saveNow(); done(true); return }
+        guard let url = fileURL ?? podcastAudioFile.podcast.url else { done(false); return }
+        guard podcastAudioFile.canSaveInPlace(to: url) else {
+            padEncodeOptions()
+            done(false)
+            return
+        }
+        confirmSilence { go in
+            guard go else { done(false); return }
+            done(self.write(to: url))
+        }
+    }
+
+    /// Save As: a tagged copy in Exports, then the share sheet.
+    func padSaveAs() {
+        guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        guard AudioFile.isMP3(source) else { padEncodeOptions(); return }
+        confirmSilence { go in
+            guard go, let dest = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + ".mp3") else { return }
+            if self.write(to: dest) {
+                RecentFilesStore.shared.remember(dest)
+                self.fileURL = dest
+                PlatformWorkspace.revealOrShare([dest])
+            }
+        }
+    }
+
+    /// The long-silence warning (the Mac's alert, as a SwiftUI alert).
+    func confirmSilence(then go: @escaping (Bool) -> Void) {
+        guard let message = SilenceDetector.warningMessage(for: podcastAudioFile, settings: silenceSettings) else {
+            go(true); return
+        }
+        PlatformDialog.confirm("Long silence detected", message: message, confirm: "Continue", style: .warning, done: go)
+    }
+
+    // MARK: Encode
+
+    /// Encode to MP3…: the format sheet (the Mac's save-panel choices) comes first.
+    func padEncodeOptions() {
+        guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        let show = ShowDefaultsStore.shared
+        let isShow = show.isShowFile(source.lastPathComponent)
+        let sourceChannels = (try? AVAudioFile(forReading: source)).map { Int($0.fileFormat.channelCount) } ?? 2
+        let start = encodeBitrate.initialFormat(sourceChannels: sourceChannels, showFormat: isShow ? show.encodeFormat : nil)
+        pad.encodeOptions = .init(format: start, includeTags: tagging.includeTags, isShowFile: isShow,
+                                  sourceName: source.lastPathComponent)
+    }
+
+    /// Encodes into Exports, opens the MP3 and offers the share sheet. Kept awake while it
+    /// runs; if the system stops it in the background it starts again on return.
+    func padEncode(format: EncodeFormat, includeTags: Bool) {
+        guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        let isShow = ShowDefaultsStore.shared.isShowFile(source.lastPathComponent)
+        if !isShow { encodeBitrate.apply(format) }
+        tagging.includeTags = includeTags
+        confirmSilence { go in
+            guard go else { return }
+            self.runEncode(from: source, format: format)
+        }
+    }
+
+    private func runEncode(from source: URL, format: EncodeFormat) {
+        let name = source.deletingPathExtension().lastPathComponent + ".mp3"
+        guard let dest = try? ExportsFolder.destination(for: name) else { return }
+        let podcast = podcastAudioFile.podcast, includeTags = tagging.includeTags
+        pad.progressTitle = "Encoding \(name)…"
+        pad.progress = 0
+        var job: BackgroundWork.Job?
+        let work = Task { @MainActor in
+            do {
+                let written = try await ExportsFolder.writeAtomically(to: dest) { temp in
+                    try await PodcastEncoder.encode(from: source, to: temp, tagging: podcast, includeTags: includeTags,
+                                                    bitrateKbps: format.bitrate.rawValue, channels: format.channels,
+                                                    sampleRate: format.sampleRate,
+                                                    progress: { value in
+                                                        Task { @MainActor in
+                                                            self.pad.progress = value
+                                                            if let job { BackgroundWork.shared.report(job, fraction: value) }
+                                                        }
+                                                    })
+                }
+                if let job { BackgroundWork.shared.end(job) }
+                pad.progressTitle = nil
+                workspace.chapterTitles.carryOver()
+                MixOrigin.carry(from: source, to: written)
+                workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
+                fileURL = written
+                await podcastAudioFile.loadPodcast(from: written)
+                RecentFilesStore.shared.remember(written)
+                if written.pathExtension.lowercased() != "mp3" {
+                    podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
+                }
+                PlatformWorkspace.revealOrShare([written])
+            } catch is CancellationError {
+                if let job { BackgroundWork.shared.end(job, success: false) }
+                pad.progressTitle = nil
+            } catch {
+                if let job { BackgroundWork.shared.end(job, success: false) }
+                pad.progressTitle = nil
+                logger.error("Encode failed: \(error.localizedDescription)")
+                podcastAudioFile.errorMessage = error.localizedDescription
+            }
+        }
+        job = BackgroundWork.shared.begin("Encoding \(name)", continued: true, cancel: { work.cancel() },
+                                          resume: { self.runEncode(from: source, format: format) })
+    }
+
+    // MARK: Export Chapter Clips
+
+    func padExportAirchecks() {
+        guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        let chapters = AircheckExporter.chaptersToExport(selected: Array(podcastAudioFile.selectedChapters),
+                                                         all: podcastAudioFile.podcast.chapters)
+        guard !chapters.isEmpty else {
+            podcastAudioFile.errorMessage = "No chapters to export. Select a chapter or give chapters a title."
+            return
+        }
+        guard let folder = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips") else { return }
+        pad.progressTitle = "Exporting chapter clips…"
+        let work = Task { @MainActor in
+            defer { pad.progressTitle = nil }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let clips = try await AircheckExporter.export(from: source, chapters: chapters, to: folder)
+                PlatformWorkspace.revealOrShare(clips)
+            } catch {
+                logger.error("Aircheck export failed: \(error.localizedDescription)")
+                podcastAudioFile.errorMessage = error.localizedDescription
+            }
+        }
+        let job = BackgroundWork.shared.begin("Exporting chapter clips", cancel: { work.cancel() })
+        Task { await work.value; BackgroundWork.shared.end(job) }
+    }
+}
+
+extension SessionRestore {
+    /// The editor's playhead (seconds), kept current by the editor for `save`.
+    @MainActor static var currentPlayhead: Double = 0
+    /// Where to put the playhead when the restored episode opens.
+    @MainActor static var pendingPlayhead: Double?
+}
+
+// MARK: - Window chrome
+
+/// The iPad window: a navigation bar with Settings, Undo and Redo around the editor, the
+/// Settings and Encode sheets, job progress and short notes.
+struct PadRoot<Content: View>: View {
+    @Bindable var pad: PadAppState
+    let silenceSettings: SilenceSettingsStore
+    let encode: (EncodeFormat, Bool) -> Void
+    @ViewBuilder var content: Content
+    @State private var work = BackgroundWork.shared
+
+    var body: some View {
+        NavigationStack {
+            content
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarLeading) {
+                        Button { pad.showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                        UndoRedoButtons()
+                    }
+                }
+                .navigationBarTitleDisplayMode(.inline)
+        }
+        .sheet(isPresented: $pad.showSettings) {
+            PadSettingsView(silenceSettings: silenceSettings)
+        }
+        .sheet(item: $pad.encodeOptions) { options in
+            EncodeOptionsSheet(options: options) { format, tags in
+                pad.encodeOptions = nil
+                encode(format, tags)
+            }
+        }
+        .overlay {
+            if let title = pad.progressTitle {
+                ZStack {
+                    Color.black.opacity(0.15).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Text(title).font(.headline)
+                        ProgressView(value: pad.progress).frame(width: 260)
+                        Text(BackgroundWork.slowerNote).font(.caption).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center).frame(width: 300)
+                    }
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    .accessibilityIdentifier(EditorAccessibility.encoding)
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let note = pad.note {
+                Text(note)
+                    .font(.callout)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 24)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.default, value: pad.note)
+    }
+}
+
+/// Visible Undo and Redo (iPad has no Edit menu without a keyboard, and the three-finger
+/// gesture is easy to miss).
+struct UndoRedoButtons: View {
+    @Environment(\.undoManager) private var undoManager
+    @State private var canUndo = false
+    @State private var canRedo = false
+
+    var body: some View {
+        Group {
+            Button { undoManager?.undo(); refresh() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                .disabled(!canUndo)
+                .help(undoManager?.undoMenuItemTitle ?? "Undo")
+            Button { undoManager?.redo(); refresh() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                .disabled(!canRedo)
+                .help(undoManager?.redoMenuItemTitle ?? "Redo")
+        }
+        .onAppear(perform: refresh)
+        // not NSUndoManagerCheckpoint: reading canUndo posts one, which would loop
+        .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidUndoChange)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidRedoChange)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSUndoManagerDidCloseUndoGroup)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        canUndo = undoManager?.canUndo ?? false
+        canRedo = undoManager?.canRedo ?? false
+    }
+}
+
+/// Settings as a sheet: the Mac's Settings tabs (no update checks on iPad).
+struct PadSettingsView: View {
+    let silenceSettings: SilenceSettingsStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            TabView {
+                SilenceSettingsView(store: silenceSettings)
+                    .tabItem { Label("Silence", systemImage: "speaker.slash") }
+                ShowDefaultsView()
+                    .tabItem { Label("Show", systemImage: "mic") }
+                AutoEditSettingsView()
+                    .tabItem { Label("Auto Edit", systemImage: "waveform.badge.magnifyingglass") }
+                ChapterArtSettingsView()
+                    .tabItem { Label("Chapter Art", systemImage: "photo.on.rectangle") }
+                ImportedFilesSettingsView()
+                    .tabItem { Label("Storage", systemImage: "internaldrive") }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
+}
+
+/// Encode to MP3: the Mac save panel's choices (bitrate, channels, sample rate, ID3 tags).
+struct EncodeOptionsSheet: View {
+    @State var options: PadAppState.EncodeOptions
+    let encode: (EncodeFormat, Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Bitrate", selection: $options.format.bitrate) {
+                        ForEach(EncodeBitrate.allCases) { Text($0.menuTitle).tag($0) }
+                    }
+                    Picker("Channels", selection: $options.format.channels) {
+                        ForEach(EncodeChannels.allCases) { Text($0.menuTitle).tag($0) }
+                    }
+                    Picker("Sample rate", selection: $options.format.sampleRate) {
+                        ForEach(EncodeSampleRate.allCases) { Text($0.menuTitle).tag($0) }
+                    }
+                } footer: {
+                    Text(options.isShowFile ? "This show's format (Settings › Show)." : "Constant bitrate MP3 via in-process LAME.")
+                }
+                Section {
+                    Toggle(ID3TaggingStore.checkboxTitle, isOn: $options.includeTags)
+                } footer: {
+                    Text(ID3TaggingStore.checkboxHelp + ". The MP3 is saved in Files › On My iPad › CastSnip › Exports.")
+                }
+            }
+            .navigationTitle("Encode \(options.sourceName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Encode") { encode(options.format, options.includeTags) }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+#endif

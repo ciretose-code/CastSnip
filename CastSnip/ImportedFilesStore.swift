@@ -147,3 +147,52 @@ final class ImportedFilesStore {
         return candidate
     }
 }
+
+/// Where the iPad app writes what it makes: Documents/Exports (Files › On My iPad › CastSnip).
+enum ExportsFolder {
+    static var url: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Exports", isDirectory: true)
+    }
+
+    /// A free file name for `name` in Exports (created if needed).
+    static func destination(for name: String) throws -> URL {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return ImportedFilesStore.freeName(name, in: url)
+    }
+
+    /// Writes through a temporary name in the same folder and moves the result into place, so
+    /// a job stopped part-way never leaves a half-written file under the real name.
+    static func writeAtomically(to dest: URL, _ write: (URL) async throws -> URL) async throws -> URL {
+        let dir = dest.deletingLastPathComponent()
+        let temp = dir.appendingPathComponent(".partial-\(UUID().uuidString)-\(dest.lastPathComponent)")
+        do {
+            let written = try await write(temp)
+            let final = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)
+            if FileManager.default.fileExists(atPath: final.path) { try FileManager.default.removeItem(at: final) }
+            try FileManager.default.moveItem(at: written, to: final)
+            return final
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            try? FileManager.default.removeItem(at: temp.deletingPathExtension().appendingPathExtension("m4a"))
+            throw error
+        }
+    }
+}
+
+/// iPad: the document that was open, and where, so a relaunch after the system ended the app
+/// reopens it at the same position.
+enum SessionRestore {
+    private static let pathKey = "sessionRestore.path"
+    private static let playheadKey = "sessionRestore.playhead"
+
+    static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard) {
+        defaults.set(url?.path, forKey: pathKey)
+        defaults.set(playhead, forKey: playheadKey)
+    }
+
+    /// The last document, if it still exists.
+    static func load(defaults: UserDefaults = .standard) -> (url: URL, playhead: Double)? {
+        guard let path = defaults.string(forKey: pathKey), FileManager.default.fileExists(atPath: path) else { return nil }
+        return (URL(fileURLWithPath: path), defaults.double(forKey: playheadKey))
+    }
+}
