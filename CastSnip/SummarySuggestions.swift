@@ -264,6 +264,7 @@ struct SummarySuggestionsView: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(\.undoManager) private var undoManager
     let model: SummarySuggestionModel
+    @State private var features = DeviceFeatures.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -273,7 +274,7 @@ struct SummarySuggestionsView: View {
                 } label: {
                     Label("Suggest Summary", systemImage: "sparkles")
                 }
-                .disabled(audioFile.podcast.url == nil || model.isWorking)
+                .disabled(audioFile.podcast.url == nil || model.isWorking || !features.languageModel.isAvailable)
                 .help("Draft the show-notes paragraph (on device) and the chapter list from the chapters, notes and transcript")
                 .accessibilityIdentifier("suggestSummary")
                 Button("Copy HTML") { model.copyHTML(from: audioFile) }
@@ -282,6 +283,7 @@ struct SummarySuggestionsView: View {
                 if model.isWorking { ProgressView().controlSize(.small) }
                 Spacer()
             }
+            UnavailableNote(availability: features.languageModel)
             if SummarySuggestionModel.looksLikeHTML(audioFile.podcast.summary) {
                 HStack(spacing: 6) {
                     Label("This summary holds HTML; the MP3 tag should be plain text.", systemImage: "exclamationmark.triangle")
@@ -336,8 +338,9 @@ struct SummarySuggestionsView: View {
                 } label: {
                     Label("Transcribe for a Better Summary", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.titles.audioURL == nil)
+                .disabled(model.isWorking || model.titles.audioURL == nil || !features.speech.isAvailable)
                 .help("Transcribe this episode on device (once; Suggest Titles and chapter titles use the same transcript), then Regenerate")
+                UnavailableNote(availability: features.speech)
             }
         }
         .padding(8)

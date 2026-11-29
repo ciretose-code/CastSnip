@@ -145,6 +145,7 @@ extension CastSnipApp {
 
     /// The long-silence warning (the Mac's alert, as a SwiftUI alert).
     func confirmSilence(then go: @escaping (Bool) -> Void) {
+        guard !UITestLaunchArguments().isActive else { go(true); return }   // as on the Mac
         guard let message = SilenceDetector.warningMessage(for: podcastAudioFile, settings: silenceSettings) else {
             go(true); return
         }

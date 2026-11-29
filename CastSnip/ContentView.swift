@@ -107,17 +107,23 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity)
             }
 
+            #if os(macOS)
             if showInspector {
                 inspectorWidthDivider
-                EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
-                    let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
-                    podcastAudioFile.markAsModified()
-                    return applied
-                }
+                inspector
                 .frame(width: inspectorWidth)
                 .frame(maxHeight: .infinity)
             }
+            #endif
         }
+        #if os(iOS)
+        // A trailing column in regular width; a sheet in compact width (Split View, Slide Over).
+        .inspector(isPresented: $showInspector) {
+            inspector
+                .inspectorColumnWidth(min: 300, ideal: InspectorWidthStore.defaultWidth, max: 520)
+        }
+        .task { await DeviceFeatures.shared.refreshIfNeeded() }
+        #endif
         .toolbar { toolbarContent }
         .focusedSceneValue(\.editorCommands, editorCommands)
         .onAppear {
@@ -198,6 +204,14 @@ struct ContentView: View {
             }
         } message: {
             Text(podcastAudioFile.errorMessage ?? "")
+        }
+    }
+
+    private var inspector: some View {
+        EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
+            let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
+            podcastAudioFile.markAsModified()
+            return applied
         }
     }
 

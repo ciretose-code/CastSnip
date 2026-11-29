@@ -99,7 +99,12 @@ final class TitleSuggestionModel {
         let transcripts = transcriptsDirectory
         let labels = labelsDirectory
         let known = knownTranscript, transcriber = self.transcriber
+        // iPad: awake while it runs; stopped in the background, it runs again on return
+        let job = BackgroundWork.shared.begin("Suggesting titles",
+                                              cancel: { [weak self] in self?.task?.cancel() },
+                                              resume: { [weak self] in self?.suggest(audio: url, currentTitle: currentTitle) })
         task = Task { [weak self] in
+            defer { BackgroundWork.shared.end(job) }
             do {
                 try FileManager.default.createDirectory(at: transcripts, withIntermediateDirectories: true)
                 try FileManager.default.createDirectory(at: labels, withIntermediateDirectories: true)
@@ -278,8 +283,14 @@ struct TitleSuggestionsView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.undoManager) private var undoManager
     @State private var model = TitleSuggestionModel()
+    @State private var features = DeviceFeatures.shared
     @State private var clip = TitleClipPlayer()
     @State private var showAll = false
+
+    /// Transcription runs here, or this window already has the transcript.
+    private var canTranscribe: Bool {
+        features.speech.isAvailable || workspace.chapterTitles.transcript != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -294,12 +305,13 @@ struct TitleSuggestionsView: View {
                 } label: {
                     Label("Suggest Titles", systemImage: "sparkles")
                 }
-                .disabled(audioFile.podcast.url == nil || model.isWorking)
+                .disabled(audioFile.podcast.url == nil || model.isWorking || !canTranscribe)
                 .help("Propose titles from things said in this episode (on device)")
                 .accessibilityIdentifier(EditorAccessibility.suggestTitles)
                 if model.isWorking { ProgressView().controlSize(.small) }
                 Spacer()
             }
+            if !canTranscribe { UnavailableNote(availability: features.speech) }
             if let status = model.statusText {
                 Text(status).font(.caption).foregroundStyle(.secondary)
             }

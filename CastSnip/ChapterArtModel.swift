@@ -133,7 +133,7 @@ final class ChapterArtModel {
             if rawValue == "imageplayground" { self = .imagePlayground } else if let p = ArtProvider(rawValue: rawValue) { self = .api(p) } else { return nil }
         }
         var displayName: String {
-            switch self { case .imagePlayground: "Image Playground (on this Mac, free)"; case .api(let p): p.displayName }
+            switch self { case .imagePlayground: "Image Playground (on this \(DeviceName.short), free)"; case .api(let p): p.displayName }
         }
         static let all: [Source] = [.imagePlayground] + ArtProvider.allCases.map { .api($0) }
     }
@@ -596,5 +596,16 @@ final class ChapterArtModel {
                                 chapterURL: r.primary?.absoluteString, topicHeading: r.topicHeading, episode: r.episode,
                                 offered: candidates(r, includeHidden: true), picked: picked, error: error, crop: crop)
         try? l.append(in: labelsDirectory)
+    }
+}
+
+/// "Mac" or "iPad", for labels that name the device.
+enum DeviceName {
+    static var short: String {
+        #if os(macOS)
+        "Mac"
+        #else
+        "iPad"
+        #endif
     }
 }

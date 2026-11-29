@@ -62,6 +62,7 @@ Edit `project.yml` if you need a different bundle identifier or other project se
 
 - Signing: set `CASTSNIP_IPAD_TEAM` and `CASTSNIP_IPAD_BUNDLE_ID` in `Configs/Local.xcconfig` (see the example). The Mac target's signing doesn't change.
 - Check both apps: `scripts/check-ipad.sh` runs the Mac tests, builds the iPad app and runs the shared tests on an iPad simulator.
+- Install on an iPad (paired, unlocked, Developer Mode on): `DEVICE=<UDID> scripts/install-ipad.sh [--launch]`.
 
 ## Releasing
 

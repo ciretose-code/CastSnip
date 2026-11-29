@@ -1,14 +1,20 @@
 //
-//  WaveformDetailSurface.swift
+//  WaveformDetailRenderer.swift
 //  CastSnip
 //
-//  AppKit + Core Animation detail waveform: bake a wide strip once, scroll layers
-//  while playing, live markers / playhead / played wash overlays.
+//  The detail waveform's drawing and hit-testing, shared by the Mac's AppKit surface
+//  (mouse, scroll wheel, magnify) and the iPad's UIKit surface (tap, drag, pinch, two-finger
+//  pan). Core Animation: bake a wide strip once, scroll layers while playing, live markers,
+//  playhead and played wash overlays.
 //
 
-import AppKit
 import QuartzCore
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 struct WaveformDetailModel: Equatable {
     var viewportStart: TimeInterval
@@ -24,6 +30,20 @@ struct WaveformDetailModel: Equatable {
     /// While playing, scroll the strip with the playhead. After a user pan this is false
     /// and the strip stays anchored to `viewportStart`.
     var followsPlayhead: Bool
+
+    static let empty = WaveformDetailModel(
+        viewportStart: 0,
+        viewportDuration: 10,
+        currentTime: 0,
+        isPlaying: false,
+        audioDuration: 0,
+        overview: [],
+        overviewBucketDuration: 0,
+        tiles: [:],
+        markers: [],
+        followEpoch: 0,
+        followsPlayhead: true
+    )
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.viewportStart == rhs.viewportStart
@@ -41,65 +61,58 @@ struct WaveformDetailModel: Equatable {
     }
 }
 
-struct WaveformDetailRepresentable: NSViewRepresentable {
-    var model: WaveformDetailModel
-    var onSeek: (TimeInterval) -> Void
-    var onViewportPan: (TimeInterval) -> Void
-    var onMarkerMove: (UUID, TimeInterval) -> Void
-    var onMarkerMoveEnded: (UUID) -> Void
-    var onAddChapter: (TimeInterval) -> Void
-    var onZoom: (Bool) -> Void
+/// Where a point in the detail waveform lands: a time, or a draggable chapter boundary.
+/// Pure geometry, the same for the mouse and for touch (touch uses a larger grab distance).
+enum WaveformDetailHitTest {
+    /// The Mac's mouse grab distance (points) for a chapter boundary.
+    static let mouseGrabDistance: CGFloat = 6
+    /// A finger needs a bigger target.
+    static let touchGrabDistance: CGFloat = 22
 
-    func makeNSView(context: Context) -> WaveformDetailSurface {
-        let view = WaveformDetailSurface()
-        view.onSeek = onSeek
-        view.onViewportPan = onViewportPan
-        view.onMarkerMove = onMarkerMove
-        view.onMarkerMoveEnded = onMarkerMoveEnded
-        view.onAddChapter = onAddChapter
-        view.onZoom = onZoom
-        view.applyModel(model)
-        return view
+    static func time(atX x: CGFloat, width: CGFloat, model: WaveformDetailModel) -> TimeInterval? {
+        ViewportMath.seekTime(
+            x: Double(x),
+            width: Double(width),
+            viewportStart: model.viewportStart,
+            viewportDuration: model.viewportDuration,
+            audioDuration: model.audioDuration
+        )
     }
 
-    func updateNSView(_ nsView: WaveformDetailSurface, context: Context) {
-        nsView.onSeek = onSeek
-        nsView.onViewportPan = onViewportPan
-        nsView.onMarkerMove = onMarkerMove
-        nsView.onMarkerMoveEnded = onMarkerMoveEnded
-        nsView.onAddChapter = onAddChapter
-        nsView.onZoom = onZoom
-        nsView.applyModel(model)
+    /// The nearest unlocked, visible marker within `grabDistance` of `x`.
+    static func marker(nearX x: CGFloat, width: CGFloat, model: WaveformDetailModel,
+                       grabDistance: CGFloat) -> WaveformView.Marker? {
+        guard width > 0, model.viewportDuration > 0 else { return nil }
+        let windowStart = model.viewportStart
+        let windowDuration = model.viewportDuration
+        return model.markers
+            .filter { !$0.isLocked && $0.time >= windowStart && $0.time <= windowStart + windowDuration }
+            .map { marker -> (WaveformView.Marker, CGFloat) in
+                let mx = CGFloat((marker.time - windowStart) / windowDuration) * width
+                return (marker, abs(mx - x))
+            }
+            .filter { $0.1 <= grabDistance }
+            .min(by: { $0.1 < $1.1 })?
+            .0
     }
 }
 
-final class WaveformDetailSurface: NSView {
-    var onSeek: ((TimeInterval) -> Void)?
-    var onViewportPan: ((TimeInterval) -> Void)?
-    var onMarkerMove: ((UUID, TimeInterval) -> Void)?
-    var onMarkerMoveEnded: ((UUID) -> Void)?
-    var onAddChapter: ((TimeInterval) -> Void)?
-    var onZoom: ((Bool) -> Void)?
-
+/// Owns the layers and the strip bake. The host view gives it a root layer, its bounds and
+/// scale, and forwards gestures; the renderer does the rest.
+@MainActor
+final class WaveformDetailRenderer {
+    let rootLayer = CALayer()
     private let contentLayer = CALayer()
     private let waveformLayer = CALayer()
     private let playedWashLayer = CALayer()
     private let markersLayer = CALayer()
     private let playheadLayer = CAShapeLayer()
 
-    private var model = WaveformDetailModel(
-        viewportStart: 0,
-        viewportDuration: 10,
-        currentTime: 0,
-        isPlaying: false,
-        audioDuration: 0,
-        overview: [],
-        overviewBucketDuration: 0,
-        tiles: [:],
-        markers: [],
-        followEpoch: 0,
-        followsPlayhead: true
-    )
+    private(set) var model = WaveformDetailModel.empty
+    var bounds: CGRect = .zero
+    /// The host's current backing scale (asked at each bake, as the Mac view always did).
+    var scaleProvider: () -> CGFloat = { 2 }
+    private var scale: CGFloat { scaleProvider() }
 
     private var stripStart: TimeInterval = 0
     private var stripDuration: TimeInterval = 0
@@ -108,11 +121,11 @@ final class WaveformDetailSurface: NSView {
     private var lastBakeKey: BakeKey?
     private var displayLink: CADisplayLink?
     private let displayLinkTarget = DisplayLinkProxy()
+    /// Makes a display link for the host (the Mac asks its view; iPad makes a CADisplayLink).
+    private let makeDisplayLink: (DisplayLinkProxy, Selector) -> CADisplayLink
 
-    private var dragMarkerID: UUID?
-    private var dragModeDecided = false
-    private let markerGrabDistance: CGFloat = 6
-    private var magnifyGesture: NSMagnificationGestureRecognizer?
+    /// The marker being dragged: its strip isn't rebaked while the handle follows the drag.
+    var dragMarkerID: UUID?
 
     private struct BakeKey: Equatable {
         var stripStart: TimeInterval
@@ -143,56 +156,40 @@ final class WaveformDetailSurface: NSView {
         }
     }
 
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        commonInit()
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        commonInit()
-    }
-
-    private func commonInit() {
-        wantsLayer = true
-        layer = CALayer()
-        layer?.backgroundColor = NSColor.clear.cgColor
+    init(makeDisplayLink: @escaping (DisplayLinkProxy, Selector) -> CADisplayLink) {
+        self.makeDisplayLink = makeDisplayLink
+        rootLayer.backgroundColor = PlatformColor.clear.cgColor
         // Clip the 3× scroll strip (and overlays) to the view so they never paint
         // under the leading inspector / artwork.
-        layer?.masksToBounds = true
+        rootLayer.masksToBounds = true
 
         contentLayer.masksToBounds = true
         waveformLayer.contentsGravity = .resize
         markersLayer.masksToBounds = true
-        playedWashLayer.backgroundColor = NSColor(Color.castSnipBlue).withAlphaComponent(0.28).cgColor
-        playheadLayer.fillColor = NSColor.white.withAlphaComponent(0.9).cgColor
-        playheadLayer.strokeColor = NSColor.black.withAlphaComponent(0.35).cgColor
+        playedWashLayer.backgroundColor = PlatformColor(Color.castSnipBlue).withAlphaComponent(0.28).cgColor
+        playheadLayer.fillColor = PlatformColor.white.withAlphaComponent(0.9).cgColor
+        playheadLayer.strokeColor = PlatformColor.black.withAlphaComponent(0.35).cgColor
         playheadLayer.lineWidth = 1.5
 
-        layer?.addSublayer(contentLayer)
+        rootLayer.addSublayer(contentLayer)
         contentLayer.addSublayer(waveformLayer)
-        layer?.addSublayer(playedWashLayer)
-        layer?.addSublayer(markersLayer)
-        layer?.addSublayer(playheadLayer)
-
-        let magnify = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnify(_:)))
-        addGestureRecognizer(magnify)
-        magnifyGesture = magnify
+        rootLayer.addSublayer(playedWashLayer)
+        rootLayer.addSublayer(markersLayer)
+        rootLayer.addSublayer(playheadLayer)
 
         displayLinkTarget.handler = { [weak self] in
             self?.displayLinkFired()
         }
     }
 
-    deinit {
+    func invalidate() {
         stopDisplayLink()
     }
 
-    override var isFlipped: Bool { true }
-
-    override func layout() {
-        super.layout()
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    /// The host laid out: new bounds (and possibly a new backing scale).
+    func layout(bounds: CGRect) {
+        self.bounds = bounds
+        let scale = self.scale
         contentLayer.contentsScale = scale
         waveformLayer.contentsScale = scale
         markersLayer.contentsScale = scale
@@ -223,6 +220,16 @@ final class WaveformDetailSurface: NSView {
         updateChrome()
     }
 
+    // MARK: - Hit testing
+
+    func time(atX x: CGFloat) -> TimeInterval? {
+        WaveformDetailHitTest.time(atX: x, width: bounds.width, model: model)
+    }
+
+    func marker(nearX x: CGFloat, grabDistance: CGFloat) -> WaveformView.Marker? {
+        WaveformDetailHitTest.marker(nearX: x, width: bounds.width, model: model, grabDistance: grabDistance)
+    }
+
     // MARK: - Bake
 
     /// Center of the visible window — strip bakes track the fixed viewport, not the playhead.
@@ -230,7 +237,7 @@ final class WaveformDetailSurface: NSView {
         model.viewportStart + model.viewportDuration / 2
     }
 
-    private func requestBakeIfNeeded(force: Bool) {
+    func requestBakeIfNeeded(force: Bool) {
         let bounds = self.bounds
         guard bounds.width > 1, bounds.height > 1, model.audioDuration > 0, model.viewportDuration > 0 else { return }
         guard !model.overview.isEmpty else { return }
@@ -239,7 +246,7 @@ final class WaveformDetailSurface: NSView {
         // Follow mode anchors on the playhead; a detached pan anchors on the visible
         // window so playback ticks do not rebake or yank the strip back.
         if model.isPlaying, !force, waveformLayer.contents != nil, stripDuration > 0,
-           let last = lastBakeKey, last.matchesStructure(of: model, bounds: bounds, scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2) {
+           let last = lastBakeKey, last.matchesStructure(of: model, bounds: bounds, scale: scale) {
             let needsPrefetch = WaveformStripMath.needsPrefetch(
                 currentTime: stripAnchor,
                 stripStart: stripStart,
@@ -248,7 +255,7 @@ final class WaveformDetailSurface: NSView {
             if !needsPrefetch { return }
         }
 
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let scale = self.scale
         let anchor = stripAnchor
         let stripWindow = WaveformStripMath.stripWindow(
             anchorTime: anchor,
@@ -328,22 +335,32 @@ final class WaveformDetailSurface: NSView {
         updateChrome()
     }
 
+    /// A marker's color as Core Graphics components.
+    static func rgba(_ color: Color) -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat, cg: CGColor) {
+        #if os(macOS)
+        let ns = NSColor(color)
+        let rgb = ns.usingColorSpace(.deviceRGB) ?? ns
+        #else
+        let rgb = UIColor(color)
+        #endif
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        rgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return (r, g, b, a, rgb.cgColor)
+    }
+
     private static func markerDTOs(from markers: [WaveformView.Marker]) -> [WaveformStripBaker.MarkerDTO] {
         markers.map { marker in
-            let ns = NSColor(marker.color)
-            let rgb = ns.usingColorSpace(.deviceRGB) ?? ns
-            var r: CGFloat = 0
-            var g: CGFloat = 0
-            var b: CGFloat = 0
-            var a: CGFloat = 0
-            rgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+            let c = rgba(marker.color)
             return WaveformStripBaker.MarkerDTO(
                 time: marker.time,
                 end: marker.end,
-                red: r,
-                green: g,
-                blue: b,
-                alpha: a,
+                red: c.r,
+                green: c.g,
+                blue: c.b,
+                alpha: c.a,
                 isSelected: marker.isSelected,
                 isLocked: marker.isLocked,
                 lineWidth: marker.lineWidth
@@ -353,7 +370,7 @@ final class WaveformDetailSurface: NSView {
 
     // MARK: - Chrome (offset, markers, wash, playhead)
 
-    private func updateChrome() {
+    func updateChrome() {
         let width = bounds.width
         let height = bounds.height
         guard width > 1, height > 1 else { return }
@@ -403,8 +420,7 @@ final class WaveformDetailSurface: NSView {
                 width: Double(width)
             ) else { continue }
             let x = CGFloat(xDouble)
-            let ns = NSColor(marker.color)
-            let cg = (ns.usingColorSpace(.deviceRGB) ?? ns).cgColor
+            let cg = Self.rgba(marker.color).cg
             let lineWidth: CGFloat = marker.isSelected ? 3 : marker.lineWidth
 
             let line = CAShapeLayer()
@@ -442,7 +458,8 @@ final class WaveformDetailSurface: NSView {
         playheadLayer.frame = bounds
     }
 
-    private func applyOptimisticMarkerTime(_ id: UUID, time: TimeInterval) {
+    /// Moves a dragged marker right away (before the model round-trips through SwiftUI).
+    func applyOptimisticMarkerTime(_ id: UUID, time: TimeInterval) {
         guard let index = model.markers.firstIndex(where: { $0.id == id }) else { return }
         let old = model.markers[index]
         model.markers[index] = WaveformView.Marker(
@@ -456,13 +473,14 @@ final class WaveformDetailSurface: NSView {
             isHidden: old.isHidden,
             isLocked: old.isLocked
         )
+        updateChrome()
     }
 
     // MARK: - Display link
 
     private func startDisplayLink() {
         guard displayLink == nil else { return }
-        let link = displayLink(target: displayLinkTarget, selector: #selector(DisplayLinkProxy.fire(_:)))
+        let link = makeDisplayLink(displayLinkTarget, #selector(DisplayLinkProxy.fire(_:)))
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -484,119 +502,9 @@ final class WaveformDetailSurface: NSView {
         }
         updateChrome()
     }
-
-    // MARK: - Hit testing / gestures
-
-    private func time(atX x: CGFloat) -> TimeInterval? {
-        ViewportMath.seekTime(
-            x: Double(x),
-            width: Double(bounds.width),
-            viewportStart: model.viewportStart,
-            viewportDuration: model.viewportDuration,
-            audioDuration: model.audioDuration
-        )
-    }
-
-    private func marker(nearX x: CGFloat) -> WaveformView.Marker? {
-        let width = bounds.width
-        guard width > 0, model.viewportDuration > 0 else { return nil }
-        let windowStart = model.viewportStart
-        let windowDuration = model.viewportDuration
-        return model.markers
-            .filter { !$0.isLocked && $0.time >= windowStart && $0.time <= windowStart + windowDuration }
-            .map { marker -> (WaveformView.Marker, CGFloat) in
-                let mx = CGFloat((marker.time - windowStart) / windowDuration) * width
-                return (marker, abs(mx - x))
-            }
-            .filter { $0.1 <= markerGrabDistance }
-            .min(by: { $0.1 < $1.1 })?
-            .0
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let loc = convert(event.locationInWindow, from: nil)
-        dragModeDecided = false
-        dragMarkerID = nil
-
-        if event.clickCount >= 2 {
-            if let t = time(atX: loc.x) {
-                onAddChapter?(t)
-            }
-            return
-        }
-
-        if let marker = marker(nearX: loc.x) {
-            dragModeDecided = true
-            dragMarkerID = marker.id
-        } else if let t = time(atX: loc.x) {
-            onSeek?(t)
-        }
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        let loc = convert(event.locationInWindow, from: nil)
-        if !dragModeDecided {
-            dragModeDecided = true
-            dragMarkerID = marker(nearX: loc.x)?.id
-        }
-        guard let t = time(atX: loc.x) else { return }
-        if let id = dragMarkerID {
-            applyOptimisticMarkerTime(id, time: t)
-            updateChrome()
-            onMarkerMove?(id, t)
-        } else {
-            onSeek?(t)
-        }
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if let id = dragMarkerID {
-            onMarkerMoveEnded?(id)
-            requestBakeIfNeeded(force: true)
-        }
-        dragMarkerID = nil
-        dragModeDecided = false
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        guard let delta = ViewportMath.panDeltaSeconds(
-            deltaX: Double(event.scrollingDeltaX),
-            deltaY: Double(event.scrollingDeltaY),
-            shift: event.modifierFlags.contains(.shift),
-            width: Double(bounds.width),
-            viewportDuration: model.viewportDuration
-        ) else { return }
-        onViewportPan?(delta)
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        let loc = convert(event.locationInWindow, from: nil)
-        if marker(nearX: loc.x) != nil {
-            NSCursor.resizeLeftRight.set()
-        } else {
-            NSCursor.arrow.set()
-        }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-    }
-
-    @objc private func handleMagnify(_ gesture: NSMagnificationGestureRecognizer) {
-        guard gesture.state == .ended else { return }
-        onZoom?(gesture.magnification > 0)
-    }
 }
 
-private final class DisplayLinkProxy: NSObject {
+final class DisplayLinkProxy: NSObject {
     var handler: (() -> Void)?
 
     @objc func fire(_ link: CADisplayLink) {

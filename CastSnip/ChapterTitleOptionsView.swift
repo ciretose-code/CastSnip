@@ -21,6 +21,7 @@ struct ChapterTitleOptionsSection: View {
     @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
     let model: ChapterTitlesModel
+    @State private var features = DeviceFeatures.shared
 
     private var ranges: [ChapterTitlesModel.ChapterRange] {
         ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
@@ -109,10 +110,11 @@ struct ChapterTitleOptionsSection: View {
                 } label: {
                     Label("Find Spoken Titles", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.audioURL == nil)
+                .disabled(model.isWorking || model.audioURL == nil || !features.speech.isAvailable)
                 .help("Transcribe this episode on device (once; Suggest Titles uses the same transcript) to offer phrases said in each chapter")
                 if model.isWorking { ProgressView().controlSize(.small) }
             }
+            UnavailableNote(availability: features.speech)
         }
         if let status = model.statusText {
             Text(status).font(.caption).foregroundStyle(.secondary)

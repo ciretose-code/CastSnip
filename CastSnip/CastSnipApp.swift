@@ -102,6 +102,12 @@ struct CastSnipApp: App {
                     if let url = fileURL {
                         await podcastAudioFile.loadPodcast(from: url)
                     }
+                    #if os(iOS) && DEBUG
+                    // Developer hook: -UITestOpen <mp3> -UITestEncode x encodes into Exports right away
+                    if UITestLaunchArguments().encodeURL != nil, fileURL != nil {
+                        padEncode(format: EncodeFormat.showDefault, includeTags: true)
+                    }
+                    #endif
                 }
                 #if os(macOS)
                 .onChange(of: podcastAudioFile.hasUnsavedChanges) {

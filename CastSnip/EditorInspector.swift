@@ -235,6 +235,18 @@ private struct InspectorPromptField: View {
     @Binding var text: String
 
     var body: some View {
+        #if os(iOS)
+        // iPad: a filled-in field hides its prompt, so the name sits above it
+        VStack(alignment: .leading, spacing: 2) {
+            Text(hint).font(.caption).foregroundStyle(.secondary)
+            field
+        }
+        #else
+        field
+        #endif
+    }
+
+    private var field: some View {
         TextField("", text: $text, prompt: Text(hint))
             .labelsHidden()
             .multilineTextAlignment(.leading)

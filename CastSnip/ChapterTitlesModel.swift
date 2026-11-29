@@ -235,7 +235,14 @@ final class ChapterTitlesModel {
     func transcribe() {
         guard transcribeTask == nil, transcript == nil, let url = audioURL else { return }
         let transcripts = transcriptsDirectory, transcriber = self.transcriber
+        // iPad: awake while it runs; stopped in the background, it runs again on return
+        let job = BackgroundWork.shared.begin("Transcribing \(url.lastPathComponent)",
+                                              cancel: { [weak self] in self?.transcribeTask?.cancel() },
+                                              resume: { [weak self] in
+                                                  if self?.audioURL == url, self?.transcript == nil { self?.phase = .ready; self?.transcribe() }
+                                              })
         transcribeTask = Task { [weak self] in
+            defer { BackgroundWork.shared.end(job) }
             guard let sha = await self?.ensurePrepared(), let self, self.audioURL == url else { return }
             defer { self.transcribeTask = nil }
             guard self.transcript == nil else { return }
