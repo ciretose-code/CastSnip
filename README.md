@@ -56,6 +56,13 @@ Edit `project.yml` if you need a different bundle identifier or other project se
 
 **Please do not commit** a regenerated `.xcodeproj` whose only change is your `DEVELOPMENT_TEAM`. Keep `Configs/Local.xcconfig` local (it is gitignored). Structural project changes should go through `project.yml` (or a maintainer updating the checked-in project) via pull request.
 
+### iPad
+
+`project.yml` also defines the iPad app, `CastSnip-iPad` (iPadOS 26, iPad only). It shares the `CastSnip/` sources with the Mac app: Mac-only code lives in `CastSnip/Platform/macOS/`, iPad-only code in `CastSnip/Platform/iOS/`, and the rest is shared.
+
+- Signing: set `CASTSNIP_IPAD_TEAM` and `CASTSNIP_IPAD_BUNDLE_ID` in `Configs/Local.xcconfig` (see the example). The Mac target's signing doesn't change.
+- Check both apps: `scripts/check-ipad.sh` runs the Mac tests, builds the iPad app and runs the shared tests on an iPad simulator.
+
 ## Releasing
 
 Maintainers cut a signed, notarized CastSnip DMG from `main` via the shared osxr toolkit (`osxr.json`). Use `/osxr:release` in Claude/Cursor, or run the toolkit script directly. Dry-run is the default; pass `--apply` only to notarize and publish.

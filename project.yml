@@ -1,5 +1,7 @@
-# XcodeGen spec for CastSnip (macOS).
+# XcodeGen spec for CastSnip (macOS, plus the iPad app CastSnip-iPad).
 # Contributors: set your team in Configs/Local.xcconfig, then run `xcodegen`.
+# The iPad target's team and bundle ID come from CASTSNIP_IPAD_TEAM / CASTSNIP_IPAD_BUNDLE_ID
+# (defaults in Configs/Debug.xcconfig and Release.xcconfig, overridden in Local.xcconfig).
 # Do not commit a regenerated .xcodeproj that only changes DEVELOPMENT_TEAM.
 # The checked-in CastSnip.xcodeproj remains the primary project for maintainers.
 
@@ -9,6 +11,7 @@ options:
   bundleIdPrefix: com.ciretose
   deploymentTarget:
     macOS: "26.6"
+    iOS: "26.0"
   createIntermediateGroups: true
   groupSortPosition: top
   developmentLanguage: en
@@ -46,6 +49,8 @@ targets:
     platform: macOS
     sources:
       - path: CastSnip
+        excludes:
+          - "Platform/iOS/**"
       - path: README.md
         buildPhase: resources
         optional: true
@@ -149,4 +154,155 @@ targets:
         STRING_CATALOG_GENERATE_SYMBOLS: NO
         SWIFT_APPROACHABLE_CONCURRENCY: YES
         SWIFT_EMIT_LOC_STRINGS: NO
+        DEAD_CODE_STRIPPING: YES
+
+  # iPad app: the same sources, minus the Mac-only files (Platform/macOS and the list below).
+  CastSnip-iPad:
+    type: application
+    platform: iOS
+    sources:
+      - path: CastSnip
+        excludes:
+          - "Platform/macOS/**"
+          - "CastSnip.entitlements"
+          # The Mac target's Info.plist additions (the show values); this target's are under `info:` below.
+          - "Info.plist"
+          - "Platform/iOS/Info.plist"
+        # Phase 2.1 only: the files that already build for iOS. Later steps port the rest
+        # and remove this list.
+        includes:
+          - "Platform/iOS/*.swift"
+          - "Assets.xcassets"
+          - "AppIcon.icon"
+          - "Preview Content"
+          - "AutoEditModelStore.swift"
+          - "AutoEditSettingsStore.swift"
+          - "EditorCopy.swift"
+          - "EditorSplitStore.swift"
+          - "EpisodeNotesSupport.swift"
+          - "FlaggedWordsSettingsView.swift"
+          - "FlaggedWordsStore.swift"
+          - "ID3Parser.swift"
+          - "InspectorWidthStore.swift"
+          - "KeyboardShortcutsHelp.swift"
+          - "OpenPodcastEnvironment.swift"
+          - "RecentFilesStore.swift"
+          - "ReleaseSource.swift"
+          - "ViewportMath.swift"
+          - "WaveformPeakStore.swift"
+          - "WaveformSampling.swift"
+      - path: README.md
+        buildPhase: resources
+        optional: true
+    info:
+      path: CastSnip/Platform/iOS/Info.plist
+      properties:
+        CFBundleDisplayName: CastSnip
+        CFBundleName: CastSnip
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Exports show in Files under On My iPad > CastSnip.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSSpeechRecognitionUsageDescription: "CastSnip transcribes audio on this iPad to suggest chapters, titles, false starts and repeats. Audio never leaves your iPad."
+        # The show values a Debug build starts with (Configs/Local.xcconfig.example); empty in a Release build.
+        CastSnipShowName: "$(CASTSNIP_SHOW_NAME)"
+        CastSnipShowAuthors: "$(CASTSNIP_SHOW_AUTHORS)"
+        CastSnipShowFilePrefix: "$(CASTSNIP_SHOW_FILE_PREFIX)"
+        # Open in... / Share from Files and Google Drive: audio lands in the Imported list.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Audio
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.mp3
+              - com.microsoft.waveform-audio
+              - public.aiff-audio
+              - public.aifc-audio
+              - public.mpeg-4-audio
+              - com.apple.m4a-audio
+        BGTaskSchedulerPermittedIdentifiers:
+          - "$(PRODUCT_BUNDLE_IDENTIFIER).*"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(CASTSNIP_IPAD_BUNDLE_ID)"
+        DEVELOPMENT_TEAM: "$(CASTSNIP_IPAD_TEAM)"
+        # Module and app name stay CastSnip, so the shared tests `@testable import CastSnip`.
+        PRODUCT_NAME: CastSnip
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "2"
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        ARCHS: arm64
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        DEVELOPMENT_ASSET_PATHS: '"CastSnip/Preview Content"'
+        ENABLE_PREVIEWS: YES
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
+        SWIFT_EMIT_LOC_STRINGS: YES
+        DEAD_CODE_STRIPPING: YES
+    dependencies:
+      - package: LAME
+      - package: AutoEditKit
+        product: AutoEditKit
+      - package: AutoEditKit
+        product: AutoEditChapters
+      - package: AutoEditKit
+        product: AutoEditTitles
+      - package: AutoEditKit
+        product: AutoEditChapterArt
+    scheme:
+      testTargets:
+        - CastSnipTests-iPad
+
+  # The platform-neutral tests, hosted in the iPad app (iPad simulator).
+  CastSnipTests-iPad:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: CastSnipTests
+        # Phase 2.1 only: the tests whose code already builds for iOS.
+        includes:
+          - "AutoEditSettingsTests.swift"
+          - "EditorSplitStoreTests.swift"
+          - "InspectorWidthStoreTests.swift"
+          - "SpokenSpellingTests.swift"
+          - "ViewportMathTests.swift"
+    dependencies:
+      - target: CastSnip-iPad
+      - package: LAME
+      - package: AutoEditKit
+        product: AutoEditKit
+      - package: AutoEditKit
+        product: AutoEditChapters
+      - package: AutoEditKit
+        product: AutoEditTitles
+      - package: AutoEditKit
+        product: AutoEditChapterArt
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(CASTSNIP_IPAD_BUNDLE_ID).tests"
+        DEVELOPMENT_TEAM: "$(CASTSNIP_IPAD_TEAM)"
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CastSnip.app/CastSnip"
+        SDKROOT: iphoneos
+        TARGETED_DEVICE_FAMILY: "2"
+        IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        STRING_CATALOG_GENERATE_SYMBOLS: NO
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        SWIFT_EMIT_LOC_STRINGS: NO
+        SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
         DEAD_CODE_STRIPPING: YES
