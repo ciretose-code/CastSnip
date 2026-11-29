@@ -3,8 +3,9 @@
 //  CastSnip (iPad)
 //
 //  The start screen's Imported list: audio copied into the app (Open in… from Google Drive,
-//  Share, the Files picker, drops). One file opens in the metadata editor; two files are a
-//  multitrack edit's host tracks (in the order the names suggest, track A first).
+//  Share, the Files picker, drops). Tap a file to open it in the metadata editor. In Select
+//  mode, check two files as a multitrack edit's host tracks (in the order the names suggest,
+//  track A first). Long-press for Edit Metadata and Delete.
 //
 
 import SwiftUI
@@ -15,6 +16,7 @@ struct ImportedListView: View {
     @Environment(Workspace.self) private var workspace
     @State private var store = ImportedFilesStore.shared
     @State private var selection = Set<URL>()
+    @State private var selecting = false
     @State private var isTargeted = false
 
     private var selected: [ImportedFile] { store.files.filter { selection.contains($0.url) } }
@@ -24,6 +26,13 @@ struct ImportedListView: View {
             HStack {
                 Text("Imported").font(.title2.bold())
                 Spacer()
+                if !store.files.isEmpty {
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        selection = []
+                    }
+                    .accessibilityIdentifier("importedSelect")
+                }
                 Button { PlatformFilePicker.open(types: ImportedFilesStore.audioTypes, allowsMultiple: true, done: importAll) } label: {
                     Label("Import…", systemImage: "square.and.arrow.down")
                 }
@@ -38,25 +47,16 @@ struct ImportedListView: View {
                 }
                 .frame(maxHeight: .infinity)
             } else {
-                List(store.files, selection: $selection) { f in
-                    HStack {
-                        Image(systemName: AudioFile.isMP3(f.url) ? "music.note" : "waveform")
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(f.name).lineLimit(1).truncationMode(.middle)
-                            Text("\(ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file)) · \(f.added.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                ScrollViewReader { proxy in
+                    List(store.files) { f in
+                        row(f)
+                            .id(f.url)
+                            .listRowBackground(store.highlighted == f.url ? Color.accentColor.opacity(0.15) : nil)
                     }
-                    .contextMenu {
-                        Button("Edit Metadata") { openPodcast(f.url) }
-                        Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
-                    }
-                    .swipeActions {
-                        Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
+                    .onChange(of: store.highlighted, initial: true) { _, url in
+                        if let url { withAnimation { proxy.scrollTo(url, anchor: .center) } }
                     }
                 }
-                .environment(\.editMode, .constant(.active))
             }
 
             if let error = store.lastError {
@@ -73,21 +73,55 @@ struct ImportedListView: View {
             .opacity(isTargeted ? 0.7 : 0).allowsHitTesting(false))
     }
 
+    private func row(_ f: ImportedFile) -> some View {
+        Button {
+            if let url = PadNavigation.tap(f.url, selecting: selecting, selection: &selection) {
+                store.highlighted = nil
+                openPodcast(url)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                if selecting {
+                    Image(systemName: selection.contains(f.url) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selection.contains(f.url) ? Color.accentColor : .secondary)
+                        .font(.title3)
+                }
+                Image(systemName: AudioFile.isMP3(f.url) ? "music.note" : "waveform")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(f.name).lineLimit(1).truncationMode(.middle)
+                    Text("\(ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file)) · \(f.added.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !selecting {
+                    Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("imported-\(f.name)")
+        .contextMenu {
+            Button("Edit Metadata") { openPodcast(f.url) }
+            Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
+        }
+        .swipeActions {
+            Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
+        }
+    }
+
     private var actions: some View {
         HStack(spacing: 12) {
-            Button {
-                if let f = selected.first { openPodcast(f.url) }
-            } label: { Label("Edit Metadata", systemImage: "square.and.pencil") }
-                .buttonStyle(.borderedProminent)
-                .fixedSize()
-                .disabled(selected.count != 1)
-            Button {
-                let urls = Workspace.ordered(selected.map(\.url))
-                workspace.openHostTracks(urls)
-            } label: { Label("Edit Host Tracks", systemImage: "waveform.badge.plus") }
-                .buttonStyle(.bordered)
-                .fixedSize()
-                .disabled(true)   // the multitrack editor arrives on iPad in a later build (Phase 2.6)
+            if selecting {
+                Button {
+                    let urls = Workspace.ordered(selected.map(\.url))
+                    workspace.openHostTracks(urls)
+                } label: { Label("Edit Host Tracks", systemImage: "waveform.badge.plus") }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .disabled(true)   // the multitrack editor arrives on iPad in a later build (Phase 2.6)
+            }
             Spacer(minLength: 8)
             Text(hint).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
         }
@@ -98,11 +132,10 @@ struct ImportedListView: View {
     }
 
     private var hint: String {
+        guard selecting else { return "Tap a file to edit its metadata. Tap Select to pick two host tracks." }
         switch selected.count {
-        case 0: "Select one file to edit its metadata."
-        case 1: "Edit the metadata of \(selected[0].name)."
-        case 2: "Host tracks: \(Workspace.ordered(selected.map(\.url)).map(\.lastPathComponent).joined(separator: " (A), ")) (B). Multitrack editing on iPad comes later."
-        default: "Select one file, or two host tracks."
+        case 2: return "Host tracks: \(Workspace.ordered(selected.map(\.url)).map(\.lastPathComponent).joined(separator: " (A), ")) (B). Multitrack editing on iPad comes later."
+        default: return "Check both hosts' tracks (\(selected.count) of 2)."
         }
     }
 

@@ -26,6 +26,8 @@ final class PadAppState {
     var progress: Double = 0
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
+    /// Restoring the last episode at launch waits for (and yields to) an incoming file.
+    let restoreGate = LaunchRestoreGate()
 
     struct EncodeOptions: Identifiable {
         let id = UUID()
@@ -47,19 +49,45 @@ final class PadAppState {
 extension CastSnipApp {
     // MARK: Files in
 
-    /// Open in… / Share from another app (Google Drive, Files, Mail): copy into Imported.
+    /// Open in… / Share from another app (Google Drive, Files, Mail): copy into Imported. An
+    /// MP3 opens in the metadata editor (leaving the open episode, its edits saved); other
+    /// audio shows in the Imported list, highlighted.
     func receive(_ url: URL) {
         guard url.isFileURL else { return }
+        pad.restoreGate.noteIncoming()
         do {
             let copy = try ImportedFilesStore.shared.importFile(url)
-            pad.show("Imported \(copy.lastPathComponent)")
-            // nothing open yet: an MP3 goes straight to the metadata editor
-            if podcastAudioFile.podcast.url == nil, workspace.multitrack == nil, AudioFile.isMP3(copy) {
-                requestOpen(url: copy)
+            switch PadNavigation.incoming(copy) {
+            case .openInEditor(let file):
+                ImportedFilesStore.shared.highlighted = nil
+                leaveEpisode(then: .open(file))
+            case .showInImported(let file):
+                ImportedFilesStore.shared.highlighted = file
+                pad.show("Imported \(file.lastPathComponent)")
+                leaveEpisode(then: .close)
             }
         } catch {
             ImportedFilesStore.shared.lastError = error.localizedDescription
             pad.show(error.localizedDescription)
+        }
+    }
+
+    /// The Episodes button: back to the start screen and the Imported list.
+    func padShowEpisodes() {
+        leaveEpisode(then: .close)
+    }
+
+    /// Leave the open episode, then open another file or close: edits on the app's own MP3
+    /// copy are saved first (as on going to the background); others ask Save / Don't Save.
+    func leaveEpisode(then action: PendingDocumentAction) {
+        if workspace.multitrack != nil { workspace.closeMultitrack(confirm: false) }
+        let steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
+        for step in steps {
+            switch step {
+            case .autosave: autosave()
+            case .ask: request(action)   // the Save / Don't Save / Cancel alert
+            case .leave: perform(action)
+            }
         }
     }
 
@@ -99,14 +127,20 @@ extension CastSnipApp {
 
     /// Metadata edits on the app's own copy of an MP3 are written into it (as Save does).
     func autosave() {
-        guard podcastAudioFile.hasUnsavedChanges, let url = fileURL ?? podcastAudioFile.podcast.url,
-              Self.isOwnFile(url), podcastAudioFile.canSaveInPlace(to: url) else { return }
+        guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = fileURL ?? podcastAudioFile.podcast.url else { return }
         _ = write(to: url)
+    }
+
+    /// The open file is the app's own MP3 copy, so edits can be written into it without asking.
+    var canAutosave: Bool {
+        guard let url = fileURL ?? podcastAudioFile.podcast.url else { return false }
+        return Self.isOwnFile(url) && podcastAudioFile.canSaveInPlace(to: url)
     }
 
     /// After the system ended the app: reopen the last episode.
     func restoreSession() {
-        guard fileURL == nil, podcastAudioFile.podcast.url == nil, let last = SessionRestore.load() else { return }
+        guard fileURL == nil, podcastAudioFile.podcast.url == nil, workspace.multitrack == nil,
+              let last = SessionRestore.load() else { return }
         SessionRestore.pendingPlayhead = last.playhead
         applyOpen(last.url)
     }
@@ -267,6 +301,8 @@ struct PadRoot<Content: View>: View {
     @Bindable var pad: PadAppState
     let silenceSettings: SilenceSettingsStore
     let encode: (EncodeFormat, Bool) -> Void
+    /// Back to the start screen (shown while an episode is open).
+    let showEpisodes: (() -> Void)?
     @ViewBuilder var content: Content
     @State private var work = BackgroundWork.shared
 
@@ -274,6 +310,15 @@ struct PadRoot<Content: View>: View {
         NavigationStack {
             content
                 .toolbar {
+                    if let showEpisodes {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(action: showEpisodes) {
+                                Label("Episodes", systemImage: "chevron.backward")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                            .accessibilityIdentifier("episodesBack")
+                        }
+                    }
                     ToolbarItemGroup(placement: .topBarLeading) {
                         Button { pad.showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                         UndoRedoButtons()

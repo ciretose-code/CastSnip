@@ -50,6 +50,8 @@ final class ImportedFilesStore {
     private(set) var files: [ImportedFile] = []
     /// The last import's error, for the Imported list to show.
     var lastError: String?
+    /// A file just received from another app, shown highlighted in the Imported list.
+    var highlighted: URL?
 
     /// Free bytes on the volume (injectable for tests).
     @ObservationIgnored var freeSpace: () -> Int64? = {
@@ -101,6 +103,11 @@ final class ImportedFilesStore {
         }
         if let coordinationError { throw ImportError.copyFailed(coordinationError.localizedDescription) }
         let url = try result.get()
+        // Open in… may hand over a copy in Documents/Inbox: it's ours to remove once imported
+        if source.standardizedFileURL.deletingLastPathComponent().lastPathComponent == "Inbox",
+           source.standardizedFileURL.path.hasPrefix(directory.deletingLastPathComponent().standardizedFileURL.path) {
+            try? FileManager.default.removeItem(at: source)
+        }
         lastError = nil
         reload()
         return url

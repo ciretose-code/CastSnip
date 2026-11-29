@@ -79,8 +79,6 @@ struct CastSnipApp: App {
                         saveAs: { saveAs() }
                     )
                     releaseChecks.startAutomaticChecks()
-                    #else
-                    restoreSession()
                     #endif
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
@@ -100,8 +98,16 @@ struct CastSnipApp: App {
                     }
                     #endif
                     if let url = fileURL {
-                        await podcastAudioFile.loadPodcast(from: url)
+                        await loadDocument(url)
                     }
+                    #if os(iOS)
+                    // the last episode comes back unless the launch brought a file (Open in…)
+                    try? await Task.sleep(for: LaunchRestoreGate.grace)
+                    if pad.restoreGate.shouldRestore(somethingOpen: fileURL != nil || podcastAudioFile.podcast.url != nil
+                                                     || workspace.multitrack != nil) {
+                        restoreSession()
+                    }
+                    #endif
                     #if os(iOS) && DEBUG
                     // Developer hook: -UITestOpen <mp3> -UITestEncode x encodes into Exports right away
                     if UITestLaunchArguments().encodeURL != nil, fileURL != nil {
@@ -157,7 +163,7 @@ struct CastSnipApp: App {
         .onChange(of: documentReloadID) {
             guard documentReloadID > 0, let url = fileURL else { return }
             Task {
-                await podcastAudioFile.loadPodcast(from: url)
+                await loadDocument(url)
             }
         }
         .commands {
@@ -322,6 +328,15 @@ struct CastSnipApp: App {
         #endif
     }
 
+    /// Loads `url`; if another file was opened meanwhile, loads that one again so the newest
+    /// open always finishes last (two quick opens can otherwise finish out of order).
+    func loadDocument(_ url: URL) async {
+        await podcastAudioFile.loadPodcast(from: url)
+        if let now = fileURL, now != url, podcastAudioFile.podcast.url != now {
+            await podcastAudioFile.loadPodcast(from: now)
+        }
+    }
+
     /// The window's content: the editor, plus on iPad the navigation bar (Settings, Undo,
     /// Redo), the Imported list's sheets and the encode progress.
     @ViewBuilder
@@ -329,7 +344,9 @@ struct CastSnipApp: App {
         #if os(macOS)
         ContentView()
         #else
-        PadRoot(pad: pad, silenceSettings: silenceSettings, encode: { format, tags in padEncode(format: format, includeTags: tags) }) {
+        PadRoot(pad: pad, silenceSettings: silenceSettings,
+                encode: { format, tags in padEncode(format: format, includeTags: tags) },
+                showEpisodes: (podcastAudioFile.podcast.url != nil || workspace.multitrack != nil) ? { padShowEpisodes() } : nil) {
             ContentView()
         }
         #endif
