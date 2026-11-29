@@ -83,6 +83,12 @@ final class Workspace {
 
     /// File panel for two tracks (one panel with both selected, or one at a time).
     func chooseHostTracks() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: [.mp3, .wav, .aiff, .mpeg4Audio], allowsMultiple: true) { [weak self] urls in
+            guard urls.count >= 2 else { return }
+            self?.openHostTracks(Self.ordered(Array(urls.prefix(2))))
+        }
+        #else
         var urls: [URL] = []
         for title in ["Choose both hosts' tracks (or track A first)", "Choose track B (second host)"] {
             let panel = NSOpenPanel()
@@ -94,6 +100,7 @@ final class Workspace {
             if urls.count >= 2 { break }
         }
         openHostTracks(Self.ordered(Array(urls.prefix(2))))
+        #endif
     }
 
     /// Two files dropped or picked together have no order: sort by name (A first).

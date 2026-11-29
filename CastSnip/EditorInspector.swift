@@ -298,6 +298,11 @@ struct ArtworkWell: View {
     }
 
     private func choose() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: [.image]) { urls in
+            if let url = urls.first, let image = PlatformImage.contentsOf(url) { onChange(image) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -309,6 +314,7 @@ struct ArtworkWell: View {
                 onChange(image)
             }
         }
+        #endif
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

@@ -56,7 +56,7 @@ struct ChapterTitlesModelTests {
         return url
     }
 
-    @Test(.timeLimit(.minutes(1))) func mixFromTheEditorShowsTheSameOptions() async throws {
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func mixFromTheEditorShowsTheSameOptions() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         // the multitrack editor: two tracks, a transcript, two accepted chapters on topics, article titles
@@ -126,7 +126,7 @@ struct ChapterTitlesModelTests {
         for (r, expected) in zip(ranges, editorOptions) { #expect(model.options(for: r) == expected) }
     }
 
-    @Test(.timeLimit(.minutes(1))) func standaloneTranscribesAttachesFetchesAndAppliesWithLabels() async throws {
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func standaloneTranscribesAttachesFetchesAndAppliesWithLabels() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let audio = dir.appendingPathComponent("468.mp3")

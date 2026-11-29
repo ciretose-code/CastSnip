@@ -168,33 +168,28 @@ targets:
           # The Mac target's Info.plist additions (the show values); this target's are under `info:` below.
           - "Info.plist"
           - "Platform/iOS/Info.plist"
-        # Phase 2.1 only: the files that already build for iOS. Later steps port the rest
-        # and remove this list.
-        includes:
-          - "Platform/iOS/*.swift"
-          - "Platform/*.swift"
-          - "Assets.xcassets"
-          - "AppIcon.icon"
-          - "Preview Content"
-          - "AutoEditModelStore.swift"
-          - "AutoEditSettingsStore.swift"
-          - "EditorCopy.swift"
-          - "EditorSplitStore.swift"
-          - "EpisodeNotesSupport.swift"
-          - "FlaggedWordsSettingsView.swift"
-          - "FlaggedWordsStore.swift"
-          - "ID3Parser.swift"
-          - "InspectorWidthStore.swift"
-          - "KeyboardShortcutsHelp.swift"
-          - "OpenPodcastEnvironment.swift"
-          - "RecentFilesStore.swift"
-          - "ReleaseSource.swift"
-          - "ViewportMath.swift"
-          - "WaveformPeakStore.swift"
-          - "WaveformSampling.swift"
+          # Not ported yet (later steps of Phase 2)
+          - "ContentView.swift"
+          - "CastSnipApp.swift"
+          - "MultitrackEditorView.swift"
+          - "TrackLanesView.swift"
+          - "WaveformDetailSurface.swift"
+          - "ReleaseCheckManager.swift"
+          - "UpdateSettingsView.swift"
       - path: README.md
         buildPhase: resources
         optional: true
+      # License notices (LAME is LGPL) travel inside the app.
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+        optional: true
+      - path: LICENSE
+        buildPhase: resources
+        optional: true
+      # The built-in filler model, as in the Mac app.
+      - path: Models/pu-all23.autoeditmodel
+        type: folder
+        buildPhase: resources
     info:
       path: CastSnip/Platform/iOS/Info.plist
       properties:
@@ -274,15 +269,12 @@ targets:
     platform: iOS
     sources:
       - path: CastSnipTests
-        # Phase 2.1 only: the tests whose code already builds for iOS.
-        includes:
-          - "AutoEditSettingsTests.swift"
-          - "EditorSplitStoreTests.swift"
-          - "InspectorWidthStoreTests.swift"
-          - "SpokenSpellingTests.swift"
-          - "ViewportMathTests.swift"
-          - "TestImages.swift"
-          - "PlatformLayerTests.swift"
+        excludes:
+          # Mac-only (update checks, AppKit rendering) or not ported yet
+          - "ReleaseCheckManagerTests.swift"
+          - "EditorPaletteRenderTests.swift"
+          - "DocumentOpenTests.swift"
+          - "FileMenuTests.swift"
     dependencies:
       - target: CastSnip-iPad
       - package: LAME

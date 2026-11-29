@@ -1,8 +1,8 @@
 //
-//  TestImages.swift
+//  TestSupport.swift
 //  CastSnipTests
 //
-//  Small solid-color images for tests, on the Mac (NSImage) and iPad (UIImage).
+//  Test helpers for the Mac and iPad: solid-color images, and what the test host can do.
 //
 
 #if os(macOS)
@@ -40,4 +40,23 @@ enum TestImage {
         solid(.clear, side: side)
         #endif
     }
+}
+
+import NaturalLanguage
+
+/// What the test host can do (the iPad simulator lacks some on-device assets).
+enum TestHost {
+    /// NLTagger part-of-speech tags work (spoken title phrases need them). The iPad simulator
+    /// has no linguistic assets, so taggers return nothing there; the Mac and devices have them.
+    static let hasLexicalTagger: Bool = {
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = "Solar lamps are bright"
+        var tags: [NLTag] = []
+        tagger.enumerateTags(in: tagger.string!.startIndex..<tagger.string!.endIndex, unit: .word, scheme: .lexicalClass,
+                             options: [.omitWhitespace]) { tag, _ in
+            if let tag { tags.append(tag) }
+            return true
+        }
+        return tags.contains(.noun)
+    }()
 }

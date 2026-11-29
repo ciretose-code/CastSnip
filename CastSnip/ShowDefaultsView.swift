@@ -82,11 +82,17 @@ struct ShowDefaultsView: View {
     }
 
     private func choose() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: [.image]) { urls in
+            if let url = urls.first { try? store.setArtwork(from: url) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? store.setArtwork(from: url)
+        #endif
     }
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {

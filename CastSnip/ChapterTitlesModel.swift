@@ -405,6 +405,12 @@ final class ChapterTitlesModel {
     }
 
     func chooseNotesFile(chapterURLs: [String] = []) {
+        #if os(iOS)
+        PlatformFilePicker.open(types: MultitrackEditorModel.notesContentTypes) { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            Task { await self.attachNotes(from: url, chapterURLs: chapterURLs) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = MultitrackEditorModel.notesContentTypes
         panel.allowsMultipleSelection = false
@@ -413,6 +419,7 @@ final class ChapterTitlesModel {
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { await attachNotes(from: url, chapterURLs: chapterURLs) }
+        #endif
     }
 
     // MARK: Article titles

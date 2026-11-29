@@ -53,7 +53,7 @@ struct SharedTranscriptTests {
         try await wait { !m.isWorking }
     }
 
-    @Test(.timeLimit(.minutes(1))) func suggestTitlesUsesTheMixSidecarAndFollowsTheEncodedMP3() async throws {
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func suggestTitlesUsesTheMixSidecarAndFollowsTheEncodedMP3() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let calls = Counter()

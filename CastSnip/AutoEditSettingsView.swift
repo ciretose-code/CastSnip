@@ -28,10 +28,14 @@ struct AutoEditSettingsView: View {
                     Text(models.current.map { "\($0.modelID)\($0.freezeID.map { " (\($0))" } ?? "")" } ?? "None")
                         .foregroundStyle(models.current == nil ? .secondary : .primary)
                 }
+                #if os(macOS)
                 Button("Install Model…") { installModel() }
                 if !models.isBuiltIn, models.current != nil {
                     Button("Use Built-in Model") { models.useBuiltIn() }
                 }
+                #else
+                Text("iPad uses the model that ships in the app.").font(.caption).foregroundStyle(.secondary)
+                #endif
                 if let error = models.lastError {
                     Text(error).foregroundStyle(.red).font(.caption)
                 }
@@ -82,6 +86,7 @@ struct AutoEditSettingsView: View {
         }
     }
 
+    #if os(macOS)
     private func installModel() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -97,4 +102,5 @@ struct AutoEditSettingsView: View {
             models.lastError = "Could not install model: \(error.localizedDescription)"
         }
     }
+#endif
 }

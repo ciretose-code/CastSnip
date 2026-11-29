@@ -268,7 +268,12 @@ struct WaveformView: View {
 
     // MARK: - Detail
 
+    @ViewBuilder
     private var detail: some View {
+        #if os(iOS)
+        // Phase 2.5 replaces this with the iPad's touch surface.
+        Color.clear.frame(height: detailHeight)
+        #else
         WaveformDetailRepresentable(
             model: WaveformDetailModel(
                 viewportStart: viewportStart,
@@ -293,6 +298,7 @@ struct WaveformView: View {
         .frame(height: detailHeight)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .help("Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch to zoom")
+        #endif
     }
 
     private struct ViewportWindow {
