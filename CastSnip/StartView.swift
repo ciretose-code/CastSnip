@@ -7,7 +7,11 @@
 //  The multitrack editor opens in the main window, replacing this screen.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -38,10 +42,8 @@ final class Workspace {
 
     func continueEdit(_ saved: MultitrackEditorModel.SavedEdit) {
         guard let urls = MultitrackEditorModel.reopenURLs(saved) else {
-            let alert = NSAlert()
-            alert.messageText = "Choose the tracks again"
-            alert.informativeText = "This edit was saved before tracks could be reopened automatically. Drop or choose \(saved.title) once; your edit will be restored."
-            alert.runModal()
+            PlatformDialog.inform("Choose the tracks again",
+                                  message: "This edit was saved before tracks could be reopened automatically. Drop or choose \(saved.title) once; your edit will be restored.")
             return
         }
         openHostTracks(urls, restore: true)
@@ -62,13 +64,17 @@ final class Workspace {
     func closeMultitrack(confirm: Bool = true) {
         guard let m = multitrack else { return }
         if confirm, !(m.plan?.edits.isEmpty ?? true) || !(m.plan?.silenceMutes.isEmpty ?? true), !m.exported {
-            let alert = NSAlert()
-            alert.messageText = "Close this edit?"
-            alert.informativeText = "Your edit is saved. Reopen these tracks (or use Continue on the start screen) to pick up where you left off."
-            alert.addButton(withTitle: "Close")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            PlatformDialog.confirm("Close this edit?",
+                                   message: "Your edit is saved. Reopen these tracks (or use Continue on the start screen) to pick up where you left off.",
+                                   confirm: "Close") { [weak self] ok in
+                if ok, self?.multitrack === m { self?.finishClosing(m) }
+            }
+            return
         }
+        finishClosing(m)
+    }
+
+    private func finishClosing(_ m: MultitrackEditorModel) {
         m.saveReviewNow()
         m.stop()
         multitrack = nil
@@ -149,7 +155,7 @@ private struct HostTracksDropPane: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        .buttonStyle(.link)
+                        .linkButtonStyle()
                         .help(s.canReopen ? "Reopen both tracks and restore this edit" : "Choose these tracks once; the edit will be restored")
                     }
                 }

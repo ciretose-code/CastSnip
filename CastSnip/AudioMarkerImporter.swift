@@ -109,6 +109,7 @@ enum AudioMarkerImporter {
         return (dataSize, table)
     }
 
+    #if os(macOS)
     private static func parseIXML(_ data: Data, cues: inout [CuePoint], labels: inout [UInt32: String]) {
         let trimmed = data.prefix { $0 != 0 }
         guard !trimmed.isEmpty, let document = try? XMLDocument(data: Data(trimmed)) else { return }
@@ -129,6 +130,60 @@ enum AudioMarkerImporter {
         element.elements(forName: name).first?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    #else
+    /// iOS has no XMLDocument: the same SYNC_POINT fields with XMLParser.
+    private static func parseIXML(_ data: Data, cues: inout [CuePoint], labels: inout [UInt32: String]) {
+        let trimmed = data.prefix { $0 != 0 }
+        guard !trimmed.isEmpty else { return }
+        let reader = SyncPointReader()
+        let parser = XMLParser(data: Data(trimmed))
+        parser.delegate = reader
+        guard parser.parse() else { return }
+        for (index, point) in reader.points.enumerated() {
+            let low = UInt64(point["SYNC_POINT_LOW"] ?? "0") ?? 0
+            let high = UInt64(point["SYNC_POINT_HIGH"] ?? "0") ?? 0
+            let id = UInt32(index + 1)
+            cues.append(CuePoint(id: id, sample: low | (high << 32)))
+            if let name = point["SYNC_POINT_COMMENT"], !name.isEmpty {
+                labels[id] = name
+            }
+        }
+    }
+
+    /// Collects each SYNC_POINT's direct child elements (first value per name, trimmed).
+    private final class SyncPointReader: NSObject, XMLParserDelegate {
+        var points: [[String: String]] = []
+        private var depth = 0          // nesting inside the current SYNC_POINT (0 = outside)
+        private var current: [String: String] = [:]
+        private var field: String?
+        private var text = ""
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String] = [:]) {
+            if depth > 0 {
+                depth += 1
+                if depth == 2 { field = name; text = "" }
+            } else if name == "SYNC_POINT" {
+                depth = 1
+                current = [:]
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if depth >= 2 { text += string }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            guard depth > 0 else { return }
+            if depth == 2, let f = field {
+                if current[f] == nil { current[f] = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                field = nil
+            }
+            depth -= 1
+            if depth == 0 { points.append(current) }
+        }
+    }
+    #endif
 
     private static func parseCueChunk(_ data: Data) -> [CuePoint] {
         guard data.count >= 4 else { return [] }

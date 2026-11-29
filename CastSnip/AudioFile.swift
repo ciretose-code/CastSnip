@@ -7,7 +7,11 @@
 
 import SwiftUI
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import OSLog
 import AutoEditKit
 
@@ -85,7 +89,7 @@ class AudioFile: Identifiable {
         for c in chapters {
             let seconds = Double(c.startTime) / 1000
             if c.url.isEmpty, let u = links.url(near: seconds) { c.url = u }
-            if c.image == nil, let path = links.entry(near: seconds)?.image, let image = NSImage(contentsOfFile: path) { c.image = image }
+            if c.image == nil, let path = links.entry(near: seconds)?.image, let image = PlatformImage(contentsOfFile: path) { c.image = image }
         }
     }
 
@@ -182,7 +186,7 @@ class AudioFile: Identifiable {
     
     func getCoverArt() -> Image? {
         if let logo = podcast.logo {
-            return Image(nsImage: logo)
+            return Image(platformImage: logo)
         }
         return nil
     }
@@ -291,7 +295,7 @@ class AudioFile: Identifiable {
                             } else if key == "CTOC" {
                                 tocChildIDs = ID3Parser.ctocChildIDs(from: value)
                             } else if key == "APIC" {
-                                pa.logo = NSImage(data: value)
+                                pa.logo = PlatformImage(data: value)
                             }
                         }
                     } catch {

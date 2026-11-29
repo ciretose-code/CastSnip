@@ -8,7 +8,11 @@
 //  xcodebuild as TEST_RUNNER_CASTSNIP_PALETTE_RENDER_DIR=/some/dir).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import SwiftUI
 import Testing

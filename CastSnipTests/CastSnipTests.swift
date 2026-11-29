@@ -8,7 +8,11 @@
 import Testing
 import Foundation
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 @testable import CastSnip
 
 struct ID3ParserTests {
@@ -328,7 +332,7 @@ struct ChapterTests {
     
     @Test func testUpdateImage_ValidImage() {
         let chapter = Chapter()
-        let image = NSImage(systemSymbolName: "star", accessibilityDescription: "Star")
+        let image = PlatformImage.systemImage(named: "star", accessibilityDescription: "Star")
         
         chapter.updateImage(image)
         
@@ -337,7 +341,7 @@ struct ChapterTests {
     
     @Test func testUpdateImage_Nil() {
         let chapter = Chapter()
-        let originalImage = NSImage(systemSymbolName: "star", accessibilityDescription: "Star")
+        let originalImage = PlatformImage.systemImage(named: "star", accessibilityDescription: "Star")
         chapter.image = originalImage
         
         chapter.updateImage(nil)

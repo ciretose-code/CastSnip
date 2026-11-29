@@ -14,7 +14,11 @@
 //    reported, never dropped silently.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditKit
 import Foundation
 
@@ -69,7 +73,7 @@ struct MixMetadataSnapshot {
         var start: UInt32
         var title: String
         var url: String
-        var image: NSImage?
+        var image: PlatformImage?
         var imageDescription: String
         var isHidden: Bool
         /// The editor's chapter mark and what the editor said last time (nil if unknown).
@@ -85,7 +89,7 @@ struct MixMetadataSnapshot {
     var summary: String
     var artist: String
     var year: String
-    var logo: NSImage?
+    var logo: PlatformImage?
     var chapters: [ChapterInfo]
 
     struct Outcome {

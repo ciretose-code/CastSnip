@@ -9,7 +9,11 @@
 //  (all injected); everything is written to temporary folders.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit

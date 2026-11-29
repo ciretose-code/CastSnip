@@ -7,7 +7,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import UniformTypeIdentifiers
 
 struct EditorInspector: View {
@@ -246,11 +250,11 @@ struct ArtworkWell: View {
     /// Shared size for episode and chapter artwork in the inspector.
     static let inspectorSize: CGFloat = 180
 
-    let image: NSImage?
+    let image: PlatformImage?
     let size: CGFloat
     let caption: String?
     let prompt: String
-    let onChange: (NSImage) -> Void
+    let onChange: (PlatformImage) -> Void
 
     @State private var isHovering = false
     @State private var isTargeted = false
@@ -259,7 +263,7 @@ struct ArtworkWell: View {
         VStack(spacing: 6) {
             ZStack {
                 if let image {
-                    Image(nsImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                 } else {
@@ -301,7 +305,7 @@ struct ArtworkWell: View {
         panel.allowedContentTypes = [.image, .png, .jpeg]
         panel.message = prompt
         panel.begin { response in
-            if response == .OK, let url = panel.url, let image = NSImage(contentsOf: url) {
+            if response == .OK, let url = panel.url, let image = PlatformImage.contentsOf(url) {
                 onChange(image)
             }
         }
@@ -313,12 +317,12 @@ struct ArtworkWell: View {
             ? UTType.image.identifier
             : UTType.fileURL.identifier
         provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-            var image: NSImage?
+            var image: PlatformImage?
             if let url = item as? URL {
-                image = NSImage(contentsOf: url)
+                image = PlatformImage.contentsOf(url)
             } else if let data = item as? Data {
-                image = NSImage(data: data) ?? URL(dataRepresentation: data, relativeTo: nil).flatMap(NSImage.init(contentsOf:))
-            } else if let nsImage = item as? NSImage {
+                image = PlatformImage(data: data) ?? URL(dataRepresentation: data, relativeTo: nil).flatMap(PlatformImage.contentsOf)
+            } else if let nsImage = item as? PlatformImage {
                 image = nsImage
             }
             if let image {

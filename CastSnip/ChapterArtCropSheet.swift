@@ -8,7 +8,11 @@
 //  goes through the same pick path as a click (undoable in both windows, labelled with the crop).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import SwiftUI
 

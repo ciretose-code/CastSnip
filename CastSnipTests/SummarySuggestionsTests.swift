@@ -7,9 +7,14 @@
 //  and transcriber (no network, speech or model); everything is written to temporary folders.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 import AutoEditKit
 import AutoEditTitles
 import AutoEditChapters
@@ -135,22 +140,23 @@ struct SummarySuggestionsTests {
         summary.suggest(for: file)
         await summary.work()
         let draft = try #require(summary.draft)
-        let board = NSPasteboard(name: NSPasteboard.Name("castsnip-summary-test-\(UUID().uuidString)"))
-        defer { board.releaseGlobally() }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
         summary.copyHTML(from: file, to: board)
 
-        let source = try #require(board.string(forType: .string))
+        let source = try #require(board.string)
         #expect(source == draft.html, "HTML source for Libsyn's HTML view")
         #expect(source.hasPrefix("<p>") && source.contains("</p> <ul> <li>0:00 - Intro</li>"))
-        let html = try #require(board.string(forType: .html))
+        let html = try #require(board.string(for: .html))
         let links = file.podcast.chapters.map(\.url).filter { !$0.isEmpty }
         for url in links {
             #expect(source.contains("<a href=\"\(url)\" target=\"_blank\" rel=\"noopener\">"))
             #expect(html.contains("href=\"\(url)\""))
         }
         // rich text for the visual editor: the links survive
-        let rtf = try #require(board.data(forType: .rtf))
-        let rich = try #require(NSAttributedString(rtf: rtf, documentAttributes: nil))
+        let rtf = try #require(board.data(for: .rtf))
+        let rich = try NSAttributedString(data: rtf, options: [.documentType: NSAttributedString.DocumentType.rtf],
+                                          documentAttributes: nil)
         var found: [String] = []
         rich.enumerateAttribute(.link, in: NSRange(location: 0, length: rich.length)) { value, _, _ in
             if let u = value as? URL { found.append(u.absoluteString) } else if let s = value as? String { found.append(s) }
@@ -168,10 +174,10 @@ struct SummarySuggestionsTests {
         file.podcast.summary = "Eric sails & Jon paints <badly>. Lamps and ovens."
         file.podcast.chapters[2].title = "Ovens in the Cloud"
         file.podcast.chapters.append(Chapter(title: "Hidden", url: "", startTime: 15_000, endTime: 20_000, podcastDuration: 20_000, isHidden: true))
-        let board = NSPasteboard(name: NSPasteboard.Name("castsnip-summary-test-\(UUID().uuidString)"))
-        defer { board.releaseGlobally() }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
         summary.copyHTML(from: file, to: board)
-        let source = try #require(board.string(forType: .string))
+        let source = try #require(board.string)
         #expect(source.hasPrefix("<p>Eric sails &amp; Jon paints &lt;badly&gt;. Lamps and ovens.</p> <ul> <li>0:00 - Intro</li> <li>0:01 - "))
         #expect(source.contains(">Ovens in the Cloud</a></li> </ul>"))
         #expect(!source.contains("Hidden"))

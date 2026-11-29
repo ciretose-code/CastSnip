@@ -5,7 +5,11 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct EmptyPodcastView: View {
     @Environment(\.openPodcast) private var openPodcast

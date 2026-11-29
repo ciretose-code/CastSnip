@@ -1,7 +1,11 @@
 import Testing
 import Foundation
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 @testable import CastSnip
 
 struct SilenceDetectorTests {
@@ -179,8 +183,8 @@ struct PodcastEncoderTests {
         try ProductionAudioFixtures.writeSineWAV(to: input, duration: 0.4)
         let requested = directory.appendingPathComponent("episode.mp3")
 
-        let cover = encodeTestImage(NSColor.red)
-        let chapterArt = encodeTestImage(NSColor.blue)
+        let cover = encodeTestImage(.red)
+        let chapterArt = encodeTestImage(.blue)
         let podcast = Podcast()
         podcast.title = "Mostly Security"
         podcast.episode = "329: Cool"
@@ -356,13 +360,8 @@ struct AircheckExporterTests {
     }
 }
 
-private func encodeTestImage(_ color: NSColor) -> NSImage {
-    let image = NSImage(size: NSSize(width: 2, height: 2))
-    image.lockFocus()
-    color.setFill()
-    NSBezierPath(rect: NSRect(x: 0, y: 0, width: 2, height: 2)).fill()
-    image.unlockFocus()
-    return image
+private func encodeTestImage(_ color: PlatformColor) -> PlatformImage {
+    TestImage.solid(color, side: 2)
 }
 
 enum ProductionAudioFixtures {

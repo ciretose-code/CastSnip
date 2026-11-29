@@ -6,7 +6,11 @@
 //  then ⌘Z undoes the title (not the art), ⌘Z undoes the art, ⇧⌘Z redoes both.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
 @testable import CastSnip
@@ -30,7 +34,7 @@ struct MetadataUndoTests {
         let file = AudioFile()
         let chapter = Chapter(title: "Solar Lamps", url: "https://example.org/a", startTime: 0, endTime: 10_000, podcastDuration: 10_000)
         file.podcast.chapters = [chapter]
-        let image = NSImage(size: NSSize(width: 8, height: 8))
+        let image = TestImage.blank(side: 8)
         let pickURL = dir.appendingPathComponent("01-square.jpg")
         let u = undoManager()
 

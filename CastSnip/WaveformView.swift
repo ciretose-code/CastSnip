@@ -8,7 +8,11 @@
 import SwiftUI
 import AVFoundation
 import Accelerate
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct WaveformView: View {
     let audioFile: AVAudioFile?

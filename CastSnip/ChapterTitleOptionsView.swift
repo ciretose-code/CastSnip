@@ -7,7 +7,11 @@
 //  the chapter, looking like the multitrack editor's chapter panel.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import SwiftUI
@@ -141,7 +145,7 @@ struct ChapterTitleOptionsSection: View {
         } label: {
             Image(systemName: model.notes == nil ? "doc.badge.plus" : "doc.text")
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .borderlessMenuStyle().fixedSize()
         .disabled(model.audioURL == nil)
         .help(model.notes.map { "Episode notes: \($0.fileName) (\($0.topics.count) topics)" }
               ?? "Attach the episode notes to offer topic and article titles (the notes file is never changed)")

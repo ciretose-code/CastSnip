@@ -6,7 +6,11 @@
 //  Marker lines/handles are live layers on WaveformDetailSurface so they track during drag.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import CoreGraphics
 import Foundation
 
@@ -127,7 +131,7 @@ enum WaveformStripBaker {
             let targetBarCount = max(1, Int(floor(width)))
             let bars = WaveformSampling.downsample(buckets: visibleBuckets, maxBars: targetBarCount)
             let barWidth = width / CGFloat(bars.count)
-            ctx.setFillColor(NSColor.labelColor.withAlphaComponent(0.55).cgColor)
+            ctx.setFillColor(PlatformColor.platformLabel.withAlphaComponent(0.55).cgColor)
 
             for (index, sample) in bars.enumerated() {
                 let x = CGFloat(index) * barWidth

@@ -6,7 +6,11 @@
 //
 
 import Foundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 enum ID3WriterError: Error, LocalizedError {
     case noAudioPayload
@@ -116,14 +120,8 @@ enum ID3Writer {
         }
     }
 
-    static func jpegData(from image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
-        else {
-            return nil
-        }
-        return jpeg
+    static func jpegData(from image: PlatformImage) -> Data? {
+        image.jpegRepresentation(compression: 0.85)
     }
 
     private static func frame(_ identifier: String, body: Data) -> Data {

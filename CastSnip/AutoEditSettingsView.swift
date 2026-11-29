@@ -6,7 +6,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct AutoEditSettingsView: View {
     @Bindable var store: AutoEditSettingsStore

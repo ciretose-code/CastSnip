@@ -16,7 +16,11 @@
 //    (`ChapterTitleLabelLog`, per audio SHA-256).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import AutoEditTitles

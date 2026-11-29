@@ -7,7 +7,11 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import QuartzCore
 import AutoEditKit
 
@@ -261,7 +265,7 @@ struct ContentView: View {
             .onZoom { zoomIn in
                 zoom(in: zoomIn)
             }
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.4))
+            .background(Color(platformColor: .platformTextBackground).opacity(0.4))
 
             transportBar
         }

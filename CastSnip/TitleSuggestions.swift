@@ -346,7 +346,7 @@ struct TitleSuggestionsView: View {
                 }
                 if !showAll && model.suggestions.count > TitleSuggestionModel.visible {
                     Button("More ideas") { showAll = true; model.showMore() }
-                        .buttonStyle(.link)
+                        .linkButtonStyle()
                         .font(.caption)
                 }
             }

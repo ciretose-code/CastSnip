@@ -172,6 +172,7 @@ targets:
         # and remove this list.
         includes:
           - "Platform/iOS/*.swift"
+          - "Platform/*.swift"
           - "Assets.xcassets"
           - "AppIcon.icon"
           - "Preview Content"
@@ -280,6 +281,8 @@ targets:
           - "InspectorWidthStoreTests.swift"
           - "SpokenSpellingTests.swift"
           - "ViewportMathTests.swift"
+          - "TestImages.swift"
+          - "PlatformLayerTests.swift"
     dependencies:
       - target: CastSnip-iPad
       - package: LAME
