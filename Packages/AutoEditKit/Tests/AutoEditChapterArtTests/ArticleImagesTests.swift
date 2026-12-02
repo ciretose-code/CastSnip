@@ -138,6 +138,17 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func isOffsiteHandlesShortNamesAndCompoundSuffixes() {
+        func off(_ a: String, _ b: String) -> Bool { ArticleImageExtractor.isOffsite(URL(string: a)!, from: URL(string: b)!) }
+        #expect(!off("https://cdn.abc.fm/x", "https://www.abc.fm/y"))
+        #expect(!off("https://news.xyz.io/x", "https://www.xyz.io/y"))
+        #expect(!off("https://www.bbc.co.uk/x", "https://news.bbc.co.uk/y"))
+        #expect(off("https://foo.co.uk/x", "https://bar.co.uk/y"))
+        #expect(off("https://abc.fm/x", "https://xyz.fm/y"))
+        #expect(!off("https://foo.com.fm/x", "https://bar.com.fm/y"))   // "com" is only a suffix label under TLDs that define it
+        #expect(off("https://foo.com.au/x", "https://bar.com.au/y"))
+    }
+
     @Test(.timeLimit(.minutes(1))) func decodeEntitiesDecodesOnce() {
         #expect(ArticleImageExtractor.decodeEntities("a &amp;quot; b") == "a &quot; b")
         #expect(ArticleImageExtractor.decodeEntities("&amp;lt;") == "&lt;")
