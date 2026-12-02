@@ -327,7 +327,9 @@ enum ArticleImageExtractor {
     static func isOffsite(_ target: URL, from page: URL) -> Bool {
         func site(_ u: URL) -> String {
             let labels = (u.host ?? "").lowercased().split(separator: ".")
-            let n = labels.count >= 3 && labels[labels.count - 2].count <= 3 && labels.last!.count == 2 ? 3 : 2
+            // Only real second-level suffixes (co.uk, com.au, ac.jp, …) take three labels; "abc.fm" / "xyz.io" take two.
+            let secondLevel: Set<Substring> = ["co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go"]
+            let n = labels.count >= 3 && labels.last!.count == 2 && secondLevel.contains(labels[labels.count - 2]) ? 3 : 2
             return labels.suffix(n).joined(separator: ".")
         }
         return site(target) != site(page)

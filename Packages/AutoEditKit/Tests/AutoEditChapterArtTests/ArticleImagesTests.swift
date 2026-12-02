@@ -138,6 +138,15 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func isOffsiteHandlesShortNamesAndCompoundSuffixes() {
+        func off(_ a: String, _ b: String) -> Bool { ArticleImageExtractor.isOffsite(URL(string: a)!, from: URL(string: b)!) }
+        #expect(!off("https://cdn.abc.fm/x", "https://www.abc.fm/y"))
+        #expect(!off("https://news.xyz.io/x", "https://www.xyz.io/y"))
+        #expect(!off("https://www.bbc.co.uk/x", "https://news.bbc.co.uk/y"))
+        #expect(off("https://foo.co.uk/x", "https://bar.co.uk/y"))
+        #expect(off("https://abc.fm/x", "https://xyz.fm/y"))
+    }
+
     @Test(.timeLimit(.minutes(1))) func dedupeKeyIgnoresSizeVariants() {
         let a = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero-1024x576.jpg")!)
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
