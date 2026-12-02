@@ -143,4 +143,20 @@ struct ArticleImagesTests {
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
         #expect(a == b)
     }
+
+    @Test(.timeLimit(.minutes(1))) func junkFilterMatchesWordsNotSubstrings() {
+        func junk(_ u: String, classes: String = "") -> Bool { ArticleImageExtractor.isJunk(URL(string: u)!, alt: nil, classes: classes) }
+        #expect(!junk("https://a.example/silicon-valley-chips.jpg"))
+        #expect(!junk("https://a.example/iconic-photo.jpg"))
+        #expect(!junk("https://a.example/authority-report.jpg"))
+        #expect(!junk("https://a.example/socialist-rally.jpg"))
+        #expect(!junk("https://iconosquare.example/story.jpg"))
+        #expect(junk("https://a.example/static/logo.png"))
+        #expect(junk("https://a.example/img/site-logo-white.png"))
+        #expect(junk("https://a.example/img/sitelogo.png"))
+        #expect(junk("https://a.example/img/icons/x.png"))
+        #expect(junk("https://a.example/a/avatar-jane.jpg"))
+        #expect(junk("https://a.example/p.jpg", classes: "author-photo"))
+        #expect(junk("https://ad.doubleclick.net/x.jpg"))
+    }
 }

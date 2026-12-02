@@ -51,20 +51,30 @@ enum ArticleImageExtractor {
     // MARK: Rejection
 
     /// URL or attribute words that mark site furniture rather than article images.
-    static let junkWords = ["logo", "icon", "favicon", "avatar", "gravatar", "sprite", "pixel", "spacer", "blank.",
-                            "tracking", "tracker", "beacon", "badge", "emoji", "button", "placeholder", "loading.",
-                            "doubleclick", "googlesyndication", "adservice", "adserver", "/ads/", "/ad/", "advert",
-                            "banner-ad", "sponsor", "facebook.com/tr", "analytics", "author", "headshot", "profile-pic",
-                            "share-", "social", "newsletter", "subscribe", "apple-touch", "wordmark", "masthead",
-                            "1x1", "transparent.", "data:image", "scorecardresearch", "quantserve", "chartbeat", "omtrdc",
-                            "bat.bing", "pinterest.com/v3", "linkedin.com/px", "t.co/i/adsct"]
+    /// Ad / tracking markers matched as substrings of the whole URL (host included): these are network
+    /// hosts and fixed path fragments, not words that appear in article image names.
+    static let junkSubstrings = ["blank.", "tracking", "tracker", "beacon", "loading.", "doubleclick", "googlesyndication",
+                                 "adservice", "adserver", "/ads/", "/ad/", "banner-ad", "facebook.com/tr", "analytics",
+                                 "profile-pic", "share-", "apple-touch", "1x1", "transparent.", "data:image", "scorecardresearch",
+                                 "quantserve", "chartbeat", "omtrdc", "bat.bing", "pinterest.com/v3", "linkedin.com/px", "t.co/i/adsct"]
+    /// Site-furniture words matched only as whole words (or plurals) of the image's path and its classes, never inside
+    /// longer words ("silicon", "authority") or the host. `junkSuffixWords` also match as the end of a compound ("sitelogo").
+    static let junkWords: Set<String> = ["logo", "icon", "favicon", "avatar", "gravatar", "sprite", "pixel", "spacer", "badge", "emoji",
+                                         "button", "placeholder", "advert", "sponsor", "author", "headshot", "social", "newsletter",
+                                         "subscribe", "wordmark", "masthead"]
+    static let junkSuffixWords = ["logo", "avatar", "sprite"]
     /// Words in an og:image URL that mean it's the site's default share card, not this article's image.
     static let defaultShareWords = ["default", "fallback", "og-image", "ogimage", "share-image", "social-card", "site-image",
                                     "logo", "brand"]
 
     static func isJunk(_ url: URL, alt: String?, classes: String) -> Bool {
         let s = (url.absoluteString + " " + classes).lowercased()
-        if junkWords.contains(where: { s.contains($0) }) { return true }
+        if junkSubstrings.contains(where: { s.contains($0) }) { return true }
+        let tokens = (url.path + " " + classes).lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        if tokens.contains(where: { t in
+            junkWords.contains(t) || (t.hasSuffix("s") && junkWords.contains(String(t.dropLast())))
+                || junkSuffixWords.contains(where: { t.hasSuffix($0) })
+        }) { return true }
         let ext = url.pathExtension.lowercased()
         if ["svg", "gif", "ico"].contains(ext) { return true }   // logos, spinners, icons; CGImage can't decode SVG
         if let alt = alt?.lowercased(), ["logo", "avatar", "icon", "author"].contains(where: { alt.contains($0) }) { return true }
