@@ -1,0 +1,973 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+
+/// User-facing settings. Defaults follow the show's manual Ferrite procedure: strip silence
+/// (2% peak threshold ~ RMS -43 dB, min 0.57 s, 0.11 s fades), filler removal
+/// (model auto tier), tighten (both tracks quiet > 0.8 s -> keep 0.4 s).
+public struct AutoEditSettings: Codable, Sendable, Equatable {
+    public var stripSilence = true
+    public var silenceThresholdDB: [Double] = [-43, -42.5]  // per track (A, B); 2% peak matched on 468
+    public var minimumSilenceSeconds = 0.57
+    public var silenceFadeSeconds = 0.11
+    /// Mutes start this long after the level drops below the threshold and end this long
+    /// before it rises again, so soft word endings ("-cy" in "privacy") and soft onsets
+    /// are not faded. A host's track can sit only ~10 dB above the threshold, so tails dip under it.
+    public var silenceHoldSeconds = 0.15
+    public var silencePrerollSeconds = 0.03
+    public var removeFillers = true
+    public var tighten = true
+    public var tightenThresholdDB = -45.0
+    public var minimumPauseSeconds = 0.8
+    public var keptPauseSeconds = 0.40
+    public var seamFadeSeconds = 0.11
+    /// Level each track toward `levelTargetDB` RMS over its speech (playback and export).
+    /// Off by default in the library (parity with the verified renders); apps turn it on.
+    public var levelTracks = false
+    public var levelTargetDB = -20.0
+    public var levelMaxBoostDB = 15.0
+    public var levelPeakCeilingDB = -1.0
+    public init() {}
+
+    // Tolerant decoding: settings saved by an older app version keep their values
+    // and pick up defaults for new fields.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AutoEditSettings()
+        func v<T: Decodable>(_ k: CodingKeys, _ fallback: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? fallback }
+        stripSilence = v(.stripSilence, d.stripSilence); silenceThresholdDB = v(.silenceThresholdDB, d.silenceThresholdDB)
+        minimumSilenceSeconds = v(.minimumSilenceSeconds, d.minimumSilenceSeconds); silenceFadeSeconds = v(.silenceFadeSeconds, d.silenceFadeSeconds)
+        silenceHoldSeconds = v(.silenceHoldSeconds, d.silenceHoldSeconds); silencePrerollSeconds = v(.silencePrerollSeconds, d.silencePrerollSeconds)
+        removeFillers = v(.removeFillers, d.removeFillers); tighten = v(.tighten, d.tighten)
+        tightenThresholdDB = v(.tightenThresholdDB, d.tightenThresholdDB); minimumPauseSeconds = v(.minimumPauseSeconds, d.minimumPauseSeconds)
+        keptPauseSeconds = v(.keptPauseSeconds, d.keptPauseSeconds); seamFadeSeconds = v(.seamFadeSeconds, d.seamFadeSeconds)
+        levelTracks = v(.levelTracks, d.levelTracks); levelTargetDB = v(.levelTargetDB, d.levelTargetDB)
+        levelMaxBoostDB = v(.levelMaxBoostDB, d.levelMaxBoostDB); levelPeakCeilingDB = v(.levelPeakCeilingDB, d.levelPeakCeilingDB)
+    }
+}
+
+/// A per-track gain region: 0 inside, linear fades of `fadeFrames` inside both ends
+/// (same law as AutoEditorCore.MuteRegion.gain).
+public struct Mute: Codable, Sendable, Equatable {
+    public var track: Int
+    public var startFrame: Int64
+    public var endFrame: Int64
+    public var fadeFrames: Int64
+    public var kind: String   // silence | filler | falseStart | repeatPhrase | manual
+    public init(track: Int, startFrame: Int64, endFrame: Int64, fadeFrames: Int64, kind: String) {
+        self.track = track; self.startFrame = startFrame; self.endFrame = endFrame; self.fadeFrames = fadeFrames; self.kind = kind
+    }
+    @inline(__always) func gain(_ frame: Int64) -> Float {
+        guard frame >= startFrame, frame < endFrame else { return 1 }
+        let fade = min(fadeFrames, (endFrame - startFrame) / 2)
+        guard fade > 0 else { return 0 }
+        let fromStart = frame - startFrame, fromEnd = endFrame - 1 - frame
+        if fromStart < fade { return Float(fade - fromStart) / Float(fade) }
+        if fromEnd < fade { return Float(fade - fromEnd) / Float(fade) }
+        return 0
+    }
+}
+
+/// A shared cut (both tracks), source frames [startFrame, endFrame).
+public struct Cut: Codable, Sendable, Equatable {
+    public var startFrame: Int64; public var endFrame: Int64
+    public init(startFrame: Int64, endFrame: Int64) { self.startFrame = startFrame; self.endFrame = endFrame }
+}
+
+/// One piece of the output timeline: a span of the sources, or inserted silence
+/// (`gapFrames > 0`, with `sourceStart == sourceEnd` = where it was inserted).
+public struct Segment: Codable, Sendable, Equatable {
+    public var sourceStart: Int64, sourceEnd: Int64, outputStart: Int64
+    public var gapFrames: Int64 = 0
+    public var isGap: Bool { gapFrames > 0 }
+    public var outputEnd: Int64 { outputStart + (isGap ? gapFrames : sourceEnd - sourceStart) }
+}
+
+/// Silence inserted into both tracks before source frame `atFrame` (makes room).
+public struct Gap: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var atFrame: Int64
+    public var lengthFrames: Int64
+    public init(id: UUID = UUID(), atFrame: Int64, lengthFrames: Int64) {
+        self.id = id; self.atFrame = atFrame; self.lengthFrames = lengthFrames
+    }
+}
+
+/// A piece of one track moved in time: the source range `startFrame..<endFrame` is
+/// muted where it was and played starting at output position
+/// `outputPosition(anchorFrame) + offsetFrames` (the offset lets it land inside an
+/// inserted gap, where no source position exists).
+public struct Move: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var track: Int
+    public var startFrame: Int64, endFrame: Int64
+    public var anchorFrame: Int64
+    public var offsetFrames: Int64
+    public var fadeFrames: Int64
+    public var lengthFrames: Int64 { endFrame - startFrame }
+    public init(id: UUID = UUID(), track: Int, startFrame: Int64, endFrame: Int64, anchorFrame: Int64,
+                offsetFrames: Int64, fadeFrames: Int64) {
+        self.id = id; self.track = track; self.startFrame = startFrame; self.endFrame = endFrame
+        self.anchorFrame = anchorFrame; self.offsetFrames = offsetFrames; self.fadeFrames = fadeFrames
+    }
+    /// Fade in/out envelope at clip-relative frame `i`.
+    @inline(__always) func envelope(_ i: Int64) -> Float {
+        let f = min(fadeFrames, lengthFrames / 2)
+        guard f > 0 else { return 1 }
+        if i < f { return Float(i) / Float(f) }
+        if lengthFrames - 1 - i < f { return Float(lengthFrames - 1 - i) / Float(f) }
+        return 1
+    }
+}
+
+public struct SourceInfo: Codable, Sendable, Equatable {
+    public var path: String
+    public var sha256: String
+    public var sampleRate: Double
+    public var frames: Int64
+}
+
+/// One reviewable edit: something the user can jump to, audition and change.
+/// Track-scoped edits mute one host; `.both` edits remove time from both tracks.
+public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
+    public enum Kind: String, Codable, Sendable, CaseIterable {
+        case filler, falseStart, repeatPhrase, noise, cough, manual
+        /// A word from the private Flagged Words list (review only; never a training label).
+        case flaggedWord
+        public var title: String {
+            switch self {
+            case .filler: "Filler"
+            case .falseStart: "False start"
+            case .repeatPhrase: "Repeat"
+            case .noise: "Noise"
+            case .cough: "Cough/sneeze"
+            case .manual: "Other"
+            case .flaggedWord: "Flagged word"
+            }
+        }
+        /// Plural for lists and filters.
+        public var plural: String {
+            switch self {
+            case .cough: "Coughs/sneezes"
+            case .noise: "Noise"
+            case .flaggedWord: "Flagged words"
+            default: title + "s"
+            }
+        }
+    }
+    public enum Scope: Codable, Sendable, Equatable, Hashable { case track(Int), both }
+
+    public var id: UUID
+    public var kind: Kind
+    public var scope: Scope
+    public var startFrame: Int64
+    public var endFrame: Int64
+    public var fadeFrames: Int64
+    public var isEnabled: Bool
+    /// Detector confidence, tier and notes (nil for manual edits).
+    public var score: Float?
+    public var confident: Bool
+    public var note: String
+
+    /// What the detector proposed (nil for edits the user added). Kept so the
+    /// user's decision can become a training label.
+    public var proposal: Proposal?
+    /// The user's explicit decision, if any (see `Decision`).
+    public var decision: Decision?
+    /// The user played this edit (edited or original) at least once.
+    public var auditioned: Bool = false
+
+    public struct Proposal: Codable, Sendable, Equatable {
+        public var modelID: String?
+        public var startFrame: Int64, endFrame: Int64
+        public var coreStartFrame: Int64?, coreEndFrame: Int64?
+        public var enabled: Bool
+        public var context: String?, role: String?, flags: [String]
+        /// What the detector proposed it as (nil in filler-era files: filler).
+        public var kind: String? = nil
+    }
+    public enum Decision: String, Codable, Sendable {
+        case accepted   // turned on, or kept on after an explicit apply
+        case rejected   // turned off (skip)
+        case adjusted   // edges moved (implies accepted with corrected boundaries)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, scope, startFrame, endFrame, fadeFrames, isEnabled, score, confident, note, proposal, decision, auditioned
+    }
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id); kind = try c.decode(Kind.self, forKey: .kind)
+        scope = try c.decode(Scope.self, forKey: .scope); startFrame = try c.decode(Int64.self, forKey: .startFrame)
+        endFrame = try c.decode(Int64.self, forKey: .endFrame); fadeFrames = try c.decode(Int64.self, forKey: .fadeFrames)
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled); score = try c.decodeIfPresent(Float.self, forKey: .score)
+        confident = try c.decodeIfPresent(Bool.self, forKey: .confident) ?? false
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        proposal = try c.decodeIfPresent(Proposal.self, forKey: .proposal)
+        decision = try c.decodeIfPresent(Decision.self, forKey: .decision)
+        auditioned = try c.decodeIfPresent(Bool.self, forKey: .auditioned) ?? false
+    }
+
+    public init(id: UUID = UUID(), kind: Kind, scope: Scope, startFrame: Int64, endFrame: Int64, fadeFrames: Int64,
+                isEnabled: Bool, score: Float? = nil, confident: Bool = false, note: String = "") {
+        self.id = id; self.kind = kind; self.scope = scope; self.startFrame = startFrame; self.endFrame = endFrame
+        self.fadeFrames = fadeFrames; self.isEnabled = isEnabled; self.score = score; self.confident = confident; self.note = note
+    }
+
+    public init(_ p: FillerProposal) {
+        var notes: [String] = []
+        if p.context == "in_speech" { notes.append("runs into speech") }
+        if p.flags.contains("listener_role") || p.flags.contains("other_host_speech") { notes.append("other host talking") }
+        if notes.isEmpty && p.tier == .review { notes.append("lower confidence") }
+        self.init(kind: .filler, scope: .track(p.track), startFrame: p.startFrame, endFrame: p.endFrame,
+                  fadeFrames: p.fadeFrames, isEnabled: p.isEnabled, score: p.score, confident: p.tier == .auto,
+                  note: notes.joined(separator: ", "))
+        let rate = p.sampleRate
+        proposal = Proposal(modelID: nil, startFrame: p.startFrame, endFrame: p.endFrame,
+                            coreStartFrame: Int64((p.coreStartSec * rate).rounded()), coreEndFrame: Int64((p.coreEndSec * rate).rounded()),
+                            enabled: p.isEnabled, context: p.context, role: p.role, flags: p.flags)
+    }
+}
+
+/// The editing document: raw sources plus independent edit layers.
+/// - `silenceMutes`: Remove Silence (bulk, per track)
+/// - `tightenCuts`: Tighten (bulk, shared)
+/// - `edits`: individual reviewable edits (fillers, false starts, repeats, manual)
+public struct EditPlan: Codable, Sendable {
+    public var sources: [SourceInfo]
+    public var settings: AutoEditSettings
+    public var modelID: String?
+    public var silenceMutes: [Mute] = []
+    public var tightenCuts: [Cut] = []
+    public var edits: [ReviewEdit] = []
+    /// Inserted silence (both tracks) and moved pieces of one track.
+    public var gaps: [Gap] = []
+    public var moves: [Move] = []
+    /// Detector edits the user deleted (kept as rejections for training labels).
+    public var deletedEdits: [ReviewEdit] = []
+    /// Chapter starts on the edited timeline (detected or added; see `ChapterMark`).
+    public var chapters: [ChapterMark] = []
+    public private(set) var segments: [Segment] = []
+    public var totalFrames: Int64
+    /// Per-track gain in dB from leveling (0 when off). Applied to playback and export.
+    public var trackGainDB: [Double] = [0, 0]
+    public var trackGains: [Float] { trackGainDB.map { Float(pow(10, $0 / 20)) } }
+
+    public init(sources: [SourceInfo], settings: AutoEditSettings, totalFrames: Int64) {
+        self.sources = sources; self.settings = settings; self.totalFrames = totalFrames
+        updateSegments()
+    }
+
+    public var sampleRate: Double { sources[0].sampleRate }
+    public var outputFrames: Int64 { segments.last?.outputEnd ?? 0 }
+
+    /// Every active per-track gain region.
+    public var mutes: [Mute] {
+        silenceMutes + edits.compactMap { e in
+            guard e.isEnabled, case .track(let t) = e.scope else { return nil }
+            return Mute(track: t, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue)
+        } + moves.map { Mute(track: $0.track, startFrame: $0.startFrame, endFrame: $0.endFrame, fadeFrames: $0.fadeFrames, kind: "moved") }
+    }
+
+    /// Output frame where a move's clip starts.
+    public func destination(_ m: Move) -> Int64 { outputFrame(ofSource: m.anchorFrame) + m.offsetFrames }
+
+    /// Output frame of a source frame (inserted gaps at that frame come before it;
+    /// a removed position maps to the next kept point).
+    public func outputFrame(ofSource f: Int64) -> Int64 {
+        for s in segments where !s.isGap && f < s.sourceEnd {
+            return s.outputStart + max(0, f - s.sourceStart)
+        }
+        return outputFrames
+    }
+
+    /// Anchor + offset for a clip that should start at output frame `o`.
+    public func anchor(forOutput o: Int64) -> (anchor: Int64, offset: Int64) {
+        let a = sourceFrame(ofOutput: o)
+        return (a, o - outputFrame(ofSource: a))
+    }
+
+    /// Fraction of a track edit's span already muted by Remove Silence on that track
+    /// (1 = fully inside silence: the edit changes nothing audible). 0 for cuts.
+    public func silenceCoverage(_ e: ReviewEdit) -> Double {
+        guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return 0 }
+        var covered: Int64 = 0
+        for m in silenceMutes where m.track == t && m.endFrame > e.startFrame && m.startFrame < e.endFrame {
+            covered += min(e.endFrame, m.endFrame) - max(e.startFrame, m.startFrame)
+        }
+        return Double(covered) / Double(e.endFrame - e.startFrame)
+    }
+
+    /// Every active shared cut, sorted and merged.
+    public var cuts: [Cut] {
+        let all = tightenCuts + edits.compactMap { e -> Cut? in
+            guard e.isEnabled, e.scope == .both else { return nil }
+            return Cut(startFrame: e.startFrame, endFrame: e.endFrame)
+        }
+        var merged: [Cut] = []
+        for c in all.sorted(by: { $0.startFrame < $1.startFrame }) where c.endFrame > c.startFrame {
+            if let last = merged.last, c.startFrame <= last.endFrame {
+                merged[merged.count - 1].endFrame = max(last.endFrame, c.endFrame)
+            } else { merged.append(c) }
+        }
+        return merged
+    }
+
+    /// Recompute the source-to-output time map after any change to cuts.
+    public mutating func updateSegments() {
+        var segs: [Segment] = []
+        var out: Int64 = 0
+        // a gap inside a cut is inserted where the cut ends
+        let cutList = cuts
+        let gapList = gaps.map { g -> Gap in
+            var g = g
+            if let c = cutList.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }
+            g.atFrame = min(max(0, g.atFrame), totalFrames)
+            return g
+        }.sorted { $0.atFrame < $1.atFrame }
+        var gi = 0
+        func emit(_ a: Int64, _ b: Int64) {   // source span [a, b) with any gaps that fall in it
+            var a = a
+            while gi < gapList.count && gapList[gi].atFrame < b {
+                let g = gapList[gi]
+                if g.atFrame > a { segs.append(Segment(sourceStart: a, sourceEnd: g.atFrame, outputStart: out)); out += g.atFrame - a; a = g.atFrame }
+                segs.append(Segment(sourceStart: g.atFrame, sourceEnd: g.atFrame, outputStart: out, gapFrames: g.lengthFrames))
+                out += g.lengthFrames
+                gi += 1
+            }
+            if b > a { segs.append(Segment(sourceStart: a, sourceEnd: b, outputStart: out)); out += b - a }
+        }
+        var cursor: Int64 = 0
+        for c in cutList {
+            if c.startFrame > cursor { emit(cursor, c.startFrame) }
+            cursor = max(cursor, c.endFrame)
+        }
+        emit(cursor, totalFrames)
+        while gi < gapList.count {      // gaps at the very end
+            segs.append(Segment(sourceStart: totalFrames, sourceEnd: totalFrames, outputStart: out, gapFrames: gapList[gi].lengthFrames))
+            out += gapList[gi].lengthFrames; gi += 1
+        }
+        segments = segs
+    }
+
+    /// Edited-timeline time of a source time (a removed position maps to the next kept point).
+    public func outputTime(ofSource seconds: Double) -> Double {
+        Double(outputFrame(ofSource: Int64((seconds * sampleRate).rounded()))) / sampleRate
+    }
+
+    /// Source frame for an output frame.
+    /// Source frame for an output frame (inside an inserted gap: where it was inserted).
+    public func sourceFrame(ofOutput o: Int64) -> Int64 {
+        for s in segments where o < s.outputEnd { return s.isGap ? s.sourceStart : s.sourceStart + max(0, o - s.outputStart) }
+        return totalFrames
+    }
+
+    /// The inserted gap covering output frame `o`, if any.
+    public func gapSegment(atOutput o: Int64) -> Segment? {
+        segments.first { $0.isGap && o >= $0.outputStart && o < $0.outputEnd }
+    }
+}
+
+public enum AutoEditError: Error, CustomStringConvertible {
+    case trackCount, rateMismatch, sourceChanged(String), cancelled, noModel
+    public var description: String {
+        switch self {
+        case .trackCount: "Exactly two host tracks are required."
+        case .rateMismatch: "Both tracks must have the same sample rate."
+        case .sourceChanged(let p): "Source changed since analysis: \(p)"
+        case .cancelled: "Cancelled."
+        case .noModel: "No filler model is installed."
+        }
+    }
+}
+
+/// Holds both decoded tracks for one editing session. Import is raw; each action
+/// (remove silence, detect fillers, tighten) fills one layer of the plan.
+public final class AutoEditSession: @unchecked Sendable {
+    public let urls: [URL]
+    public private(set) var audio: [MonoAudio] = []
+    public private(set) var classes: [[UInt8]] = []
+    private var sources: [SourceInfo] = []
+
+    public struct Timing: Codable, Sendable { public var decode = 0.0, features = 0.0, detection = 0.0, edits = 0.0 }
+    public private(set) var timing = Timing()
+
+    public init(tracks: [URL]) throws {
+        guard tracks.count == 2 else { throw AutoEditError.trackCount }
+        urls = tracks
+    }
+
+    /// Test hook: a session with decoded audio (no hashing).
+    static func forTesting(tracks: [URL]) throws -> AutoEditSession {
+        let s = try AutoEditSession(tracks: tracks)
+        s.audio = try tracks.map { try AudioIO.decodeMono($0) }
+        s.sources = s.audio.enumerated().map { SourceInfo(path: tracks[$0.offset].path, sha256: "", sampleRate: $0.element.sampleRate, frames: Int64($0.element.samples.count)) }
+        return s
+    }
+
+    /// Decode both tracks; returns a raw plan with no edits. Stops with `CancellationError`
+    /// when the calling task is cancelled; `progress` gets 0...1.
+    public func load(settings: AutoEditSettings = .init(), cancel: () throws -> Void = {},
+                     progress: (Double) -> Void = { _ in }) throws -> EditPlan {
+        let t0 = Date()
+        if audio.isEmpty {
+            audio = try urls.enumerated().map { i, url in
+                try AudioIO.decodeMono(url, cancel: cancel, progress: { progress((Double(i) + $0) * 0.45) })
+            }
+            guard audio[0].sampleRate == audio[1].sampleRate else { throw AutoEditError.rateMismatch }
+            sources = try zip(urls, audio).map { url, a in
+                SourceInfo(path: url.path, sha256: try Self.sha256(url, cancel: cancel), sampleRate: a.sampleRate, frames: Int64(a.samples.count))
+            }
+        }
+        progress(1)
+        timing.decode = Date().timeIntervalSince(t0)
+        return rawPlan(settings)
+    }
+
+    func rawPlan(_ settings: AutoEditSettings) -> EditPlan {
+        var p = EditPlan(sources: sources, settings: settings, totalFrames: Int64(audio.map(\.samples.count).max()!))
+        p.trackGainDB = settings.levelTracks ? levelGainsDB(settings) : [0, 0]
+        return p
+    }
+
+    /// Rebuild a saved edit from its review file: same sources required. Silence and
+    /// tighten are recomputed with the saved settings; every edit comes back as it was.
+    public func restore(_ log: ReviewLog, levelTracks: Bool? = nil) throws -> EditPlan {
+        guard log.sources.map(\.sha256) == sources.map(\.sha256) else {
+            throw AutoEditError.sourceChanged("saved edit is for different tracks")
+        }
+        var settings = log.settings
+        if let levelTracks { settings.levelTracks = levelTracks }
+        var p = rawPlan(settings)
+        p.modelID = log.modelID
+        if log.silenceApplied ?? true { p = removeSilence(p) }
+        let restored = log.restoredEdits(sampleRate: p.sampleRate)
+        p.edits = restored.edits
+        p.deletedEdits = restored.deleted
+        p.gaps = log.gaps ?? []
+        p.moves = log.moves ?? []
+        p.chapters = log.restoredChapters()
+        p.updateSegments()
+        if log.tightenApplied ?? true { p = tighten(p) }
+        return p
+    }
+
+    /// Re-level after a settings change (no other layer is touched).
+    public func relevel(_ plan: EditPlan) -> EditPlan {
+        var p = plan
+        p.trackGainDB = plan.settings.levelTracks ? levelGainsDB(plan.settings) : [0, 0]
+        return p
+    }
+
+    /// Per-track gain toward the target RMS over speech (10 ms windows above the track's
+    /// silence threshold), capped by the maximum boost and the peak ceiling.
+    func levelGainsDB(_ s: AutoEditSettings) -> [Double] {
+        (0..<2).map { t in
+            let rms = binRMS(t, mutes: [])
+            let threshold = pow(10, s.silenceThresholdDB[t] / 20)
+            let active = rms.filter { $0 > threshold }
+            guard !active.isEmpty else { return 0 }
+            let level = 10 * log10(active.reduce(0) { $0 + $1 * $1 } / Double(active.count))
+            let peak = Double(audio[t].samples.reduce(Float(0)) { max($0, abs($1)) })
+            let peakRoom = peak > 0 ? s.levelPeakCeilingDB - 20 * log10(peak) : s.levelMaxBoostDB
+            return min(s.levelTargetDB - level, s.levelMaxBoostDB, peakRoom)
+        }
+    }
+
+    public var sampleRate: Double { audio.first?.sampleRate ?? 0 }
+
+    // MARK: Actions
+
+    /// Remove Silence: replaces the silence layer using `plan.settings`.
+    public func removeSilence(_ plan: EditPlan) -> EditPlan {
+        var p = plan
+        p.silenceMutes = stripSilence(plan.settings)
+        p.updateSegments()
+        return p
+    }
+
+    /// Detect fillers with `model`; replaces filler edits (keeps other kinds).
+    /// Confident fillers start enabled, the rest start disabled for review.
+    /// Stops with `CancellationError` when the calling task is cancelled; `progress` gets 0...1.
+    public func detectFillers(_ plan: EditPlan, model: FillerModel, cancel: () throws -> Void = {},
+                              progress: (Double) -> Void = { _ in }) throws -> EditPlan {
+        var t0 = Date()
+        let decoded = audio
+        try cancel(); try Task.checkCancellation()
+        let results = UnsafeMutableBufferPointer<Result<FillerFeatures, Error>>.allocate(capacity: 2)
+        defer { results.deallocate() }
+        withUnsafeCurrentTask { current in
+            // the workers have no task of their own: they check the caller's (alive until this returns)
+            nonisolated(unsafe) let task = current
+            // resampling dominates; each track streams into its featurizer (no 16 kHz copy)
+            DispatchQueue.concurrentPerform(iterations: 2) { t in
+                (results.baseAddress! + t).initialize(to: Result { try FillerFeatures.extract(decoded[t],
+                    cancel: { if task?.isCancelled == true { throw CancellationError() } }) })
+            }
+        }
+        // both slots are initialized above; release their features with the buffer
+        defer { results.deinitialize() }
+        let features = try (0..<2).map { try results[$0].get() }
+        progress(0.4)
+        timing.features = Date().timeIntervalSince(t0); t0 = Date()
+        let m = model.manifest
+        var events: [FillerEvent] = []
+        classes = []
+        for track in 0..<2 {
+            let p = try model.probabilities(track: track, features: features, cancel: cancel,
+                                            progress: { progress(0.4 + 0.25 * (Double(track) + $0)) })
+            classes.append((0..<features[track].frames).map { f in
+                var best = 0
+                for k in 1..<p.count where p[k][f] > p[best][f] { best = k }
+                return UInt8(best)
+            })
+            let d = m.decoding
+            events += FillerDecoder.decode(p[d.fillerClass], high: d.high, low: d.low, size: d.smoothFrames,
+                                           mergeGap: d.mergeGapFrames, minFrames: d.minFrames, maxFrames: d.maxFrames)
+                .map { FillerEvent(track: track, startSec: $0.0, endSec: $0.1, score: $0.2) }
+        }
+        timing.detection = Date().timeIntervalSince(t0); t0 = Date()
+        let rules = EditRules(edges: m.edges, tAuto: m.tiers.tAuto, speechClass: model.speechClass)
+        let fillers = events.map { e in
+            rules.plan(e, samples: audio[e.track].samples, rate: audio[e.track].sampleRate,
+                       own: classes[e.track], other: classes[1 - e.track])
+        }
+        timing.edits = Date().timeIntervalSince(t0)
+        progress(1)
+        var p = plan
+        p.modelID = m.modelID
+        p.edits = p.edits.filter { $0.kind != .filler } + fillers.map { f in
+            var e = ReviewEdit(f); e.proposal?.modelID = m.modelID; return e
+        }
+        p.deletedEdits.removeAll { $0.kind == .filler }
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        p.updateSegments()
+        return p
+    }
+
+    /// Tighten: replaces the tighten layer from the plan's current mutes.
+    public func tighten(_ plan: EditPlan) -> EditPlan {
+        var p = plan
+        p.tightenCuts = tightenCuts(plan)
+        p.updateSegments()
+        return p
+    }
+
+    /// Untangle crosstalk: `track` talks over the other host during source frames
+    /// `start..<end`. Find where the other host's phrase ends (first 150 ms of quiet on
+    /// their track at or after `start`), insert room there and move the interruption
+    /// into it, so the two play one after the other. Returns nil when the other host
+    /// isn't talking there, or keeps talking for more than `maxWait` seconds.
+    public func untangle(_ plan: EditPlan, track: Int, start: Int64, end: Int64,
+                         padSeconds: Double = 0.15, maxWait: Double = 15) -> (plan: EditPlan, insertAt: Int64, gap: Gap, move: Move)? {
+        guard end > start, track == 0 || track == 1 else { return nil }
+        let other = 1 - track
+        let rate = plan.sampleRate
+        let w = Int64(window(rate))
+        let rms = binRMS(other, mutes: plan.mutes)
+        let threshold = pow(10, plan.settings.silenceThresholdDB[other] / 20)
+        let quietBins = Int((0.15 * rate).rounded()) / Int(w)
+        let selection = Int(start / w)..<min(rms.count, Int(end / w) + 1)
+        // the other host must be talking during the selection; start looking for their
+        // pause after the last moment they talk inside it
+        guard let lastLoud = selection.last(where: { rms[$0] > threshold }) else { return nil }
+        var b = lastLoud + 1
+        let last = min(rms.count, lastLoud + Int(maxWait * rate) / Int(w))
+        while b < last {
+            if b + quietBins <= rms.count && rms[b..<(b + quietBins)].allSatisfy({ $0 <= threshold }) { break }
+            b += 1
+        }
+        guard b < last else { return nil }
+        let insertAt = Int64(b) * w
+        let pad = Int64((padSeconds * rate).rounded())
+        let gap = Gap(atFrame: insertAt, lengthFrames: (end - start) + 2 * pad)
+        let fade = min(Int64((0.01 * rate).rounded()), (end - start) / 4)
+        var p = plan
+        p.gaps.append(gap)
+        p.updateSegments()
+        // land the clip inside the inserted room (a source frame maps to after any gap
+        // inserted there, so anchor via the room's output position)
+        guard let room = p.segments.first(where: { $0.isGap && $0.sourceStart == insertAt && $0.gapFrames == gap.lengthFrames }) else { return nil }
+        let (anchor, offset) = p.anchor(forOutput: room.outputStart + pad)
+        let move = Move(track: track, startFrame: start, endFrame: end, anchorFrame: anchor, offsetFrames: offset, fadeFrames: fade)
+        p.moves.append(move)
+        p.updateSegments()
+        return (p, insertAt, gap, move)
+    }
+
+    /// Convenience: the full Ferrite-style pass (raw -> silence -> fillers -> tighten).
+    public func analyze(settings: AutoEditSettings = .init(), model: FillerModel, cancel: () throws -> Void = {},
+                        progress: (Double) -> Void = { _ in }) throws -> EditPlan {
+        let share = settings.removeFillers ? 0.4 : 0.9
+        var plan = try load(settings: settings, cancel: cancel, progress: { progress($0 * share) })
+        if settings.stripSilence { plan = removeSilence(plan) }
+        if settings.removeFillers { plan = try detectFillers(plan, model: model, cancel: cancel, progress: { progress(0.4 + $0 * 0.5) }) }
+        try Task.checkCancellation()
+        if settings.tighten { plan = tighten(plan) }
+        progress(1)
+        return plan
+    }
+
+    static func sha256(_ url: URL, cancel: () throws -> Void = {}) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        // one pool per block: otherwise every 1 MiB `Data` stays alive until the caller's pool drains
+        while try autoreleasepool(invoking: {
+            guard let data = try handle.read(upToCount: 1 << 20), !data.isEmpty else { return false }
+            try cancel(); try Task.checkCancellation()
+            hash.update(data: data)
+            return true
+        }) {}
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func window(_ rate: Double) -> Int { max(1, Int((0.01 * rate).rounded())) }
+
+    /// Quiet ranges per track (RMS per 10 ms window <= threshold, >= minimum length) -> mutes.
+    func stripSilence(_ s: AutoEditSettings) -> [Mute] {
+        var mutes: [Mute] = []
+        for t in 0..<2 {
+            let rate = audio[t].sampleRate
+            let rms = binRMS(t, mutes: [])
+            let w = Int64(window(rate))
+            let threshold = pow(10, s.silenceThresholdDB[t] / 20)
+            let minFrames = Int64((s.minimumSilenceSeconds * rate).rounded())
+            let fade = Int64((s.silenceFadeSeconds * rate).rounded())
+            let hold = Int64((max(0, s.silenceHoldSeconds) * rate).rounded())
+            let preroll = Int64((max(0, s.silencePrerollSeconds) * rate).rounded())
+            let trackEnd = Int64(audio[t].samples.count)
+            var runStart: Int64? = nil
+            func flush(_ end: Int64) {
+                if let a = runStart, end - a >= minFrames, end > a {
+                    // No hold at the very start / preroll at the very end of the file.
+                    let ms = a == 0 ? a : a + hold, me = end >= trackEnd ? end : end - preroll
+                    if me > ms {
+                        mutes.append(Mute(track: t, startFrame: ms, endFrame: me, fadeFrames: fade, kind: "silence"))
+                    }
+                }
+                runStart = nil
+            }
+            for (i, r) in rms.enumerated() {
+                let start = Int64(i) * w
+                if r <= threshold { if runStart == nil { runStart = start } } else { flush(start) }
+            }
+            flush(Int64(audio[t].samples.count))
+        }
+        return mutes
+    }
+
+    /// 10 ms RMS of a track after applying `mutes` (only that track's mutes are used).
+    func binRMS(_ t: Int, mutes: [Mute]) -> [Double] {
+        let x = audio[t].samples
+        let w = window(audio[t].sampleRate)
+        let mine = mutes.filter { $0.track == t }.sorted { $0.startFrame < $1.startFrame }
+        let n = (x.count + w - 1) / w
+        var out = [Double](repeating: 0, count: n)
+        var mi = 0
+        for b in 0..<n {
+            let s = b * w, e = min(x.count, s + w)
+            while mi < mine.count && mine[mi].endFrame <= Int64(s) { mi += 1 }
+            var energy = 0.0  // Double, like the native scan
+            if mi < mine.count && mine[mi].startFrame < Int64(e) {
+                for i in s..<e {
+                    var g: Float = 1
+                    var j = mi
+                    while j < mine.count && mine[j].startFrame <= Int64(i) { g = min(g, mine[j].gain(Int64(i))); j += 1 }
+                    let v = Double(x[i]) * Double(g)
+                    energy += v * v
+                }
+            } else {
+                for i in s..<e { energy += Double(x[i]) * Double(x[i]) }
+            }
+            out[b] = (energy / Double(e - s)).squareRoot()
+        }
+        return out
+    }
+
+    /// Shared pause cuts where both tracks (after mutes) stay quiet long enough.
+    func tightenCuts(_ plan: EditPlan) -> [Cut] {
+        let rate = plan.sampleRate
+        let total = plan.totalFrames
+        var cuts: [Cut] = []
+        let mutes = plan.mutes
+        var r = (0..<2).map { binRMS($0, mutes: mutes) }
+        let w = Int64(window(rate))
+        // moved clips make their destination non-silent (unless they sit in an inserted gap)
+        for m in plan.moves {
+            if plan.gapSegment(atOutput: plan.destination(m)) != nil { continue }
+            let destStart = m.anchorFrame + max(0, m.offsetFrames)
+            let x = audio[m.track].samples
+            var i: Int64 = 0
+            while i < m.lengthFrames {
+                let b = Int((destStart + i) / w)
+                let binEnd = (Int64(b) + 1) * w - destStart
+                var e = 0.0, k: Int64 = 0
+                while i < min(m.lengthFrames, binEnd) {
+                    let f = Int(m.startFrame + i)
+                    if f < x.count { let v = Double(x[f]) * Double(m.envelope(i)); e += v * v }
+                    i += 1; k += 1
+                }
+                if b >= 0 && b < r[m.track].count && k > 0 {
+                    let added = e / Double(w)
+                    r[m.track][b] = (r[m.track][b] * r[m.track][b] + added).squareRoot()
+                }
+            }
+        }
+        let n = max(r[0].count, r[1].count)
+        let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
+        let minFrames = Int64((plan.settings.minimumPauseSeconds * rate).rounded()) + 1
+        let keep = Int64((plan.settings.keptPauseSeconds * rate).rounded())
+        var runStart: Int64? = nil
+        func flush(_ end: Int64) {
+            if let a = runStart, end - a >= minFrames, a > 0, end < total {
+                cuts.append(Cut(startFrame: a + keep / 2, endFrame: end - (keep - keep / 2)))
+            }
+            runStart = nil
+        }
+        for b in 0..<n {
+            let v = max(b < r[0].count ? r[0][b] : 0, b < r[1].count ? r[1][b] : 0)
+            let start = Int64(b) * w
+            if v <= threshold { if runStart == nil { runStart = start } } else { flush(start) }
+        }
+        flush(total)
+        return cuts
+    }
+
+    // MARK: Display
+
+    /// Min/max envelope of a track: `count` buckets of `bucketFrames` from `startFrame`,
+    /// interleaved [min0, max0, min1, max1, ...].
+    public func peaks(track: Int, startFrame: Int64, bucketFrames: Int, count: Int) -> [Float] {
+        let x = audio[track].samples
+        var out = [Float](repeating: 0, count: 2 * count)
+        for b in 0..<count {
+            let s = Int(startFrame) + b * bucketFrames
+            guard s >= 0, s < x.count else { continue }
+            let e = min(x.count, s + bucketFrames)
+            var lo: Float = 0, hi: Float = 0
+            let stride = max(1, (e - s) / 256)   // cap work per bucket when zoomed far out
+            var i = s
+            while i < e { let v = x[i]; lo = min(lo, v); hi = max(hi, v); i += stride }
+            out[2 * b] = lo; out[2 * b + 1] = hi
+        }
+        return out
+    }
+
+    // MARK: Rendering
+
+    /// One edited track: source x mute gains, spliced by the time map with seam fades.
+    public func renderTrack(_ t: Int, plan: EditPlan, range: Range<Int64>? = nil) -> [Float] {
+        let r = TrackRenderer(audio[t].samples, track: t, plan: plan)
+        let outRange = range ?? 0..<plan.outputFrames
+        var y = [Float](repeating: 0, count: Int(outRange.count))
+        y.withUnsafeMutableBufferPointer { r.render(outRange, into: $0) }
+        return y
+    }
+
+    /// Renders any output range of one track. Built once per render and reused for every
+    /// chunk; any split of the output into ranges joins into exactly the whole track.
+    struct TrackRenderer {
+        let x: [Float]
+        let total: Int64, seamFrames: Int64, gain: Float
+        let mutes: [Mute]
+        let segments: [Segment]
+        let clips: [(move: Move, dest: Int64)]
+
+        init(_ samples: [Float], track t: Int, plan: EditPlan) {
+            x = samples
+            total = plan.totalFrames
+            seamFrames = Int64((plan.settings.seamFadeSeconds * plan.sampleRate).rounded())
+            mutes = plan.mutes.filter { $0.track == t }.sorted { $0.startFrame < $1.startFrame }
+            gain = plan.trackGains[t]
+            segments = plan.segments
+            clips = plan.moves.filter { $0.track == t }.map { ($0, plan.destination($0)) }
+        }
+
+        /// Writes `outRange` into `y` (`y.count == outRange.count`); every frame is written.
+        func render(_ outRange: Range<Int64>, into y: UnsafeMutableBufferPointer<Float>) {
+            precondition(y.count == outRange.count)
+            y.update(repeating: 0)
+            var mi = 0
+            for s in segments where !s.isGap && s.outputEnd > outRange.lowerBound && s.outputStart < outRange.upperBound {
+                let seam = min(seamFrames, s.sourceEnd - s.sourceStart)
+                let from = max(s.outputStart, outRange.lowerBound), to = min(s.outputEnd, outRange.upperBound)
+                mi = 0
+                for o in from..<to {
+                    let f = s.sourceStart + (o - s.outputStart)
+                    var v: Float = f < Int64(x.count) ? x[Int(f)] * gain : 0
+                    while mi < mutes.count && mutes[mi].endFrame <= f { mi += 1 }
+                    var j = mi
+                    var g: Float = 1
+                    while j < mutes.count && mutes[j].startFrame <= f { g = min(g, mutes[j].gain(f)); j += 1 }
+                    v *= g
+                    if seam > 0 {
+                        var edge: Float = 1
+                        if s.sourceStart > 0 { edge = min(edge, Float(f - s.sourceStart) / Float(seam)) }
+                        if s.sourceEnd < total { edge = min(edge, Float(s.sourceEnd - 1 - f) / Float(seam)) }
+                        v *= edge
+                    }
+                    y[Int(o - outRange.lowerBound)] = v
+                }
+            }
+            // moved clips play at their destination (their source spot is muted above)
+            for (m, dest) in clips {
+                let a = max(dest, outRange.lowerBound), b = min(dest + m.lengthFrames, outRange.upperBound)
+                guard b > a else { continue }
+                for o in a..<b {
+                    let i = o - dest, f = Int(m.startFrame + i)
+                    guard f < x.count else { break }
+                    y[Int(o - outRange.lowerBound)] += x[f] * gain * m.envelope(i)
+                }
+            }
+        }
+    }
+
+    public enum Output: Sendable { case twoTracks(directory: URL), mix(url: URL) }
+
+    public struct RenderReport: Codable, Sendable {
+        public var files: [String]; public var outputSeconds: Double; public var sourceSeconds: Double
+        public var editsApplied: Int; public var cuts: Int
+    }
+
+    /// Writes 32-bit float WAVs at the source rate. Refuses if a source changed.
+    /// Accepted chapters are written into each file as WAV markers (`cue ` + `labl`).
+    /// Streams about one second at a time, so memory does not grow with the episode. Each
+    /// file is written under a temporary name and moved into place when complete: a
+    /// cancelled or failed render leaves no partial file (and an existing file untouched).
+    /// Stops with `CancellationError` when the calling task is cancelled; `progress` gets 0...1.
+    public func render(_ plan: EditPlan, to output: Output, cancel: () throws -> Void = {},
+                       progress: (Double) -> Void = { _ in }) throws -> RenderReport {
+        for (src, url) in zip(plan.sources, urls) where !src.sha256.isEmpty {
+            if try Self.sha256(url, cancel: cancel) != src.sha256 { throw AutoEditError.sourceChanged(url.lastPathComponent) }
+        }
+        progress(0.1)
+        let renderers = (0..<2).map { TrackRenderer(audio[$0].samples, track: $0, plan: plan) }
+        let total = plan.outputFrames
+        let chunk = Int64(max(1, Int(plan.sampleRate.rounded())))   // ~1 s
+        var a = [Float](repeating: 0, count: Int(min(chunk, total)))
+        var b = a
+        /// Renders both tracks for `range` into `a` and `b` (first `range.count` frames).
+        func renderBoth(_ range: Range<Int64>) {
+            a.withUnsafeMutableBufferPointer { renderers[0].render(range, into: UnsafeMutableBufferPointer(rebasing: $0[0..<Int(range.count)])) }
+            b.withUnsafeMutableBufferPointer { renderers[1].render(range, into: UnsafeMutableBufferPointer(rebasing: $0[0..<Int(range.count)])) }
+        }
+        /// Calls `body` for each ~1 s output range, checking for cancellation first.
+        func eachChunk(progress share: (Double) -> Void, _ body: (Range<Int64>) throws -> Void) throws {
+            var o: Int64 = 0
+            while o < total {
+                try cancel(); try Task.checkCancellation()
+                share(Double(o) / Double(total))
+                let r = o..<min(total, o + chunk)
+                try body(r)
+                o = r.upperBound
+            }
+            share(1)
+        }
+        let cues = plan.chapterCues()
+        var files: [URL] = []
+        switch output {
+        case .twoTracks(let dir):
+            files = (0..<2).map { t in
+                dir.appendingPathComponent("\(["A", "B"][t])-\(urls[t].deletingPathExtension().lastPathComponent)-edited.wav")
+            }
+            try Self.writeStreamed(files, rate: plan.sampleRate, cues: cues, commit: { try cancel(); try Task.checkCancellation() }) { write in
+                try eachChunk(progress: { progress(0.1 + 0.9 * $0) }) { r in
+                    renderBoth(r)
+                    try write(0, a, Int(r.count))
+                    try write(1, b, Int(r.count))
+                }
+            }
+        case .mix(let url):
+            // The same arithmetic as summing whole arrays: `a + b` per sample, then either
+            // `* 0.5` (unleveled: the native renderer's 0.5 + 0.5 mix) or, leveled, `* k` only
+            // when the sum would clip. The clip guard needs the peak of the whole mix, so a
+            // leveled mix renders twice: once for the peak, once to write.
+            var k: Float? = nil
+            if plan.settings.levelTracks {
+                var peak: Float = 0
+                try eachChunk(progress: { progress(0.1 + 0.3 * $0) }) { r in
+                    renderBoth(r)
+                    for i in 0..<Int(r.count) { peak = max(peak, abs(a[i] + b[i])) }
+                }
+                let ceiling = Float(pow(10, plan.settings.levelPeakCeilingDB / 20))
+                if peak > ceiling { k = ceiling / peak }
+            }
+            let level = plan.settings.levelTracks, start = level ? 0.4 : 0.1
+            files = [url]
+            try Self.writeStreamed(files, rate: plan.sampleRate, cues: cues, commit: { try cancel(); try Task.checkCancellation() }) { write in
+                try eachChunk(progress: { progress(start + (1 - start) * $0) }) { r in
+                    renderBoth(r)
+                    for i in 0..<Int(r.count) {
+                        var v = a[i] + b[i]
+                        if !level { v *= 0.5 } else if let k { v *= k }
+                        a[i] = v
+                    }
+                    try write(0, a, Int(r.count))
+                }
+            }
+        }
+        progress(1)
+        return RenderReport(files: files.map(\.path), outputSeconds: Double(plan.outputFrames) / plan.sampleRate,
+                            sourceSeconds: Double(plan.totalFrames) / plan.sampleRate,
+                            editsApplied: plan.edits.filter(\.isEnabled).count, cuts: plan.cuts.count)
+    }
+
+    /// Opens one mono Float32 WAV per URL under a hidden temporary name in the same folder,
+    /// lets `body` append frames (`write(file, samples, count)`), closes them, appends the
+    /// cue chunks, calls `commit` (which may throw to cancel), then moves each into place. On any error the temporary files are removed.
+    private static func writeStreamed(_ urls: [URL], rate: Double, cues: [ChapterCue], commit: () throws -> Void,
+                                      _ body: (_ write: (Int, [Float], Int) throws -> Void) throws -> Void) throws {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let temps = urls.map { url in
+            let ext = url.pathExtension   // keep it: AVAudioFile picks the file type from it
+            let name = ".\(url.deletingPathExtension().lastPathComponent).partial-\(UUID().uuidString)" + (ext.isEmpty ? "" : ".\(ext)")
+            return url.deletingLastPathComponent().appendingPathComponent(name)
+        }
+        var done = false
+        defer { if !done { for t in temps { try? FileManager.default.removeItem(at: t) } } }
+        do {   // the files close (and flush their headers) at the end of this scope
+            let files = try temps.map { try AVAudioFile(forWriting: $0, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false) }
+            var buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1)!
+            try body { f, samples, n in
+                guard n > 0 else { return }
+                if buffer.frameCapacity < AVAudioFrameCount(n) {
+                    buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n))!
+                }
+                buffer.frameLength = AVAudioFrameCount(n)
+                samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: n) }
+                try files[f].write(from: buffer)
+            }
+        }
+        for t in temps { try WAVCueChunks.append(cues, to: t) }
+        try commit()   // last chance to stop: nothing has replaced the destination yet
+        for (t, url) in zip(temps, urls) where rename(t.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        done = true
+    }
+
+    public static func writeWAV(_ samples: [Float], rate: Double, to url: URL, cues: [ChapterCue] = [],
+                                cancel: () throws -> Void = {}, progress: (Double) -> Void = { _ in }) throws {
+        try writeSamples(samples, rate: rate, to: url, cancel: cancel, progress: progress)   // the file is closed when this returns
+        try WAVCueChunks.append(cues, to: url)
+    }
+
+    private static func writeSamples(_ samples: [Float], rate: Double, to url: URL,
+                                     cancel: () throws -> Void, progress: (Double) -> Void) throws {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
+        let file = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let block = 1 << 16
+        var i = 0
+        while i < samples.count {
+            try cancel(); try Task.checkCancellation()
+            progress(Double(i) / Double(samples.count))
+            let n = min(block, samples.count - i)
+            let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(n))!
+            buf.frameLength = AVAudioFrameCount(n)
+            samples.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress! + i, count: n) }
+            try file.write(from: buf)
+            i += n
+        }
+    }
+}
