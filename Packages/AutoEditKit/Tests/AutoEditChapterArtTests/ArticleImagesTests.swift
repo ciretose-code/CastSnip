@@ -138,6 +138,13 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func srcsetWithoutDescriptorOnFirstEntry() {
+        #expect(ArticleImageExtractor.largest(srcset: "a.jpg, b.jpg 2x")?.url == "b.jpg")
+        #expect(ArticleImageExtractor.largest(srcset: "a.jpg 800w, b.jpg 1600w")?.width == 1600)
+        #expect(ArticleImageExtractor.largest(srcset: "https://c.example/w_400,f_auto/a.jpg 400w, https://c.example/w_800,f_auto/a.jpg 800w")?.url
+                == "https://c.example/w_800,f_auto/a.jpg")
+    }
+
     @Test(.timeLimit(.minutes(1))) func dedupeKeyIgnoresSizeVariants() {
         let a = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero-1024x576.jpg")!)
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
