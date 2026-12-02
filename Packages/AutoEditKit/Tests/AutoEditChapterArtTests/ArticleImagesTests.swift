@@ -150,6 +150,25 @@ struct ArticleImagesTests {
         #expect(a == b)
     }
 
+    @Test(.timeLimit(.minutes(1))) func junkFilterMatchesWordsNotSubstrings() {
+        func junk(_ u: String, classes: String = "") -> Bool { ArticleImageExtractor.isJunk(URL(string: u)!, alt: nil, classes: classes) }
+        #expect(!junk("https://a.example/silicon-valley-chips.jpg"))
+        #expect(!junk("https://a.example/iconic-photo.jpg"))
+        #expect(!junk("https://a.example/authority-report.jpg"))
+        #expect(!junk("https://a.example/socialist-rally.jpg"))
+        #expect(!junk("https://iconosquare.example/story.jpg"))
+        #expect(junk("https://a.example/static/logo.png"))
+        #expect(junk("https://a.example/img/site-logo-white.png"))
+        #expect(junk("https://a.example/img/sitelogo.png"))
+        #expect(junk("https://a.example/img/sitelogos.png"))
+        #expect(!ArticleImageExtractor.isJunk(URL(string: "https://a.example/hero.jpg")!, alt: "Silicon Valley chips", classes: ""))
+        #expect(ArticleImageExtractor.isJunk(URL(string: "https://a.example/hero.jpg")!, alt: "Company logo", classes: ""))
+        #expect(junk("https://a.example/img/icons/x.png"))
+        #expect(junk("https://a.example/a/avatar-jane.jpg"))
+        #expect(junk("https://a.example/p.jpg", classes: "author-photo"))
+        #expect(junk("https://ad.doubleclick.net/x.jpg"))
+    }
+
     @Test(.timeLimit(.minutes(1))) func dedupeKeyKeepsGenericLongNamesApartButMergesHashIds() {
         func key(_ s: String) -> String { ArticleImageExtractor.dedupeKey(URL(string: s)!) }
         #expect(key("https://b.example/uploads/2026/11/featured-image.jpg") != key("https://b.example/uploads/2026/10/featured-image.jpg"))
