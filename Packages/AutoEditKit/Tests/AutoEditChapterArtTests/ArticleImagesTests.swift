@@ -147,6 +147,17 @@ struct ArticleImagesTests {
                 == "https://c.example/w_800,f_auto/a.jpg")
     }
 
+    @Test(.timeLimit(.minutes(1))) func isOffsiteHandlesShortNamesAndCompoundSuffixes() {
+        func off(_ a: String, _ b: String) -> Bool { ArticleImageExtractor.isOffsite(URL(string: a)!, from: URL(string: b)!) }
+        #expect(!off("https://cdn.abc.fm/x", "https://www.abc.fm/y"))
+        #expect(!off("https://news.xyz.io/x", "https://www.xyz.io/y"))
+        #expect(!off("https://www.bbc.co.uk/x", "https://news.bbc.co.uk/y"))
+        #expect(off("https://foo.co.uk/x", "https://bar.co.uk/y"))
+        #expect(off("https://abc.fm/x", "https://xyz.fm/y"))
+        #expect(!off("https://foo.com.fm/x", "https://bar.com.fm/y"))   // "com" is only a suffix label under TLDs that define it
+        #expect(off("https://foo.com.au/x", "https://bar.com.au/y"))
+    }
+
     @Test(.timeLimit(.minutes(1))) func decodeEntitiesDecodesOnce() {
         #expect(ArticleImageExtractor.decodeEntities("a &amp;quot; b") == "a &quot; b")
         #expect(ArticleImageExtractor.decodeEntities("&amp;lt;") == "&lt;")
@@ -157,6 +168,25 @@ struct ArticleImagesTests {
         let a = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero-1024x576.jpg")!)
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
         #expect(a == b)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func junkFilterMatchesWordsNotSubstrings() {
+        func junk(_ u: String, classes: String = "") -> Bool { ArticleImageExtractor.isJunk(URL(string: u)!, alt: nil, classes: classes) }
+        #expect(!junk("https://a.example/silicon-valley-chips.jpg"))
+        #expect(!junk("https://a.example/iconic-photo.jpg"))
+        #expect(!junk("https://a.example/authority-report.jpg"))
+        #expect(!junk("https://a.example/socialist-rally.jpg"))
+        #expect(!junk("https://iconosquare.example/story.jpg"))
+        #expect(junk("https://a.example/static/logo.png"))
+        #expect(junk("https://a.example/img/site-logo-white.png"))
+        #expect(junk("https://a.example/img/sitelogo.png"))
+        #expect(junk("https://a.example/img/sitelogos.png"))
+        #expect(!ArticleImageExtractor.isJunk(URL(string: "https://a.example/hero.jpg")!, alt: "Silicon Valley chips", classes: ""))
+        #expect(ArticleImageExtractor.isJunk(URL(string: "https://a.example/hero.jpg")!, alt: "Company logo", classes: ""))
+        #expect(junk("https://a.example/img/icons/x.png"))
+        #expect(junk("https://a.example/a/avatar-jane.jpg"))
+        #expect(junk("https://a.example/p.jpg", classes: "author-photo"))
+        #expect(junk("https://ad.doubleclick.net/x.jpg"))
     }
 
     @Test(.timeLimit(.minutes(1))) func dedupeKeyKeepsGenericLongNamesApartButMergesHashIds() {

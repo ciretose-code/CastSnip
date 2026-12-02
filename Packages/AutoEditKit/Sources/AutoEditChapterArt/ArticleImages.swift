@@ -51,23 +51,40 @@ enum ArticleImageExtractor {
     // MARK: Rejection
 
     /// URL or attribute words that mark site furniture rather than article images.
-    static let junkWords = ["logo", "icon", "favicon", "avatar", "gravatar", "sprite", "pixel", "spacer", "blank.",
-                            "tracking", "tracker", "beacon", "badge", "emoji", "button", "placeholder", "loading.",
-                            "doubleclick", "googlesyndication", "adservice", "adserver", "/ads/", "/ad/", "advert",
-                            "banner-ad", "sponsor", "facebook.com/tr", "analytics", "author", "headshot", "profile-pic",
-                            "share-", "social", "newsletter", "subscribe", "apple-touch", "wordmark", "masthead",
-                            "1x1", "transparent.", "data:image", "scorecardresearch", "quantserve", "chartbeat", "omtrdc",
-                            "bat.bing", "pinterest.com/v3", "linkedin.com/px", "t.co/i/adsct"]
+    /// Ad / tracking markers matched as substrings of the whole URL (host included): these are network
+    /// hosts and fixed path fragments, not words that appear in article image names.
+    static let junkSubstrings = ["blank.", "tracking", "tracker", "beacon", "loading.", "doubleclick", "googlesyndication",
+                                 "adservice", "adserver", "/ads/", "/ad/", "banner-ad", "facebook.com/tr", "analytics",
+                                 "profile-pic", "share-", "apple-touch", "1x1", "transparent.", "data:image", "scorecardresearch",
+                                 "quantserve", "chartbeat", "omtrdc", "bat.bing", "pinterest.com/v3", "linkedin.com/px", "t.co/i/adsct"]
+    /// Site-furniture words matched only as whole words (or plurals) of the image's path and its classes, never inside
+    /// longer words ("silicon", "authority") or the host. `junkSuffixWords` also match as the end of a compound ("sitelogo").
+    static let junkWords: Set<String> = ["logo", "icon", "favicon", "avatar", "gravatar", "sprite", "pixel", "spacer", "badge", "emoji",
+                                         "button", "placeholder", "advert", "sponsor", "author", "headshot", "social", "newsletter",
+                                         "subscribe", "wordmark", "masthead"]
+    static let junkSuffixWords = ["logo", "avatar", "sprite"]
     /// Words in an og:image URL that mean it's the site's default share card, not this article's image.
     static let defaultShareWords = ["default", "fallback", "og-image", "ogimage", "share-image", "social-card", "site-image",
                                     "logo", "brand"]
 
+    /// Whether `text` holds one of `words` as a whole word (or its plural), or ends a compound with one of `suffixWords`
+    /// ("sitelogo", "sitelogos"). Never matches inside a longer word ("silicon", "authority").
+    static func hasJunkWord(_ text: String, words: Set<String> = junkWords, suffixWords: [String] = junkSuffixWords) -> Bool {
+        text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { t in
+            let t = String(t)
+            return words.contains(t) || (t.hasSuffix("s") && words.contains(String(t.dropLast())))
+                || suffixWords.contains(where: { t.hasSuffix($0) || t.hasSuffix($0 + "s") })
+        }
+    }
+
     static func isJunk(_ url: URL, alt: String?, classes: String) -> Bool {
         let s = (url.absoluteString + " " + classes).lowercased()
-        if junkWords.contains(where: { s.contains($0) }) { return true }
+        if junkSubstrings.contains(where: { s.contains($0) }) { return true }
+        if hasJunkWord(url.path + " " + classes) { return true }
         let ext = url.pathExtension.lowercased()
         if ["svg", "gif", "ico"].contains(ext) { return true }   // logos, spinners, icons; CGImage can't decode SVG
-        if let alt = alt?.lowercased(), ["logo", "avatar", "icon", "author"].contains(where: { alt.contains($0) }) { return true }
+        // Alt text is prose: whole words only ("Silicon Valley chips" is not an icon).
+        if let alt, hasJunkWord(alt, words: ["logo", "avatar", "icon", "author"], suffixWords: []) { return true }
         return false
     }
 
@@ -327,7 +344,17 @@ enum ArticleImageExtractor {
     static func isOffsite(_ target: URL, from page: URL) -> Bool {
         func site(_ u: URL) -> String {
             let labels = (u.host ?? "").lowercased().split(separator: ".")
-            let n = labels.count >= 3 && labels[labels.count - 2].count <= 3 && labels.last!.count == 2 ? 3 : 2
+            // Compound public suffixes (co.uk, com.au, ac.jp, …) take three labels, but "com" is only special
+            // under the TLDs that actually define it.
+            let compound: [Substring: Set<Substring>] = [
+                "uk": ["co", "org", "ac", "gov", "me", "ltd", "plc", "net", "sch"], "au": ["com", "net", "org", "edu", "gov", "id"],
+                "jp": ["co", "ac", "or", "ne", "go", "ad"], "nz": ["co", "org", "net", "ac", "govt", "school"],
+                "br": ["com", "net", "org", "gov", "edu"], "in": ["co", "net", "org", "ac", "gov", "edu"],
+                "za": ["co", "org", "ac", "gov", "net"], "kr": ["co", "or", "go", "ac", "ne"], "cn": ["com", "net", "org", "gov", "edu"],
+                "hk": ["com", "org", "edu", "gov", "net"], "sg": ["com", "edu", "gov", "org", "net"], "tr": ["com", "org", "gov", "net", "edu"],
+                "mx": ["com", "org", "gob", "net", "edu"], "ar": ["com", "org", "gob", "net", "edu"], "tw": ["com", "org", "gov", "edu", "net"],
+            ]
+            let n = labels.count >= 3 && (compound[labels[labels.count - 1]]?.contains(labels[labels.count - 2]) ?? false) ? 3 : 2
             return labels.suffix(n).joined(separator: ".")
         }
         return site(target) != site(page)
