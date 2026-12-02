@@ -343,14 +343,25 @@ enum ArticleImageExtractor {
         return site(target) != site(page)
     }
 
+    /// A hex digest/id (12+ hex digits with a digit), a UUID, or a long random mixed-case token (20+ letters/digits with
+    /// upper case, lower case and a digit): names a CDN generates, as opposed to words an editor typed.
+    static func isHashLike(_ name: String) -> Bool {
+        if name.range(of: #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
+        if name.count >= 12, name.allSatisfy(\.isHexDigit), name.contains(where: \.isNumber) { return true }
+        let alnum = name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        return name.count >= 20 && alnum && name.contains(where: \.isUppercase) && name.contains(where: \.isLowercase) && name.contains(where: \.isNumber)
+    }
+
     /// Same picture at different sizes: WordPress `-1024x576`, query strings, `@2x`, CDN width paths.
     static func dedupeKey(_ url: URL) -> String {
-        var name = url.deletingPathExtension().lastPathComponent.lowercased()
+        var raw = url.deletingPathExtension().lastPathComponent
         for pattern in [#"-\d{2,4}x\d{2,4}$"#, #"@\dx$"#, #"[-_](scaled|large|medium|small|thumb|thumbnail|full|original)$"#] {
-            name = name.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            raw = raw.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
         }
-        // Content-hash names (CDN ids) are unique on their own; generic names need the host and path.
-        if name.count >= 12 { return name }
+        let name = raw.lowercased()
+        // Only real content-hash / id names are unique without their path; anything word-like
+        // ("featured-image", "quarterlyreport2026") repeats across posts and hosts.
+        if isHashLike(raw) { return name }
         return (url.host ?? "") + url.deletingLastPathComponent().path + "/" + name
     }
 
@@ -405,14 +416,15 @@ enum ArticleImageExtractor {
     static func decodeEntities(_ s: String) -> String {
         guard s.contains("&") else { return s }
         var r = s
-        for (k, v) in [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&#039;", "'"), ("&apos;", "'"), ("&lt;", "<"),
+        for (k, v) in [("&quot;", "\""), ("&#39;", "'"), ("&#039;", "'"), ("&apos;", "'"), ("&lt;", "<"),
                        ("&gt;", ">"), ("&nbsp;", " "), ("&#x27;", "'"), ("&#8217;", "\u{2019}"), ("&rsquo;", "\u{2019}"),
                        ("&#8216;", "\u{2018}"), ("&lsquo;", "\u{2018}"), ("&#8220;", "\u{201C}"), ("&#8221;", "\u{201D}"),
                        ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}"), ("&#8211;", "\u{2013}"), ("&ndash;", "\u{2013}"),
                        ("&#8212;", "\u{2014}"), ("&mdash;", "\u{2014}"), ("&#x2F;", "/"), ("&#47;", "/")] {
             r = r.replacingOccurrences(of: k, with: v)
         }
-        return r
+        // `&amp;` last, so `&amp;quot;` decodes once (to `&quot;`) instead of twice.
+        return r.replacingOccurrences(of: "&amp;", with: "&")
     }
 }
 
