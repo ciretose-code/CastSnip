@@ -138,6 +138,12 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func decodeEntitiesDecodesOnce() {
+        #expect(ArticleImageExtractor.decodeEntities("a &amp;quot; b") == "a &quot; b")
+        #expect(ArticleImageExtractor.decodeEntities("&amp;lt;") == "&lt;")
+        #expect(ArticleImageExtractor.decodeEntities("x?a=1&amp;b=2") == "x?a=1&b=2")
+    }
+
     @Test(.timeLimit(.minutes(1))) func dedupeKeyIgnoresSizeVariants() {
         let a = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero-1024x576.jpg")!)
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
