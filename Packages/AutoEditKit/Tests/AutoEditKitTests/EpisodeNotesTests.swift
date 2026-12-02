@@ -215,6 +215,10 @@ final class EpisodeNotesTests: XCTestCase {
         for k in 24..<28 { bytes[cd + k] = 0 }
         bytes[cd + 27] = 0x7F                        // ~2 GB: over the cap
         XCTAssertNil(NotesDocx.blocks(from: Data(bytes)))
+        // A smaller declared size than the real content must not be accepted as (truncated) XML.
+        for k in 24..<28 { bytes[cd + k] = 0 }
+        bytes[cd + 24] = 10
+        XCTAssertNil(NotesDocx.blocks(from: Data(bytes)))
     }
 
     /// A .docx shaped like a Google Docs download: Title, Heading2 groups, Heading3 topics,

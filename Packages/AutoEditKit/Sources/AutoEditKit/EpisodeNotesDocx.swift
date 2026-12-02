@@ -176,7 +176,9 @@ enum ZipReader {
             guard start + csize <= d.count else { throw Failure.notZip }
             let body = Array(d[start..<(start + csize)])
             switch method {
-            case 0: out[name] = Data(body)
+            case 0:
+                guard csize == usize else { throw Failure.notZip }   // stored: compressed and uncompressed sizes must agree
+                out[name] = Data(body)
             case 8: out[name] = try inflate(body, size: usize)
             default: throw Failure.unsupported
             }
@@ -186,7 +188,8 @@ enum ZipReader {
 
     /// Raw DEFLATE (COMPRESSION_ZLIB is raw deflate without the zlib header).
     static func inflate(_ src: [UInt8], size: Int) throws -> Data {
-        let cap = max(size, 1)
+        // One spare byte: a stream that inflates past the declared size fills it, instead of looking exactly `size` long.
+        let cap = size + 1
         var dst = [UInt8](repeating: 0, count: cap)
         let n = compression_decode_buffer(&dst, cap, src, src.count, nil, COMPRESSION_ZLIB)
         guard n > 0 || size == 0 else { throw Failure.unsupported }
