@@ -395,14 +395,15 @@ enum ArticleImageExtractor {
     static func decodeEntities(_ s: String) -> String {
         guard s.contains("&") else { return s }
         var r = s
-        for (k, v) in [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&#039;", "'"), ("&apos;", "'"), ("&lt;", "<"),
+        for (k, v) in [("&quot;", "\""), ("&#39;", "'"), ("&#039;", "'"), ("&apos;", "'"), ("&lt;", "<"),
                        ("&gt;", ">"), ("&nbsp;", " "), ("&#x27;", "'"), ("&#8217;", "\u{2019}"), ("&rsquo;", "\u{2019}"),
                        ("&#8216;", "\u{2018}"), ("&lsquo;", "\u{2018}"), ("&#8220;", "\u{201C}"), ("&#8221;", "\u{201D}"),
                        ("&ldquo;", "\u{201C}"), ("&rdquo;", "\u{201D}"), ("&#8211;", "\u{2013}"), ("&ndash;", "\u{2013}"),
                        ("&#8212;", "\u{2014}"), ("&mdash;", "\u{2014}"), ("&#x2F;", "/"), ("&#47;", "/")] {
             r = r.replacingOccurrences(of: k, with: v)
         }
-        return r
+        // `&amp;` last, so `&amp;quot;` decodes once (to `&quot;`) instead of twice.
+        return r.replacingOccurrences(of: "&amp;", with: "&")
     }
 }
 
