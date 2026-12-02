@@ -142,7 +142,9 @@ public enum NotesDocx {
 
 /// Minimal ZIP reader (stored and deflated entries), enough for .docx.
 enum ZipReader {
-    enum Failure: Error { case notZip, unsupported }
+    enum Failure: Error { case notZip, unsupported, tooLarge }
+    /// Largest entry (compressed or declared uncompressed) read: the XML parts of a notes document are small.
+    static let maxEntryBytes = 64 << 20
 
     static func entries(_ data: Data, wanted: Set<String>) throws -> [String: Data] {
         let d = [UInt8](data)
@@ -168,10 +170,15 @@ enum ZipReader {
             p += 46 + nlen + elen + clen
             guard wanted.contains(name), local + 30 <= d.count else { continue }
             let start = local + 30 + u16(local + 26) + u16(local + 28)
+            // 0xFFFFFFFF marks ZIP64 (unsupported); the sizes are untrusted, so cap them before allocating.
+            guard csize != 0xFFFF_FFFF, usize != 0xFFFF_FFFF else { throw Failure.unsupported }
+            guard csize <= maxEntryBytes, usize <= maxEntryBytes else { throw Failure.tooLarge }
             guard start + csize <= d.count else { throw Failure.notZip }
             let body = Array(d[start..<(start + csize)])
             switch method {
-            case 0: out[name] = Data(body)
+            case 0:
+                guard csize == usize else { throw Failure.notZip }   // stored: compressed and uncompressed sizes must agree
+                out[name] = Data(body)
             case 8: out[name] = try inflate(body, size: usize)
             default: throw Failure.unsupported
             }
@@ -181,10 +188,12 @@ enum ZipReader {
 
     /// Raw DEFLATE (COMPRESSION_ZLIB is raw deflate without the zlib header).
     static func inflate(_ src: [UInt8], size: Int) throws -> Data {
-        let cap = max(size, 1)
+        // One spare byte: a stream that inflates past the declared size fills it, instead of looking exactly `size` long.
+        let cap = size + 1
         var dst = [UInt8](repeating: 0, count: cap)
         let n = compression_decode_buffer(&dst, cap, src, src.count, nil, COMPRESSION_ZLIB)
         guard n > 0 || size == 0 else { throw Failure.unsupported }
+        guard n == size else { throw Failure.notZip }   // the header lied about the uncompressed size
         return Data(dst.prefix(n))
     }
 }

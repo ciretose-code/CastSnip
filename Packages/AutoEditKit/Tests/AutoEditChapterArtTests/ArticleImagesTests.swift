@@ -138,6 +138,12 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func decodeEntitiesDecodesOnce() {
+        #expect(ArticleImageExtractor.decodeEntities("a &amp;quot; b") == "a &quot; b")
+        #expect(ArticleImageExtractor.decodeEntities("&amp;lt;") == "&lt;")
+        #expect(ArticleImageExtractor.decodeEntities("x?a=1&amp;b=2") == "x?a=1&b=2")
+    }
+
     @Test(.timeLimit(.minutes(1))) func dedupeKeyIgnoresSizeVariants() {
         let a = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero-1024x576.jpg")!)
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
@@ -161,5 +167,15 @@ struct ArticleImagesTests {
         #expect(junk("https://a.example/a/avatar-jane.jpg"))
         #expect(junk("https://a.example/p.jpg", classes: "author-photo"))
         #expect(junk("https://ad.doubleclick.net/x.jpg"))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func dedupeKeyKeepsGenericLongNamesApartButMergesHashIds() {
+        func key(_ s: String) -> String { ArticleImageExtractor.dedupeKey(URL(string: s)!) }
+        #expect(key("https://b.example/uploads/2026/11/featured-image.jpg") != key("https://b.example/uploads/2026/10/featured-image.jpg"))
+        #expect(key("https://a.example/featured-image.jpg") != key("https://b.example/featured-image.jpg"))
+        #expect(key("https://a.example/quarterlyreport2026.jpg") != key("https://b.example/quarterlyreport2026.jpg"))
+        #expect(key("https://a.example/articleheader123456.jpg") != key("https://a.example/x/articleheader123456.jpg"))
+        #expect(key("https://cdn.example/a/123e4567-e89b-12d3-a456-426614174000.jpg") == key("https://cdn.example/b/123e4567-e89b-12d3-a456-426614174000.jpg"))
+        #expect(key("https://cdn.example/w_400/9f3a1c7e5b2d4f60.jpg") == key("https://cdn.example/w_800/9f3a1c7e5b2d4f60.jpg"))
     }
 }
