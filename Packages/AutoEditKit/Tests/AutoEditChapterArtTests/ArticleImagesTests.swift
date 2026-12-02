@@ -139,6 +139,8 @@ struct ArticleImagesTests {
     }
 
     @Test(.timeLimit(.minutes(1))) func srcsetWithoutDescriptorOnFirstEntry() {
+        let multiline = ArticleImageExtractor.largest(srcset: "a.jpg\n400w, b.jpg\n1600w")
+        #expect(multiline?.url == "b.jpg" && multiline?.width == 1600)
         #expect(ArticleImageExtractor.largest(srcset: "a.jpg, b.jpg 2x")?.url == "b.jpg")
         #expect(ArticleImageExtractor.largest(srcset: "a.jpg 800w, b.jpg 1600w")?.width == 1600)
         #expect(ArticleImageExtractor.largest(srcset: "https://c.example/w_400,f_auto/a.jpg 400w, https://c.example/w_800,f_auto/a.jpg 800w")?.url

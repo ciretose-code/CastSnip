@@ -364,7 +364,7 @@ enum ArticleImageExtractor {
             } else {
                 while i < chars.count, chars[i] != "," { descriptor.append(chars[i]); i += 1 }
             }
-            parts.append(descriptor.isEmpty ? url : url + " " + descriptor.trimmingCharacters(in: .whitespaces))
+            parts.append(descriptor.isEmpty ? url : url + " " + descriptor.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         for part in parts {
             let fields = part.split(separator: " ", omittingEmptySubsequences: true)
