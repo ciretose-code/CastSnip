@@ -49,6 +49,13 @@ targets:
       - path: README.md
         buildPhase: resources
         optional: true
+      # License notices (LAME is LGPL) travel inside the app.
+      - path: THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+        optional: true
+      - path: LICENSE
+        buildPhase: resources
+        optional: true
       # The built-in filler model, copied into the app as is (a folder, not compiled by Xcode).
       - path: Models/pu-all23.autoeditmodel
         type: folder

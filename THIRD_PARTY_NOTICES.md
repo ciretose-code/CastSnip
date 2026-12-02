@@ -20,7 +20,9 @@ other material you should know about when you redistribute it.
   Upstream project: <https://lame.sourceforge.io/>.
 - **Notice to ship:** LAME is copyright its authors (the LAME project). When you
   distribute CastSnip, include the LGPL text and this notice, and say that the
-  app uses LAME.
+  app uses LAME. The Xcode project copies `README.md` into the app, but until
+  this file is added to the app's resources (see `project.yml`) or placed next
+  to the app in the DMG, a release does **not** carry this notice.
 - **Your obligations as a distributor (summary):**
   - You may use LAME from a program under another license (CastSnip is MIT).
   - Recipients must be able to replace the LAME library with a modified
@@ -41,7 +43,7 @@ other material you should know about when you redistribute it.
 third-party package dependencies. It uses system frameworks only: Foundation,
 AVFoundation, Accelerate, CoreML, Speech, Vision, NaturalLanguage,
 FoundationModels, CoreGraphics, CoreImage, ImageIO, CryptoKit, Compression,
-Security, UniformTypeIdentifiers, AppKit and UIKit. These are part of the
+Security, UniformTypeIdentifiers, os, AppKit and UIKit. These are part of the
 operating system and are used under Apple's developer terms; nothing is
 redistributed.
 
@@ -53,16 +55,20 @@ transcripts that other people own or appear in.
 | Item | What it is | Derived from |
 | --- | --- | --- |
 | `Models/pu-all23.autoeditmodel` | Filler / reaction detector (CoreML) | Audio of 23 *Mostly Security* episodes (the two hosts' voices) |
-| `AutoEditChapters/Resources/chapter-model.json` | Chapter-start model | Transcripts and chapters of that show's episodes |
-| `AutoEditTitles/Resources/title-ranker.json`, `title-style.json`, `title-word-df.json` | Title ranking, style and word statistics | Titles and transcripts of that show's episodes |
+| `Packages/AutoEditKit/Sources/AutoEditChapters/Resources/chapter-model.json` | Chapter-start model | Transcripts and chapters of that show's episodes |
+| `Packages/AutoEditKit/Sources/AutoEditTitles/Resources/title-ranker.json`, `title-style.json`, `title-word-df.json` | Title ranking, style and word statistics | Titles and transcripts of that show's episodes |
 
 - The model files contain learned weights and statistics, not audio or
   transcripts. The word-frequency file stores hashed words, not text.
 - **TODO:** confirm you have the hosts' and show owner's permission to
   distribute models trained on their recordings, and that releasing them under
   the project's MIT license is intended. If not, remove them from the
-  repository and ship a model-free build; users can install their own from
-  Settings → Auto Edit.
+  repository. Only the filler detector can be swapped by users (Settings →
+  Auto Edit installs another `.autoeditmodel`). The chapter and title
+  resources are loaded from the `AutoEditKit` package and have no user-install
+  path, so removing them also disables or changes the chapter and title
+  suggestions that depend on them.
+  **TODO:** decide what a build without them should do.
 - The "house style" for chapter art is based on the show's logo. The logo
   (`Assets/CastSnipLogo.pxd` and any artwork derived from the show's branding)
   is **not** covered by the MIT License. Remove or replace it in forks.
@@ -82,5 +88,8 @@ bundled and no code from them is included.
   OpenAI's terms: <https://openai.com/policies/terms-of-use>.
 
 You are responsible for complying with those terms and for how you use the
-output. API keys are stored in the macOS Keychain and are never written to
-files or logs.
+output. Keys you enter in Settings are stored in the macOS Keychain and are
+never written to files or logs. The command-line tools instead read
+`GEMINI_API_KEY` or `OPENAI_API_KEY` from the process environment (checked
+before the Keychain); CastSnip doesn't store those, and keeping them out of
+shell history and logs is up to you.

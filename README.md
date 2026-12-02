@@ -26,7 +26,7 @@ Your own show's name, authors and file prefix go in Settings → Show. Nothing a
 
 ### Licenses and attribution
 
-CastSnip's code is MIT licensed ([LICENSE](LICENSE)). It links the LAME MP3 encoder (LGPL) and otherwise uses only Apple frameworks; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and what to ship with a release.
+CastSnip's code is MIT licensed ([LICENSE](LICENSE)). It links the LAME MP3 encoder (LGPL) and otherwise uses only Apple frameworks; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details. That file must accompany every release: it is bundled in the app and should also sit next to it in the DMG.
 
 Two things are **not** covered by the MIT license or are worth checking before you redistribute:
 
