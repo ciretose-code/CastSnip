@@ -192,7 +192,11 @@ public struct GeminiImageGenerator: ChapterArtGenerator {
         guard (200..<300).contains(status) else {
             let err = json?["error"] as? [String: Any]
             let message = (err?["message"] as? String) ?? String(decoding: data.prefix(300), as: UTF8.self)
-            if isSafety(message) { throw ArtGenerationError.refused(p, message) }
+            // Account / key problems ("API key blocked", billing) are HTTP errors with advice, not content refusals.
+            if KeyChecker.classify(p, status: status, message: message, code: (err?["code"] as? String) ?? "",
+                                   reasons: KeyChecker.reasons(err)) == .unexpected, isSafety(message) {
+                throw ArtGenerationError.refused(p, message)
+            }
             throw ArtGenerationError.http(p, status, message)
         }
         guard let json else { throw ArtGenerationError.badResponse(p, "not JSON") }
@@ -221,7 +225,7 @@ public struct GeminiImageGenerator: ChapterArtGenerator {
 
     static func isSafety(_ s: String) -> Bool {
         let l = s.lowercased()
-        return ["safety", "blocked", "policy", "prohibited", "responsible ai", "harm"].contains { l.contains($0) }
+        return ["safety", "prohibited", "responsible ai", "content policy", "harmful", "blocked for"].contains { l.contains($0) }
     }
 }
 
