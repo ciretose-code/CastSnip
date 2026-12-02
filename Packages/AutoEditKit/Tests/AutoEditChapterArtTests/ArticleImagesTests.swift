@@ -138,6 +138,15 @@ struct ArticleImagesTests {
         #expect(ArticleImageExtractor.upsized(URL(string: "https://blog.example/pic.jpg")!) == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func srcsetWithoutDescriptorOnFirstEntry() {
+        let multiline = ArticleImageExtractor.largest(srcset: "a.jpg\n400w, b.jpg\n1600w")
+        #expect(multiline?.url == "b.jpg" && multiline?.width == 1600)
+        #expect(ArticleImageExtractor.largest(srcset: "a.jpg, b.jpg 2x")?.url == "b.jpg")
+        #expect(ArticleImageExtractor.largest(srcset: "a.jpg 800w, b.jpg 1600w")?.width == 1600)
+        #expect(ArticleImageExtractor.largest(srcset: "https://c.example/w_400,f_auto/a.jpg 400w, https://c.example/w_800,f_auto/a.jpg 800w")?.url
+                == "https://c.example/w_800,f_auto/a.jpg")
+    }
+
     @Test(.timeLimit(.minutes(1))) func isOffsiteHandlesShortNamesAndCompoundSuffixes() {
         func off(_ a: String, _ b: String) -> Bool { ArticleImageExtractor.isOffsite(URL(string: a)!, from: URL(string: b)!) }
         #expect(!off("https://cdn.abc.fm/x", "https://www.abc.fm/y"))

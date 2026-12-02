@@ -386,11 +386,23 @@ enum ArticleImageExtractor {
     static func largest(srcset: String?) -> (url: String, width: Int?)? {
         guard let srcset, !srcset.isEmpty else { return nil }
         var best: (url: String, width: Int?, rank: Double)?
-        // URLs may contain commas (Cloudinary); split on ", " followed by a URL-ish start.
-        let parts = srcset.components(separatedBy: CharacterSet(charactersIn: ",")).reduce(into: [String]()) { acc, piece in
-            let t = piece.trimmingCharacters(in: .whitespaces)
-            if let last = acc.last, !(last.contains(" ")), !t.hasPrefix("http"), !t.hasPrefix("/") { acc[acc.count - 1] += "," + piece }
-            else { acc.append(t) }
+        // HTML srcset parsing: a URL runs to the next whitespace (commas inside it are kept, e.g. Cloudinary);
+        // trailing commas end a descriptor-less candidate; otherwise the descriptor runs to the next comma.
+        var parts: [String] = []
+        let chars = Array(srcset)
+        var i = 0
+        while i < chars.count {
+            while i < chars.count, chars[i].isWhitespace || chars[i] == "," { i += 1 }
+            var url = ""
+            while i < chars.count, !chars[i].isWhitespace { url.append(chars[i]); i += 1 }
+            guard !url.isEmpty else { continue }
+            var descriptor = ""
+            if url.hasSuffix(",") {
+                while url.hasSuffix(",") { url.removeLast() }
+            } else {
+                while i < chars.count, chars[i] != "," { descriptor.append(chars[i]); i += 1 }
+            }
+            parts.append(descriptor.isEmpty ? url : url + " " + descriptor.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         for part in parts {
             let fields = part.split(separator: " ", omittingEmptySubsequences: true)
