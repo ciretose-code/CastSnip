@@ -66,6 +66,7 @@ final class FakeKeyTransport: KeyCheckTransport, @unchecked Sendable {
             (401, #"{"error":{"message":"Incorrect API key provided: sk-abc***wxyz.","code":"invalid_api_key"}}"#, .invalidKey),
             (404, #"{"error":{"message":"The model `gpt-image-2.6-flare` does not exist or you do not have access to it.","code":"model_not_found"}}"#, .modelUnavailable),
             (403, #"{"error":{"message":"Your organization must be verified to use the model `gpt-image-2.6-flare`.","code":null}}"#, .verification),
+            (403, #"{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}"#, .unexpected),
             (429, #"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","code":"insufficient_quota"}}"#, .billing),
             (429, #"{"error":{"message":"Rate limit reached for requests","code":"rate_limit_exceeded"}}"#, .rateLimited),
         ]

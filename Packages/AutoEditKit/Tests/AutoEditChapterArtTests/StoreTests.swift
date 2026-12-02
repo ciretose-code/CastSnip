@@ -64,4 +64,19 @@ struct ChapterArtStoreTests {
         #expect(labels[0].picked?.rank == 2)
         #expect(labels[0].offered.count == 2)
     }
+
+    @Test func labelReadSkipsCorruptLines() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let c1 = try candidate(rank: 1)
+        let label = ChapterArtLabel(app: "CastSnip", window: "editor", action: .pick, chapterTitle: "Bees", chapterURL: nil,
+                                    topicHeading: nil, episode: nil, offered: [c1], picked: c1)
+        try label.append(in: dir)
+        let file = try #require(try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil).first)
+        let h = try FileHandle(forWritingTo: file)
+        try h.seekToEnd()
+        try h.write(contentsOf: Data("{\"format\":\"autoedit-chapter-art-label\",\"act".utf8))
+        try h.close()
+        #expect(try ChapterArtLabel.read(file).count == 1)
+    }
 }

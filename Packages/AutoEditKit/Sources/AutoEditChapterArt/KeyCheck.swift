@@ -205,7 +205,7 @@ enum KeyChecker {
                 || m.contains("billing") { return .billing }
             if c == "model_not_found" || status == 404 || m.contains("does not have access to model") { return .modelUnavailable }
             if status == 429 { return .rateLimited }
-            if status == 403 { return .verification }
+            // A bare 403 (unsupported region, scoped key) is not necessarily verification: it falls through to .unexpected.
         }
         return .unexpected
     }

@@ -145,20 +145,22 @@ public struct ChapterArtLabel: Codable, Sendable, Equatable {
         enc.dateEncodingStrategy = .iso8601
         var line = try enc.encode(self)
         line.append(0x0A)
-        if let h = try? FileHandle(forWritingTo: url) {
-            defer { try? h.close() }
-            try h.seekToEnd()
-            try h.write(contentsOf: line)
-        } else {
-            try line.write(to: url)
+        // Create exclusively so two writers can't both "create" and overwrite each other; otherwise append.
+        if !FileManager.default.fileExists(atPath: url.path) {
+            do { try line.write(to: url, options: .withoutOverwriting); return } catch { /* created meanwhile: append below */ }
         }
+        let h = try FileHandle(forWritingTo: url)
+        defer { try? h.close() }
+        try h.seekToEnd()
+        try h.write(contentsOf: line)
     }
 
     public static func read(_ url: URL) throws -> [ChapterArtLabel] {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
-        return try String(decoding: Data(contentsOf: url), as: UTF8.self).split(separator: "\n").map {
-            try dec.decode(ChapterArtLabel.self, from: Data($0.utf8))
+        // A truncated or corrupt line (e.g. a crash mid-append) is skipped; it must not hide the rest.
+        return try String(decoding: Data(contentsOf: url), as: UTF8.self).split(separator: "\n").compactMap {
+            try? dec.decode(ChapterArtLabel.self, from: Data($0.utf8))
         }
     }
 }
