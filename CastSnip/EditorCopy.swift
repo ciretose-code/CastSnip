@@ -38,6 +38,7 @@ enum EditorAccessibility {
     static let viewport = "Waveform zoom"
     static let podcastTitle = "Podcast title"
     static let episodeTitle = "Episode title"
+    static let suggestTitles = "Suggest titles"
     static let authors = "Authors"
     static let year = "Year"
     static let addChapter = "Add chapter"

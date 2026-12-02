@@ -252,12 +252,7 @@ struct WaveformView: View {
         let height = size.height
 
         if let window = viewportWindow() {
-            let x0 = CGFloat(window.start / audioDuration) * width
-            let x1 = CGFloat(window.end / audioDuration) * width
-            let rect = CGRect(x: x0, y: 1, width: max(x1 - x0, 3), height: height - 2)
-            let path = Path(roundedRect: rect, cornerRadius: 3)
-            context.fill(path, with: .color(Self.playedWaveform.opacity(0.15)))
-            context.stroke(path, with: .color(Self.playedWaveform), lineWidth: 1.5)
+            WaveformOverviewStyle.drawViewport(start: window.start, end: window.end, duration: audioDuration, in: context, size: size)
         }
 
         let playheadX = CGFloat(currentTime / audioDuration) * width
@@ -408,32 +403,15 @@ private struct OverviewStaticCanvas: View, Equatable {
     var body: some View {
         Canvas { context, size in
             guard audioDuration > 0 else { return }
-            let width = size.width
-            let height = size.height
-
-            for marker in markers {
-                let end = marker.end ?? audioDuration
-                let x0 = CGFloat(marker.time / audioDuration) * width
-                let x1 = CGFloat(end / audioDuration) * width
-                let rect = CGRect(x: x0, y: 0, width: max(x1 - x0, 1), height: height)
-                context.fill(Path(rect), with: .color(marker.color.opacity(marker.isSelected ? 0.35 : 0.18)))
-            }
-
-            let bars = WaveformSampling.downsample(buckets: overview, maxBars: max(1, Int(width / 2)))
-            let barWidth = width / CGFloat(max(bars.count, 1))
-            for (index, sample) in bars.enumerated() {
-                let rect = WaveformStripBaker.amplitudeBarRect(
-                    sample: sample,
-                    x: CGFloat(index) * barWidth,
-                    barWidth: barWidth,
-                    height: height
-                )
-                let radius = WaveformStripBaker.amplitudeBarCornerRadius(for: rect)
-                context.fill(
-                    Path(roundedRect: rect, cornerRadius: radius),
-                    with: .color(.primary.opacity(0.45))
-                )
-            }
+            WaveformOverviewStyle.drawRegions(
+                WaveformOverviewStyle.regions(from: markers, duration: audioDuration),
+                duration: audioDuration, in: context, size: size
+            )
+            let bars = WaveformSampling.downsample(
+                buckets: overview,
+                maxBars: max(1, Int(size.width / WaveformOverviewStyle.barPitch))
+            )
+            WaveformOverviewStyle.drawBars(bars, in: CGRect(origin: .zero, size: size), ctx: context)
         }
     }
 }

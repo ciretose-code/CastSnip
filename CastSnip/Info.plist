@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the generated Info.plist. The show values a Debug build starts with
+	     (Configs/Local.xcconfig.example); empty in a Release build. See ShowDefaultsStore.swift. -->
+	<key>CastSnipShowName</key>
+	<string>$(CASTSNIP_SHOW_NAME)</string>
+	<key>CastSnipShowAuthors</key>
+	<string>$(CASTSNIP_SHOW_AUTHORS)</string>
+	<key>CastSnipShowFilePrefix</key>
+	<string>$(CASTSNIP_SHOW_FILE_PREFIX)</string>
+</dict>
+</plist>

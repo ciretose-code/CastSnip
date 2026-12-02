@@ -1,0 +1,941 @@
+//
+//  MultitrackEditorView.swift
+//  CastSnip
+//
+//  The main window's two-track waveform editor (start screen → Edit Host Tracks,
+//  or File → New Multitrack Edit… ⇧⌘N). Tracks import
+//  raw; Edit passes (Remove Silence, Tighten, Remove Fillers, False Starts,
+//  Repeats) add layers; individual edits are listed on the right for
+//  jumping, auditioning (±3 s) and editing.
+//
+//  Keys: Space play/pause · ↓/↑ (or J/K) next/previous edit · Y filler / N not a
+//  filler (labels, then next) · Return apply/skip ·
+//  ⌫ delete edit · P play edit · O play original · F mute selection as a
+//  missed filler · M mute selection (other) · X cut selection from both
+//  tracks · drag a selection (or a moved clip) to move it · U untangle crosstalk
+//  · G insert room · T show/hide tightened pauses · 1/2 mute A/B · ⇧1/⇧2 solo A/B · Z zoom to edit · ⌘0 fit · ⌘+/⌘− zoom
+//  Chapters: ⌥⌘] / ⌥⌘[ next / previous chapter (plays around it) · ⌘↩ accept · ⌥⌘⌫ reject
+//  · ⌥⌘← / ⌥⌘→ nudge 0.5 s · ⌘N add a chapter at the playhead · drag a marker (or its flag
+//  in the ruler) to move it
+//  Notes: Attach Notes… (toolbar, or File ▸ Attach Episode Notes… ⌥⌘A) or drop a .md, .docx,
+//  .html, .rtf or .txt file on the editor; topics are matched to chapters and offered as titles
+//
+
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import AutoEditKit
+
+struct MultitrackEditorView: View {
+    @Bindable var model: MultitrackEditorModel
+    @Environment(\.undoManager) private var undoManager
+    /// Opens a mixed episode in the main CastSnip editor, with the sidecar the previous mix
+    /// of this edit had (so what was typed on that mix can be carried over).
+    var openInEditor: (URL, ChapterSidecar?) -> Void
+    /// Leave the multitrack editor (back to the start screen).
+    var close: () -> Void
+    @State private var notesDropTargeted = false
+    /// The edit list side panel (right), hidden with the toolbar button or ⌥⌘I.
+    @AppStorage("multitrackShowsEditList") private var showsEditList = true
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                header
+                Divider()
+                if model.plan == nil {
+                    emptyState
+                } else {
+                    TrackLanesView(model: model)
+                        .frame(minHeight: 220)
+                    OverviewStrip(model: model)
+                        .frame(height: 40)
+                        .padding(.horizontal, 4)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+                Divider()
+                footer
+            }
+            .frame(minWidth: 640)
+            if showsEditList {
+                EditListView(model: model)
+                    .frame(minWidth: 260, idealWidth: 300, maxWidth: 420)
+            }
+        }
+        .frame(minWidth: showsEditList ? 960 : 660, minHeight: 520)
+        .focusedSceneValue(\.editorCommands, EditorCommands(
+            addChapter: { model.addChapterAtPlayhead() },
+            isInspectorShown: showsEditList,
+            toggleInspector: { showsEditList.toggle() }))
+        .onDrop(of: [.fileURL], isTargeted: $notesDropTargeted) { providers in dropNotes(providers) }
+        .overlay {
+            if notesDropTargeted {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor, lineWidth: 3).padding(6)
+                    .overlay(Text(model.notes == nil ? "Drop to attach the episode notes" : "Drop to replace the episode notes")
+                        .font(.headline).padding(8).background(.regularMaterial, in: .rect(cornerRadius: 8)))
+                    .allowsHitTesting(false)
+            }
+        }
+        .toolbar { toolbar }
+        // Editor keys are caught at the window level so they work wherever focus is
+        // (the edit list used to swallow Space and Return).
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
+        .onAppear {
+            model.undoManager = undoManager
+        }
+        .onChange(of: undoManager) { model.undoManager = undoManager }
+        .onChange(of: AutoEditSettingsStore.shared.settings) { model.applyLevelSettings() }
+        .onDisappear { model.stop() }
+    }
+
+    // MARK: Toolbar
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button { close() } label: { Label("Close", systemImage: "xmark") }
+                .help("Close this edit and return to the start screen (asks first if not exported)")
+            Button { importTracks() } label: { Label("Import Tracks", systemImage: "square.and.arrow.down.on.square") }
+                .help("Import Tracks: open both hosts' raw tracks (A, then B). They open unedited.")
+            Button { model.togglePlay() } label: {
+                Label(model.isPlaying ? "Pause" : "Play", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
+            }
+            .help(model.isPlaying ? "Pause (Space)" : "Play the edited result from the playhead (Space)")
+            .disabled(model.plan == nil)
+        }
+        ToolbarItemGroup {
+            Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
+                .disabled(model.plan == nil || model.isBusy)
+                .help("Auto Edit: Remove Silence, Remove Fillers, then Tighten, in one step (your Ferrite order)")
+            passMenu("Remove Silence", "speaker.slash", count: model.plan?.silenceMutes.count, run: model.removeSilence, clear: model.clearSilence,
+                     about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
+            passMenu("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
+                     run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
+                     about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
+            passMenu("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
+                     run: model.tighten, clear: model.clearTighten,
+                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.")
+            passMenu("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
+                     run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
+                     about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
+            passMenu("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
+                     run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
+                     about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
+            passMenu("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
+                     run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
+                     about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
+                     doneWord: "found")
+            chaptersMenu
+            notesMenu
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            // Split button: a click is the usual next step (Mix & Open); the arrow has the rest.
+            Menu {
+                Button(EditorExportAction.mixAndOpen.title) { perform(.mixAndOpen) }
+                Button(EditorExportAction.exportTracks.title) { perform(.exportTracks) }
+                Divider()
+                Button(EditorExportAction.showReviewLabels.title) { perform(.showReviewLabels) }
+                    .disabled(model.plan?.edits.isEmpty ?? true)
+            } label: { Label("Mix & Open", systemImage: "square.and.arrow.up") }
+            primaryAction: { perform(EditorExportAction.primary) }
+            .help("Mix & Open: mixes the edit and opens it in CastSnip for titles, chapters and art. "
+                  + "The arrow also exports the two edited tracks for Ferrite.")
+            .disabled(model.plan == nil || model.isBusy)
+            Button { showsEditList.toggle() } label: { Label("Edit List", systemImage: "sidebar.trailing") }
+                .help(showsEditList ? "Hide the edit list (⌥⌘I)" : "Show the edit list (⌥⌘I)")
+        }
+    }
+
+    private func perform(_ action: EditorExportAction) {
+        switch action {
+        case .mixAndOpen: mixAndOpen()
+        case .exportTracks: exportTracks()
+        case .showReviewLabels:
+            model.saveReviewNow()
+            if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+    }
+
+    private func passMenu(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
+                          about: String, doneWord: String = "applied") -> some View {
+        let done = (count ?? 0) > 0
+        return Menu {
+            Button(done ? "Run Again" : "Run") { run() }
+            Button("Clear") { clear() }.disabled(!done)
+            Divider()
+            SettingsLink { Text("Settings…") }
+        } label: {
+            Label(done ? "\(title) (\(count!))" : title, systemImage: icon)
+        } primaryAction: { run() }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); click to run again, or use the arrow to clear." : ""))
+    }
+
+    /// Chapters: suggest chapter starts on the edited timeline, add one at the playhead, clear suggestions.
+    private var chaptersMenu: some View {
+        let accepted = model.chapters.filter { $0.status == .accepted }.count
+        let detected = model.chapters.contains { $0.isDetected }
+        return Menu {
+            Button(detected ? "Find Chapters Again" : "Find Chapters") { model.detectChapters() }
+            Button("Add Chapter at Playhead") { model.addChapterAtPlayhead() }
+            Button("Clear Suggestions") { model.clearChapters() }
+                .disabled(!model.chapters.contains { $0.isDetected && $0.status != .accepted })
+        } label: {
+            Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
+        } primaryAction: { model.detectChapters() }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list."
+              + (accepted > 0 ? " \(accepted) accepted." : ""))
+    }
+
+    // MARK: Header / footer
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            if model.trackURLs.count == 2 {
+                trackControls(0, color: EditPalette.trackA, icon: "a.circle", mute: $model.muteA, solo: $model.soloA)
+                trackControls(1, color: EditPalette.trackB, icon: "b.circle", mute: $model.muteB, solo: $model.soloB)
+            }
+            Spacer()
+            Toggle(isOn: $model.showTightened) {
+                Label("Tightened", systemImage: model.showTightened ? "eye" : "eye.slash")
+            }
+            .toggleStyle(.button).controlSize(.small)
+            .focusable(false)   // header controls never take keyboard focus (it made them resize)
+            .help("Tightened pauses (T). Off: edited timeline, pauses closed up (thin red line at each join), matching the export. On: original timeline with removed pauses striped.")
+            Picker("Speed", selection: $model.playbackRate) {
+                Text("1×").tag(1.0)
+                Text("1.25×").tag(1.25)
+                Text("1.5×").tag(1.5)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .focusable(false)
+            .help("Playback speed (pitch preserved)")
+            Text(MultitrackEditorModel.clock(model.displayPlayhead, tenths: true)).monospacedDigit().font(.title3)
+                .help(model.collapsed ? "Playhead on the edited timeline" : "Playhead on the original timeline")
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func trackControls(_ t: Int, color: Color, icon: String, mute: Binding<Bool>, solo: Binding<Bool>) -> some View {
+        HStack(spacing: 4) {
+            Label(model.trackURLs[t].lastPathComponent, systemImage: icon).foregroundStyle(color)
+                .opacity(model.trackGains[t] == 0 ? 0.4 : 1)
+        }
+        .onChange(of: mute.wrappedValue) { model.updateSolo() }
+        .onChange(of: solo.wrappedValue) { model.updateSolo() }
+    }
+
+    private var footer: some View {
+        HStack {
+            switch model.status {
+            case .busy(let label):
+                ProgressView().controlSize(.small)
+                Text(label)
+            case .failed(let message):
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
+                Text(message).foregroundStyle(.red).lineLimit(2)
+            default:
+                Text(model.summary).foregroundStyle(.secondary)
+            }
+            if model.backgroundTranscribing, !model.isBusy {
+                Text("· Transcribing in the background…").foregroundStyle(.tertiary)
+                    .help("Both tracks are being transcribed on this Mac for False Starts, Repeats and Chapters. Keep editing; those passes wait only if it isn't done yet.")
+            }
+            Spacer()
+            if model.plan != nil {
+                Button { model.zoom(by: 0.5) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.borderless)
+                Button { model.zoom(by: 2) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.borderless)
+                Button("Fit") { model.zoomToFit() }.buttonStyle(.borderless)
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "waveform").font(.system(size: 44)).foregroundStyle(.secondary)
+            Text("Import both hosts' raw tracks").font(.title3)
+            Text("They open unedited. Then run Remove Silence, Remove Fillers and Tighten from the toolbar, in any order, and review each edit.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+            Button("Import Tracks…") { importTracks() }.keyboardShortcut(.defaultAction)
+            if case .busy(let label) = model.status { ProgressView(label) }
+            if case .failed(let message) = model.status { Text(message).foregroundStyle(.red) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Keyboard
+
+    @State private var keyMonitor: Any?
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated { handleKey(event) } ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+    }
+
+    /// True when the event was an editor shortcut (consumed).
+    private func handleKey(_ event: NSEvent) -> Bool {
+        guard model.plan != nil, let window = event.window, window.isKeyWindow,
+              window.attachedSheet == nil else { return false }
+        // typing in a text field (Settings, notes, a chapter title) is left alone
+        if window.firstResponder is NSText { return false }
+        if handleChapterKey(event) { return true }
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        let cmd = mods == [.command]
+        if !mods.isEmpty && !cmd { return false }
+        if !cmd {
+            switch event.keyCode {
+            case 49: model.togglePlay(); return true                                      // space
+            case 125: model.step(1); return true                                         // down
+            case 126: model.step(-1); return true                                        // up
+            case 36, 76: if let id = model.selectedEditID { model.toggle(id) }; return true   // return / enter
+            case 51, 117:                                                                   // delete
+                if let id = model.selectedMoveID { model.deleteMove(id) }
+                else if let id = model.selectedGapID { model.deleteGap(id) }
+                else if let id = model.selectedEditID { model.delete(id) }
+                else if let id = model.selectedChapterID { model.deleteChapter(id) }
+                return true
+            case 123: model.pan(by: -model.viewDuration * 0.25); return true             // left
+            case 124: model.pan(by: model.viewDuration * 0.25); return true              // right
+            default: break
+            }
+        }
+        let chars = (event.characters ?? "").lowercased()
+        if cmd { // only ⌘0 is ours; other ⌘ shortcuts go to the menus (⌘S, ⌘Z, …)
+            if chars == "0" { model.zoomToFit(); return true }
+            return false
+        }
+        switch chars {
+        case "j": model.step(1)
+        case "k": model.step(-1)
+        case "p":
+            if let m = model.selectedMove { model.auditionMove(m) }
+            else if let id = model.selectedChapterID { model.hearChapter(id) }
+            else { model.auditionSelected(original: false) }
+        case "u": model.untangleSelection()
+        case "g": model.insertGap()
+        case "o": model.auditionSelected(original: true)
+        case "y": if let id = model.selectedEditID { model.judge(id, isFiller: true) }
+        case "n": if let id = model.selectedEditID { model.judge(id, isFiller: false) }
+        case "f": model.addManual(cut: false, kind: .filler)
+        case "m": model.addManual(cut: false)
+        case "x": model.addManual(cut: true)
+        case "z": if let e = model.selectedEdit { model.reveal(e) } else if let c = model.selectedChapter { model.revealChapter(c) }
+        case "t": model.showTightened.toggle()
+        case "1": model.muteA.toggle(); model.updateSolo()
+        case "2": model.muteB.toggle(); model.updateSolo()
+        case "!": model.soloA.toggle(); model.updateSolo()
+        case "@": model.soloB.toggle(); model.updateSolo()
+        case "=", "+": model.zoom(by: 2)
+        case "-": model.zoom(by: 0.5)
+        default: return false
+        }
+        return true
+    }
+
+    /// Chapter shortcuts (⌘↩, ⌥⌘⌫, ⌥⌘[ / ], ⌥⌘← / →, ⌘N). They are handled here, before the
+    /// menus, so they work wherever focus is in the editor; the main menu has no item with
+    /// these keys while the editor is open.
+    private func handleChapterKey(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let key = event.charactersIgnoringModifiers ?? ""
+        let sel = model.selectedChapterID
+        if mods == [.command] {
+            if event.keyCode == 36 || event.keyCode == 76 {                       // ⌘↩ accept
+                guard let sel else { return false }
+                model.acceptChapter(sel); return true
+            }
+            if key == "n" { model.addChapterAtPlayhead(); return true }            // ⌘N add at playhead
+            return false
+        }
+        guard mods == [.command, .option] else { return false }
+        switch event.keyCode {
+        case 51, 117:                                                              // ⌥⌘⌫ reject
+            guard let sel else { return false }
+            model.rejectChapter(sel); return true
+        case 123, 124:                                                             // ⌥⌘← / → nudge
+            guard let sel else { return false }
+            model.nudgeChapter(sel, by: event.keyCode == 123 ? -0.5 : 0.5); return true
+        default: break
+        }
+        switch key {
+        case "[": model.stepChapter(-1); return true                               // ⌥⌘[ previous
+        case "]": model.stepChapter(1); return true                                // ⌥⌘] next
+        default: return false
+        }
+    }
+
+    /// Episode notes: attach (or replace) a notes document, show its topics, fetch article titles.
+    private var notesMenu: some View {
+        Menu {
+            Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
+            if model.notes != nil {
+                Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes") { model.showsNotesPanel.toggle() }
+                Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
+                    .disabled(model.chapters.isEmpty)
+                Button(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
+                    .disabled(model.fetchingArticleTitles)
+                Divider()
+                Button("Remove Notes") { model.removeNotes() }
+            }
+        } label: {
+            Label(model.notes.map { "Notes (\($0.topics.count))" } ?? "Attach Notes…", systemImage: "doc.text")
+        } primaryAction: {
+            if model.notes == nil { model.chooseNotesFile() } else { model.showsNotesPanel.toggle() }
+        }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Episode notes: attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
+    }
+
+    /// A notes file dropped on the editor (audio files are left to the start screen).
+    private func dropNotes(_ providers: [NSItemProvider]) -> Bool {
+        guard model.plan != nil, let p = providers.first else { return false }
+        _ = p.loadObject(ofClass: URL.self) { url, _ in
+            guard let url, MultitrackEditorModel.isNotesFile(url) else { return }
+            DispatchQueue.main.async { model.attachNotes(from: url) }
+        }
+        return true
+    }
+
+    // MARK: Files
+
+    private func importTracks() {
+        var urls: [URL] = []
+        for title in ["Choose Track A (first host)", "Choose Track B (second host)"] {
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [.mp3, .wav, .aiff, .mpeg4Audio]
+            panel.allowsMultipleSelection = urls.isEmpty
+            panel.message = urls.isEmpty ? "Select one track, or both tracks (A first)." : ""
+            panel.title = title
+            guard panel.runModal() == .OK else { return }
+            urls += panel.urls
+            if urls.count >= 2 { break }
+        }
+        model.importTracks(Workspace.ordered(Array(urls.prefix(2))))
+    }
+
+    private func exportTracks() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.title = "Export Edited Tracks"
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        model.export(.twoTracks(directory: directory)) { report in
+            NSWorkspace.shared.activateFileViewerSelecting(report.files.map { URL(fileURLWithPath: $0) })
+        }
+    }
+
+    private func mixAndOpen() {
+        // the 32-bit mix is a working file: keep it out of the episode folder (and cloud sync);
+        // Encode to MP3 offers the episode folder for the MP3
+        let name = ShowDefaultsStore.shared.mixName(forTracks: model.trackURLs)
+        let url = (try? MixCache.url(forName: name))
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent(name).appendingPathExtension("wav")
+        if let folder = model.trackURLs.first?.deletingLastPathComponent() { MixCache.remember(mix: url, episodeFolder: folder) }
+        // the previous mix's sidecar (rewritten by the export): what the editor said last time
+        let previous = try? ChapterSidecar.read(ChapterSidecar.url(forMix: url))
+        if let review = model.reviewFileName { MixOrigin.record(file: url, review: review) }
+        model.export(.mix(url: url)) { _ in openInEditor(url, previous) }
+    }
+}
+
+/// Right-hand list of chapters and individual edits with kind filters.
+struct EditListView: View {
+    @Bindable var model: MultitrackEditorModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if model.notes != nil {
+                Picker("Sidebar", selection: $model.showsNotesPanel) {
+                    Text("Edits").tag(false)
+                    Text("Notes").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 8).padding(.top, 8)
+            }
+            if model.showsNotesPanel, let notes = model.notes {
+                NotesPanel(notes: notes, model: model)
+            } else {
+                editList
+            }
+        }
+    }
+
+    @ViewBuilder private var editList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    chip("Chapters", color: EditPalette.chapter, on: model.showChapters) { model.showChapters.toggle() }
+                        .help("Show chapter marks on the tracks and in this list")
+                    ForEach(ReviewEdit.Kind.allCases, id: \.self) { kind in
+                        let on = model.kindFilter.contains(kind)
+                        chip(kind.plural, color: EditPalette.color(kind), on: on) {
+                            if on { model.kindFilter.remove(kind) } else { model.kindFilter.insert(kind) }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+            HStack {
+                Toggle("Show skipped", isOn: $model.showDisabled)
+                if model.alreadySilentCount > 0 {
+                    Toggle("Show already silent (\(model.alreadySilentCount))", isOn: $model.showAlreadySilent)
+                        .help("Detections that Remove Silence already mutes (at least 90% inside a silence). Hidden because they change nothing you can hear.")
+                }
+            }
+            .controlSize(.small).padding(.horizontal, 8)
+            Divider().padding(.top, 6)
+            ScrollViewReader { proxy in
+                List(selection: Binding(get: { model.selectedEditID ?? model.selectedChapterID },
+                                        set: { id in
+                                            if let id, model.chapters.contains(where: { $0.id == id }) {
+                                                model.selectChapter(id, audition: true)
+                                            } else {
+                                                model.select(id, audition: true)
+                                            }
+                                        })) {
+                    if !model.visibleChapters.isEmpty {
+                        Section("Chapters") {
+                            ForEach(model.visibleChapters) { c in
+                                ChapterRow(mark: c, model: model).tag(c.id).id(c.id)
+                            }
+                        }
+                    }
+                    Section(model.visibleChapters.isEmpty ? "" : "Edits") {
+                        ForEach(model.visibleEdits) { e in
+                            EditRow(edit: e, model: model).tag(e.id).id(e.id)
+                        }
+                    }
+                }
+                .listStyle(.inset)
+                .onDeleteCommand {
+                    if let id = model.selectedEditID { model.delete(id) } else if let id = model.selectedChapterID { model.deleteChapter(id) }
+                }
+                .onChange(of: model.selectedEditID) { if let id = model.selectedEditID { proxy.scrollTo(id) } }
+                .onChange(of: model.selectedChapterID) { if let id = model.selectedChapterID { proxy.scrollTo(id) } }
+            }
+            Divider()
+            if let sel = model.rangeSelection {
+                selectionPanel(sel)
+            } else if let m = model.selectedMove {
+                movePanel(m)
+            } else if let g = model.selectedGap {
+                gapPanel(g)
+            } else if let e = model.selectedEdit {
+                selectedPanel(e)
+            } else if let c = model.selectedChapter {
+                ChapterPanel(mark: c, model: model).id(c.id)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Select an edit. To remove something that wasn't found, drag across it on a track, then press F (missed filler), M (mute) or X (cut).")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    private func chip(_ title: String, color: Color, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.caption)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Capsule().fill(color.opacity(on ? 0.3 : 0.08)))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func selectionPanel(_ sel: MultitrackEditorModel.RangeSelection) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Selection · \(sel.track.map { $0 == 0 ? "track A" : "track B" } ?? "both tracks") · \(String(format: "%.2f s", sel.end - sel.start))")
+                .font(.headline)
+            HStack {
+                Button("Missed Filler (F)") { model.addManual(cut: false, kind: .filler) }.disabled(sel.track == nil)
+                Menu("Mute as…") {
+                    ForEach(ReviewEdit.Kind.allCases.filter { $0 != .falseStart && $0 != .repeatPhrase && $0 != .flaggedWord }, id: \.self) { kind in
+                        Button(kind == .manual ? "Other (M)" : kind.title) { model.addManual(cut: false, kind: kind) }
+                    }
+                } primaryAction: { model.addManual(cut: false) }
+                .disabled(sel.track == nil)
+                .help("Mute this on its track and say what it is (click: Other; arrow: choose Noise, Cough/sneeze, …)")
+                Button("Cut (X)") { model.addManual(cut: true) }
+            }
+            Text("Saved as a label: a missed filler teaches the model what it should have found. Cuts can be typed as False start or Repeat after adding.")
+                .font(.caption).foregroundStyle(.secondary)
+            if sel.track != nil {
+                Divider()
+                HStack {
+                    Button("Untangle (U)") { model.untangleSelection() }
+                        .help("This phrase talks over the other host: play it right after they finish (inserts room and moves it there)")
+                    Button("Insert Room (G)") { model.insertGap() }
+                        .help("Insert this much silence in both tracks at the playhead")
+                }
+                Text("Or drag the selection left or right to move this audio.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    private func movePanel(_ m: Move) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Moved audio · track \(m.track == 0 ? "A" : "B")").font(.headline)
+                Spacer()
+                Button(role: .destructive) { model.deleteMove(m.id) } label: { Image(systemName: "trash") }
+                    .help("Put it back where it was")
+            }
+            Text(String(format: "%.2f s, from %@", model.seconds(m.lengthFrames),
+                        MultitrackEditorModel.clock(model.displayTime(model.seconds(m.startFrame)), tenths: true)))
+            HStack {
+                Button("Play (P)") { model.auditionMove(m) }
+                Button("◀︎ 0.1 s") { if let p = model.plan { model.setMoveDestination(m.id, toOutput: p.destination(m) - model.frame(0.1), commit: true) } }
+                Button("0.1 s ▶︎") { if let p = model.plan { model.setMoveDestination(m.id, toOutput: p.destination(m) + model.frame(0.1), commit: true) } }
+            }
+            Text("Drag the clip to reposition it. Delete puts it back.").font(.caption).foregroundStyle(.secondary)
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    private func gapPanel(_ g: Gap) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Inserted room").font(.headline)
+                Spacer()
+                Button(role: .destructive) { model.deleteGap(g.id) } label: { Image(systemName: "trash") }
+            }
+            HStack {
+                Text(String(format: "%.2f s", model.seconds(g.lengthFrames))).monospacedDigit()
+                Button("−0.1 s") { model.setGapLength(g.id, seconds: model.seconds(g.lengthFrames) - 0.1) }
+                Button("+0.1 s") { model.setGapLength(g.id, seconds: model.seconds(g.lengthFrames) + 0.1) }
+            }
+            Text("Silence in both tracks. Drag audio into it.").font(.caption).foregroundStyle(.secondary)
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    private func selectedPanel(_ e: ReviewEdit) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Type", selection: Binding(get: { e.kind }, set: { model.setKind(e.id, $0) })) {
+                ForEach(ReviewEdit.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler.")
+            HStack {
+                Text("\(e.kind.title) · \(scope(e))").font(.headline)
+                Spacer()
+                Button(e.isEnabled ? "Skip" : "Apply") { model.toggle(e.id) }
+                Button(role: .destructive) { model.delete(e.id) } label: { Image(systemName: "trash") }
+            }
+            HStack {
+                Text("\(MultitrackEditorModel.clock(model.displayTime(model.seconds(e.startFrame)), tenths: true)) – \(MultitrackEditorModel.clock(model.displayTime(model.seconds(e.endFrame)), tenths: true))")
+                    .monospacedDigit()
+                Text(String(format: "%.2f s", model.seconds(e.endFrame - e.startFrame))).foregroundStyle(.secondary)
+            }
+            HStack {
+                if e.kind == .flaggedWord {
+                    Button { model.judge(e.id, isFiller: true) } label: { Label("Mute (Y)", systemImage: "speaker.slash") }
+                        .help("Mute this on its track (or use a false start or repeat that covers it), then go to the next edit")
+                    Button { model.judge(e.id, isFiller: false) } label: { Label("Fine (N)", systemImage: "checkmark.circle") }
+                        .help("Checked: nothing to remove here. Keep the audio and go to the next edit")
+                } else if e.kind == .falseStart || e.kind == .repeatPhrase {
+                    Button { model.judge(e.id, isFiller: true) } label: { Label("Remove (Y)", systemImage: "checkmark.circle") }
+                        .help("Yes, a \(e.kind.title.lowercased()) to remove: apply it, save as a label, go to the next edit")
+                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep (N)", systemImage: "xmark.circle") }
+                        .help("Keep the audio (not a \(e.kind.title.lowercased()) to remove): skip it, save as a label, go to the next edit")
+                } else {
+                    Button { model.judge(e.id, isFiller: true) } label: { Label("Filler (Y)", systemImage: "checkmark.circle") }
+                        .help("Yes, this is a filler: remove it, save as a filler label, go to the next edit")
+                    Button { model.judge(e.id, isFiller: false) } label: { Label("Not a Filler (N)", systemImage: "xmark.circle") }
+                        .help("Not a filler: keep the audio, save as a 'not a filler' label, go to the next edit")
+                }
+            }
+            HStack {
+                Button("Play Edit (P)") { model.auditionSelected(original: false) }
+                Button("Play Original (O)") { model.auditionSelected(original: true) }
+            }
+            HStack {
+                nudge("Start", e) { model.setBounds(e.id, start: model.seconds(e.startFrame) + $0, commit: true) }
+                nudge("End", e) { model.setBounds(e.id, end: model.seconds(e.endFrame) + $0, commit: true) }
+            }
+            if !e.note.isEmpty { Text(e.note).font(.caption).foregroundStyle(.secondary) }
+            flagDetails(e)
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    /// Which listed word a flag matched (worked out now from the local list; never saved), and
+    /// the false start or repeat it sits in, or the flags a false start or repeat contains.
+    @ViewBuilder private func flagDetails(_ e: ReviewEdit) -> some View {
+        let links = model.plan?.flaggedLinks(e) ?? []
+        if e.kind == .flaggedWord {
+            if let m = model.flaggedMatch(for: e) {
+                Label(m.swear ? "Swear word \"\(m.heard)\""
+                      : m.exact ? "Matches \"\(m.term)\"" : "Close match for \"\(m.term)\" (heard \"\(m.heard)\")", systemImage: "flag.fill")
+                    .font(.caption).foregroundStyle(EditPalette.color(.flaggedWord))
+            }
+            ForEach(links) { r in
+                Button("Go to the \(r.kind.title.lowercased()) (\(r.isEnabled ? "applied" : "not applied"))") { model.selectedEditID = r.id }
+                    .buttonStyle(.link).font(.caption)
+                    .help("This flagged word is inside a suggested \(r.kind.title.lowercased()). Applying that removes it.")
+            }
+        } else if !links.isEmpty {
+            Label("Contains a flagged word", systemImage: "flag.fill")
+                .font(.caption).foregroundStyle(EditPalette.color(.flaggedWord))
+                .help("Applying this \(e.kind.title.lowercased()) removes the flagged word")
+        }
+    }
+
+    private func nudge(_ label: String, _ e: ReviewEdit, _ apply: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 2) {
+            Text(label).font(.caption)
+            Button("−") { apply(-0.02) }.help("Move \(label.lowercased()) 20 ms earlier")
+            Button("+") { apply(0.02) }.help("Move \(label.lowercased()) 20 ms later")
+        }
+    }
+
+    private func scope(_ e: ReviewEdit) -> String {
+        switch e.scope {
+        case .both: "both tracks (cut)"
+        case .track(let t): t == 0 ? "track A" : "track B"
+        }
+    }
+}
+
+private struct EditRow: View {
+    let edit: ReviewEdit
+    let model: MultitrackEditorModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
+                .labelsHidden().toggleStyle(.checkbox)
+            RoundedRectangle(cornerRadius: 2).fill(EditPalette.color(edit.kind)).frame(width: 4, height: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack {
+                    Text(MultitrackEditorModel.clock(model.displayTime(model.seconds(edit.startFrame)), tenths: true)).monospacedDigit()
+                    Text(speaker).foregroundStyle(.secondary)
+                    if let s = edit.score {
+                        Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
+                    }
+                }
+                Text(edit.note.isEmpty ? (edit.confident ? "confident" : edit.kind.title) : edit.note)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if edit.kind == .flaggedWord || !(model.plan?.flaggedLinks(edit).isEmpty ?? true) {
+                Image(systemName: "flag.fill").foregroundStyle(EditPalette.color(.flaggedWord))
+                    .help(edit.kind == .flaggedWord ? "Flagged word: check this spot" : "Contains a flagged word")
+            }
+            if let d = edit.decision {
+                Image(systemName: d == .rejected ? "xmark.circle.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(d == .rejected ? EditPalette.cut : EditPalette.chapterAccepted)
+                    .help(decisionHelp(d))
+            }
+        }
+        .opacity(edit.isEnabled ? 1 : 0.6)
+    }
+
+    private var speaker: String {
+        switch edit.scope {
+        case .both:
+            // a detected false start/repeat cut: whose words they were
+            if let f = edit.proposal?.flags, f.contains("track0") { "A (cut)" } else if let f = edit.proposal?.flags, f.contains("track1") { "B (cut)" } else { "A+B" }
+        case .track(let t): t == 0 ? "A" : "B"
+        }
+    }
+
+    private func decisionHelp(_ d: ReviewEdit.Decision) -> String {
+        let what = edit.kind == .filler ? "filler" : edit.kind.title.lowercased()
+        if edit.kind == .flaggedWord {
+            return d == .rejected ? "You checked this: nothing to remove" : "You muted this"
+        }
+        if edit.kind == .falseStart || edit.kind == .repeatPhrase {
+            return d == .rejected ? "You chose to keep this" : (d == .adjusted ? "You adjusted this \(what)" : "You chose to remove this \(what)")
+        }
+        return d == .rejected ? "You marked this not a \(what)" : (d == .adjusted ? "You adjusted this \(what)" : "You confirmed this \(what)")
+    }
+}
+
+
+/// One chapter mark in the list: status, time, title (the keyword hint in grey until named).
+private struct ChapterRow: View {
+    let mark: ChapterMark
+    let model: MultitrackEditorModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(color).frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack {
+                    Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
+                    if let s = mark.score {
+                        Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
+                    } else {
+                        Text("added").foregroundStyle(.secondary)
+                    }
+                }
+                Group {
+                    if mark.title.isEmpty {
+                        // no real title yet: the export would use the topic heading (or the keywords)
+                        Text(model.fallbackTitle(for: mark).map { "Untitled · \($0)" } ?? (mark.keywords.isEmpty ? "Untitled chapter" : "Untitled · \(mark.keywords)"))
+                            .italic().foregroundStyle(.tertiary)
+                    } else {
+                        Text(mark.title)
+                    }
+                }
+                .font(.caption).lineLimit(1)
+                .strikethrough(mark.status == .rejected)
+                if let t = model.topic(for: mark) {
+                    HStack(spacing: 3) {
+                        Image(systemName: mark.topicSource == "user" ? "doc.text.fill" : "doc.text")
+                        Text(t.heading).lineLimit(1)
+                        if mark.topicSource != "user", let c = mark.matchConfidence {
+                            Text(c, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                        }
+                    }
+                    .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .opacity(mark.status == .rejected ? 0.6 : 1)
+        .help(help)
+    }
+
+    private var icon: String {
+        switch mark.status {
+        case .pending: "circle.dashed"
+        case .accepted: "checkmark.circle.fill"
+        case .rejected: "xmark.circle"
+        }
+    }
+
+    private var color: Color {
+        switch mark.status {
+        case .pending: EditPalette.chapterPending
+        case .accepted: EditPalette.chapterAccepted
+        case .rejected: .secondary
+        }
+    }
+
+    private var help: String {
+        switch mark.status {
+        case .pending: "Suggested chapter start: ⌘↩ accept, ⌥⌘⌫ reject"
+        case .accepted: "Chapter: written into the export"
+        case .rejected: "Rejected: not exported (saved as a label)"
+        }
+    }
+}
+
+/// The selected chapter: decide, name, retime and hear it.
+private struct ChapterPanel: View {
+    let mark: ChapterMark
+    let model: MultitrackEditorModel
+    @State private var draft = ""
+    @FocusState private var titleFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Chapter · \(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true))").font(.headline).monospacedDigit()
+                Text(statusText).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(role: .destructive) { model.deleteChapter(mark.id) } label: { Image(systemName: "trash") }
+                    .help(mark.isDetected ? "Remove (kept as a rejected suggestion)" : "Remove this chapter")
+            }
+            // the model's keywords are only a hint, shown as placeholder text
+            TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: $draft)
+                .textFieldStyle(.roundedBorder)
+                .focused($titleFocused)
+                .onSubmit(commit)
+                .onChange(of: titleFocused) { if !titleFocused { commit() } }
+                .help("Chapter title (Return to save). The grey text is the detector's keywords, not a suggested title.")
+            if mark.title.isEmpty {
+                Label(untitledNote, systemImage: "exclamationmark.circle")
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            ChapterNotesSection(mark: mark, model: model, onApply: { draft = $0 })
+            ChapterArtEditorSection(mark: mark, model: model, title: draft)
+            HStack {
+                if mark.status == .pending {
+                    Button { commit(); model.rejectChapter(mark.id) } label: { Label("Reject", systemImage: "xmark") }
+                        .help("Not a chapter start (⌥⌘⌫), then the next suggestion")
+                    Button { commit(); model.acceptChapter(mark.id) } label: { Label("Accept", systemImage: "checkmark") }
+                        .buttonStyle(.borderedProminent)
+                        .help("Make it a chapter (⌘↩), then the next suggestion")
+                } else if mark.isDetected {
+                    Text(mark.status == .accepted ? "Accepted: exported as a chapter." : "Rejected: not exported.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Undo") { model.reopenChapter(mark.id) }
+                } else {
+                    Text("Added by you: exported as a chapter.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button { model.playFromChapter(mark.id) } label: { Label("From Marker", systemImage: "play.fill") }
+                    .help("Play the edited result from this chapter start")
+                Button("Hear (P)") { model.hearChapter(mark.id) }
+                    .help("Play a few seconds around it")
+                Button("◀︎ 0.5 s") { model.nudgeChapter(mark.id, by: -0.5) }.help("Earlier (⌥⌘←)")
+                Button("0.5 s ▶︎") { model.nudgeChapter(mark.id, by: 0.5) }.help("Later (⌥⌘→)")
+            }
+            Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }
+            Text("⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Open shows them in the chapter list.")
+                .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .controlSize(.small)
+        .padding(8)
+        .onAppear { draft = mark.title }
+        .onDisappear(perform: commit)
+    }
+
+    private var untitledNote: String {
+        if let t = model.fallbackTitle(for: mark) { return "No title yet: exported as \"\(t)\" (the topic heading) unless you pick or type one." }
+        return mark.keywords.isEmpty ? "No title yet: exported as \"Chapter\"." : "No title yet: exported as the keywords \"\(mark.displayTitle)\"."
+    }
+
+    private var statusText: String {
+        switch mark.status {
+        case .pending: "suggested"
+        case .accepted: mark.isDetected ? "accepted" : "added"
+        case .rejected: "rejected"
+        }
+    }
+
+    private func commit() {
+        if draft.trimmingCharacters(in: .whitespacesAndNewlines) != mark.title { model.renameChapter(mark.id, to: draft) }
+    }
+}
+
+
+/// The editor's Export split button: clicking runs `primary`; the arrow lists every action.
+enum EditorExportAction: CaseIterable {
+    case mixAndOpen, exportTracks, showReviewLabels
+
+    static let primary = EditorExportAction.mixAndOpen
+
+    var title: String {
+        switch self {
+        case .mixAndOpen: return "Mix & Open in CastSnip"
+        case .exportTracks: return "Export Edited Tracks…"
+        case .showReviewLabels: return "Show Review Labels in Finder"
+        }
+    }
+}

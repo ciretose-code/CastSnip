@@ -41,13 +41,14 @@ struct CastSnipApp: App {
     @State private var pendingAction: PendingDocumentAction?
     @State private var showDiscardAlert = false
     @State private var showShortcutsHelp = false
-    @FocusedValue(\.editorCommands) private var editorCommands
     @State private var showAutofillBrowser = false
+    @State private var workspace = Workspace()
     
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environment(podcastAudioFile)
+                .environment(workspace)
                 .environment(\.openPodcast, requestOpen(url:))
                 .environment(\.openPodcastPanel, requestOpenFromPanel)
                 .environment(\.documentActions, DocumentActions(
@@ -68,6 +69,20 @@ struct CastSnipApp: App {
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
                     }
+                    #if DEBUG
+                    // Developer hook: [-multitrackModel <bundle>] -multitrackTracks <A> <B> [-multitrackAutoEdit]
+                    let args = ProcessInfo.processInfo.arguments
+                    if let i = args.firstIndex(of: "-multitrackModel"), args.count > i + 1 {
+                        try? AutoEditModelStore.shared.install(from: URL(fileURLWithPath: args[i + 1]))
+                    }
+                    if let i = args.firstIndex(of: "-multitrackTracks"), args.count > i + 2 {
+                        workspace.openHostTracks([URL(fileURLWithPath: args[i + 1]), URL(fileURLWithPath: args[i + 2])])
+                        if args.contains("-multitrackAutoEdit"), let m = workspace.multitrack {
+                            while m.plan == nil { try? await Task.sleep(nanoseconds: 200_000_000) }
+                            m.autoEditAll()
+                        }
+                    }
+                    #endif
                     if let url = fileURL {
                         await podcastAudioFile.loadPodcast(from: url)
                     }
@@ -131,6 +146,40 @@ struct CastSnipApp: App {
             }
 
             CommandGroup(after: .newItem) {
+                Button("New Multitrack Edit…") { workspace.chooseHostTracks() }
+                    .keyboardShortcut("N", modifiers: [.command, .shift])
+                Button("Back to Multitrack Edit") {
+                    if let url = podcastAudioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
+                        workspace.continueEdit(saved)
+                    }
+                }
+                .keyboardShortcut("E", modifiers: [.command, .shift])
+                .disabled(workspace.multitrack != nil
+                          || podcastAudioFile.podcast.url.flatMap { workspace.savedEdit(forFile: $0) } == nil)
+                Menu("Continue Multitrack Edit") {
+                    let saved = MultitrackEditorModel.savedEdits()
+                    if saved.isEmpty {
+                        Button("No Saved Edits") {}.disabled(true)
+                    } else {
+                        ForEach(saved.prefix(10)) { s in
+                            Button("\(s.title) — \(s.log.updated.formatted(date: .abbreviated, time: .shortened))") {
+                                workspace.continueEdit(s)
+                            }
+                        }
+                    }
+                }
+                .disabled(workspace.multitrack != nil)
+                Button((workspace.multitrack.map { $0.notes == nil } ?? (workspace.chapterTitles.notes == nil))
+                       ? "Attach Episode Notes…" : "Replace Episode Notes…") {
+                    if let m = workspace.multitrack {
+                        m.chooseNotesFile()
+                    } else {
+                        // the main window: notes for this file's chapter title options
+                        workspace.chapterTitles.chooseNotesFile(chapterURLs: podcastAudioFile.podcast.chapters.map(\.url))
+                    }
+                }
+                .keyboardShortcut("a", modifiers: [.command, .option])
+                .disabled(workspace.multitrack.map { $0.plan == nil } ?? (podcastAudioFile.podcast.url == nil))
                 Menu("Open Recent") {
                     if recentFiles.paths().isEmpty {
                         Button("No Recent Files") {}
@@ -154,7 +203,7 @@ struct CastSnipApp: App {
                     _ = saveCurrentDocument()
                 }
                 .keyboardShortcut("S", modifiers: .command)
-                .disabled(fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
+                .disabled(workspace.multitrack == nil && fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
                 Button("Save As...") {
                     _ = saveAs()
                 }
@@ -176,48 +225,7 @@ struct CastSnipApp: App {
                 .disabled(fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
             }
 
-            CommandGroup(before: .toolbar) {
-                Button("Zoom In") { editorCommands?.zoomIn?() }
-                    .keyboardShortcut("=", modifiers: .command)
-                    .disabled(editorCommands?.zoomIn == nil)
-                Button("Zoom Out") { editorCommands?.zoomOut?() }
-                    .keyboardShortcut("-", modifiers: .command)
-                    .disabled(editorCommands?.zoomOut == nil)
-                Button("Zoom to Fit") { editorCommands?.zoomToFit?() }
-                    .keyboardShortcut("0", modifiers: .command)
-                    .disabled(editorCommands?.zoomToFit == nil)
-                Divider()
-                Button(editorCommands?.isInspectorShown == false ? "Show Inspector" : "Hide Inspector") {
-                    editorCommands?.toggleInspector()
-                }
-                .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(editorCommands == nil)
-                Divider()
-            }
-
-            CommandMenu("Chapter") {
-                Button("Add Chapter at Playhead") {
-                    editorCommands?.addChapter()
-                }
-                .keyboardShortcut("n", modifiers: .command)
-                .disabled(editorCommands == nil)
-                Button("Set Start to Playhead") {
-                    editorCommands?.setStartToPlayhead?()
-                }
-                .keyboardShortcut("t", modifiers: .command)
-                .disabled(editorCommands?.setStartToPlayhead == nil)
-                Divider()
-                Button("Previous Chapter") {
-                    podcastAudioFile.selectNeighbor(going: .previous)
-                }
-                .keyboardShortcut("[", modifiers: .command)
-                .disabled(podcastAudioFile.podcast.chapters.isEmpty)
-                Button("Next Chapter") {
-                    podcastAudioFile.selectNeighbor(going: .next)
-                }
-                .keyboardShortcut("]", modifiers: .command)
-                .disabled(podcastAudioFile.podcast.chapters.isEmpty)
-            }
+            EditorMenuCommands(audioFile: podcastAudioFile)
 
             CommandGroup(replacing: .help) {
                 Button("Keyboard Shortcuts") {
@@ -244,6 +252,18 @@ struct CastSnipApp: App {
                 SilenceSettingsView(store: silenceSettings)
                     .tabItem {
                         Label("Silence", systemImage: "speaker.slash")
+                    }
+                ShowDefaultsView()
+                    .tabItem {
+                        Label("Show", systemImage: "mic")
+                    }
+                AutoEditSettingsView()
+                    .tabItem {
+                        Label("Auto Edit", systemImage: "waveform.badge.magnifyingglass")
+                    }
+                ChapterArtSettingsView()
+                    .tabItem {
+                        Label("Chapter Art", systemImage: "photo.on.rectangle")
                     }
                 UpdateSettingsView(releaseChecks: releaseChecks)
                     .tabItem {
@@ -296,6 +316,10 @@ struct CastSnipApp: App {
     }
 
     private func requestClose() {
+        if workspace.multitrack != nil {
+            workspace.closeMultitrack()
+            return
+        }
         request(.close)
     }
 
@@ -341,9 +365,15 @@ struct CastSnipApp: App {
 
     @discardableResult
     private func saveCurrentDocument() -> Bool {
+        if let multitrack = workspace.multitrack {
+            multitrack.saveNow()
+            return true
+        }
         if podcastAudioFile.canSaveInPlace(to: fileURL) {
             return saveInPlace()
         }
+        // a WAV/AIFF/M4A (e.g. the multitrack editor's mix): saveAs() encodes the MP3 with
+        // these tags; writing tags onto the PCM file would make a fake .mp3
         return saveAs()
     }
 
@@ -356,6 +386,11 @@ struct CastSnipApp: App {
 
     @discardableResult
     private func saveAs() -> Bool {
+        // not an MP3 (e.g. the editor's WAV mix): Save As means Encode to MP3
+        if let url = fileURL ?? podcastAudioFile.podcast.url, !AudioFile.isMP3(url) {
+            encodeToMP3()
+            return false
+        }
         let uiTest = UITestLaunchArguments()
         if !uiTest.isActive {
             guard confirmSilenceOrContinue() else { return false }
@@ -366,7 +401,7 @@ struct CastSnipApp: App {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mp3]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = fileURL?.lastPathComponent ?? "episode.mp3"
+        panel.nameFieldStringValue = (fileURL?.deletingPathExtension().lastPathComponent ?? "episode") + ".mp3"
         panel.title = "Save Podcast MP3"
         let tagsCheckbox = tagging.attachCheckbox(to: panel)
         guard panel.runModal() == .OK, let url = panel.url else { return false }
@@ -394,6 +429,7 @@ struct CastSnipApp: App {
         do {
             try podcastAudioFile.save(to: url, includeTags: tagging.includeTags)
             NSApp.keyWindow?.isDocumentEdited = false
+            workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)   // the summary label's final text
             return true
         } catch {
             logger.error("Save failed: \(error.localizedDescription)")
@@ -432,30 +468,44 @@ struct CastSnipApp: App {
         panel.allowedContentTypes = [.mp3]
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = source.deletingPathExtension().appendingPathExtension("mp3").lastPathComponent
+        if let folder = MixCache.episodeFolder(for: source) {
+            panel.directoryURL = folder
+            // never offer an existing file (a historical final) as the default
+            panel.nameFieldStringValue = MixCache.freeName(panel.nameFieldStringValue, in: folder)
+        }
         panel.title = "Encode to MP3"
-        let accessory = encodeBitrate.attachAccessory(to: panel, tagging: tagging)
+        let show = ShowDefaultsStore.shared
+        let isShow = show.isShowFile(source.lastPathComponent)
+        let sourceChannels = (try? AVAudioFile(forReading: source))
+            .map { Int($0.fileFormat.channelCount) } ?? 2
+        let start = encodeBitrate.initialFormat(sourceChannels: sourceChannels,
+                                                showFormat: isShow ? show.encodeFormat : nil)
+        let accessory = encodeBitrate.attachAccessory(to: panel, tagging: tagging, format: start)
         guard panel.runModal() == .OK, let dest = panel.url else { return }
-        encodeBitrate.apply(from: accessory.popup)
+        let chosen = accessory.format
+        // A show file's format lives in Settings → Show; other files remember the last choice.
+        if !isShow { encodeBitrate.apply(chosen) }
         tagging.apply(from: accessory.tagsCheckbox)
-        beginEncode(from: source, to: dest, bitrateKbps: encodeBitrate.bitrate.rawValue)
+        beginEncode(from: source, to: dest, format: chosen)
     }
 
-    private func beginEncode(from source: URL, to dest: URL, bitrateKbps: Int = 192) {
+    private func beginEncode(from source: URL, to dest: URL,
+                             format: EncodeFormat = EncodeFormat(bitrate: .kbps192, channels: .stereo, sampleRate: .source)) {
         let directory = dest.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: directory.path) {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         SecurityScopedBookmarkStore.shared.rememberAndAccess(dest)
         Task { @MainActor in
-            await performEncode(from: source, to: dest, bitrateKbps: bitrateKbps)
+            await performEncode(from: source, to: dest, format: format)
         }
     }
 
-    private func performEncode(from source: URL, to dest: URL, bitrateKbps: Int) async {
-        let rate = EncodeBitrate.resolved(bitrateKbps)
+    private func performEncode(from source: URL, to dest: URL, format: EncodeFormat) async {
+        let rate = format.bitrate
         let alert = NSAlert()
         alert.messageText = "Encoding…"
-        alert.informativeText = "Creating a podcast file (\(rate.rawValue) kbps CBR stereo MP3 via in-process LAME)."
+        alert.informativeText = "Creating a podcast file (\(rate.rawValue) kbps CBR \(format.channels.menuTitle.lowercased())\(format.sampleRate.hertz.map { ", \(Double($0) / 1000) kHz" } ?? "") MP3 via in-process LAME)."
         alert.window.setAccessibilityIdentifier(EditorAccessibility.encoding)
         let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 16))
         bar.minValue = 0
@@ -476,6 +526,8 @@ struct CastSnipApp: App {
                 tagging: podcastAudioFile.podcast,
                 includeTags: tagging.includeTags,
                 bitrateKbps: rate.rawValue,
+                channels: format.channels,
+                sampleRate: format.sampleRate,
                 progress: { value in
                     DispatchQueue.main.async {
                         bar.doubleValue = value
@@ -485,6 +537,9 @@ struct CastSnipApp: App {
             if let window {
                 window.endSheet(alert.window)
             }
+            workspace.chapterTitles.carryOver()   // same audio, new file: notes and titles' inputs follow
+            MixOrigin.carry(from: source, to: written)   // the MP3 comes from the same multitrack edit
+            workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
             fileURL = written
             await podcastAudioFile.loadPodcast(from: written)
             RecentFilesStore.shared.remember(written)
@@ -582,6 +637,63 @@ final class CastSnipAppDelegate: NSObject, NSApplicationDelegate {
             return .terminateNow
         default:
             return .terminateCancel
+        }
+    }
+}
+
+/// The editor's menu items (View zoom/inspector, Chapter menu). They live in their own
+/// `Commands` so the focused `EditorCommands` is NOT a stored property of `CastSnipApp`.
+/// Otherwise every closure that captures the app (the `openPodcast` / `documentActions`
+/// environment closures) also captures the focused commands, whose closures capture
+/// `ContentView`, which holds those environment closures again: each render added a
+/// generation to that chain, and releasing a ~33,000-deep chain overflowed the main
+/// thread's stack (a crash on hover, 2026-11-27).
+struct EditorMenuCommands: Commands {
+    let audioFile: AudioFile
+    @FocusedValue(\.editorCommands) private var editorCommands
+
+    var body: some Commands {
+        CommandGroup(before: .toolbar) {
+            Button("Zoom In") { editorCommands?.zoomIn?() }
+                .keyboardShortcut("=", modifiers: .command)
+                .disabled(editorCommands?.zoomIn == nil)
+            Button("Zoom Out") { editorCommands?.zoomOut?() }
+                .keyboardShortcut("-", modifiers: .command)
+                .disabled(editorCommands?.zoomOut == nil)
+            Button("Zoom to Fit") { editorCommands?.zoomToFit?() }
+                .keyboardShortcut("0", modifiers: .command)
+                .disabled(editorCommands?.zoomToFit == nil)
+            Divider()
+            Button(editorCommands?.isInspectorShown == false ? "Show Inspector" : "Hide Inspector") {
+                editorCommands?.toggleInspector()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(editorCommands == nil)
+            Divider()
+        }
+
+        CommandMenu("Chapter") {
+            Button("Add Chapter at Playhead") {
+                editorCommands?.addChapter()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(editorCommands == nil)
+            Button("Set Start to Playhead") {
+                editorCommands?.setStartToPlayhead?()
+            }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(editorCommands?.setStartToPlayhead == nil)
+            Divider()
+            Button("Previous Chapter") {
+                audioFile.selectNeighbor(going: .previous)
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(audioFile.podcast.chapters.isEmpty)
+            Button("Next Chapter") {
+                audioFile.selectNeighbor(going: .next)
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(audioFile.podcast.chapters.isEmpty)
         }
     }
 }

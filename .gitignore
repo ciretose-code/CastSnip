@@ -1,6 +1,10 @@
 # Xcode
 build/
 DerivedData/
+
+# Swift Package Manager build output (local packages)
+.build/
+.swiftpm/
 *.xcuserstate
 xcuserdata/
 *ewuehler.xcuserdata*

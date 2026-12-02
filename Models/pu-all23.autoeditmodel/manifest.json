@@ -1,0 +1,94 @@
+{
+ "format": "autoeditmodel",
+ "formatVersion": 1,
+ "modelID": "pu-all23",
+ "freezeID": "pu-all23-4549f4c8f748",
+ "checkpointSha256": "f606f56c53d99b31ab5c4e19c8e576d3de1f40fcd6fc3ec6656075a77b5a4541",
+ "trainingEpisodes": [
+  253,
+  364,
+  449,
+  459,
+  443,
+  444,
+  445,
+  446,
+  447,
+  448,
+  450,
+  451,
+  452,
+  453,
+  454,
+  455,
+  456,
+  457,
+  458,
+  461,
+  462,
+  463,
+  464
+ ],
+ "computePrecision": "float32",
+ "classes": [
+  "silence",
+  "speech",
+  "filler",
+  "reaction"
+ ],
+ "input": {
+  "name": "features",
+  "paired": true,
+  "melBins": 64,
+  "otherTrackPadValue": -100.0,
+  "featureStorage": "float16"
+ },
+ "output": {
+  "name": "probabilities",
+  "softmax": true
+ },
+ "chunking": {
+  "chunk": 4000,
+  "context": 63,
+  "maxFrames": 8192
+ },
+ "features": {
+  "rate": 16000,
+  "hop": 160,
+  "window": 400,
+  "fft": 512,
+  "bins": 64,
+  "mel": "HTK",
+  "fmin": 0,
+  "fmax": 8000,
+  "normalization": "none",
+  "taper": "periodic Hann",
+  "alignment": "left, zero pad final windows",
+  "power": "squared unscaled DFT",
+  "logarithm": "10*log10(max(power,1e-10))"
+ },
+ "decoding": {
+  "fillerClass": 2,
+  "high": 0.925,
+  "low": 0.41625,
+  "smoothFrames": 5,
+  "mergeGapFrames": 5,
+  "minFrames": 8,
+  "maxFrames": 150,
+  "framesPerSecond": 100
+ },
+ "tiers": {
+  "tAuto": 0.9
+ },
+ "edges": {
+  "threshold": 0.02,
+  "fade": 0.11,
+  "guard": 0.03,
+  "bridge": 5,
+  "flicker": 3,
+  "isolationGap": 0.1,
+  "otherSpeechFraction": 0.5,
+  "roleWindow": 5.0,
+  "minimumFade": 0.01
+ }
+}

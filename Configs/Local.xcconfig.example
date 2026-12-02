@@ -1,3 +1,10 @@
 // Copy to Local.xcconfig (gitignored) and set your Apple Team ID.
 // Find it in Xcode → Settings → Accounts, or developer.apple.com.
 DEVELOPMENT_TEAM = YOUR_TEAM_ID
+
+// Optional: your show, so a Debug build starts with it in Settings → Show.
+// Without these the app starts with "My Podcast", no authors and no file prefix.
+// Release builds ignore them (Configs/Release.xcconfig): there, set the show in Settings → Show.
+// CASTSNIP_SHOW_NAME = My Podcast
+// CASTSNIP_SHOW_AUTHORS = First Host and Second Host
+// CASTSNIP_SHOW_FILE_PREFIX = mypodcast
