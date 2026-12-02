@@ -67,15 +67,17 @@ public enum NotesDocx {
         var linkTextStart = 0
         // run state
         var runBold = false, inText = false, inInstr = false, instr = "", fieldURL: String?, fieldStart = 0
-        var blank = false
+        var blank = false, numRemoved = false
 
         func parser(_ p: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String]) {
             switch name {
             case "w:p":
-                inParagraph = true; text = ""; style = ""; listLevel = nil; allBold = true; anyText = false; links = []
+                inParagraph = true; text = ""; style = ""; listLevel = nil; numRemoved = false; allBold = true; anyText = false; links = []
             case "w:pStyle": style = a["w:val"] ?? ""
-            case "w:ilvl": listLevel = Int(a["w:val"] ?? "0") ?? 0
-            case "w:numId": if a["w:val"] != "0", listLevel == nil { listLevel = 0 }   // numId 0 = numbering removed
+            case "w:ilvl": if !numRemoved { listLevel = Int(a["w:val"] ?? "0") ?? 0 }
+            case "w:numId":
+                if a["w:val"] == "0" { numRemoved = true; listLevel = nil }   // numId 0 = numbering removed
+                else if !numRemoved, listLevel == nil { listLevel = 0 }
             case "w:r": runBold = false
             case "w:b": if !(a["w:val"].map { ["0", "false", "off"].contains($0) } ?? false) { runBold = true }
             case "w:t": inText = true
