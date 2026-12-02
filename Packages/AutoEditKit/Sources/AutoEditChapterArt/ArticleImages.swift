@@ -339,8 +339,10 @@ enum ArticleImageExtractor {
         for pattern in [#"-\d{2,4}x\d{2,4}$"#, #"@\dx$"#, #"[-_](scaled|large|medium|small|thumb|thumbnail|full|original)$"#] {
             name = name.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
         }
-        // Content-hash names (CDN ids) are unique on their own; generic names need the host and path.
-        if name.count >= 12 { return name }
+        // Content-hash names (CDN ids) are unique on their own; other names need the host and path.
+        // Only hash-like ids (no word separators, contains a digit) are unique without their path:
+        // "featured-image" or "article-header" are generic and repeat across posts and hosts.
+        if name.count >= 12, name.contains(where: \.isNumber), !name.contains(where: { $0 == "-" || $0 == "_" || $0 == " " }) { return name }
         return (url.host ?? "") + url.deletingLastPathComponent().path + "/" + name
     }
 

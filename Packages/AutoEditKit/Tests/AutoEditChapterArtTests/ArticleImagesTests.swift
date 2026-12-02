@@ -143,4 +143,11 @@ struct ArticleImagesTests {
         let b = ArticleImageExtractor.dedupeKey(URL(string: "https://b.example/wp-content/uploads/2026/10/hero.jpg")!)
         #expect(a == b)
     }
+
+    @Test(.timeLimit(.minutes(1))) func dedupeKeyKeepsGenericLongNamesApartButMergesHashIds() {
+        func key(_ s: String) -> String { ArticleImageExtractor.dedupeKey(URL(string: s)!) }
+        #expect(key("https://b.example/uploads/2026/11/featured-image.jpg") != key("https://b.example/uploads/2026/10/featured-image.jpg"))
+        #expect(key("https://a.example/featured-image.jpg") != key("https://b.example/featured-image.jpg"))
+        #expect(key("https://cdn.example/w_400/9f3a1c7e5b2d4f60.jpg") == key("https://cdn.example/w_800/9f3a1c7e5b2d4f60.jpg"))
+    }
 }
