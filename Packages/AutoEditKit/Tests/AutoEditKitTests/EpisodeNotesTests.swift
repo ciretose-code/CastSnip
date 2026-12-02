@@ -201,6 +201,21 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), data, "the notes file is never changed")
     }
 
+    /// `w:numId 0` means "no numbering" in Word; such a paragraph is plain text, not a list item.
+    func testDocxNumIdZeroIsNotAListItem() {
+        func p(_ num: Int, _ t: String) -> String {
+            "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"\(num)\"/></w:numPr></w:pPr><w:r><w:t>\(t)</w:t></w:r></w:p>"
+        }
+        let xml = "<w:document xmlns:w=\"w\"><w:body>\(p(1, "listed"))\(p(0, "plain"))</w:body></w:document>"
+        let parser = NotesDocx.DocumentParser(rels: [:], styles: [:])
+        let x = XMLParser(data: Data(xml.utf8))
+        x.delegate = parser
+        XCTAssertTrue(x.parse())
+        XCTAssertEqual(parser.blocks.count, 2)
+        if case .listItem = parser.blocks[0].kind {} else { XCTFail("numId 1 should be a list item") }
+        if case .paragraph = parser.blocks[1].kind {} else { XCTFail("numId 0 should be a paragraph") }
+    }
+
     /// A .docx shaped like a Google Docs download: Title, Heading2 groups, Heading3 topics,
     /// w:hyperlink runs (through relationships, one Google redirect), a HYPERLINK field,
     /// numbered paragraphs, a bold run.
