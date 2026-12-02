@@ -67,17 +67,24 @@ enum ArticleImageExtractor {
     static let defaultShareWords = ["default", "fallback", "og-image", "ogimage", "share-image", "social-card", "site-image",
                                     "logo", "brand"]
 
+    /// Whether `text` holds one of `words` as a whole word (or its plural), or ends a compound with one of `suffixWords`
+    /// ("sitelogo", "sitelogos"). Never matches inside a longer word ("silicon", "authority").
+    static func hasJunkWord(_ text: String, words: Set<String> = junkWords, suffixWords: [String] = junkSuffixWords) -> Bool {
+        text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { t in
+            let t = String(t)
+            return words.contains(t) || (t.hasSuffix("s") && words.contains(String(t.dropLast())))
+                || suffixWords.contains(where: { t.hasSuffix($0) || t.hasSuffix($0 + "s") })
+        }
+    }
+
     static func isJunk(_ url: URL, alt: String?, classes: String) -> Bool {
         let s = (url.absoluteString + " " + classes).lowercased()
         if junkSubstrings.contains(where: { s.contains($0) }) { return true }
-        let tokens = (url.path + " " + classes).lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
-        if tokens.contains(where: { t in
-            junkWords.contains(t) || (t.hasSuffix("s") && junkWords.contains(String(t.dropLast())))
-                || junkSuffixWords.contains(where: { t.hasSuffix($0) })
-        }) { return true }
+        if hasJunkWord(url.path + " " + classes) { return true }
         let ext = url.pathExtension.lowercased()
         if ["svg", "gif", "ico"].contains(ext) { return true }   // logos, spinners, icons; CGImage can't decode SVG
-        if let alt = alt?.lowercased(), ["logo", "avatar", "icon", "author"].contains(where: { alt.contains($0) }) { return true }
+        // Alt text is prose: whole words only ("Silicon Valley chips" is not an icon).
+        if let alt, hasJunkWord(alt, words: ["logo", "avatar", "icon", "author"], suffixWords: []) { return true }
         return false
     }
 
