@@ -1,2 +1,7 @@
 // Shared release settings. Optional local team override:
 #include? "Local.xcconfig"
+
+// A release never carries one show's values, whatever Local.xcconfig says.
+CASTSNIP_SHOW_NAME =
+CASTSNIP_SHOW_AUTHORS =
+CASTSNIP_SHOW_FILE_PREFIX =

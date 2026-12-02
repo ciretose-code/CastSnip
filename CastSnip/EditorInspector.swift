@@ -56,6 +56,8 @@ struct EditorInspector: View {
 
 private struct ChapterInspector: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
     let onRetime: (Chapter, UInt32) -> UInt32
 
@@ -80,7 +82,8 @@ private struct ChapterInspector: View {
                         caption: nil,
                         prompt: "Select a chapter image"
                     ) { image in
-                        audioFile.setImage(image, for: chapter)
+                        ChapterArtSection.setArt(.init(image: image, pick: nil), for: chapter, in: audioFile,
+                                                 model: .shared, undoManager: undoManager)
                     }
                     Spacer()
                 }
@@ -97,6 +100,10 @@ private struct ChapterInspector: View {
                 }
                 Toggle("Show in podcast players", isOn: audioFile.visibleBinding(for: chapter))
             }
+
+            ChapterTitleOptionsSection(chapter: chapter, model: workspace.chapterTitles)
+
+            ChapterArtSection(chapter: chapter, titles: workspace.chapterTitles)
 
             Section {
                 LabeledContent("Start") {
@@ -165,6 +172,7 @@ private struct ChapterTimeField: View {
 
 private struct EpisodeInspector: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
 
     var body: some View {
         Form {
@@ -187,6 +195,7 @@ private struct EpisodeInspector: View {
                     .accessibilityIdentifier(EditorAccessibility.podcastTitle)
                 InspectorPromptField(hint: "Episode", text: audioFile.getEpisode())
                     .accessibilityIdentifier(EditorAccessibility.episodeTitle)
+                TitleSuggestionsView()
                 InspectorPromptField(hint: "Authors", text: audioFile.getAuthors())
                     .accessibilityIdentifier(EditorAccessibility.authors)
                 InspectorPromptField(hint: "Year", text: audioFile.getYear())
@@ -197,6 +206,7 @@ private struct EpisodeInspector: View {
                 TextField("Summary", text: audioFile.getSummary(), prompt: Text("Episode summary"), axis: .vertical)
                     .labelsHidden()
                     .lineLimit(4...12)
+                SummarySuggestionsView(model: workspace.summary)
             }
 
             Section {

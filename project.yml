@@ -17,6 +17,9 @@ packages:
   LAME:
     url: https://github.com/ciretose-code/LAME.git
     from: 4.0.0
+  # Auto-editing libraries (in-repo Swift package; Apple frameworks only).
+  AutoEditKit:
+    path: Packages/AutoEditKit
 
 configFiles:
   Debug: Configs/Debug.xcconfig
@@ -46,6 +49,10 @@ targets:
       - path: README.md
         buildPhase: resources
         optional: true
+      # The built-in filler model, copied into the app as is (a folder, not compiled by Xcode).
+      - path: Models/pu-all23.autoeditmodel
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ciretose.podcast.CastSnip
@@ -53,8 +60,12 @@ targets:
         CODE_SIGN_ENTITLEMENTS: CastSnip/CastSnip.entitlements
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
+        # Merged into the generated Info.plist: the show values from Configs/Local.xcconfig (Debug only).
+        INFOPLIST_FILE: CastSnip/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: CastSnip
         INFOPLIST_KEY_CFBundleName: CastSnip
+        # On-device transcription (Apple Speech, no network) for chapter, title and false-start/repeat suggestions.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac."
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         DEVELOPMENT_ASSET_PATHS: '"CastSnip/Preview Content"'
@@ -71,6 +82,14 @@ targets:
         DEAD_CODE_STRIPPING: YES
     dependencies:
       - package: LAME
+      - package: AutoEditKit
+        product: AutoEditKit
+      - package: AutoEditKit
+        product: AutoEditChapters
+      - package: AutoEditKit
+        product: AutoEditTitles
+      - package: AutoEditKit
+        product: AutoEditChapterArt
     scheme:
       # CastSnipUITests stay in the project but are not on the scheme — run them
       # only when explicitly requested (-only-testing:CastSnipUITests).
@@ -85,6 +104,14 @@ targets:
     dependencies:
       - target: CastSnip
       - package: LAME
+      - package: AutoEditKit
+        product: AutoEditKit
+      - package: AutoEditKit
+        product: AutoEditChapters
+      - package: AutoEditKit
+        product: AutoEditTitles
+      - package: AutoEditKit
+        product: AutoEditChapterArt
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ciretose.util.CastSnipTests

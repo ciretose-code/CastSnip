@@ -19,7 +19,7 @@ enum KeyboardShortcutsHelp {
     ⌘=     Zoom in
     ⌘-     Zoom out
     ⌘0     Zoom to fit
-    ⌥⌘I    Show / hide inspector
+    ⌥⌘I    Show / hide inspector (edit list in the multitrack editor)
 
     Playback
     Space  Play / Pause
@@ -30,5 +30,14 @@ enum KeyboardShortcutsHelp {
     Delete Delete selected chapter
     ⌘[     Previous chapter
     ⌘]     Next chapter
+
+    Multitrack editor: chapters
+    ⌥⌘]    Next chapter (plays around it)
+    ⌥⌘[    Previous chapter
+    ⌘↩     Accept suggested chapter
+    ⌥⌘⌫    Reject suggested chapter
+    ⌥⌘←/→  Nudge chapter 0.5 s
+    ⌘N     Add chapter at playhead
+    ⌥⌘A    Attach (or replace) the episode notes
     """
 }

@@ -9,6 +9,7 @@ import SwiftUI
 import AVFoundation
 import AppKit
 import OSLog
+import AutoEditKit
 
 @Observable
 class AudioFile: Identifiable {
@@ -19,6 +20,8 @@ class AudioFile: Identifiable {
     var podcast = Podcast()
     var isLoading = false
     var errorMessage: String?
+    /// After a re-mix: chapters typed on the previous mix that found no place in this one.
+    var carryOverNote: String?
     var hasUnsavedChanges = false
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {
@@ -48,6 +51,12 @@ class AudioFile: Identifiable {
         ShowAutofillStore.shared.applyToPodcastIfEmpty(podcast, filename: url.path)
 
         var didMutateOnOpen = false
+        // Mix & Open of an edit already mixed: what was typed on the previous mix comes back
+        if let carried = RemixCarryOver.take(for: url) {
+            let outcome = carried.apply(to: podcast, newSidecar: try? ChapterSidecar.read(ChapterSidecar.url(forMix: url)))
+            carryOverNote = outcome.note
+            didMutateOnOpen = true
+        }
         // Require a readable audio file — AVURLAsset can exist for missing paths.
         if podcast.file != nil {
             // Default year in memory for the Episode UI, but do not dirty solely for that.
@@ -56,15 +65,28 @@ class AudioFile: Identifiable {
             // Only auto-insert Intro on MP3 with a known duration. Save uses ID3Writer,
             // which would corrupt WAV/AIFF/M4A if we dirtied them on open.
             if Self.isMP3(url) {
-                didMutateOnOpen = ChapterTimeline.ensureLeadingIntro(
+                let insertedIntro = ChapterTimeline.ensureLeadingIntro(
                     into: &podcast.chapters,
                     durationMillis: podcast.durationInMillis ?? 0
                 )
+                didMutateOnOpen = didMutateOnOpen || insertedIntro
             }
         }
         
         isLoading = false
         hasUnsavedChanges = didMutateOnOpen
+    }
+
+    /// A mix from the multitrack editor has a sidecar with each chapter's link and art (WAV
+    /// markers carry only titles): fill empty chapter URLs and images by start time (±50 ms).
+    static func applyChapterLinks(to chapters: [Chapter], mix url: URL) {
+        let sidecar = ChapterSidecar.url(forMix: url)
+        guard FileManager.default.fileExists(atPath: sidecar.path), let links = try? ChapterSidecar.read(sidecar) else { return }
+        for c in chapters {
+            let seconds = Double(c.startTime) / 1000
+            if c.url.isEmpty, let u = links.url(near: seconds) { c.url = u }
+            if c.image == nil, let path = links.entry(near: seconds)?.image, let image = NSImage(contentsOfFile: path) { c.image = image }
+        }
     }
 
     static func isMP3(_ url: URL) -> Bool {
@@ -74,6 +96,10 @@ class AudioFile: Identifiable {
     func save(to destination: URL, includeTags: Bool = true) throws {
         guard let source = podcast.url else {
             throw ID3WriterError.unreadableSource
+        }
+        // ID3 tags only make an MP3 out of MP3 audio: never write PCM under an .mp3 name
+        if Self.isMP3(destination), !Self.isMP3(source) {
+            throw AudioFileSaveError.needsEncoding
         }
         try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
         podcast.url = destination
@@ -292,8 +318,16 @@ class AudioFile: Identifiable {
             } catch {
                 errorMessage = error.localizedDescription
             }
+            Self.applyChapterLinks(to: pa.chapters, mix: url)
         }
         
         return pa
+    }
+}
+
+enum AudioFileSaveError: LocalizedError {
+    case needsEncoding
+    var errorDescription: String? {
+        "This file isn't an MP3. Use File ▸ Encode to MP3 to make the MP3 with these tags."
     }
 }

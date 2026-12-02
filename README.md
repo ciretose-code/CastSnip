@@ -1,5 +1,29 @@
 CastSnip - reimagined as a fancy replacement for Forecast
 
+## Editing host tracks
+
+CastSnip also edits the two hosts' raw tracks before the metadata step.
+
+- **Start:** drop both hosts' tracks on the start screen, or choose File → New Multitrack Edit… (⇧⌘N).
+- **Edit:** Remove Silence mutes each track where it is quiet. Remove Fillers finds "um" and "uh" with a small on-device model. Tighten removes time only where both hosts are quiet. Auto Edit runs those three in order. False Starts, Repeats and Flagged Words add suggestions that start switched off.
+- **Review:** every edit is in a list. Jump to it, play it against the original, switch it off or resize it.
+- **Mix & Open:** mixes the edit and opens it in the metadata window for titles, chapters and art. Encode to MP3 from there.
+- **Suggestions:** chapter starts, chapter titles, an episode title and a summary, from a transcript made on this Mac and, if you attach them, the episode's notes. Chapter art comes from the linked articles.
+
+### What leaves your Mac
+
+Audio never does. Transcription, titles and the summary run on device; the summary needs Apple Intelligence. Chapter art fetches the pages your chapters and notes link to. Generating art with Gemini or OpenAI is optional and uses your own API key, kept in the Keychain.
+
+### Tuned for one show
+
+This was built for the Mostly Security podcast, and some of it is tuned to that show:
+
+- The built-in filler model (`Models/pu-all23.autoeditmodel`) was trained on its two hosts and is untested on other voices. Install another from Settings → Auto Edit.
+- The chapter and title models and the summary's style were trained on that show's episodes.
+- The chapter art house style comes from its logo. Change it in Settings → Chapter Art.
+
+Your own show's name, authors and file prefix go in Settings → Show. Nothing about a show is built in. For Debug builds you can preset them in `Configs/Local.xcconfig` (see `Local.xcconfig.example`); Release builds ignore that.
+
 ## Building
 
 ### Maintainers

@@ -87,15 +87,19 @@ final class ShowAutofillStore {
         )
     }
 
-    func applyToPodcastIfEmpty(_ podcast: Podcast, filename: String) {
+    func applyToPodcastIfEmpty(_ podcast: Podcast, filename: String, show: ShowDefaultsStore = .shared) {
         let suggestion = suggestion(forFilename: filename)
-        if podcast.title.isEmpty, let title = suggestion.title {
+        let isShowFile = !shouldIgnore(filename) && show.isShowFile(filename)
+        if podcast.title.isEmpty, let title = suggestion.title ?? (isShowFile && !show.showName.isEmpty ? show.showName : nil) {
             podcast.title = title
+        }
+        if podcast.artist.isEmpty, isShowFile, !show.authors.isEmpty {
+            podcast.artist = show.authors
         }
         if podcast.episode.isEmpty, let episode = suggestion.episode {
             podcast.episode = episode
         }
-        if podcast.logo == nil, let artwork = suggestion.artwork {
+        if podcast.logo == nil, let artwork = suggestion.artwork ?? (isShowFile ? show.artwork : nil) {
             podcast.logo = artwork
         }
     }

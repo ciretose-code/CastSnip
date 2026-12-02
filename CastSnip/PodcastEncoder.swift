@@ -5,9 +5,8 @@
 //  Encode PCM (WAV/AIFF and other AVAudioFile-readable sources) to a podcast file.
 //
 //  Encode settings via in-process LAME:
-//  - MP3: CBR stereo at a chosen bitrate (64 / 96 / 128 / 192 kbps).
-//    44.1 kHz is preserved when the source is already 44.1 kHz; LAME will
-//    resample if needed.
+//  - MP3: CBR at a chosen bitrate (64 / 96 / 128 / 192 kbps), mono or stereo,
+//    at the source rate or a chosen one (LAME resamples).
 //  - Fallback: AAC .m4a via AVAssetExportSession (AppleM4A) if LameEncoder
 //    throws. Chosen because Core Audio cannot emit MP3 on current macOS.
 //
@@ -51,6 +50,8 @@ enum PodcastEncoder {
         tagging podcast: Podcast? = nil,
         includeTags: Bool = true,
         bitrateKbps: Int = 192,
+        channels: EncodeChannels = .stereo,
+        sampleRate: EncodeSampleRate = .source,
         encoder: ((URL, URL, ((Double) -> Void)?) throws -> Void)? = nil,
         progress: ((Double) -> Void)? = nil
     ) async throws -> URL {
@@ -65,6 +66,8 @@ enum PodcastEncoder {
                         from: input,
                         to: output,
                         bitrateKbps: bitrateKbps,
+                        channels: channels,
+                        outputSampleRate: sampleRate.hertz,
                         progress: progress
                     )
                 }

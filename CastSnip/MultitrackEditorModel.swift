@@ -1,0 +1,1704 @@
+//
+//  MultitrackEditorModel.swift
+//  CastSnip
+//
+//  State and actions for the two-track editor: raw import, edit passes
+//  (remove silence, tighten, fillers, false starts and repeats, chapters),
+//  per-edit review (jump, audition, toggle, resize), undo, playback, export.
+//
+
+import AppKit
+import Foundation
+import Observation
+import AutoEditKit
+import AutoEditChapters
+import AutoEditTitles
+import UniformTypeIdentifiers
+
+@MainActor
+@Observable
+final class MultitrackEditorModel {
+    enum Status: Equatable {
+        case empty
+        case busy(String)
+        case ready
+        case failed(String)
+    }
+
+    /// A range the user dragged on a lane (track) or across both lanes (track == nil).
+    struct RangeSelection: Equatable {
+        var track: Int?
+        var start: Double
+        var end: Double
+    }
+
+    // Sources
+    private(set) var trackURLs: [URL] = []
+    private(set) var session: AutoEditSession?
+    private var player: EditPlayer?
+    private(set) var plan: EditPlan?
+    private(set) var status: Status = .empty
+    /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
+    private(set) var lastAction: String?
+    /// Set once the user exports; untouched confident edits then count as weak accepts.
+    private(set) var exported = false
+    private(set) var reviewLogURL: URL?
+    /// The saved edit's review log file name (MixOrigin links mixes and their MP3s to it).
+    var reviewFileName: String? { plan.map { ReviewLog.fileName(for: $0.sources) } }
+    private var saveTask: Task<Void, Never>?
+    /// On-device word transcript of both tracks (False Starts, Repeats, Chapters), made once per pair of tracks.
+    @ObservationIgnored private var transcript: Transcript?
+    /// The background transcription started when tracks load (shared by every pass that needs it).
+    @ObservationIgnored private var transcriptTask: Task<Transcript, Error>?
+    /// The private Flagged Words list (`.shared`; tests set a store on a temporary file).
+    @ObservationIgnored var flaggedWordsStore: FlaggedWordsStore?
+    var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
+    /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
+    @ObservationIgnored private var autoFlagged = false
+    /// Shown quietly in the footer while the background transcription runs.
+    var backgroundTranscribing = false
+
+    // Layers that were run (so edits keep Tighten in sync)
+    private(set) var tightenActive = false
+
+    // View
+    var viewStart: Double = 0 { didSet { scheduleViewSave() } }
+    var viewDuration: Double = 30 { didSet { scheduleViewSave() } }
+    var playhead: Double = 0
+    /// Where playback is on the edited timeline, paired with the `playhead` it was read
+    /// with. Inside an inserted gap every output frame maps to one source frame, so the
+    /// source playhead alone would park at the gap's end while a moved clip plays there.
+    /// Ignored once `playhead` is changed by anything else. Observed: inside a gap
+    /// `playhead` doesn't change, and an unchanged value doesn't redraw the view.
+    private var playheadOutput: (frame: Int64, source: Double)?
+
+    /// The playhead on the displayed timeline (follows playback through inserted gaps).
+    var displayPlayhead: Double {
+        if collapsed, let o = playheadOutput, o.source == playhead, let p = plan { return Double(o.frame) / p.sampleRate }
+        return displayTime(playhead)
+    }
+    private(set) var isPlaying = false
+    var selectedEditID: UUID? { didSet { if selectedEditID != nil { selectedMoveID = nil; selectedGapID = nil; selectedChapterID = nil } } }
+    /// Selected moved clip or inserted room (mutually exclusive with an edit).
+    var selectedMoveID: UUID? { didSet { if selectedMoveID != nil { selectedChapterID = nil } } }
+    var selectedGapID: UUID? { didSet { if selectedGapID != nil { selectedChapterID = nil } } }
+    /// Selected chapter mark (mutually exclusive with an edit, a moved clip or room).
+    var selectedChapterID: UUID? {
+        didSet { if selectedChapterID != nil { selectedEditID = nil; selectedMoveID = nil; selectedGapID = nil } }
+    }
+    /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
+    var showChapters = true
+
+    // Episode notes (topics and article links; saved with the edit)
+    private(set) var notes: EpisodeNotes?
+    /// Why the last notes file couldn't be attached.
+    var notesError: String?
+    /// The sidebar shows the notes' topics instead of the edit list.
+    var showsNotesPanel = false
+    private(set) var fetchingArticleTitles = false
+    /// Spoken title options per chapter, keyed by the chapter's range and the edit.
+    private(set) var spokenOptions: [UUID: (key: String, options: [ChapterTitleOption])] = [:]
+    @ObservationIgnored private var editedTranscriptCache: (key: String, transcript: ChapterTranscript)?
+    @ObservationIgnored private var matchTask: Task<Void, Never>?
+    @ObservationIgnored private var lastMatchKey: String?
+    @ObservationIgnored private var spokenTasks: [UUID: Task<Void, Never>] = [:]
+    /// Off in tests: attaching notes doesn't fetch the linked articles' titles.
+    @ObservationIgnored var fetchesArticleTitlesOnAttach = true
+    /// How a page title is fetched (tests replace it; no network in tests).
+    @ObservationIgnored var articleTitleFetcher: @Sendable (URL) async -> ArticlePage? = { await ArticleTitles.fetch($0) }
+    /// Short chapter title from a cleaned page title and its description (on-device model, else rules).
+    @ObservationIgnored var articleTitleShortener: @Sendable (String, String?) async -> String = {
+        await ArticleTitleShortener.shorten(title: $0, description: $1).text
+    }
+    /// Off in tests: the topic match runs only when `matchTopicsNow` is called.
+    @ObservationIgnored var matchesTopicsAutomatically = true
+    /// While dragging a selection to move it: where it would land (seconds, displayed timeline).
+    var moveGhost: (track: Int, start: Double, end: Double)?
+    var rangeSelection: RangeSelection?
+    var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases)
+    var showDisabled = true
+    /// Playback speed (1, 1.25, 1.5), pitch preserved; remembered between sessions.
+    var playbackRate: Double = UserDefaults.standard.object(forKey: "autoEditPlaybackRate") as? Double ?? 1 {
+        didSet {
+            UserDefaults.standard.set(playbackRate, forKey: "autoEditPlaybackRate")
+            player?.rate = Float(playbackRate)
+        }
+    }
+    /// Draw tightened pauses (red stripes). Off by default: they are rarely needed; remembered.
+    /// On: the original timeline with removed pauses striped. Off (default): the edited
+    /// timeline, pauses closed up, matching the export. Remembered.
+    var showTightened: Bool = UserDefaults.standard.bool(forKey: "autoEditShowTightened") {
+        willSet { pendingCenter = sourceTime(viewStart + viewDuration / 2) }
+        didSet {
+            UserDefaults.standard.set(showTightened, forKey: "autoEditShowTightened")
+            // keep the same moment centred when the timeline switches
+            viewStart = max(0, min(displayTime(pendingCenter) - viewDuration / 2, max(0, displayDuration - viewDuration)))
+        }
+    }
+    @ObservationIgnored private var pendingCenter: Double = 0
+
+    // MARK: Display timeline (edited or original)
+
+    /// The view shows the edited timeline (cuts collapsed).
+    var collapsed: Bool { !showTightened && !((plan?.cuts.isEmpty ?? true) && (plan?.gaps.isEmpty ?? true)) }
+
+    /// Output (edited-timeline) frame → seconds on the displayed timeline.
+    func displayTime(ofOutput o: Int64) -> Double {
+        guard let p = plan else { return 0 }
+        return collapsed ? Double(o) / p.sampleRate : Double(p.sourceFrame(ofOutput: o)) / p.sampleRate
+    }
+
+    /// Seconds on the displayed timeline → output frame.
+    func outputFrame(ofDisplay d: Double) -> Int64 {
+        guard let p = plan else { return 0 }
+        let f = Int64((d * p.sampleRate).rounded())
+        return collapsed ? f : p.outputFrame(ofSource: f)
+    }
+
+    /// Source (original) seconds → seconds on the displayed timeline.
+    func displayTime(_ source: Double) -> Double {
+        guard collapsed, let p = plan else { return source }
+        return p.outputTime(ofSource: source)
+    }
+
+    /// Displayed-timeline seconds → source seconds.
+    func sourceTime(_ display: Double) -> Double {
+        guard collapsed, let p = plan else { return display }
+        return Double(p.sourceFrame(ofOutput: Int64((display * p.sampleRate).rounded()))) / p.sampleRate
+    }
+
+    var displayDuration: Double { collapsed ? editedDuration : duration }
+    var soloA = false
+    var soloB = false
+    var muteA = false
+    var muteB = false
+
+    var undoManager: UndoManager?
+    private var timer: Timer?
+    private var retightenTask: Task<Void, Never>?
+
+    let settings = AutoEditSettingsStore.shared
+
+    // MARK: Derived
+
+    var duration: Double { plan.map { Double($0.totalFrames) / $0.sampleRate } ?? 0 }
+    var editedDuration: Double { plan.map { Double($0.outputFrames) / $0.sampleRate } ?? 0 }
+    var rate: Double { plan?.sampleRate ?? 48000 }
+    var isBusy: Bool { if case .busy = status { return true } else { return false } }
+
+    /// Also list detections that Remove Silence already mutes (≥ 90% inside a silence).
+    var showAlreadySilent = false
+
+    func isAlreadySilent(_ e: ReviewEdit) -> Bool {
+        e.proposal != nil && (plan?.silenceCoverage(e) ?? 0) >= 0.9
+    }
+
+    var alreadySilentCount: Int { (plan?.edits ?? []).filter { isAlreadySilent($0) }.count }
+
+    var visibleEdits: [ReviewEdit] {
+        (plan?.edits ?? []).filter {
+            kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && (showAlreadySilent || !isAlreadySilent($0))
+        }
+        .sorted { $0.startFrame < $1.startFrame }
+    }
+
+    var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
+
+    var summary: String {
+        guard let plan else { return "" }
+        var parts = ["Raw \(Self.clock(duration)) → edited \(Self.clock(editedDuration))"]
+        if let lastAction { parts.append(lastAction) }
+        if !plan.chapters.isEmpty {
+            let accepted = plan.chapters.filter { $0.status == .accepted }.count
+            let pending = plan.chapters.filter { $0.status == .pending }.count
+            parts.append("\(accepted) chapters" + (pending > 0 ? " (\(pending) to review)" : ""))
+        }
+        if !plan.silenceMutes.isEmpty { parts.append("\(plan.silenceMutes.count) silences") }
+        if !plan.tightenCuts.isEmpty { parts.append("\(plan.tightenCuts.count) pauses tightened") }
+        let fillers = plan.edits.filter { $0.kind == .filler }
+        if !fillers.isEmpty { parts.append("\(fillers.filter(\.isEnabled).count)/\(fillers.count) fillers removed") }
+        for kind in [ReviewEdit.Kind.falseStart, .repeatPhrase, .flaggedWord] {
+            let found = plan.edits.filter { $0.kind == kind && $0.proposal != nil }
+            if !found.isEmpty {
+                parts.append(kind == .flaggedWord
+                             ? "\(found.count) flagged word\(found.count == 1 ? "" : "s") (\(found.filter { $0.decision == nil }.count) to review)"
+                             : "\(found.filter(\.isEnabled).count)/\(found.count) \(kind.plural.lowercased()) removed")
+            }
+        }
+        let manual = plan.edits.filter { $0.kind == .manual }
+        if !manual.isEmpty { parts.append("\(manual.count) manual") }
+        let counts = reviewCounts
+        let decided = (counts["positive"] ?? 0) + (counts["negative"] ?? 0)
+        if decided > 0 { parts.append("\(decided) review decisions saved") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func clock(_ seconds: Double, tenths: Bool = false) -> String {
+        let s = max(0, seconds)
+        let whole = Int(s)
+        let base = whole >= 3600 ? String(format: "%d:%02d:%02d", whole / 3600, whole / 60 % 60, whole % 60)
+                                 : String(format: "%d:%02d", whole / 60, whole % 60)
+        return tenths ? base + String(format: ".%d", Int((s - Double(whole)) * 10)) : base
+    }
+
+    func seconds(_ frame: Int64) -> Double { Double(frame) / rate }
+    func frame(_ seconds: Double) -> Int64 { Int64((seconds * rate).rounded()) }
+
+    // MARK: Import
+
+    /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
+    func importTracks(_ urls: [URL], restore: Bool? = nil) {
+        guard urls.count == 2 else { return }
+        stop()
+        trackURLs = urls
+        status = .busy("Importing tracks…")
+        plan = nil
+        selectedEditID = nil
+        tightenActive = false
+        exported = false
+        reviewLogURL = nil
+        transcript = nil
+        transcriptTask?.cancel()
+        transcriptTask = nil
+        backgroundTranscribing = false
+        autoFlagged = false
+        selectedChapterID = nil
+        notes = nil
+        notesError = nil
+        spokenOptions = [:]
+        editedTranscriptCache = nil
+        lastMatchKey = nil
+        let settings = settings.settings
+        Task.detached(priority: .userInitiated) {
+            do {
+                let session = try AutoEditSession(tracks: urls)
+                var plan = try session.load(settings: settings)
+                let player = try EditPlayer(session: session)
+                let saved = Self.savedEdit(for: plan.sources)
+                let resume = await MainActor.run { () -> Bool in
+                    guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
+                            || saved.log.notes != nil else { return false }
+                    return restore ?? Self.askToContinue(saved.log)
+                }
+                if let saved {
+                    if resume {
+                        plan = try session.restore(saved.log, levelTracks: settings.levelTracks)
+                    } else if restore == nil {
+                        Self.setAside(saved.url)   // starting over: keep the old save as a backup
+                    }
+                }
+                let tightened = resume && (saved?.log.tightenApplied ?? true)
+                await MainActor.run {
+                    self.session = session
+                    self.player = player
+                    self.tightenActive = tightened
+                    self.setPlan(plan, undoable: false)
+                    if resume {
+                        self.notes = saved?.log.notes
+                        self.makeShortTitles()
+                        self.lastAction = "Continued your saved edit"
+                        if let v = saved?.log.view {
+                            self.viewDuration = max(0.5, min(v.duration, max(1, self.displayDuration)))
+                            self.viewStart = max(0, min(v.start, max(0, self.displayDuration - self.viewDuration)))
+                            self.playhead = min(max(0, v.playhead), self.duration)
+                            self.selectedEditID = v.selectedEdit.flatMap { id in plan.edits.contains { $0.id == id } ? id : nil }
+                            self.restoredView = true
+                        } else {
+                            self.selectedEditID = self.visibleEdits.first?.id
+                        }
+                    }
+                    if !self.restoredView {
+                        self.viewStart = 0
+                        self.viewDuration = min(60, self.duration)
+                        self.playhead = 0
+                    }
+                    self.status = .ready
+                    self.undoManager?.removeAllActions()
+                    self.startBackgroundTranscript()
+                    self.scheduleTopicMatch()
+                }
+            } catch {
+                await MainActor.run { self.status = .failed("\(error)") }
+            }
+        }
+    }
+
+    // MARK: Plan changes (all go through here for undo + playback)
+
+    private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil) {
+        if undoable, let old = plan {
+            let oldTighten = tightenActive
+            undoManager?.registerUndo(withTarget: self) { target in
+                target.restore(old, tightenActive: oldTighten)
+            }
+            if let actionName { undoManager?.setActionName(actionName) }
+        }
+        plan = new
+        player?.update(new)
+        scheduleReviewSave()
+        scheduleTopicMatch()
+    }
+
+    private func restore(_ old: EditPlan, tightenActive: Bool) {
+        let current = plan
+        let currentTighten = self.tightenActive
+        self.tightenActive = tightenActive
+        plan = old
+        player?.update(old)
+        scheduleReviewSave()
+        scheduleTopicMatch()
+        if let current {
+            undoManager?.registerUndo(withTarget: self) { $0.restore(current, tightenActive: currentTighten) }
+        }
+    }
+
+    /// Edits changed: keep Tighten in sync (a disabled filler must not stay inside a cut).
+    private func editsChanged(_ new: EditPlan, actionName: String) {
+        var p = new
+        p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
+        p.updateSegments()
+        setPlan(p, actionName: actionName)
+        guard tightenActive, let session else { return }
+        retightenTask?.cancel()
+        retightenTask = Task.detached(priority: .userInitiated) { [p] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Task.isCancelled { return }
+            let tightened = session.tighten(p)
+            await MainActor.run {
+                guard let current = self.plan, current.edits == p.edits else { return }
+                var t = tightened
+                t.chapters = current.chapters   // chapter changes made while re-tightening stay
+                self.plan = t
+                self.player?.update(t)
+                self.scheduleTopicMatch()
+            }
+        }
+    }
+
+    // MARK: Passes
+
+    private func run(_ label: String, actionName: String, _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
+                     after: @escaping (MultitrackEditorModel) -> Void = { _ in }) {
+        guard let session, var plan else { return }
+        let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
+            || plan.settings.levelTargetDB != settings.settings.levelTargetDB
+            || plan.settings.levelMaxBoostDB != settings.settings.levelMaxBoostDB
+            || plan.settings.silenceThresholdDB != settings.settings.silenceThresholdDB
+        plan.settings = settings.settings
+        if levelsChanged { plan = session.relevel(plan) }
+        status = .busy(label)
+        let started = Date()
+        Task.detached(priority: .userInitiated) { [plan] in
+            do {
+                let result = try await work(session, plan)
+                await MainActor.run {
+                    self.setPlan(result, actionName: actionName)
+                    self.status = .ready
+                    self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
+                    after(self)
+                    self.autoFlagIfNeeded()
+                }
+            } catch {
+                await MainActor.run { self.status = .failed("\(error)") }
+            }
+        }
+    }
+
+    func removeSilence() {
+        let tightenAfter = tightenActive
+        run("Removing silence…", actionName: "Remove Silence") { session, plan in
+            let p = session.removeSilence(plan)
+            return tightenAfter ? session.tighten(p) : p
+        }
+    }
+
+    func clearSilence() {
+        guard var p = plan else { return }
+        p.silenceMutes = []
+        editsChanged(p, actionName: "Clear Silence")
+    }
+
+    func tighten() {
+        run("Tightening pauses…", actionName: "Tighten") { session, plan in session.tighten(plan) } after: { $0.tightenActive = true }
+    }
+
+    func clearTighten() {
+        guard var p = plan else { return }
+        p.tightenCuts = []
+        p.updateSegments()
+        tightenActive = false
+        setPlan(p, actionName: "Clear Tighten")
+    }
+
+    func detectFillers() {
+        guard let modelURL = AutoEditModelStore.shared.currentURL else {
+            status = .failed("Install a filler model in Settings → Auto Edit.")
+            return
+        }
+        let tightenAfter = tightenActive
+        run("Finding fillers…", actionName: "Remove Fillers") { session, plan in
+            let model = try FillerModel(bundle: modelURL)
+            let p = try session.detectFillers(plan, model: model)
+            return tightenAfter ? session.tighten(p) : p
+        } after: { model in
+            model.kindFilter.insert(.filler)
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
+    /// The manual Ferrite order in one step: remove silence → remove fillers → tighten.
+    func autoEditAll() {
+        let modelURL = AutoEditModelStore.shared.currentURL
+        run("Auto editing (silence, fillers, tighten)…", actionName: "Auto Edit") { session, plan in
+            var p = session.removeSilence(plan)
+            if let modelURL { p = try session.detectFillers(p, model: FillerModel(bundle: modelURL)) }
+            return session.tighten(p)
+        } after: { model in
+            model.tightenActive = true
+            model.kindFilter.insert(.filler)
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            if modelURL == nil { model.status = .failed("Silence and tighten done. Install a filler model in Settings → Auto Edit for fillers.") }
+        }
+    }
+
+    // MARK: False starts and repeats
+
+    /// Suggest false starts or repeats (`kind`) from an on-device transcript of both
+    /// tracks (Apple SpeechAnalyzer; no network). The transcript is made once per pair
+    /// of tracks (about a minute for an episode) and kept in Application Support.
+    /// Re-running replaces only that kind's suggestions; confident repeats start applied.
+    func detectRestarts(_ kind: ReviewEdit.Kind) {
+        guard let plan, kind == .falseStart || kind == .repeatPhrase else { return }
+        let tightenAfter = tightenActive
+        let label = transcriptLabel("Finding \(kind.plural.lowercased())…", sources: plan.sources)
+        run(label, actionName: kind == .falseStart ? "Find False Starts" : "Find Repeats") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            let p = session.detectRestarts(plan, transcript: t, kinds: [kind])
+            return tightenAfter ? session.tighten(p) : p
+        } after: { model in
+            model.kindFilter.insert(kind)
+            let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
+            if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
+    /// Clear the detector's false starts or repeats (edits of that kind you added stay).
+    func clearDetected(_ kind: ReviewEdit.Kind) {
+        guard var p = plan else { return }
+        p.edits.removeAll { $0.kind == kind && $0.proposal != nil }
+        if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
+        editsChanged(p, actionName: "Clear \(kind.plural)")
+    }
+
+    // MARK: Flagged words
+
+    /// Flag words from the private Flagged Words list (Settings → Auto Edit) in the shared
+    /// two-track transcript, for review. Flags start off: they never mute anything by
+    /// themselves. Re-running keeps the flags (and your decisions) that come back.
+    func detectFlaggedWords() {
+        guard let plan else { return }
+        let terms = flaggedWords.activeTerms, swears = flaggedWords.flagsSwearWords
+        guard flaggedWords.hasAnything else {
+            status = .failed("Add words to flag (or turn on common swear words) in Settings → Auto Edit → Flagged Words.")
+            return
+        }
+        let label = transcriptLabel("Finding flagged words…", sources: plan.sources)
+        run(label, actionName: "Find Flagged Words") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            return plan.applyingFlaggedWords(transcript: t, terms: terms, swearWords: swears)
+        } after: { model in
+            model.autoFlagged = true
+            model.afterFlagging(announceNone: true)
+        }
+    }
+
+    /// Clear the detector's flagged words (ones you added stay).
+    func clearFlaggedWords() {
+        guard let p = plan?.clearingFlaggedWords() else { return }
+        if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
+        editsChanged(p, actionName: "Clear Flagged Words")
+    }
+
+    /// Run Flagged Words once by itself when the transcript is ready and the list has words
+    /// (cheap; the user shouldn't have to remember). Waits for a running pass to finish.
+    func autoFlagIfNeeded() {
+        guard !autoFlagged, !isBusy, let plan, let transcript else { return }
+        guard flaggedWords.hasAnything else { return }
+        autoFlagged = true
+        let p = plan.applyingFlaggedWords(transcript: transcript, terms: flaggedWords.activeTerms,
+                                          swearWords: flaggedWords.flagsSwearWords)
+        guard p.edits != plan.edits || p.deletedEdits != plan.deletedEdits else { return }
+        setPlan(p, undoable: false)
+        afterFlagging(announceNone: false)
+    }
+
+    private func afterFlagging(announceNone: Bool) {
+        kindFilter.insert(.flaggedWord)
+        let found = plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil } ?? []
+        if found.isEmpty {
+            if announceNone { lastAction = "No flagged words found" }
+        } else {
+            let open = found.filter { $0.decision == nil }.count
+            lastAction = "\(found.count) flagged word\(found.count == 1 ? "" : "s") to check" + (open < found.count ? " (\(open) not yet reviewed)" : "")
+        }
+    }
+
+    /// Which listed term a flagged edit matches, recomputed for display from the local list
+    /// and the transcript (never stored). Nil without a transcript or a match.
+    func flaggedMatch(for e: ReviewEdit) -> (term: String, heard: String, exact: Bool, swear: Bool)? {
+        guard e.kind == .flaggedWord, let t = transcript else { return nil }
+        return FlaggedWordDetector.matchedTerm(for: e, rate: rate, transcript: t, terms: flaggedWords.activeTerms,
+                                               swearWords: flaggedWords.flagsSwearWords)
+    }
+
+    static let transcribingLabel = "Transcribing both tracks on this Mac (about a minute)…"
+
+    /// A transcript is in memory or saved for these sources (no transcription needed).
+    func hasTranscript(_ sources: [SourceInfo]) -> Bool {
+        transcript != nil || FileManager.default.fileExists(atPath: Self.transcriptURL(for: sources).path)
+    }
+
+    /// Off in tests: tracks don't start transcribing when they load.
+    @ObservationIgnored var transcribesInBackground = true
+
+    /// Starts transcribing both tracks as soon as they load, so a pass that needs the
+    /// transcript (false starts, repeats, chapters) usually finds it ready. Nothing waits
+    /// on it unless such a pass is run.
+    func startBackgroundTranscript() {
+        guard transcribesInBackground, transcript == nil, transcriptTask == nil,
+              let session, let sources = plan?.sources else { return }
+        if let saved = Self.savedTranscript(for: sources) {
+            transcript = saved
+            scheduleTopicMatch()
+            autoFlagIfNeeded()
+            return
+        }
+        backgroundTranscribing = true
+        let urls = session.urls
+        transcriptTask = Task.detached(priority: .utility) {
+            let t = try await SpeechTranscription.transcribe(audio: session.audio)
+            Self.saveTranscript(t, for: sources)
+            return t
+        }
+        Task { [weak self] in
+            let result = await self?.transcriptTask?.result
+            guard let self, self.trackURLs == urls else { return }   // other tracks were opened meanwhile
+            self.backgroundTranscribing = false
+            if case .success(let t) = result {
+                self.transcript = t
+                self.scheduleTopicMatch()
+                self.autoFlagIfNeeded()
+            } else { self.transcriptTask = nil }
+        }
+    }
+
+    /// The two-track word transcript (source seconds) that restarts, repeats and chapters
+    /// share: from memory, else the saved copy, else the background transcription (waiting
+    /// for it to finish), else transcribed now and saved.
+    func ensureTranscript(session: AutoEditSession, sources: [SourceInfo]) async throws -> Transcript {
+        if let transcript { return transcript }
+        if let saved = Self.savedTranscript(for: sources) {
+            transcript = saved
+            return saved
+        }
+        if let task = transcriptTask, trackURLs == session.urls, let t = try? await task.value {
+            transcript = t
+            return t
+        }
+        let t = try await SpeechTranscription.transcribe(audio: session.audio)
+        Self.saveTranscript(t, for: sources)
+        if trackURLs == session.urls { transcript = t }   // not if other tracks were opened meanwhile
+        return t
+    }
+
+    /// The busy label for a pass that needs the transcript.
+    func transcriptLabel(_ working: String, sources: [SourceInfo]) -> String {
+        if hasTranscript(sources) { return working }
+        return transcriptTask != nil ? "Waiting for the transcription to finish (started when the tracks loaded)…" : Self.transcribingLabel
+    }
+
+    /// Application Support/AutoEdit/Transcripts: one word transcript per pair of sources.
+    nonisolated static var transcriptsDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AutoEdit/Transcripts", isDirectory: true)
+    }
+
+    nonisolated static func transcriptURL(for sources: [SourceInfo]) -> URL {
+        transcriptsDirectory.appendingPathComponent("transcript" + ReviewLog.fileName(for: sources).dropFirst("review".count))
+    }
+
+    nonisolated static func savedTranscript(for sources: [SourceInfo]) -> Transcript? {
+        guard let data = try? Data(contentsOf: transcriptURL(for: sources)) else { return nil }
+        return try? JSONDecoder().decode(Transcript.self, from: data)
+    }
+
+    nonisolated static func saveTranscript(_ t: Transcript, for sources: [SourceInfo]) {
+        try? FileManager.default.createDirectory(at: transcriptsDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(t).write(to: transcriptURL(for: sources), options: .atomic)
+    }
+
+    func clearEdits(of kind: ReviewEdit.Kind) {
+        guard var p = plan else { return }
+        p.edits.removeAll { $0.kind == kind }
+        if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
+        editsChanged(p, actionName: "Clear \(kind.title)s")
+    }
+
+    // MARK: Chapters
+
+    /// Suggest chapter starts for the edit as it stands: the shared two-track transcript is
+    /// mapped to the edited timeline (cut and muted words dropped) and scored by the
+    /// on-device chapter model. Suggestions are pending (dashed) until accepted. Running
+    /// again replaces pending and rejected suggestions; accepted and added chapters stay,
+    /// and new suggestions near them are skipped.
+    func detectChapters() {
+        guard let plan else { return }
+        let label = transcriptLabel("Finding chapters…", sources: plan.sources)
+        run(label, actionName: "Find Chapters") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            let found = try ChapterSuggester(model: try ChapterModel.bundled()).suggestMarks(transcript: t, plan: plan)
+            return Self.merging(found, into: plan)
+        } after: { model in
+            model.showChapters = true
+            let pending = model.chapters.filter { $0.status == .pending }
+            if pending.isEmpty {
+                model.lastAction = "No new chapters found"
+            } else {
+                model.lastAction = "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
+                if model.selectedChapterID == nil { model.selectChapter(pending[0].id, audition: false) }
+            }
+        }
+    }
+
+    /// New suggestions replace pending and rejected ones; accepted and added chapters stay,
+    /// and suggestions within `chapterSeparation` of them are dropped.
+    nonisolated static func merging(_ found: [ChapterMark], into plan: EditPlan) -> EditPlan {
+        var p = plan
+        let kept = p.chapters.filter { $0.status == .accepted || !$0.isDetected }
+        let near = Int64(chapterSeparation * p.sampleRate)
+        let fresh = found.filter { m in kept.allSatisfy { abs(p.outputFrame(of: $0) - p.outputFrame(of: m)) >= near } }
+        p.chapters = kept + fresh
+        return p
+    }
+
+    /// Test hook: add suggestions as Find Chapters would (one undo step).
+    func addChapterSuggestions(_ found: [ChapterMark]) {
+        guard let plan else { return }
+        setPlan(Self.merging(found, into: plan), actionName: "Find Chapters")
+    }
+
+    /// Remove the detector's pending and rejected suggestions (accepted and added chapters stay).
+    func clearChapters() {
+        guard var p = plan else { return }
+        p.chapters.removeAll { $0.isDetected && $0.status != .accepted }
+        if let id = selectedChapterID, !p.chapters.contains(where: { $0.id == id }) { selectedChapterID = nil }
+        setPlan(p, actionName: "Clear Chapter Suggestions")
+    }
+
+    /// Suggestions closer than this to a kept chapter are skipped on a re-run (seconds).
+    nonisolated static let chapterSeparation = 20.0
+    nonisolated static let chapterHearBefore = 3.0
+    nonisolated static let chapterHearAfter = 5.0
+
+    /// Chapter marks in time order.
+    var chapters: [ChapterMark] { plan?.sortedChapters ?? [] }
+    var visibleChapters: [ChapterMark] { showChapters ? chapters : [] }
+    var selectedChapter: ChapterMark? { plan?.chapters.first { $0.id == selectedChapterID } }
+
+    /// Output (edited-timeline) seconds of a mark.
+    func outputSeconds(_ m: ChapterMark) -> Double { plan.map { Double($0.outputFrame(of: m)) / $0.sampleRate } ?? 0 }
+    /// Displayed-timeline seconds of a mark.
+    func displayTime(_ m: ChapterMark) -> Double { plan.map { displayTime(ofOutput: $0.outputFrame(of: m)) } ?? 0 }
+
+    private func updateChapter(_ id: UUID, actionName: String?, _ change: (inout ChapterMark, EditPlan) -> Void) {
+        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
+        let before = p.chapters[i]
+        change(&p.chapters[i], p)
+        guard p.chapters[i] != before else { return }
+        if let actionName { setPlan(p, actionName: actionName) } else { plan = p; scheduleReviewSave() }
+    }
+
+    /// ⌘↩: accept the selected suggestion (it will be exported), then go to the next pending one.
+    func acceptChapter(_ id: UUID) {
+        updateChapter(id, actionName: "Accept Chapter") { m, _ in m.status = .accepted }
+        stepChapter(1, pendingOnly: true)
+    }
+
+    /// ⌥⌘⌫: not a chapter start (kept as a label, not exported), then the next pending one.
+    func rejectChapter(_ id: UUID) {
+        guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
+        guard m.isDetected else { deleteChapter(id); return }   // your own marks are simply removed
+        updateChapter(id, actionName: "Reject Chapter") { m, _ in m.status = .rejected }
+        stepChapter(1, pendingOnly: true)
+    }
+
+    /// Back to undecided.
+    func reopenChapter(_ id: UUID) {
+        updateChapter(id, actionName: "Undo Chapter Decision") { m, _ in if m.isDetected { m.status = .pending } }
+    }
+
+    func renameChapter(_ id: UUID, to title: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateChapter(id, actionName: "Rename Chapter") { m, _ in
+            m.title = t
+            // an offered option kept as is stays that option; anything else was typed
+            if t.isEmpty { m.titleSource = nil } else if t != m.titleOption { m.titleSource = "typed" }
+        }
+    }
+
+    /// The chapter's picture: a kept JPEG (Chapter Art strip), exported with the mix (undoable).
+    func setChapterArt(_ id: UUID, path: String?, source: String?, imageURL: String?) {
+        updateChapter(id, actionName: "Chapter Art") { m, _ in
+            m.artPath = path; m.artSource = path == nil ? nil : source; m.artImageURL = path == nil ? nil : imageURL
+        }
+    }
+
+    /// The episode for chapter art labels: the first track's name.
+    var episodeLabel: String? { trackURLs.first?.deletingPathExtension().lastPathComponent }
+
+    /// Move a mark to output frame `o` (live while dragging; one undo step via beginDrag/endChapterDrag).
+    func moveChapter(_ id: UUID, toOutput o: Int64, commit: Bool) {
+        updateChapter(id, actionName: commit ? "Move Chapter" : nil) { m, p in m = p.placing(m, atOutput: o) }
+    }
+
+    func nudgeChapter(_ id: UUID, by seconds: Double) {
+        guard let p = plan, let m = p.chapters.first(where: { $0.id == id }) else { return }
+        moveChapter(id, toOutput: p.outputFrame(of: m) + frame(seconds), commit: true)
+        hearChapter(id, before: 1.5)
+    }
+
+    func endChapterDrag(_ id: UUID) {
+        guard let origin = dragOrigin, let current = plan else { return }
+        dragOrigin = nil
+        plan = origin
+        if current.chapters != origin.chapters { setPlan(current, actionName: "Move Chapter") }
+        hearChapter(id, before: 1.5)
+    }
+
+    /// Add an accepted chapter at the playhead (edited timeline).
+    func addChapterAtPlayhead() {
+        guard var p = plan else { return }
+        let m = p.placing(ChapterMark(anchorFrame: 0, status: .accepted), atOutput: p.outputFrame(ofSource: frame(playhead)))
+        p.chapters.append(m)
+        showChapters = true
+        setPlan(p, actionName: "Add Chapter")
+        selectedChapterID = m.id
+    }
+
+    /// Remove a mark. A detected suggestion becomes a rejection (kept as a label).
+    func deleteChapter(_ id: UUID) {
+        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
+        let next = chapterNeighbour(of: id, offset: 1, pendingOnly: false)
+        if p.chapters[i].isDetected { p.chapters[i].status = .rejected } else { p.chapters.remove(at: i) }
+        setPlan(p, actionName: "Delete Chapter")
+        selectedChapterID = next == id ? nil : next
+    }
+
+    /// The next/previous chapter after the selection (or the playhead).
+    func chapterNeighbour(of id: UUID?, offset: Int, pendingOnly: Bool) -> UUID? {
+        let all = visibleChapters
+        guard !all.isEmpty, let p = plan else { return nil }
+        let eligible = all.filter { !pendingOnly || $0.status == .pending }
+        if let id, let i = all.firstIndex(where: { $0.id == id }) {
+            let rest = offset > 0 ? Array(all[(i + 1)...]) : Array(all[..<i].reversed())
+            return rest.first { m in eligible.contains { $0.id == m.id } }?.id
+        }
+        let here = p.outputFrame(ofSource: frame(playhead))
+        return (offset > 0 ? eligible.first { p.outputFrame(of: $0) > here } : eligible.last { p.outputFrame(of: $0) < here })?.id
+    }
+
+    /// ⌥⌘] / ⌥⌘[: select the next / previous chapter and play around it.
+    func stepChapter(_ offset: Int, pendingOnly: Bool = false) {
+        guard let next = chapterNeighbour(of: selectedChapterID, offset: offset, pendingOnly: pendingOnly) else {
+            if pendingOnly, !chapters.contains(where: { $0.status == .pending }) { note("All chapter suggestions reviewed.") }
+            return
+        }
+        selectChapter(next, audition: true)
+    }
+
+    func selectChapter(_ id: UUID?, audition: Bool) {
+        selectedChapterID = id
+        guard let id, let m = selectedChapter else { return }
+        showChapters = true
+        revealChapter(m)
+        if audition { hearChapter(id) }
+    }
+
+    /// Scroll so the mark and a few seconds around it are visible; park the playhead on it.
+    func revealChapter(_ m: ChapterMark) {
+        let t = displayTime(m)
+        let want = Self.chapterHearBefore + Self.chapterHearAfter + 4
+        if viewDuration > want * 4 || viewDuration < want { viewDuration = want * 1.6 }
+        if t - Self.chapterHearBefore < viewStart || t + Self.chapterHearAfter > viewStart + viewDuration {
+            viewStart = max(0, min(t - viewDuration / 2, max(0, displayDuration - viewDuration)))
+        }
+        if let p = plan { playhead = seconds(p.sourceFrame(ofOutput: p.outputFrame(of: m))) }
+    }
+
+    /// Play the edited result around a mark (a few seconds before to a few after).
+    func hearChapter(_ id: UUID, before: Double = MultitrackEditorModel.chapterHearBefore) {
+        guard plan?.chapters.contains(where: { $0.id == id }) == true else { return }
+        markChapterAuditioned(id)
+        guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
+        let t = outputSeconds(m)
+        playOutput(from: t - before, until: t + Self.chapterHearAfter)
+    }
+
+    /// ▶ from the marker: play the edited result from the mark until stopped.
+    func playFromChapter(_ id: UUID) {
+        markChapterAuditioned(id)
+        guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
+        playOutput(from: outputSeconds(m), until: nil)
+    }
+
+    private func markChapterAuditioned(_ id: UUID) {
+        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }), !p.chapters[i].auditioned else { return }
+        p.chapters[i].auditioned = true
+        plan = p   // not an undo step
+        scheduleReviewSave()
+    }
+
+    // MARK: Episode notes
+
+    /// Attach (or replace) the episode notes: parsed once, the file itself is only read.
+    /// Topics are matched to chapters and the first links' page titles fetched.
+    @discardableResult
+    func attachNotes(from url: URL) -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            var n = try EpisodeNotes.load(url)
+            let replacing = notes != nil
+            // page titles already fetched for the same links stay
+            if let old = notes {
+                let urls = Set(n.topics.flatMap { $0.links.map(\.url) })
+                func keep(_ d: [String: String]?) -> [String: String]? {
+                    let kept = (d ?? [:]).filter { urls.contains($0.key) }
+                    return kept.isEmpty ? nil : kept
+                }
+                n.articleTitles = keep(old.articleTitles)
+                n.articleDescriptions = keep(old.articleDescriptions)
+                n.articleShortTitles = keep(old.articleShortTitles)
+                n.headingShortTitles = old.headingShortTitles
+            }
+            notes = n
+            makeShortTitles()
+            notesError = nil
+            if var p = plan {
+                // choices that point at topics of the old notes no longer apply
+                let ids = Set(n.topics.map(\.id))
+                for i in p.chapters.indices {
+                    if let t = p.chapters[i].topicID, !ids.contains(t) { p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil }
+                    if let t = p.chapters[i].matchedTopicID, !ids.contains(t) { p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil }
+                    if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
+                }
+                plan = p
+            }
+            lastMatchKey = nil
+            spokenOptions = [:]
+            let links = n.topics.reduce(0) { $0 + $1.links.count }
+            showsNotesPanel = true
+            note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
+            scheduleReviewSave()
+            if matchesTopicsAutomatically { matchTopicsNow() }
+            if fetchesArticleTitlesOnAttach { fetchArticleTitles() }
+            return true
+        } catch {
+            notesError = error.localizedDescription
+            note(error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Detach the notes (the file is untouched). Titles stay; links that came from a topic go.
+    func removeNotes() {
+        guard notes != nil else { return }
+        notes = nil
+        showsNotesPanel = false
+        if var p = plan {
+            for i in p.chapters.indices {
+                p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil
+                p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil
+                if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
+            }
+            plan = p
+        }
+        lastMatchKey = nil
+        note("Notes removed from this edit.")
+        scheduleReviewSave()
+    }
+
+    /// NSOpenPanel for a notes file (Attach Notes… / Replace Notes…).
+    func chooseNotesFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Self.notesContentTypes
+        panel.allowsMultipleSelection = false
+        panel.title = notes == nil ? "Attach Episode Notes" : "Replace Episode Notes"
+        panel.message = "Choose the show notes: a Google Doc downloaded as Markdown, Word (.docx), Web Page (.html), Rich Text or Plain Text."
+        panel.prompt = notes == nil ? "Attach" : "Replace"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        attachNotes(from: url)
+    }
+
+    nonisolated static var notesContentTypes: [UTType] {
+        EpisodeNotes.fileExtensions.compactMap { UTType(filenameExtension: $0) }
+    }
+
+    nonisolated static func isNotesFile(_ url: URL) -> Bool {
+        EpisodeNotes.fileExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    func topic(for m: ChapterMark) -> EpisodeNotes.Topic? { notes?.topic(m.topicID) }
+
+    /// Chapters that are (or may become) chapters, in time order, with their ranges (output seconds).
+    var liveChapterRanges: [(mark: ChapterMark, start: Double, end: Double)] {
+        let live = chapters.filter { $0.status != .rejected }
+        return live.enumerated().map { i, m in
+            (m, outputSeconds(m), i + 1 < live.count ? outputSeconds(live[i + 1]) : editedDuration)
+        }
+    }
+
+    /// The edit's key for cached transcript work (what's cut, muted and moved).
+    private var editKey: String {
+        guard let p = plan else { return "" }
+        return "\(p.outputFrames)-\(p.cuts.count)-\(p.edits.filter(\.isEnabled).count)-\(p.silenceMutes.count)-\(p.moves.count)-\(p.gaps.count)"
+    }
+
+    /// The two-track transcript mapped onto the edit (nil if there is no transcript yet;
+    /// this never starts a transcription).
+    private func editedTranscript() -> ChapterTranscript? {
+        guard let plan else { return nil }
+        let key = editKey
+        if let c = editedTranscriptCache, c.key == key { return c.transcript }
+        guard let t = transcript ?? Self.savedTranscript(for: plan.sources) else { return nil }
+        if transcript == nil { transcript = t }
+        let edited = ChapterTranscript(edited: t, plan: plan)
+        editedTranscriptCache = (key, edited)
+        return edited
+    }
+
+    /// Test hook: use this transcript (as if transcribed).
+    func useTranscriptForTesting(_ t: Transcript) {
+        transcript = t
+        editedTranscriptCache = nil
+        autoFlagIfNeeded()
+    }
+
+    func scheduleTopicMatch() {
+        guard matchesTopicsAutomatically, notes != nil, plan != nil else { return }
+        matchTask?.cancel()
+        matchTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if !Task.isCancelled { self.matchTopicsNow() }
+        }
+    }
+
+    /// Match the notes' topics to the chapters (accepted and pending), in order, by what
+    /// is said in each chapter. Fills each chapter's suggested topic and confidence; a
+    /// topic the user chose stays. Links follow the topic unless typed. Not an undo step.
+    func matchTopicsNow(force: Bool = false) {
+        guard let notes, var p = plan, let edited = editedTranscript() else { return }
+        let ranges = liveChapterRanges
+        let key = editKey + "|" + notes.sha256 + "|" + ranges.map { "\($0.mark.id)@\(Int($0.start * 10))" }.joined(separator: ",")
+        guard force || key != lastMatchKey else { return }
+        lastMatchKey = key
+        let matches = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: edited, starts: ranges.map(\.start))
+        for (r, m) in zip(ranges, matches) {
+            guard let i = p.chapters.firstIndex(where: { $0.id == r.mark.id }) else { continue }
+            var c = p.chapters[i]
+            c.matchedTopicID = m.topicID
+            c.matchConfidence = m.topicID == nil ? nil : Float(m.confidence)
+            if c.topicSource != "user" {
+                c.topicID = c.matchedTopicID
+                c.topicSource = c.topicID == nil ? nil : "match"
+            }
+            if c.urlEdited != true { c.url = notes.topic(c.topicID)?.links.first?.url }
+            p.chapters[i] = c
+        }
+        if p.chapters != plan?.chapters {
+            plan = p
+            scheduleReviewSave()
+        }
+    }
+
+    /// Choose the chapter's topic from the popup (nil = none). Undoable; a user label.
+    func setTopic(_ id: UUID, to topicID: UUID?) {
+        let link = notes?.topic(topicID)?.links.first?.url
+        updateChapter(id, actionName: "Choose Topic") { m, _ in
+            m.topicID = topicID
+            m.topicSource = "user"
+            if m.urlEdited != true { m.url = link }
+        }
+        spokenOptions[id] = nil
+    }
+
+    /// Type the chapter's link ("" = no link). Undoable.
+    func setChapterURL(_ id: UUID, to text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = t.isEmpty ? "" : (NotesLinks.normalized(t) ?? t)
+        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
+            guard normalized != (m.url ?? "") else { return }
+            m.url = normalized
+            m.urlEdited = true
+        }
+    }
+
+    /// Back to the topic's link.
+    func useTopicLink(_ id: UUID) {
+        guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
+        let link = topic(for: m)?.links.first?.url
+        updateChapter(id, actionName: "Use Topic Link") { m, _ in m.url = link; m.urlEdited = false }
+    }
+
+    /// Pick one of the topic's links. Undoable.
+    func useLink(_ id: UUID, _ url: String) {
+        updateChapter(id, actionName: "Change Chapter Link") { m, _ in m.url = url; m.urlEdited = true }
+    }
+
+    /// One-click title options for a chapter (the shared `ChapterTitleOptionsBuilder`): the
+    /// article's short title, its full page title (when different), the topic's heading, then
+    /// phrases said in the chapter (once computed; see `computeSpokenOptions`). Title case.
+    func titleOptions(for m: ChapterMark) -> [ChapterTitleOption] {
+        ChapterTitleOptionsBuilder.options(url: m.url, topic: topic(for: m), articles: notes.map(ChapterTitleArticles.init(notes:)),
+                                           spoken: spokenOptions[m.id]?.options ?? [])
+    }
+
+    /// Work out the phrases said inside a chapter that would make episode-style titles
+    /// (needs the transcript; never starts transcribing).
+    func computeSpokenOptions(_ id: UUID) {
+        guard let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return }
+        let key = editKey + "@\(Int(r.start * 10))-\(Int(r.end * 10))"
+        guard spokenOptions[id]?.key != key, spokenTasks[id] == nil, let edited = editedTranscript() else { return }
+        spokenTasks[id] = Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) {
+                ChapterTitleOptionsBuilder.spokenOptions(in: edited, from: r.start, to: r.end)
+            }.value
+            guard let self else { return }
+            self.spokenTasks[id] = nil
+            self.spokenOptions[id] = (key, found)
+        }
+    }
+
+    /// One click: use an option as the chapter's title (recorded as a label).
+    func applyTitleOption(_ id: UUID, _ option: ChapterTitleOption) {
+        updateChapter(id, actionName: "Use Title Option") { m, _ in
+            m.title = option.text
+            m.titleSource = option.source.rawValue
+            m.titleOption = option.text
+        }
+    }
+
+    /// The title an untitled accepted chapter is exported with: its topic's heading if
+    /// notes are attached (else the detector's keywords, as before).
+    func fallbackTitle(for m: ChapterMark) -> String? {
+        guard m.title.trimmingCharacters(in: .whitespaces).isEmpty, let t = topic(for: m) else { return nil }
+        return ChapterTitleOptionsBuilder.fallbackTitle(topic: t, articles: notes.map(ChapterTitleArticles.init(notes:)))
+    }
+
+    /// What is rendered: untitled accepted chapters get their topic's heading.
+    func exportPlan(_ p: EditPlan) -> EditPlan {
+        var out = p
+        for i in out.chapters.indices where out.chapters[i].status == .accepted {
+            if let t = fallbackTitle(for: out.chapters[i]) { out.chapters[i].title = t }
+        }
+        return out
+    }
+
+    /// Fetch the page titles and descriptions of each topic's first link (and chapters' own
+    /// links), once each, and make their short titles.
+    func fetchArticleTitles(refetch: Bool = false) {
+        guard let notes, !fetchingArticleTitles else { return }
+        let urls = ChapterTitleOptionsBuilder.linksToFetch(notes: notes, chapterURLs: chapters.compactMap(\.url),
+                                                           known: ChapterTitleArticles(notes: notes), refetch: refetch)
+        guard !urls.isEmpty else { note("Article titles are up to date."); return }
+        fetchingArticleTitles = true
+        let fetch = articleTitleFetcher, shorten = articleTitleShortener
+        let sha = notes.sha256
+        Task { [weak self] in
+            let found = await ChapterTitleOptionsBuilder.fetchArticles(urls, fetch: fetch, shorten: shorten)
+            guard let self else { return }
+            self.fetchingArticleTitles = false
+            guard var n = self.notes, n.sha256 == sha else { return }
+            ChapterTitleArticles.merge(found, into: &n)
+            self.notes = n
+            self.note("Fetched \(found.titles.count) of \(urls.count) article titles.")
+            self.scheduleReviewSave()
+            self.makeShortTitles()
+        }
+    }
+
+    @ObservationIgnored private var makingShortTitles = false
+
+    /// Short titles (on-device model, else rules) for the topic headings and any fetched
+    /// article titles that don't have one yet, e.g. notes saved before short titles existed.
+    func makeShortTitles() {
+        guard fetchesArticleTitlesOnAttach, !makingShortTitles, let notes else { return }
+        let headings = notes.topics.map(\.heading), articles = ChapterTitleArticles(notes: notes)
+        guard ChapterTitleOptionsBuilder.needsShortTitles(headings: headings, articles: articles) else { return }
+        makingShortTitles = true
+        let shorten = articleTitleShortener, sha = notes.sha256
+        Task { [weak self] in
+            let made = await ChapterTitleOptionsBuilder.makeShortTitles(headings: headings, articles: articles, shorten: shorten)
+            guard let self else { return }
+            self.makingShortTitles = false
+            guard var n = self.notes, n.sha256 == sha else { return }
+            ChapterTitleArticles.merge(made, into: &n)
+            self.notes = n
+            self.scheduleReviewSave()
+        }
+    }
+
+    // MARK: Individual edits
+
+    func toggle(_ id: UUID) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        p.edits[i].isEnabled.toggle()
+        p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
+        editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
+    }
+
+    /// Explicit verdict (Y / N): sets the label, applies or skips the edit, moves to the next one.
+    /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
+    func judge(_ id: UUID, isFiller: Bool) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        p.edits[i].isEnabled = isFiller
+        p.edits[i].decision = isFiller ? .accepted : .rejected
+        let kind = p.edits[i].kind
+        let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
+            : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
+            : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
+        editsChanged(p, actionName: name)
+        step(1)
+    }
+
+    // MARK: Moving audio
+
+    var selectedMove: Move? { plan?.moves.first { $0.id == selectedMoveID } }
+    var selectedGap: Gap? { plan?.gaps.first { $0.id == selectedGapID } }
+
+    /// Move the dragged selection on one track so it starts at output frame `dest`.
+    func moveSelection(toOutput dest: Int64) {
+        guard var p = plan, let sel = rangeSelection, let track = sel.track, sel.end - sel.start > 0.02 else { return }
+        let (anchor, offset) = p.anchor(forOutput: max(0, dest))
+        let m = Move(track: track, startFrame: frame(sel.start), endFrame: frame(sel.end), anchorFrame: anchor,
+                     offsetFrames: offset, fadeFrames: frame(min(0.01, (sel.end - sel.start) / 4)))
+        p.moves.append(m)
+        rangeSelection = nil
+        editsChanged(p, actionName: "Move Audio")
+        selectedEditID = nil
+        selectedMoveID = m.id
+    }
+
+    /// Reposition a moved clip (live while dragging; one undo step via beginDrag/endDrag).
+    func setMoveDestination(_ id: UUID, toOutput dest: Int64, commit: Bool) {
+        guard var p = plan, let i = p.moves.firstIndex(where: { $0.id == id }) else { return }
+        let (anchor, offset) = p.anchor(forOutput: max(0, dest))
+        p.moves[i].anchorFrame = anchor
+        p.moves[i].offsetFrames = offset
+        if commit { editsChanged(p, actionName: "Move Audio") } else { plan = p; player?.update(p) }
+    }
+
+    func endMoveDrag() {
+        guard let origin = dragOrigin, let current = plan else { return }
+        dragOrigin = nil
+        plan = origin
+        editsChanged(current, actionName: "Move Audio")
+    }
+
+    /// Insert room in both tracks at the playhead (the selection's length, or 0.5 s).
+    func insertGap() {
+        guard var p = plan else { return }
+        let length = rangeSelection.map { max(0.1, $0.end - $0.start) } ?? 0.5
+        let g = Gap(atFrame: frame(playhead), lengthFrames: frame(length))
+        p.gaps.append(g)
+        editsChanged(p, actionName: "Insert Room")
+        selectedEditID = nil
+        selectedGapID = g.id
+        note(String(format: "Inserted %.1f s of room. Drag audio into it, or press U on an overlap.", length))
+    }
+
+    func setGapLength(_ id: UUID, seconds: Double) {
+        guard var p = plan, let i = p.gaps.firstIndex(where: { $0.id == id }) else { return }
+        p.gaps[i].lengthFrames = frame(max(0.05, seconds))
+        editsChanged(p, actionName: "Change Room")
+    }
+
+    /// U: the selected phrase talks over the other host → play it after they finish.
+    func untangleSelection() {
+        guard let session, let p = plan, let sel = rangeSelection, let track = sel.track else {
+            note("Select the interrupting phrase on one track first (drag across it), then press U.")
+            return
+        }
+        guard let r = session.untangle(p, track: track, start: frame(sel.start), end: frame(sel.end)) else {
+            note("Nothing to untangle: the other host isn't talking there (or keeps talking for more than 15 s).")
+            return
+        }
+        rangeSelection = nil
+        editsChanged(r.plan, actionName: "Untangle")
+        selectedEditID = nil
+        selectedMoveID = r.move.id
+        let names = ["A", "B"]
+        note(String(format: "Moved %@'s %.1f s to play after %@ finishes (%.1f s of room inserted).",
+                    names[track], seconds(r.move.lengthFrames), names[1 - track], seconds(r.gap.lengthFrames)))
+        let start = max(0, Double(r.plan.outputFrame(ofSource: r.move.startFrame)) / rate - settings.auditionSeconds)
+        playOutput(from: start, until: Double(r.plan.destination(r.move) + r.move.lengthFrames) / rate + 1)
+    }
+
+    func deleteMove(_ id: UUID) {
+        guard var p = plan else { return }
+        p.moves.removeAll { $0.id == id }
+        selectedMoveID = nil
+        editsChanged(p, actionName: "Remove Move")
+    }
+
+    func deleteGap(_ id: UUID) {
+        guard var p = plan else { return }
+        p.gaps.removeAll { $0.id == id }
+        selectedGapID = nil
+        editsChanged(p, actionName: "Remove Room")
+    }
+
+    /// Play a stretch of the edited timeline (seconds of output time; nil = until stopped).
+    func playOutput(from start: Double, until end: Double?) {
+        guard playsAudio, let player else { return }
+        player.setTrackGains(trackGains)
+        player.rate = Float(playbackRate)
+        do { try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) }) } catch { return }
+        isPlaying = true
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    /// Hear a moved clip in place (P).
+    func auditionMove(_ m: Move) {
+        guard let p = plan else { return }
+        let dest = Double(p.destination(m)) / rate
+        playOutput(from: max(0, dest - settings.auditionSeconds), until: dest + seconds(m.lengthFrames) + settings.auditionSeconds)
+    }
+
+    /// Retag an edit (e.g. a detected "filler" that is really a breath → Other).
+    func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
+        p.edits[i].kind = kind
+        kindFilter.insert(kind)
+        editsChanged(p, actionName: "Change Edit Type")
+    }
+
+    func delete(_ id: UUID) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        let next = neighbour(of: id, offset: 1)
+        var removed = p.edits.remove(at: i)
+        if removed.proposal != nil {
+            removed.isEnabled = false
+            removed.decision = .rejected
+            p.deletedEdits.append(removed)
+        }
+        editsChanged(p, actionName: "Delete Edit")
+        selectedEditID = next
+    }
+
+    /// Resize an edit (seconds, source time). Fades shrink to fit.
+    func setBounds(_ id: UUID, start: Double? = nil, end: Double? = nil, commit: Bool) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        var e = p.edits[i]
+        let minLength = frame(0.02)
+        if let start { e.startFrame = min(max(0, frame(start)), e.endFrame - minLength) }
+        if let end { e.endFrame = max(min(p.totalFrames, frame(end)), e.startFrame + minLength) }
+        e.fadeFrames = min(e.fadeFrames, (e.endFrame - e.startFrame) / 2 - 1)
+        if commit { e.decision = .adjusted; e.isEnabled = true }
+        p.edits[i] = e
+        if commit {
+            editsChanged(p, actionName: "Adjust Edit")
+        } else {
+            p.updateSegments()
+            plan = p           // live while dragging; undo is registered on commit
+            player?.update(p)
+        }
+    }
+
+    /// Begin a handle drag: remember the plan so the whole drag is one undo step.
+    private var dragOrigin: EditPlan?
+    func beginDrag() { dragOrigin = plan }
+    /// A drag that didn't move anything (a click).
+    func cancelDrag() { dragOrigin = nil }
+    func endDrag(_ id: UUID) {
+        guard let origin = dragOrigin, var current = plan else { return }
+        dragOrigin = nil
+        if let i = current.edits.firstIndex(where: { $0.id == id }),
+           current.edits[i] != origin.edits.first(where: { $0.id == id }) {
+            current.edits[i].decision = .adjusted
+            current.edits[i].isEnabled = true
+        }
+        plan = origin
+        editsChanged(current, actionName: "Adjust Edit")
+    }
+
+    /// Mute the dragged range on its track (as `kind`), or cut it from both tracks.
+    /// User-added edits become training labels: a filler mute is a filler the model missed.
+    func addManual(cut: Bool, kind: ReviewEdit.Kind = .manual) {
+        guard var p = plan, let sel = rangeSelection, sel.end - sel.start > 0.02 else { return }
+        if !cut && sel.track == nil {
+            status = .failed("Drag on one track to mute (hold Option or drag on the ruler to select both tracks for a cut).")
+            return
+        }
+        let scope: ReviewEdit.Scope = cut ? .both : .track(sel.track ?? 0)
+        let fade = frame(min(0.01, (sel.end - sel.start) / 4))
+        let e = ReviewEdit(kind: kind, scope: scope, startFrame: frame(sel.start), endFrame: frame(sel.end),
+                           fadeFrames: fade, isEnabled: true, note: "added by you")
+        p.edits.append(e)
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        kindFilter.insert(kind)
+        editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
+        selectedEditID = e.id
+        rangeSelection = nil
+    }
+
+    // MARK: Navigation and audition
+
+    func neighbour(of id: UUID?, offset: Int) -> UUID? {
+        let list = visibleEdits
+        guard !list.isEmpty else { return nil }
+        guard let id, let i = list.firstIndex(where: { $0.id == id }) else {
+            // nearest after the playhead
+            let f = frame(playhead)
+            return (offset > 0 ? list.first { $0.startFrame >= f } ?? list.last : list.last { $0.startFrame < f } ?? list.first)?.id
+        }
+        return list[min(max(0, i + offset), list.count - 1)].id
+    }
+
+    func select(_ id: UUID?, audition: Bool) {
+        selectedEditID = id
+        guard let e = selectedEdit else { return }
+        reveal(e)
+        if audition && settings.autoPlayOnJump { auditionSelected(original: false) }
+    }
+
+    func step(_ offset: Int) {
+        select(neighbour(of: selectedEditID, offset: offset), audition: true)
+    }
+
+    /// Zoom so the edit and the audition context are visible.
+    func reveal(_ e: ReviewEdit) {
+        let ctx = settings.auditionSeconds
+        let s = displayTime(seconds(e.startFrame)), t = displayTime(seconds(e.endFrame))
+        let want = max(4, (t - s) + 2 * ctx + 1)
+        if viewDuration > want * 3 || viewDuration < want { viewDuration = want * 1.6 }
+        if s - ctx < viewStart || t + ctx > viewStart + viewDuration {
+            viewStart = max(0, (s + t) / 2 - viewDuration / 2)
+        }
+        playhead = max(0, seconds(e.startFrame) - ctx)
+    }
+
+    func auditionSelected(original: Bool) {
+        guard let e = selectedEdit else { return }
+        if var p = plan, let i = p.edits.firstIndex(where: { $0.id == e.id }), !p.edits[i].auditioned {
+            p.edits[i].auditioned = true
+            plan = p
+            scheduleReviewSave()
+        }
+        let ctx = settings.auditionSeconds
+        play(from: max(0, seconds(e.startFrame) - ctx), until: seconds(e.endFrame) + ctx, original: original)
+    }
+
+    // MARK: Playback
+
+    func togglePlay() {
+        if isPlaying { stop(); return }
+        // paused inside an inserted gap: resume from there, not from the gap's end
+        if collapsed, let o = playheadOutput, o.source == playhead, let p = plan, p.gapSegment(atOutput: o.frame) != nil {
+            playOutput(from: Double(o.frame) / p.sampleRate, until: nil)
+        } else {
+            play(from: playhead)
+        }
+    }
+
+    func play(from start: Double, until end: Double? = nil, original: Bool = false) {
+        guard playsAudio, let player else { return }
+        player.setTrackGains(trackGains)
+        player.rate = Float(playbackRate)
+        do {
+            try player.play(from: frame(start), until: end.map { frame($0) }, original: original)
+        } catch {
+            status = .failed("Playback failed: \(error.localizedDescription)")
+            return
+        }
+        isPlaying = true
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    func stop() {
+        player?.pause()
+        isPlaying = false
+        timer?.invalidate()
+        timer = nil
+    }
+
+    /// Solo wins over mute (as in a DAW): solo A plays only A, even if A is muted.
+    var trackGains: [Float] {
+        if soloA != soloB { return soloA ? [1, 0] : [0, 1] }
+        return [muteA ? 0 : 1, muteB ? 0 : 1]
+    }
+
+    func updateSolo() { player?.setTrackGains(trackGains) }
+
+    /// Apply changed level settings now (Settings → Auto Edit → Levels).
+    func applyLevelSettings() {
+        guard let session, var p = plan else { return }
+        let s = settings.settings
+        guard p.settings.levelTracks != s.levelTracks || p.settings.levelTargetDB != s.levelTargetDB
+                || p.settings.levelMaxBoostDB != s.levelMaxBoostDB else { return }
+        p.settings.levelTracks = s.levelTracks
+        p.settings.levelTargetDB = s.levelTargetDB
+        p.settings.levelMaxBoostDB = s.levelMaxBoostDB
+        let leveled = session.relevel(p)
+        plan = leveled
+        player?.update(leveled)
+    }
+
+    func gainDB(_ track: Int) -> Double { plan?.trackGainDB[track] ?? 0 }
+
+    private func tick() {
+        guard let player else { return }
+        let source = seconds(player.position)
+        playheadOutput = player.outputPosition.map { ($0, source) }
+        playhead = source
+        if !player.isPlaying { stop(); return }
+        // keep the playhead in view
+        let d = displayPlayhead
+        if d > viewStart + viewDuration * 0.95 || d < viewStart {
+            viewStart = max(0, d - viewDuration * 0.1)
+        }
+    }
+
+    func seek(to t: Double) {
+        playhead = min(max(0, t), duration)
+        if isPlaying { player?.seek(to: frame(playhead)) }
+    }
+
+    // MARK: Viewport
+
+    func zoom(by factor: Double, around anchor: Double? = nil) {
+        let a = anchor ?? displayPlayhead
+        let newDuration = min(max(0.5, viewDuration / factor), max(1, displayDuration))
+        let ratio = (a - viewStart) / viewDuration
+        viewDuration = newDuration
+        viewStart = max(0, min(a - ratio * newDuration, max(0, displayDuration - newDuration)))
+    }
+
+    func pan(by seconds: Double) {
+        viewStart = max(0, min(viewStart + seconds, max(0, displayDuration - viewDuration)))
+    }
+
+    func zoomToFit() { viewStart = 0; viewDuration = max(1, displayDuration) }
+
+    // MARK: Waveform data
+
+    /// Interleaved min/max envelope for `columns` pixel columns of a displayed-time range.
+    func peaks(track: Int, columns: Int, start: Double, duration: Double) -> [Float] {
+        guard let session, columns > 0 else { return [] }
+        let bucket = max(1, Int(duration * rate / Double(columns)))
+        let movedFrom = (plan?.moves ?? []).filter { $0.track == track }.map { $0.startFrame..<$0.endFrame }
+        guard collapsed else {
+            var out = session.peaks(track: track, startFrame: frame(start), bucketFrames: bucket, count: columns)
+            if !movedFrom.isEmpty {   // audio that moved away is gone from here
+                for c in 0..<columns where movedFrom.contains(where: { $0.contains(frame(start) + Int64(c * bucket)) }) {
+                    out[2 * c] = 0; out[2 * c + 1] = 0
+                }
+            }
+            return out
+        }
+        // edited timeline: each column starts at its own source position; inserted
+        // room is silent; moved clips show at their destination
+        var out = [Float](repeating: 0, count: 2 * columns)
+        guard let plan else { return out }
+        let colDur = duration / Double(columns)
+        let clips = plan.moves.filter { $0.track == track }.map { ($0, plan.destination($0)) }
+        for c in 0..<columns {
+            let o = frame(start + Double(c) * colDur)
+            if plan.gapSegment(atOutput: o) == nil {
+                let s = frame(sourceTime(start + Double(c) * colDur))
+                if !movedFrom.contains(where: { $0.contains(s) }) {   // moved-away audio is blank
+                    let p = session.peaks(track: track, startFrame: s, bucketFrames: bucket, count: 1)
+                    out[2 * c] = p[0]; out[2 * c + 1] = p[1]
+                }
+            }
+            for (m, dest) in clips where o >= dest && o < dest + m.lengthFrames {
+                let p = session.peaks(track: track, startFrame: m.startFrame + (o - dest), bucketFrames: bucket, count: 1)
+                out[2 * c] = min(out[2 * c], p[0]); out[2 * c + 1] = max(out[2 * c + 1], p[1])
+            }
+        }
+        return out
+    }
+
+    /// Informational footer message (replaces the last-action note).
+    func note(_ message: String) { lastAction = message }
+
+    // MARK: Review labels
+
+    /// Application Support/AutoEdit/Reviews: one file per pair of sources, rewritten on every change.
+    nonisolated static var reviewsDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AutoEdit/Reviews", isDirectory: true)
+    }
+
+    var reviewCounts: [String: Int] {
+        guard let plan else { return [:] }
+        return ReviewLog(plan: plan, app: "CastSnip", exported: exported).counts
+    }
+
+    @ObservationIgnored private var restoredView = false
+    @ObservationIgnored private var viewSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+
+    /// Zoom/scroll changes are saved a moment after they settle (not on every frame).
+    private func scheduleViewSave() {
+        guard plan != nil else { return }
+        viewSaveTask?.cancel()
+        viewSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled { saveReviewNow() }
+        }
+        if terminationObserver == nil {   // also save the latest view when the app quits
+            terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                                         object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.saveReviewNow() }
+            }
+        }
+    }
+
+    private func scheduleReviewSave() {
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if !Task.isCancelled { saveReviewNow() }
+        }
+    }
+
+    /// Off in tests: no audio device is used (starting playback can block in a test host).
+    @ObservationIgnored var playsAudio = true
+
+    /// Off in tests: nothing is written to the review folder.
+    @ObservationIgnored var savesReviews = true
+
+    func saveReviewNow() {
+        guard savesReviews, let plan, !plan.edits.isEmpty || !plan.deletedEdits.isEmpty || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty
+                || notes != nil else { return }
+        let dir = Self.reviewsDirectory
+        let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
+            log.attach(notes)
+            log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
+            let marks = trackURLs.compactMap { try? $0.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) }
+            log.trackBookmarks = marks.count == 2 ? marks : nil
+            try log.write(to: url)
+            reviewLogURL = url
+        } catch {
+            status = .failed("Could not save review labels: \(error.localizedDescription)")
+        }
+    }
+
+    /// ⌘S: save now (edits autosave anyway) and confirm in the footer.
+    func saveNow() {
+        saveReviewNow()
+        if reviewLogURL != nil {
+            lastAction = "Saved " + Date().formatted(date: .omitted, time: .shortened) + ". Reopen these tracks to continue."
+        }
+    }
+
+    // MARK: Saved edits
+
+    struct SavedEdit: Identifiable {
+        var url: URL
+        var log: ReviewLog
+        var id: URL { url }
+        var title: String { log.sources.map { URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent }.joined(separator: " + ") }
+        var canReopen: Bool { log.trackBookmarks?.count == 2 }
+    }
+
+    nonisolated static func savedEdit(for sources: [SourceInfo]) -> SavedEdit? {
+        let url = reviewsDirectory.appendingPathComponent(ReviewLog.fileName(for: sources))
+        guard let log = try? ReviewLog.read(url) else { return nil }
+        return SavedEdit(url: url, log: log)
+    }
+
+    /// Saved edits, newest first (for the start screen).
+    nonisolated static func savedEdits() -> [SavedEdit] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: reviewsDirectory, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.lastPathComponent.hasPrefix("review-") && $0.pathExtension == "json" }
+            .compactMap { url in (try? ReviewLog.read(url)).map { SavedEdit(url: url, log: $0) } }
+            .sorted { $0.log.updated > $1.log.updated }
+    }
+
+    /// Resolve a saved edit's track bookmarks (sandbox access for this run).
+    nonisolated static func reopenURLs(_ saved: SavedEdit) -> [URL]? {
+        guard let marks = saved.log.trackBookmarks, marks.count == 2 else { return nil }
+        var urls: [URL] = []
+        for m in marks {
+            var stale = false
+            guard let u = try? URL(resolvingBookmarkData: m, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
+                                   bookmarkDataIsStale: &stale) else { return nil }
+            _ = u.startAccessingSecurityScopedResource()
+            urls.append(u)
+        }
+        return urls
+    }
+
+    private static func askToContinue(_ log: ReviewLog) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Continue your saved edit?"
+        let decided = log.records.filter { $0.decision != nil }.count
+        alert.informativeText = "Saved \(log.updated.formatted(date: .abbreviated, time: .shortened)): \(log.records.count) edits, \(decided) of them reviewed by you. Start Over keeps the old save as a backup."
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Start Over")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    nonisolated private static func setAside(_ url: URL) {
+        let stamp = Int(Date().timeIntervalSince1970)
+        try? FileManager.default.moveItem(at: url, to: url.deletingPathExtension().appendingPathExtension("\(stamp).bak"))
+    }
+
+    // MARK: Export
+
+    func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        guard let session, let current = plan else { return }
+        let plan = exportPlan(current)
+        status = .busy("Rendering…")
+        Task.detached(priority: .userInitiated) {
+            do {
+                let report = try session.render(plan, to: output)
+                await MainActor.run {
+                    self.exported = true
+                    self.saveReviewNow()
+                    if case .twoTracks(let dir) = output, let plan = self.plan {
+                        // copy of the review labels next to the exported tracks
+                        var log = ReviewLog(plan: plan, app: "CastSnip", exported: true)
+                        log.attach(self.notes)
+                        try? log.write(to: dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources)))
+                    }
+                    if case .mix(let url) = output {
+                        // WAV markers carry only titles: links go in a sidecar the main editor reads on open
+                        // with the notes and each chapter's topic, and the transcript on the mix's timeline,
+                        // so the main window offers the same title options without notes or transcribing again
+                        try? ChapterSidecar(plan: plan, cues: plan.chapterCues(), notes: self.notes).write(to: ChapterSidecar.url(forMix: url))
+                        let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
+                        try? FileManager.default.removeItem(at: transcriptURL)
+                        if let edited = self.editedTranscript() { try? edited.write(to: transcriptURL) }
+                    }
+                    self.status = .ready
+                    then(report)
+                }
+            } catch {
+                await MainActor.run { self.status = .failed("\(error)") }
+            }
+        }
+    }
+}

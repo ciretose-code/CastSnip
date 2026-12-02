@@ -206,4 +206,11 @@ struct EncodeBitrateTests {
         let third = EncodeBitrateStore(defaults: defaults)
         #expect(third.bitrate == .kbps128)
     }
+
+    /// The editor's Export button is a split button whose click is Mix & Open.
+    @Test func editorExportClickIsMixAndOpen() {
+        #expect(EditorExportAction.primary == .mixAndOpen)
+        #expect(EditorExportAction.allCases.map(\.title)
+                == ["Mix & Open in CastSnip", "Export Edited Tracks…", "Show Review Labels in Finder"])
+    }
 }

@@ -9,10 +9,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 import QuartzCore
+import AutoEditKit
 
 struct ContentView: View {
     @Environment(AudioFile.self) var podcastAudioFile
     @Environment(\.openPodcast) private var openPodcast
+    @Environment(Workspace.self) private var workspace
 
     @State private var isDraggingAudio = false
     @State private var showInspector = true
@@ -49,7 +51,11 @@ struct ContentView: View {
     }
 
     var body: some View {
-        if podcastAudioFile.isLoading {
+        if let multitrack = workspace.multitrack {
+            MultitrackEditorView(model: multitrack,
+                                 openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
+                                 close: { workspace.closeMultitrack() })
+        } else if podcastAudioFile.isLoading {
             VStack {
                 ProgressView("Loading podcast...")
                     .progressViewStyle(.circular)
@@ -61,25 +67,21 @@ struct ContentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if podcastAudioFile.podcast.url == nil {
-            EmptyPodcastView()
+            StartView()
         } else {
             editor
         }
     }
 
-    private var editor: some View {
-        HStack(spacing: 0) {
-            if showInspector {
-                EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
-                    let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
-                    podcastAudioFile.markAsModified()
-                    return applied
-                }
-                .frame(width: inspectorWidth)
-                .frame(maxHeight: .infinity)
-                inspectorWidthDivider
-            }
+    /// The chapter title options follow the open file (read when first shown).
+    private func openChapterTitles() {
+        let p = podcastAudioFile.podcast
+        workspace.chapterTitles.open(url: p.url, duration: Double(p.durationInSeconds ?? 0), document: ObjectIdentifier(p))
+    }
 
+    private var editor: some View {
+        // Inspector on the trailing side, like the multitrack editor's edit list.
+        HStack(spacing: 0) {
             VStack(spacing: 0) {
                 timelinePane
                 chapterListDivider
@@ -90,10 +92,22 @@ struct ContentView: View {
                 )
                 .frame(maxHeight: .infinity)
             }
+
+            if showInspector {
+                inspectorWidthDivider
+                EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
+                    let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
+                    podcastAudioFile.markAsModified()
+                    return applied
+                }
+                .frame(width: inspectorWidth)
+                .frame(maxHeight: .infinity)
+            }
         }
         .toolbar { toolbarContent }
         .focusedSceneValue(\.editorCommands, editorCommands)
         .onAppear {
+            openChapterTitles()
             player.load(url: podcastAudioFile.podcast.url)
             viewportStart = 0
             shouldSnapViewport = true
@@ -102,7 +116,9 @@ struct ContentView: View {
             updateViewport()
             publishTransportIfNeeded(time: player.currentTime)
         }
+        .onChange(of: ObjectIdentifier(podcastAudioFile.podcast)) { openChapterTitles() }
         .onChange(of: podcastAudioFile.podcast.url) { _, newValue in
+            openChapterTitles()
             player.load(url: newValue)
             viewportStart = 0
             shouldSnapViewport = true
@@ -150,6 +166,11 @@ struct ContentView: View {
                 .opacity(isDraggingAudio ? 0.7 : 0)
                 .allowsHitTesting(false)
         )
+        .alert("Carried Over from the Previous Mix", isPresented: OptionalAlert.isPresented(Bindable(podcastAudioFile).carryOverNote)) {
+            Button("OK") { podcastAudioFile.carryOverNote = nil }
+        } message: {
+            Text(podcastAudioFile.carryOverNote ?? "")
+        }
         .alert("Error Loading Podcast", isPresented: OptionalAlert.isPresented(Bindable(podcastAudioFile).errorMessage)) {
             Button("OK") {
                 podcastAudioFile.errorMessage = nil
@@ -262,7 +283,7 @@ struct ContentView: View {
                     .onChanged { value in
                         let start = inspectorDragStartWidth ?? inspectorWidth
                         inspectorDragStartWidth = start
-                        inspectorWidth = InspectorWidthStore.clamp(start + value.translation.width)
+                        inspectorWidth = InspectorWidthStore.clamp(start - value.translation.width)   // panel is on the right
                     }
                     .onEnded { _ in
                         inspectorDragStartWidth = nil
@@ -342,12 +363,35 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
+        if let url = podcastAudioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
+            ToolbarItem(placement: .navigation) {
+                Button { workspace.continueEdit(saved) } label: {
+                    Label("Back to Multitrack Edit", systemImage: "slider.horizontal.below.rectangle")
+                }
+                .help("Back to the multitrack edit that made this file (\(saved.title)). This file stays open: "
+                      + "close the edit to come back, or Mix & Open again — what you typed here carries over to the new mix.")
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
             Button { showInspector.toggle() } label: {
-                Label("Inspector", systemImage: "sidebar.leading")
+                Label("Inspector", systemImage: "sidebar.trailing")
             }
             .help(showInspector ? "Hide inspector (⌥⌘I)" : "Show inspector (⌥⌘I)")
         }
+    }
+
+    /// Mix & Open: open the new mix, carrying over what was typed on the previous mix of the
+    /// same edit (open here now, as the mix or its MP3).
+    private func openMix(_ url: URL, previousSidecar: ChapterSidecar?) {
+        let review = workspace.multitrack?.reviewFileName
+        if let open = podcastAudioFile.podcast.url, review != nil,
+           open.standardizedFileURL == url.standardizedFileURL || MixOrigin.review(for: open) == review {
+            RemixCarryOver.put(MixMetadataSnapshot(podcast: podcastAudioFile.podcast, previousSidecar: previousSidecar), for: url)
+            // carried over: opening the new mix doesn't discard anything
+            podcastAudioFile.hasUnsavedChanges = false
+        }
+        workspace.closeMultitrack(confirm: false)
+        openPodcast(url)
     }
 
     // MARK: - Actions

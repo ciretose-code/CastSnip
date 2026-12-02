@@ -1,0 +1,629 @@
+//
+//  TrackLanesView.swift
+//  CastSnip
+//
+//  Two waveform lanes on the raw (source) timeline with edit overlays:
+//  silence (dimmed), tightened pauses (striped across both lanes), individual
+//  edits (colored boxes; drag the selected edit's edges to resize), chapter
+//  marks (dashed while suggested; drag to move), the playhead and a drag
+//  selection. Scroll to pan, pinch or ⌘-scroll to zoom.
+//
+
+import AppKit
+import SwiftUI
+import AutoEditKit
+
+struct TrackLanesView: View {
+    @Bindable var model: MultitrackEditorModel
+    private let rulerHeight: CGFloat = 22
+    private let laneLabels = ["A", "B"]
+
+    private let gutterWidth: CGFloat = 46
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width - gutterWidth
+            let laneHeight = max(60, (geo.size.height - rulerHeight) / 2)
+            HStack(spacing: 0) {
+                gutter(laneHeight: laneHeight)
+                    .frame(width: gutterWidth)
+                ZStack(alignment: .topLeading) {
+                    Canvas(rendersAsynchronously: false) { ctx, size in
+                        draw(ctx, size: size, laneHeight: laneHeight)
+                    }
+                    // Interaction layer (mouse + scroll/zoom)
+                    LaneInteraction(model: model, width: width, rulerHeight: rulerHeight, laneHeight: laneHeight)
+                    // Playhead on top, redrawn cheaply while playing
+                    playhead(width: width, height: geo.size.height)
+                }
+                .clipped()
+            }
+        }
+    }
+
+    /// Ferrite-style track gutter: click the mic to mute/unmute, ⌥-click to solo.
+    private func gutter(laneHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: rulerHeight)
+            ForEach(0..<2, id: \.self) { t in
+                let muted = t == 0 ? model.muteA : model.muteB
+                let solo = t == 0 ? model.soloA : model.soloB
+                let audible = model.trackGains[t] > 0
+                VStack(spacing: 6) {
+                    Text(laneLabels[t]).font(.caption.bold()).foregroundStyle(EditPalette.track(t))
+                    Button {
+                        if NSEvent.modifierFlags.contains(.option) {
+                            if t == 0 { model.soloA.toggle() } else { model.soloB.toggle() }
+                        } else {
+                            if t == 0 { model.muteA.toggle() } else { model.muteB.toggle() }
+                        }
+                        model.updateSolo()
+                    } label: {
+                        Image(systemName: audible ? "mic.fill" : "mic.slash.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(muted ? EditPalette.cut : (solo ? EditPalette.solo : Color.primary))
+                            .frame(width: 30, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(solo ? EditPalette.solo.opacity(0.2) : Color.clear))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Track \(laneLabels[t]): click to \(muted ? "unmute" : "mute") (\(t + 1)); ⌥-click to \(solo ? "un-solo" : "solo") (⇧\(t + 1))")
+                    let g = model.gainDB(t)
+                    if abs(g) >= 0.5 {
+                        Text(String(format: "%+.0f dB", g)).font(.system(size: 9)).foregroundStyle(.secondary)
+                            .help("Leveling gain (Settings → Auto Edit → Levels)")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: laneHeight)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .overlay(alignment: .top) { Divider() }
+            }
+            Spacer(minLength: 0)
+        }
+        .overlay(alignment: .trailing) { Divider() }
+    }
+
+    private func x(_ t: Double, _ width: CGFloat) -> CGFloat {
+        CGFloat((t - model.viewStart) / model.viewDuration) * width
+    }
+
+    private func playhead(width: CGFloat, height: CGFloat) -> some View {
+        let px = x(model.displayPlayhead, width)
+        return Rectangle()
+            .fill(Color.red)
+            .frame(width: 1.5, height: height)
+            .offset(x: px)
+            .opacity(px >= 0 && px <= width ? 1 : 0)
+            .allowsHitTesting(false)
+    }
+
+    private func draw(_ ctx: GraphicsContext, size: CGSize, laneHeight: CGFloat) {
+        guard let plan = model.plan else { return }
+        let width = size.width
+        let start = model.viewStart, dur = model.viewDuration
+        let end = start + dur
+        let rate = plan.sampleRate
+        // frames are source positions; x is on the displayed (edited or original) timeline
+        func xs(_ frame: Int64) -> CGFloat { x(model.displayTime(Double(frame) / rate), width) }
+        let srcLo = model.sourceTime(start), srcHi = model.sourceTime(end)
+        func visible(_ a: Int64, _ b: Int64) -> Bool { Double(b) / rate > srcLo && Double(a) / rate < srcHi }
+
+        // Ruler
+        drawRuler(ctx, width: width)
+
+        // Lanes
+        for t in 0..<2 {
+            let top = rulerHeight + CGFloat(t) * laneHeight
+            let lane = CGRect(x: 0, y: top, width: width, height: laneHeight)
+            ctx.fill(Path(lane), with: .color(Color(nsColor: .controlBackgroundColor)))
+            ctx.stroke(Path(CGRect(x: 0, y: top, width: width, height: 0.5)), with: .color(.secondary.opacity(0.3)))
+            // waveform
+            let columns = max(1, Int(width))
+            let p = model.peaks(track: t, columns: columns, start: start, duration: dur)
+            let level = CGFloat(plan.trackGains[t])          // draw at the leveled size
+            let mid = top + laneHeight / 2, half = (laneHeight / 2 - 4) * level
+            var path = Path()
+            for c in 0..<min(columns, p.count / 2) {
+                let lo = CGFloat(p[2 * c]), hi = CGFloat(p[2 * c + 1])
+                let cap = 1 / max(level, 0.001)
+                path.move(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - min(cap, hi) * half))
+                path.addLine(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - max(-cap, lo) * half + 0.5))
+            }
+            ctx.stroke(path, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
+            // silence: dim the waveform
+            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
+                let r = CGRect(x: xs(m.startFrame), y: top, width: max(1, xs(m.endFrame) - xs(m.startFrame)), height: laneHeight)
+                ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(0.28)))
+            }
+        }
+        let lanesTop = rulerHeight, lanesBottom = rulerHeight + 2 * laneHeight
+
+        // Chapter regions in the chapter palette at full strength (the overview shows the same
+        // regions as tints): a band along the ruler's foot, and a wash over the selected chapter.
+        let placed = OverviewStrip.placedMarks(model)
+        let chapterColors = WaveformOverviewStyle.colorIndices(placed, duration: model.displayDuration)
+        for region in WaveformOverviewStyle.editorChapters(placed, duration: model.displayDuration,
+                                                           selectedID: model.selectedChapterID).regions {
+            let rx0 = max(-1, x(region.start, width)), rx1 = min(width + 1, x(region.end, width))
+            guard rx1 > rx0 else { continue }
+            ctx.fill(Path(CGRect(x: rx0, y: rulerHeight - 3, width: rx1 - rx0, height: 3)),
+                     with: .color(region.color.opacity(region.isSelected ? 1 : 0.7)))
+            if region.isSelected {
+                ctx.fill(Path(CGRect(x: rx0, y: lanesTop, width: rx1 - rx0, height: lanesBottom - lanesTop)),
+                         with: .color(region.color.opacity(0.08)))
+            }
+        }
+
+        // Tightened pauses (time removed from both tracks): striped bands
+        for c in plan.tightenCuts where model.showTightened && visible(c.startFrame, c.endFrame) {
+            let r = CGRect(x: xs(c.startFrame), y: lanesTop, width: max(1, xs(c.endFrame) - xs(c.startFrame)), height: lanesBottom - lanesTop)
+            ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(0.12)))
+            var stripes = Path()
+            var sx = r.minX - r.height
+            while sx < r.maxX { stripes.move(to: CGPoint(x: sx, y: r.maxY)); stripes.addLine(to: CGPoint(x: sx + r.height, y: r.minY)); sx += 8 }
+            ctx.drawLayer { layer in
+                layer.clip(to: Path(r))
+                layer.stroke(stripes, with: .color(EditPalette.cut.opacity(0.25)), lineWidth: 1)
+            }
+        }
+
+        // Edited timeline: a thin red line marks each join where a pause was removed
+        if model.collapsed {
+            var joins = Path()
+            for s in plan.segments where s.outputStart > 0 {
+                let jx = x(Double(s.outputStart) / rate, width)
+                guard jx >= 0, jx <= width else { continue }
+                joins.move(to: CGPoint(x: jx, y: lanesTop)); joins.addLine(to: CGPoint(x: jx, y: lanesBottom))
+            }
+            ctx.stroke(joins, with: .color(EditPalette.cut.opacity(0.55)), lineWidth: 1)
+        }
+
+        // Inserted room (edited timeline): light band across both tracks
+        if model.collapsed {
+            let gapSegs = plan.segments.filter(\.isGap)
+            let gapsSorted = plan.gaps.sorted { $0.atFrame < $1.atFrame }
+            for (seg, g) in zip(gapSegs, gapsSorted) {
+                let r = CGRect(x: x(Double(seg.outputStart) / rate, width), y: lanesTop,
+                               width: max(1, x(Double(seg.outputEnd) / rate, width) - x(Double(seg.outputStart) / rate, width)),
+                               height: lanesBottom - lanesTop)
+                guard r.maxX >= 0, r.minX <= width else { continue }
+                let selected = g.id == model.selectedGapID
+                ctx.fill(Path(r), with: .color(EditPalette.room.opacity(selected ? 0.3 : 0.2)))
+                ctx.stroke(Path(r), with: .color(EditPalette.room.opacity(selected ? 0.9 : 0.4)), style: StrokeStyle(lineWidth: selected ? 2 : 1, dash: [3, 3]))
+            }
+        }
+
+        // Moved clips: where they were (dashed) and where they play (solid)
+        for m in plan.moves {
+            let top = rulerHeight + CGFloat(m.track) * laneHeight
+            let selected = m.id == model.selectedMoveID
+            if visible(m.startFrame, m.endFrame) {
+                // where it moved from: the waveform is already blank there (see peaks); outline the spot
+                let from = CGRect(x: xs(m.startFrame), y: top + 1, width: max(2, xs(m.endFrame) - xs(m.startFrame)), height: laneHeight - 2)
+                ctx.stroke(Path(roundedRect: from.insetBy(dx: 0, dy: 5), cornerRadius: 3), with: .color(EditPalette.moved.opacity(0.6)),
+                           style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                if from.width > 60 {
+                    ctx.draw(Text("moved").font(.caption2).foregroundStyle(EditPalette.moved.opacity(0.8)), at: CGPoint(x: from.midX, y: from.midY))
+                }
+            }
+            let dest = plan.destination(m)
+            let d0 = x(model.displayTime(ofOutput: dest), width), d1 = x(model.displayTime(ofOutput: dest + m.lengthFrames), width)
+            guard d1 >= 0, d0 <= width else { continue }
+            let to = CGRect(x: d0, y: top + 3, width: max(3, d1 - d0), height: laneHeight - 6)
+            ctx.fill(Path(roundedRect: to, cornerRadius: 3), with: .color(EditPalette.moved.opacity(selected ? 0.32 : 0.2)))
+            ctx.stroke(Path(roundedRect: to, cornerRadius: 3), with: .color(EditPalette.moved), lineWidth: selected ? 2.5 : 1.2)
+            ctx.draw(Text("⇄").font(.caption2).foregroundStyle(EditPalette.moved), at: CGPoint(x: to.minX + 8, y: to.minY + 8))
+        }
+        if let g = model.moveGhost {
+            let top = rulerHeight + CGFloat(g.track) * laneHeight
+            let r = CGRect(x: x(g.start, width), y: top + 3, width: max(3, x(g.end, width) - x(g.start, width)), height: laneHeight - 6)
+            ctx.fill(Path(roundedRect: r, cornerRadius: 3), with: .color(EditPalette.moved.opacity(0.18)))
+            ctx.stroke(Path(roundedRect: r, cornerRadius: 3), with: .color(EditPalette.moved), style: StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
+        }
+
+        // Individual edits
+        for e in plan.edits where visible(e.startFrame, e.endFrame) && model.kindFilter.contains(e.kind) {
+            let x0 = xs(e.startFrame), x1 = max(xs(e.startFrame) + 2, xs(e.endFrame))
+            let rect: CGRect
+            switch e.scope {
+            case .track(let t): rect = CGRect(x: x0, y: rulerHeight + CGFloat(t) * laneHeight + 2, width: x1 - x0, height: laneHeight - 4)
+            case .both: rect = CGRect(x: x0, y: lanesTop + 2, width: x1 - x0, height: lanesBottom - lanesTop - 4)
+            }
+            let color = EditPalette.color(e.kind)
+            let selected = e.id == model.selectedEditID
+            let shape = Path(roundedRect: rect, cornerRadius: 3)
+            if e.isEnabled {
+                ctx.fill(shape, with: .color(color.opacity(selected ? 0.38 : 0.25)))
+                ctx.stroke(shape, with: .color(color), lineWidth: selected ? 2.5 : 1.2)
+            } else {
+                ctx.stroke(shape, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: selected ? 2.5 : 1.2, dash: [4, 3]))
+            }
+            if selected {
+                for hx in [rect.minX, rect.maxX] {
+                    let handle = CGRect(x: hx - 3, y: rect.midY - 12, width: 6, height: 24)
+                    ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(color))
+                }
+            }
+        }
+
+        // Chapter marks: a line across both lanes and a flag in the ruler
+        for c in model.visibleChapters {
+            let cx = x(model.displayTime(c), width)
+            guard cx >= -200, cx <= width + 2 else { continue }
+            let selected = c.id == model.selectedChapterID
+            let colorIndex = chapterColors[c.id] ?? 0
+            let color = EditPalette.laneChapter(colorIndex: colorIndex, status: c.status)
+            var line = Path()
+            line.move(to: CGPoint(x: cx, y: 0)); line.addLine(to: CGPoint(x: cx, y: lanesBottom))
+            let w: CGFloat = selected ? 2.5 : (c.status == .rejected ? 1 : 1.5)
+            ctx.stroke(line, with: .color(color.opacity(c.status == .rejected ? 0.6 : 1)),
+                       style: StrokeStyle(lineWidth: w, dash: c.status == .accepted ? [] : [5, 3]))
+            let title = c.title.isEmpty ? (c.keywords.isEmpty ? "Chapter" : c.keywords) : c.title
+            let label = ctx.resolve(Text(title).font(.caption2.weight(selected ? .bold : .regular)).foregroundStyle(EditPalette.chapterLabel(colorIndex: colorIndex, status: c.status)))
+            let size = label.measure(in: CGSize(width: 180, height: rulerHeight))
+            let flag = CGRect(x: cx, y: 2, width: min(180, size.width) + 8, height: rulerHeight - 4)
+            ctx.fill(Path(roundedRect: flag, cornerRadius: 3), with: .color(color.opacity(c.status == .pending ? 0.75 : 0.95)))
+            if c.status != .accepted {
+                ctx.stroke(Path(roundedRect: flag, cornerRadius: 3), with: .color(.white.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            }
+            if selected { ctx.stroke(Path(roundedRect: flag, cornerRadius: 3), with: .color(.primary), lineWidth: 1.5) }
+            ctx.drawLayer { layer in
+                layer.clip(to: Path(flag))
+                layer.draw(label, at: CGPoint(x: flag.minX + 4, y: flag.midY), anchor: .leading)
+            }
+        }
+
+        // Drag selection
+        if let sel = model.rangeSelection {
+            let x0 = x(model.displayTime(sel.start), width), x1 = x(model.displayTime(sel.end), width)
+            let r: CGRect
+            if let t = sel.track {
+                r = CGRect(x: min(x0, x1), y: rulerHeight + CGFloat(t) * laneHeight, width: abs(x1 - x0), height: laneHeight)
+            } else {
+                r = CGRect(x: min(x0, x1), y: lanesTop, width: abs(x1 - x0), height: lanesBottom - lanesTop)
+            }
+            ctx.fill(Path(r), with: .color(EditPalette.selection.opacity(0.18)))
+            ctx.stroke(Path(r), with: .color(EditPalette.selection.opacity(0.7)), lineWidth: 1)
+        }
+    }
+
+    private func drawRuler(_ ctx: GraphicsContext, width: CGFloat) {
+        let ticks = ViewportMath.rulerTickIntervals(viewportDuration: model.viewDuration, width: Double(width))
+        ctx.fill(Path(CGRect(x: 0, y: 0, width: width, height: rulerHeight)), with: .color(Color(nsColor: .windowBackgroundColor)))
+        var t = (model.viewStart / ticks.major).rounded(.down) * ticks.major
+        let end = model.viewStart + model.viewDuration
+        var path = Path()
+        while t <= end {
+            let px = x(t, width)
+            let isLabel = abs((t / ticks.label).rounded() * ticks.label - t) < 1e-6
+            path.move(to: CGPoint(x: px, y: rulerHeight - (isLabel ? 10 : 5)))
+            path.addLine(to: CGPoint(x: px, y: rulerHeight))
+            if isLabel {
+                ctx.draw(Text(MultitrackEditorModel.clock(t, tenths: ticks.label < 1)).font(.caption2).foregroundStyle(.secondary),
+                         at: CGPoint(x: px + 3, y: 7), anchor: .leading)
+            }
+            t += ticks.major
+        }
+        ctx.stroke(path, with: .color(.secondary.opacity(0.6)), lineWidth: 1)
+    }
+}
+
+/// AppKit view for precise mouse, scroll and pinch handling over the lanes.
+private struct LaneInteraction: NSViewRepresentable {
+    let model: MultitrackEditorModel
+    let width: CGFloat
+    let rulerHeight: CGFloat
+    let laneHeight: CGFloat
+
+    func makeNSView(context: Context) -> InteractionView {
+        let v = InteractionView()
+        v.owner = self
+        return v
+    }
+
+    func updateNSView(_ v: InteractionView, context: Context) { v.owner = self }
+
+    final class InteractionView: NSView {
+        var owner: LaneInteraction!
+        private enum Drag {
+            case none
+            case select(start: Double, track: Int?)
+            case handle(id: UUID, isStart: Bool)
+            case clip(id: UUID, grab: Int64)                                    // a moved clip
+            case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)  // drag the selection
+            case chapter(id: UUID, moved: Bool)                                 // a chapter mark
+        }
+        private var drag: Drag = .none
+        private var downPoint: CGPoint = .zero
+
+        override var isFlipped: Bool { true }
+        override var acceptsFirstResponder: Bool { false }
+
+        @MainActor private var model: MultitrackEditorModel { owner.model }
+
+        @MainActor private func time(_ x: CGFloat) -> Double {
+            model.viewStart + Double(x / max(1, bounds.width)) * model.viewDuration
+        }
+        @MainActor private func xFor(_ t: Double) -> CGFloat {
+            CGFloat((t - model.viewStart) / model.viewDuration) * bounds.width
+        }
+        private func lane(_ y: CGFloat) -> Int? {
+            let l = Int((y - owner.rulerHeight) / owner.laneHeight)
+            return y < owner.rulerHeight ? nil : (0...1).contains(l) ? l : nil
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .iBeam)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            MainActor.assumeIsolated {
+                let p = convert(event.locationInWindow, from: nil)
+                downPoint = p
+                // grab a handle of the selected edit?
+                if let e = model.selectedEdit {
+                    for (isStart, f) in [(true, e.startFrame), (false, e.endFrame)] {
+                        if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
+                            model.beginDrag()
+                            drag = .handle(id: e.id, isStart: isStart)
+                            return
+                        }
+                    }
+                }
+                // grab a chapter mark (its flag in the ruler, or the line itself)?
+                if let c = chapterHit(p) {
+                    model.beginDrag()
+                    drag = .chapter(id: c.id, moved: false)
+                    return
+                }
+                let display = time(p.x)
+                // grab a moved clip?
+                if let l = lane(p.y), let plan = model.plan {
+                    let o = model.outputFrame(ofDisplay: display)
+                    if let m = plan.moves.last(where: { $0.track == l && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }) {
+                        model.selectedEditID = nil
+                        model.selectedMoveID = m.id
+                        model.beginDrag()
+                        drag = .clip(id: m.id, grab: o - plan.destination(m))
+                        return
+                    }
+                }
+                // drag an existing selection to move it
+                if let sel = model.rangeSelection, let st = sel.track, lane(p.y) == st {
+                    let s0 = model.displayTime(sel.start), s1 = model.displayTime(sel.end)
+                    if display >= s0 && display <= s1 {
+                        drag = .moveSelection(selection: sel, start: display)
+                        return
+                    }
+                }
+                let both = event.modifierFlags.contains(.option) || p.y < owner.rulerHeight
+                drag = .select(start: model.sourceTime(display), track: both ? nil : lane(p.y))
+            }
+        }
+
+        /// The chapter mark under `p`: anywhere on its flag in the ruler, or within 3 pt of its line.
+        @MainActor private func chapterHit(_ p: CGPoint) -> ChapterMark? {
+            let marks = model.visibleChapters
+            if p.y < owner.rulerHeight {
+                // flags extend right of the line; the latest one starting left of the pointer wins
+                return marks.last { m in
+                    let mx = xFor(model.displayTime(m))
+                    return p.x >= mx - 4 && p.x <= mx + 120
+                }
+            }
+            return marks.min { abs(xFor(model.displayTime($0)) - p.x) < abs(xFor(model.displayTime($1)) - p.x) }
+                .flatMap { abs(xFor(model.displayTime($0)) - p.x) <= 3 ? $0 : nil }
+        }
+
+        @MainActor private func edit(_ e: ReviewEdit, coversLaneAt y: CGFloat) -> Bool {
+            switch e.scope {
+            case .both: return lane(y) != nil
+            case .track(let t): return lane(y) == t
+            }
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            MainActor.assumeIsolated {
+                let p = convert(event.locationInWindow, from: nil)
+                switch drag {
+                case .handle(let id, let isStart):
+                    let st = model.sourceTime(time(p.x))
+                    model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
+                case .clip(let id, let grab):
+                    model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
+                case .moveSelection(let sel, let start):
+                    let delta = time(p.x) - start
+                    model.moveGhost = (sel.track ?? 0, model.displayTime(sel.start) + delta, model.displayTime(sel.end) + delta)
+                case .chapter(let id, let moved):
+                    guard moved || abs(p.x - downPoint.x) > 3 else { return }
+                    drag = .chapter(id: id, moved: true)
+                    model.selectedChapterID = id
+                    model.moveChapter(id, toOutput: model.outputFrame(ofDisplay: max(0, time(p.x))), commit: false)
+                case .select(let start, let track):
+                    guard abs(p.x - downPoint.x) > 3 else { return }
+                    let t = model.sourceTime(time(p.x))
+                    model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
+                case .none: break
+                }
+                autoscroll(with: event)
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            MainActor.assumeIsolated {
+                let p = convert(event.locationInWindow, from: nil)
+                switch drag {
+                case .handle(let id, _):
+                    model.endDrag(id)
+                case .clip:
+                    model.endMoveDrag()
+                case .chapter(let id, let moved):
+                    if moved {
+                        model.endChapterDrag(id)
+                    } else {
+                        model.cancelDrag()
+                        model.rangeSelection = nil
+                        model.selectChapter(id, audition: event.clickCount >= 2)
+                    }
+                case .moveSelection:
+                    if let g = model.moveGhost, abs(p.x - downPoint.x) > 3 {
+                        model.moveSelection(toOutput: model.outputFrame(ofDisplay: g.start))
+                    } else {
+                        click(at: p, event: event)
+                    }
+                    model.moveGhost = nil
+                case .select:
+                    if abs(p.x - downPoint.x) <= 3 { click(at: p, event: event) }
+                case .none: break
+                }
+                drag = .none
+            }
+        }
+
+        @MainActor private func click(at p: CGPoint, event: NSEvent) {
+            model.rangeSelection = nil
+            let t = model.sourceTime(time(p.x))
+            let f = model.frame(t)
+            // clicking inside an edit selects it; otherwise move the playhead
+            if let l = lane(p.y),
+               let hit = model.plan?.edits.last(where: { e in
+                   guard model.kindFilter.contains(e.kind), f >= e.startFrame, f < e.endFrame else { return false }
+                   if case .track(let tr) = e.scope { return tr == l }
+                   return true
+               }) {
+                model.select(hit.id, audition: event.clickCount >= 2)
+                if event.clickCount < 2 { model.seek(to: t) }
+            } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
+                      let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
+                      let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
+                          .enumerated().first(where: { i, _ in plan.segments.filter(\.isGap).firstIndex(of: seg) == i })?.element {
+                model.selectedEditID = nil
+                model.selectedGapID = g.id
+            } else {
+                model.selectedEditID = nil
+                model.selectedMoveID = nil
+                model.selectedGapID = nil
+                model.seek(to: t)
+                if event.clickCount >= 2 { model.play(from: t) }
+            }
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            MainActor.assumeIsolated {
+                if event.modifierFlags.contains(.command) {
+                    let anchor = time(convert(event.locationInWindow, from: nil).x)
+                    model.zoom(by: pow(1.01, Double(event.scrollingDeltaY)), around: anchor)
+                    return
+                }
+                let dx = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) ? event.scrollingDeltaX : event.scrollingDeltaY
+                let points = event.hasPreciseScrollingDeltas ? dx : dx * 12
+                model.pan(by: -Double(points / max(1, bounds.width)) * model.viewDuration)
+            }
+        }
+
+        override func magnify(with event: NSEvent) {
+            MainActor.assumeIsolated {
+                let anchor = time(convert(event.locationInWindow, from: nil).x)
+                model.zoom(by: 1 + Double(event.magnification), around: anchor)
+            }
+        }
+    }
+}
+
+/// Whole-episode overview in the metadata window's style (`WaveformOverviewStyle`): chapter
+/// regions in the chapter palette, both tracks as rounded bars, edit ticks, and the visible window.
+/// Click or drag to navigate.
+struct OverviewStrip: View {
+    @Bindable var model: MultitrackEditorModel
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                // Waveform, chapters and edits don't depend on the playhead, so playback
+                // only redraws the chrome layer (as in the metadata window).
+                OverviewStripBase(model: model)
+                OverviewStripChrome(model: model)
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                let total = model.displayDuration
+                let t = Double(g.location.x / max(1, geo.size.width)) * total
+                model.viewStart = max(0, min(t - model.viewDuration / 2, total - model.viewDuration))
+            })
+        }
+        .help("Whole episode — click or drag to jump")
+    }
+
+    /// The model's chapter marks on the displayed timeline, for `WaveformOverviewStyle.editorChapters`.
+    @MainActor static func placedMarks(_ model: MultitrackEditorModel) -> [WaveformOverviewStyle.PlacedMark] {
+        model.visibleChapters.map { .init(id: $0.id, time: model.displayTime($0), status: $0.status) }
+    }
+}
+
+private struct OverviewStripBase: View {
+    @Bindable var model: MultitrackEditorModel
+
+    var body: some View {
+        Canvas { ctx, size in
+            let total = model.displayDuration
+            guard let plan = model.plan, total > 0 else { return }
+            let chapters = WaveformOverviewStyle.editorChapters(
+                OverviewStrip.placedMarks(model), duration: total, selectedID: model.selectedChapterID)
+            WaveformOverviewStyle.drawRegions(chapters.regions, duration: total, in: ctx, size: size)
+
+            // inserted room (edited timeline)
+            if model.collapsed {
+                for seg in plan.segments where seg.isGap {
+                    let x0 = WaveformOverviewStyle.x(Double(seg.outputStart) / plan.sampleRate, duration: total, width: size.width)
+                    let x1 = WaveformOverviewStyle.x(Double(seg.outputEnd) / plan.sampleRate, duration: total, width: size.width)
+                    ctx.fill(Path(CGRect(x: x0, y: 0, width: max(1, x1 - x0), height: size.height)),
+                             with: .color(EditPalette.room.opacity(0.3)))
+                }
+            }
+
+            // both tracks as rounded bars, one lane each
+            let columns = max(1, Int(size.width / WaveformOverviewStyle.barPitch))
+            let bars = WaveformOverviewStyle.barSamples(
+                fromMinMax: (0..<2).map { model.peaks(track: $0, columns: columns, start: 0, duration: total) })
+            let lane = size.height / 2
+            for (t, trackBars) in bars.enumerated() {
+                WaveformOverviewStyle.drawBars(trackBars, in: CGRect(x: 0, y: lane * CGFloat(t), width: size.width, height: lane), ctx: ctx)
+            }
+
+            // moved clips: an indigo bar along the top of their lane, at the destination
+            for m in plan.moves {
+                let dest = plan.destination(m)
+                let x0 = WaveformOverviewStyle.x(model.displayTime(ofOutput: dest), duration: total, width: size.width)
+                let x1 = WaveformOverviewStyle.x(model.displayTime(ofOutput: dest + m.lengthFrames), duration: total, width: size.width)
+                ctx.fill(Path(CGRect(x: x0, y: lane * CGFloat(m.track), width: max(1.5, x1 - x0), height: 2.5)),
+                         with: .color(EditPalette.moved))
+            }
+
+            // edits: ticks along the bottom in their kind's colour
+            for e in plan.edits where model.kindFilter.contains(e.kind) {
+                let ex = WaveformOverviewStyle.x(model.displayTime(Double(e.startFrame) / plan.sampleRate), duration: total, width: size.width)
+                ctx.fill(Path(CGRect(x: ex, y: size.height - 4, width: 1.5, height: 4)),
+                         with: .color(EditPalette.color(e.kind).opacity(e.isEnabled ? 1 : 0.4)))
+            }
+
+            WaveformOverviewStyle.drawBoundaries(chapters.boundaries, duration: total, in: ctx, size: size)
+        }
+    }
+}
+
+private struct OverviewStripChrome: View {
+    @Bindable var model: MultitrackEditorModel
+
+    var body: some View {
+        Canvas { ctx, size in
+            let total = model.displayDuration
+            guard model.plan != nil, total > 0 else { return }
+            WaveformOverviewStyle.drawViewport(
+                start: model.viewStart, end: min(total, model.viewStart + model.viewDuration),
+                duration: total, in: ctx, size: size)
+            let px = WaveformOverviewStyle.x(model.displayPlayhead, duration: total, width: size.width)
+            ctx.fill(Path(CGRect(x: px, y: 0, width: 1, height: size.height)), with: .color(.red))
+        }
+        .allowsHitTesting(false)
+    }
+}

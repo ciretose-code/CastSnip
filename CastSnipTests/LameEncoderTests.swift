@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import AVFoundation
 import LAME
 @testable import CastSnip
 
@@ -74,6 +75,43 @@ struct LameEncoderTests {
         let lowSize = try Data(contentsOf: low).count
         let highSize = try Data(contentsOf: high).count
         #expect(lowSize < highSize)
+    }
+
+    /// The show format: a 48 kHz source comes out 96 kbps CBR, mono, 44.1 kHz, at about
+    /// 0.72 MB per minute (96 000 bit/s x 60 / 8), the size of the published episodes.
+    @Test func showFormatIsMono44kAt96kbps() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-lame-show-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let input = directory.appendingPathComponent("tone48.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: input, duration: 6.0, sampleRate: 48_000)
+        let mono = directory.appendingPathComponent("mono.mp3")
+        let stereo = directory.appendingPathComponent("stereo.mp3")
+        try LameEncoder.encode(from: input, to: mono, bitrateKbps: 96, channels: .mono, outputSampleRate: 44_100)
+        try LameEncoder.encode(from: input, to: stereo, bitrateKbps: 96, channels: .stereo)
+
+        let file = try AVAudioFile(forReading: mono)
+        #expect(file.fileFormat.channelCount == 1)
+        #expect(file.fileFormat.sampleRate == 44_100)
+        #expect(abs(Double(file.length) / 44_100 - 6.0) < 0.1)
+        let s = try AVAudioFile(forReading: stereo)
+        #expect(s.fileFormat.channelCount == 2)
+        #expect(s.fileFormat.sampleRate == 48_000)
+
+        let bytes = Double(try Data(contentsOf: mono).count)
+        let perMinute = bytes / 6.0 * 60 / 1_000_000
+        #expect(abs(perMinute - 0.72) < 0.04, "\(perMinute) MB/min")
+        // MPEG-1 Layer III header: bitrate index 7 = 96 kbps, rate index 0 = 44.1 kHz, mode 3 = mono
+        let data = try Data(contentsOf: mono)
+        if let i = (0..<(data.count - 4)).first(where: { data[$0] == 0xFF && data[$0 + 1] & 0xE0 == 0xE0 }) {
+            #expect(data[i + 2] >> 4 == 7)
+            #expect((data[i + 2] >> 2) & 0x3 == 0)
+            #expect(data[i + 3] >> 6 == 3)
+        } else {
+            Issue.record("no MPEG frame header")
+        }
     }
 
     private func isMPEGAudio(_ data: Data) -> Bool {

@@ -7,8 +7,10 @@
 //  LAME remains a dynamic package product (LGPL); this file only configures
 //  and drives encode/flush.
 //
-//  CBR stereo at a chosen bitrate (default 192 kbps). Input sample rate is
-//  passed through (44.1 kHz stays 44.1 kHz). Mono sources are duplicated to stereo.
+//  CBR at a chosen bitrate (default 192 kbps), stereo or mono. The input sample
+//  rate is passed through unless an output rate is given (LAME resamples). Input is
+//  always fed as two channels (a mono source is duplicated); mono output is LAME's
+//  downmix of the two.
 //
 
 import AVFoundation
@@ -31,6 +33,8 @@ enum LameEncoder {
         from input: URL,
         to output: URL,
         bitrateKbps: Int = 192,
+        channels: EncodeChannels = .stereo,
+        outputSampleRate: Int? = nil,
         progress: ((Double) -> Void)? = nil
     ) throws {
         let audioFile = try AVAudioFile(forReading: input)
@@ -56,7 +60,11 @@ enum LameEncoder {
         }
         lame_set_in_samplerate(lame, Int32(format.sampleRate.rounded()))
         lame_set_num_channels(lame, 2)
-        lame_set_mode(lame, STEREO)
+        lame_set_mode(lame, channels == .mono ? MONO : STEREO)
+        // Always set the output rate: left to itself LAME lowers it for low bitrates
+        // (64 kbps stereo came out at 24 kHz, like episode 467).
+        let outRate = (outputSampleRate ?? 0) > 0 ? outputSampleRate! : Int(format.sampleRate.rounded())
+        lame_set_out_samplerate(lame, Int32(outRate))
         lame_set_brate(lame, Int32(bitrate))
         lame_set_VBR(lame, vbr_off)
         guard lame_init_params(lame) >= 0 else {

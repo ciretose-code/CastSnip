@@ -1,0 +1,126 @@
+//
+//  ChapterArtSettingsView.swift
+//  CastSnip
+//
+//  Settings → Chapter Art: which image model the Generate button uses, and its API key
+//  (kept in the login Keychain, never in files or logs). Each provider has a "Get a key…" link,
+//  a line on what the account needs, Test Key (one cheap read of the chosen model), and Paste,
+//  which recognizes whose key is on the clipboard, saves it and tests it.
+//
+
+import AppKit
+import AutoEditChapterArt
+import SwiftUI
+
+struct ChapterArtSettingsView: View {
+    var model: ChapterArtModel = .shared
+    @State private var keys: [ArtProvider: String] = [:]
+    @State private var saved: [ArtProvider: String] = [:]
+    @State private var pasteNote: String?
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Generate with", selection: Binding(get: { model.source }, set: { model.source = $0 })) {
+                    ForEach(ChapterArtModel.Source.all) { Text($0.displayName).tag($0) }
+                }
+                if model.source == .imagePlayground {
+                    Picker("Image Playground style", selection: Binding(get: { model.playgroundStyleID }, set: { model.playgroundStyleID = $0 })) {
+                        ForEach(ChapterArtModel.playgroundStyles, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    if !model.playgroundAvailable() {
+                        Label("Image Playground isn't available on this Mac: it needs Apple Intelligence turned on (System Settings → Apple Intelligence & Siri).",
+                              systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    }
+                } else {
+                    Picker("Model", selection: Binding(get: { model.model(for: model.provider) }, set: { model.setModel($0, for: model.provider) })) {
+                        ForEach(ChapterArtModel.models(model.provider), id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                HStack {
+                    Button("Paste Key from Clipboard") { paste() }
+                        .help("Recognizes a Gemini (AIza…) or OpenAI (sk-…) key on the clipboard, saves it in the Keychain and tests it")
+                    if let pasteNote { Text(pasteNote).font(.caption).foregroundStyle(.secondary) }
+                }
+            } footer: {
+                Text("Article images are found without a key. Image Playground runs on this Mac for free: Generate (✨) opens it with the chapter's subject and style, and the image you keep joins the strip. Gemini and OpenAI need an API key; each image is one paid request.")
+            }
+            Section {
+                TextEditor(text: Binding(get: { model.styleText }, set: { model.styleText = $0 }))
+                    .font(.callout)
+                    .frame(minHeight: 110)
+                HStack {
+                    Text(model.isHouseStyle ? "The Mostly Security house style, from the show logo." : "Custom style.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset to House Style") { model.resetStyle() }.disabled(model.isHouseStyle)
+                }
+            } header: {
+                Text("Style")
+            } footer: {
+                Text("Used for every chapter so the art looks like one set: Generate (any source) and Copy Prompt both include it. Image Playground gets its first sentence.")
+            }
+            ForEach(ArtProvider.allCases, id: \.self) { p in
+                Section {
+                    HStack {
+                        SecureField(model.hasKey(p) ? "Key saved in the Keychain" : "API key", text: Binding(get: { keys[p] ?? "" }, set: { keys[p] = $0 }))
+                        Button("Save") {
+                            let k = keys[p] ?? ""
+                            saved[p] = model.saveKey(k, for: p) ? "Saved \(ArtAPIKeys.masked(k))" : "Couldn't save to the Keychain"
+                            keys[p] = ""
+                            Task { await model.testKey(p, key: k) }
+                        }
+                        .disabled((keys[p] ?? "").trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Remove", role: .destructive) {
+                            model.saveKey("", for: p)
+                            saved[p] = "Removed"
+                        }
+                        .disabled(!model.hasKey(p))
+                    }
+                    HStack(spacing: 12) {
+                        Button("Get a key…") { openURL(p.keyPageURL) }
+                            .help(p.keyPageURL.absoluteString)
+                        Button("Billing…") { openURL(p.billingURL) }
+                            .help(p.billingURL.absoluteString)
+                        if let v = p.verificationURL {
+                            Button("Verify Organization…") { openURL(v) }.help(v.absoluteString)
+                        }
+                        Spacer()
+                        if model.checkingKeys.contains(p) { ProgressView().controlSize(.small) }
+                        Button("Test Key") { Task { await model.testKey(p, key: keys[p]) } }
+                            .disabled(model.checkingKeys.contains(p) || (!model.hasKey(p) && (keys[p] ?? "").isEmpty))
+                            .help("One read of \(model.model(for: p)) with this key: proves the key works without making an image")
+                    }
+                    .buttonStyle(.link)
+                    if let check = model.keyChecks[p] {
+                        Label(check.message, systemImage: check.isOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(check.isOK ? Color.green : Color.orange)
+                            .help(check.detail ?? "")
+                    } else if let s = saved[p] {
+                        Text(s).font(.caption).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text(p.displayName)
+                } footer: {
+                    Text(p.keyRequirements)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+
+    private func paste() {
+        let text = NSPasteboard.general.string(forType: .string)
+        Task {
+            switch await model.pasteKey(text) {
+            case .saved(let p, let masked): pasteNote = "Saved \(p == .gemini ? "Gemini" : "OpenAI") key \(masked)"
+            case .unrecognized: pasteNote = "The clipboard doesn't hold a Gemini (AIza…) or OpenAI (sk-…) key."
+            case .empty: pasteNote = "The clipboard is empty."
+            case .keychainFailed(let p): pasteNote = "Couldn't save the \(p.displayName) key to the Keychain."
+            }
+        }
+    }
+}
