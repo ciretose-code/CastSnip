@@ -193,7 +193,8 @@ public struct GeminiImageGenerator: ChapterArtGenerator {
             let err = json?["error"] as? [String: Any]
             let message = (err?["message"] as? String) ?? String(decoding: data.prefix(300), as: UTF8.self)
             // Account / key problems ("API key blocked", billing) are HTTP errors with advice, not content refusals.
-            if KeyChecker.classify(p, status: status, message: message) == .unexpected, isSafety(message) {
+            if KeyChecker.classify(p, status: status, message: message, code: (err?["code"] as? String) ?? "",
+                                   reasons: KeyChecker.reasons(err)) == .unexpected, isSafety(message) {
                 throw ArtGenerationError.refused(p, message)
             }
             throw ArtGenerationError.http(p, status, message)

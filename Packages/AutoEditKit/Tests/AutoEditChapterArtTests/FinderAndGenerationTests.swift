@@ -114,6 +114,15 @@ struct GenerationTests {
         await #expect(throws: ArtGenerationError.http(.gemini, 403, "API key not valid.")) { try await g.generate(prompt) }
         web.postResponse = (403, Data(#"{"error":{"code":403,"message":"Your API key is blocked by project policy.","status":"PERMISSION_DENIED"}}"#.utf8))
         await #expect(throws: ArtGenerationError.http(.gemini, 403, "Your API key is blocked by project policy.")) { try await g.generate(prompt) }
+        do {
+            _ = try await g.generate(prompt)
+            Issue.record("expected an error")
+        } catch let e as ArtGenerationError {
+            #expect(e.advice != nil, "account/key errors keep their advice")
+        } catch { Issue.record("unexpected error \(error)") }
+        // Structured reasons count even when the message reads like a safety refusal.
+        web.postResponse = (400, Data(#"{"error":{"code":400,"message":"Request blocked by policy check.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#.utf8))
+        await #expect(throws: ArtGenerationError.http(.gemini, 400, "Request blocked by policy check.")) { try await g.generate(prompt) }
         web.postResponse = (200, Data(#"{"id":"i","status":"failed","steps":[],"errors":[{"code":"x","message":"Internal failure"}]}"#.utf8))
         await #expect(throws: ArtGenerationError.badResponse(.gemini, "Internal failure")) { try await g.generate(prompt) }
         await #expect(throws: ArtGenerationError.missingKey(.gemini)) { try await GeminiImageGenerator(apiKey: "", http: web).generate(prompt) }
