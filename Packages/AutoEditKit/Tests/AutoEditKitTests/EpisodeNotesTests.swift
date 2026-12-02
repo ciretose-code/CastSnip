@@ -201,6 +201,23 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), data, "the notes file is never changed")
     }
 
+    /// `w:numId 0` means "no numbering" in Word; such a paragraph is plain text, not a list item.
+    func testDocxNumIdZeroIsNotAListItem() {
+        func p(_ num: Int, _ t: String) -> String {
+            "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"\(num)\"/></w:numPr></w:pPr><w:r><w:t>\(t)</w:t></w:r></w:p>"
+        }
+        let numIdFirst = "<w:p><w:pPr><w:numPr><w:numId w:val=\"0\"/><w:ilvl w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>plain2</w:t></w:r></w:p>"
+        let xml = "<w:document xmlns:w=\"w\"><w:body>\(p(1, "listed"))\(p(0, "plain"))\(numIdFirst)</w:body></w:document>"
+        let parser = NotesDocx.DocumentParser(rels: [:], styles: [:])
+        let x = XMLParser(data: Data(xml.utf8))
+        x.delegate = parser
+        XCTAssertTrue(x.parse())
+        XCTAssertEqual(parser.blocks.count, 3)
+        if case .listItem = parser.blocks[0].kind {} else { XCTFail("numId 1 should be a list item") }
+        if case .paragraph = parser.blocks[1].kind {} else { XCTFail("numId 0 should be a paragraph") }
+        if case .paragraph = parser.blocks[2].kind {} else { XCTFail("numId 0 before ilvl should be a paragraph") }
+    }
+
     /// A header that declares a huge (or ZIP64) uncompressed size is rejected without allocating it.
     func testDocxWithOversizedEntryIsRejected() throws {
         let doc = "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>"
