@@ -327,9 +327,17 @@ enum ArticleImageExtractor {
     static func isOffsite(_ target: URL, from page: URL) -> Bool {
         func site(_ u: URL) -> String {
             let labels = (u.host ?? "").lowercased().split(separator: ".")
-            // Only real second-level suffixes (co.uk, com.au, ac.jp, …) take three labels; "abc.fm" / "xyz.io" take two.
-            let secondLevel: Set<Substring> = ["co", "com", "org", "net", "gov", "edu", "ac", "or", "ne", "go"]
-            let n = labels.count >= 3 && labels.last!.count == 2 && secondLevel.contains(labels[labels.count - 2]) ? 3 : 2
+            // Compound public suffixes (co.uk, com.au, ac.jp, …) take three labels, but "com" is only special
+            // under the TLDs that actually define it.
+            let compound: [Substring: Set<Substring>] = [
+                "uk": ["co", "org", "ac", "gov", "me", "ltd", "plc", "net", "sch"], "au": ["com", "net", "org", "edu", "gov", "id"],
+                "jp": ["co", "ac", "or", "ne", "go", "ad"], "nz": ["co", "org", "net", "ac", "govt", "school"],
+                "br": ["com", "net", "org", "gov", "edu"], "in": ["co", "net", "org", "ac", "gov", "edu"],
+                "za": ["co", "org", "ac", "gov", "net"], "kr": ["co", "or", "go", "ac", "ne"], "cn": ["com", "net", "org", "gov", "edu"],
+                "hk": ["com", "org", "edu", "gov", "net"], "sg": ["com", "edu", "gov", "org", "net"], "tr": ["com", "org", "gov", "net", "edu"],
+                "mx": ["com", "org", "gob", "net", "edu"], "ar": ["com", "org", "gob", "net", "edu"], "tw": ["com", "org", "gov", "edu", "net"],
+            ]
+            let n = labels.count >= 3 && (compound[labels[labels.count - 1]]?.contains(labels[labels.count - 2]) ?? false) ? 3 : 2
             return labels.suffix(n).joined(separator: ".")
         }
         return site(target) != site(page)

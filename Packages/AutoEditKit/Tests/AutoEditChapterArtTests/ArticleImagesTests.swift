@@ -145,6 +145,8 @@ struct ArticleImagesTests {
         #expect(!off("https://www.bbc.co.uk/x", "https://news.bbc.co.uk/y"))
         #expect(off("https://foo.co.uk/x", "https://bar.co.uk/y"))
         #expect(off("https://abc.fm/x", "https://xyz.fm/y"))
+        #expect(!off("https://foo.com.fm/x", "https://bar.com.fm/y"))   // "com" is only a suffix label under TLDs that define it
+        #expect(off("https://foo.com.au/x", "https://bar.com.au/y"))
     }
 
     @Test(.timeLimit(.minutes(1))) func dedupeKeyIgnoresSizeVariants() {
