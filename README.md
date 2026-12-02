@@ -24,6 +24,15 @@ This was built for the Mostly Security podcast, and some of it is tuned to that 
 
 Your own show's name, authors and file prefix go in Settings → Show. Nothing about a show is built in. For Debug builds you can preset them in `Configs/Local.xcconfig` (see `Local.xcconfig.example`); Release builds ignore that.
 
+### Licenses and attribution
+
+CastSnip's code is MIT licensed ([LICENSE](LICENSE)). It links the LAME MP3 encoder (LGPL) and otherwise uses only Apple frameworks; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details and what to ship with a release.
+
+Two things are **not** covered by the MIT license or are worth checking before you redistribute:
+
+- **Trained models.** The built-in filler, chapter and title models were trained on recordings and transcripts of the Mostly Security podcast. Make sure you have the right to share them, or install your own models instead.
+- **Images.** Chapter art finds images on the articles you link, and AI generation uses your own Gemini or OpenAI account and is subject to their terms. You are responsible for having the right to use any image you publish. The show's logo and branding are not licensed for reuse.
+
 ## Building
 
 ### Maintainers
