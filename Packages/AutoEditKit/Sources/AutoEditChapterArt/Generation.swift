@@ -307,11 +307,17 @@ public enum ArtAPIKeys {
     @discardableResult
     public static func setKeychainKey(_ key: String?, for provider: ArtProvider) -> OSStatus {
         let base: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: provider.keychainAccount]
-        SecItemDelete(base as CFDictionary)
-        guard let key = key?.trimmed, !key.isEmpty else { return errSecSuccess }
+        guard let key = key?.trimmed, !key.isEmpty else {
+            let status = SecItemDelete(base as CFDictionary)
+            return status == errSecItemNotFound ? errSecSuccess : status
+        }
+        let label = "Chapter art: \(provider.displayName)"
+        // Update in place so a failed write never destroys the key that was already saved.
+        let updated = SecItemUpdate(base as CFDictionary, [kSecValueData: Data(key.utf8), kSecAttrLabel: label] as CFDictionary)
+        guard updated == errSecItemNotFound else { return updated }
         var add = base
         add[kSecValueData] = Data(key.utf8)
-        add[kSecAttrLabel] = "Chapter art: \(provider.displayName)"
+        add[kSecAttrLabel] = label
         return SecItemAdd(add as CFDictionary, nil)
     }
 
