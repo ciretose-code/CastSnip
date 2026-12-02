@@ -201,6 +201,26 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), data, "the notes file is never changed")
     }
 
+    /// A header that declares a huge (or ZIP64) uncompressed size is rejected without allocating it.
+    func testDocxWithOversizedEntryIsRejected() throws {
+        let doc = "<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>"
+        let url = tempFile("docx")
+        try TestZip.write(["word/document.xml": Data(doc.utf8)], to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var bytes = [UInt8](try Data(contentsOf: url))
+        XCTAssertNotNil(NotesDocx.blocks(from: Data(bytes)), "the untouched archive reads")
+        let cd = try XCTUnwrap((0..<(bytes.count - 4)).first { bytes[$0] == 0x50 && bytes[$0 + 1] == 0x4B && bytes[$0 + 2] == 0x01 && bytes[$0 + 3] == 0x02 })
+        for k in 24..<28 { bytes[cd + k] = 0xFF }   // uncompressed size = 0xFFFFFFFF
+        XCTAssertNil(NotesDocx.blocks(from: Data(bytes)))
+        for k in 24..<28 { bytes[cd + k] = 0 }
+        bytes[cd + 27] = 0x7F                        // ~2 GB: over the cap
+        XCTAssertNil(NotesDocx.blocks(from: Data(bytes)))
+        // A smaller declared size than the real content must not be accepted as (truncated) XML.
+        for k in 24..<28 { bytes[cd + k] = 0 }
+        bytes[cd + 24] = 10
+        XCTAssertNil(NotesDocx.blocks(from: Data(bytes)))
+    }
+
     /// A .docx shaped like a Google Docs download: Title, Heading2 groups, Heading3 topics,
     /// w:hyperlink runs (through relationships, one Google redirect), a HYPERLINK field,
     /// numbered paragraphs, a bold run.
