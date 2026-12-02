@@ -163,5 +163,4 @@ public struct ChapterArtLabel: Codable, Sendable, Equatable {
             try? dec.decode(ChapterArtLabel.self, from: Data($0.utf8))
         }
     }
-    }
 }
