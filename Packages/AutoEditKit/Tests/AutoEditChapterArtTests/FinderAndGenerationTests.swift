@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import AutoEditChapterArt
 
+extension ImageAnalysisTests {
 /// Everything runs against `FakeWeb`: no network, no keys, no Keychain.
 struct ChapterArtFinderTests {
     @Test(.timeLimit(.minutes(2))) func ranksPrimaryLeadThenSecondaryLeadThenTheRest() async {
@@ -155,3 +156,4 @@ struct GenerationTests {
         #expect(e.contains("OPENAI_API_KEY") && e.contains("Settings"))
     }
 }
+}   // ImageAnalysisTests

@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import AutoEditChapterArt
 
+extension ImageAnalysisTests {
 struct DroppedAndPromptTests {
     @Test func chatTextIsTheGeneratePromptWithPrefixAndLink() {
         let p = ArtPrompt(chapterTitle: "Truck Brakes", topicHeading: "Trailer brake controllers", articleDescription: "A phone can command the brakes.")
@@ -48,3 +49,4 @@ struct DroppedAndPromptTests {
         #expect(json.contains("\"copyPrompt\""))
     }
 }
+}   // ImageAnalysisTests

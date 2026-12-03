@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import AutoEditChapterArt
 
+extension ImageAnalysisTests {
 struct HouseStyleTests {
     @Test func houseStyleNamesThePaletteAndWhatToAvoid() {
         let s = ArtPrompt.houseStyle
@@ -39,3 +40,4 @@ struct HouseStyleTests {
         #expect(throws: ImageDecodeError.undecodable) { try ArtCandidate.generated(Data("x".utf8), rank: 1, generator: "g", prompt: nil) }
     }
 }
+}   // ImageAnalysisTests

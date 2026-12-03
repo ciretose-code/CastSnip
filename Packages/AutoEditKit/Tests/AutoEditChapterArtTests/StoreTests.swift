@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import AutoEditChapterArt
 
+extension ImageAnalysisTests {
 struct ChapterArtStoreTests {
     func tempDir() -> URL {
         let d = FileManager.default.temporaryDirectory.appendingPathComponent("art-store-\(UUID().uuidString)", isDirectory: true)
@@ -80,3 +81,4 @@ struct ChapterArtStoreTests {
         #expect(try ChapterArtLabel.read(file).count == 1)
     }
 }
+}   // ImageAnalysisTests

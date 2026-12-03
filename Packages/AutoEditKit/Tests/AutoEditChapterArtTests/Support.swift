@@ -1,8 +1,17 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Testing
 import UniformTypeIdentifiers
 @testable import AutoEditChapterArt
+
+/// Parent of every suite whose tests crop an image, so that those tests run one at a time.
+///
+/// `SquareCropper` blocks its thread inside Vision, and Vision needs a free thread from the same pool to
+/// finish. When as many tests are waiting on it as the Mac has cores, none can finish and the run hangs;
+/// a test's own time limit cannot fire either. Add a suite that crops an image inside an
+/// `extension ImageAnalysisTests`.
+@Suite(.serialized) struct ImageAnalysisTests {}
 
 /// Synthetic images: a dark textured background with a bright subject block.
 enum TestImages {

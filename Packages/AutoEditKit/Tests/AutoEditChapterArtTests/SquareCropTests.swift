@@ -3,6 +3,7 @@ import Foundation
 import Testing
 @testable import AutoEditChapterArt
 
+extension ImageAnalysisTests {
 struct SquareCropTests {
     typealias A = SquareCropper.Analysis
 
@@ -118,3 +119,4 @@ struct HandCropTests {
         #expect(try ChapterArtLabel.read(file).first?.crop == [10, 20, 300, 300])
     }
 }
+}   // ImageAnalysisTests
