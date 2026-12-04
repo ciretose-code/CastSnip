@@ -196,7 +196,9 @@ struct CastSnipApp: App {
                 .disabled(releaseChecks.isChecking)
             }
             #else
-            CommandGroup(after: .appSettings) {
+            // Replace the system Settings… command to keep a single ⌘, shortcut.
+            // UIKit rejects duplicate shortcuts while building the main menu.
+            CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { pad.showSettings = true }
                     .keyboardShortcut(",", modifiers: .command)
             }
