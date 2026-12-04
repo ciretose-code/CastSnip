@@ -43,6 +43,26 @@ enum PadNavigation {
         written ? remaining : [.ask]
     }
 
+    /// Where an autosave may write: the file the loaded episode came from, and only while that
+    /// is also the file the window is on. Right after another file is opened the window already
+    /// names the new file while the old episode is still loaded; writing then would put the old
+    /// episode's audio and tags into the new file, so there is no target until the load is done.
+    static func autosaveTarget(window: URL?, loaded: URL?) -> URL? {
+        guard let loaded else { return nil }
+        guard let window else { return loaded }
+        return window.standardizedFileURL == loaded.standardizedFileURL ? loaded : nil
+    }
+
+    /// The name a dropped file's staged copy gets. `suggested` comes from the app the file was
+    /// dragged from, so only its last path component is used: a name with folders or ".." in it
+    /// must not be able to place the copy outside the holding folder.
+    static func stagedDropName(suggested: String?, temporary: URL) -> String {
+        let ext = temporary.pathExtension
+        let last = suggested.map { ($0 as NSString).lastPathComponent } ?? ""
+        guard !["", ".", "..", "/"].contains(last) else { return temporary.lastPathComponent }
+        return ext.isEmpty ? last : last + "." + ext
+    }
+
     /// What a tap on an Imported row does: open the file, or (in Select mode) toggle it for a
     /// host-track pair (at most two).
     static func tap(_ url: URL, selecting: Bool, selection: inout Set<URL>) -> URL? {

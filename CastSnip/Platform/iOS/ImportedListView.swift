@@ -194,7 +194,7 @@ enum PadDrop {
             _ = p.loadFileRepresentation(forTypeIdentifier: type) { tmp, _ in
                 guard let tmp else { return }
                 let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
-                let copy = holding.appendingPathComponent(p.suggestedName.map { $0 + "." + tmp.pathExtension } ?? tmp.lastPathComponent)
+                let copy = holding.appendingPathComponent(PadNavigation.stagedDropName(suggested: p.suggestedName, temporary: tmp))
                 do {
                     try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
                     try FileManager.default.copyItem(at: tmp, to: copy)

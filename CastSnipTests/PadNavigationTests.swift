@@ -40,6 +40,36 @@ struct PadNavigationTests {
         #expect(!PadNavigation.afterAutosave(written: false, remaining: [.leave, .leave]).contains(.leave))
     }
 
+    @Test func autosaveOnlyWritesTheLoadedEpisodeIntoItsOwnFile() {
+        // steady state: the window is on the loaded file
+        #expect(PadNavigation.autosaveTarget(window: mp3, loaded: mp3) == mp3)
+        #expect(PadNavigation.autosaveTarget(window: nil, loaded: mp3) == mp3)
+        // another file was just opened and is still loading: the old episode must not be
+        // written into the new file, and there is nowhere else it should go without asking
+        let next = URL(fileURLWithPath: "/tmp/Imported/next.mp3")
+        #expect(PadNavigation.autosaveTarget(window: next, loaded: mp3) == nil)
+        // nothing loaded: nothing to write
+        #expect(PadNavigation.autosaveTarget(window: next, loaded: nil) == nil)
+        // the same file spelled two ways is still the same file
+        let dotted = URL(fileURLWithPath: "/tmp/Imported/../Imported/mostlysecurity464.mp3")
+        #expect(PadNavigation.autosaveTarget(window: dotted, loaded: mp3) == mp3)
+    }
+
+    @Test func droppedFileNameCannotLeaveTheHoldingFolder() {
+        let temp = URL(fileURLWithPath: "/tmp/provider/CFNetworkDownload_x.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: "Episode 12", temporary: temp) == "Episode 12.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: nil, temporary: temp) == "CFNetworkDownload_x.mp3")
+        for hostile in ["../../Documents/Imported/episode", "/var/mobile/episode", "a/b/../../../episode", "..", "../", "/", ""] {
+            let name = PadNavigation.stagedDropName(suggested: hostile, temporary: temp)
+            #expect(!name.contains("/"), "\(hostile) gave \(name)")
+            #expect(name != ".." && name != "." && !name.isEmpty)
+            let holding = URL(fileURLWithPath: "/tmp/Dropped-1", isDirectory: true)
+            #expect(holding.appendingPathComponent(name).standardizedFileURL.deletingLastPathComponent().path == holding.standardizedFileURL.path)
+        }
+        #expect(PadNavigation.stagedDropName(suggested: "../../Documents/Imported/episode", temporary: temp) == "episode.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: "notes", temporary: URL(fileURLWithPath: "/tmp/x")) == "notes")
+    }
+
     @Test func coldLaunchWithAURLBeatsRestore() {
         let gate = LaunchRestoreGate()
         gate.noteIncoming()

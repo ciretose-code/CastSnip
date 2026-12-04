@@ -129,13 +129,18 @@ extension CastSnipApp {
     /// False only when there were edits to write and writing them failed.
     @discardableResult
     func autosave() -> Bool {
-        guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = fileURL ?? podcastAudioFile.podcast.url else { return true }
+        guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = autosaveURL else { return true }
         return write(to: url, includeTags: true)
+    }
+
+    /// The loaded episode's own file, while the window is still on it (see `PadNavigation.autosaveTarget`).
+    var autosaveURL: URL? {
+        PadNavigation.autosaveTarget(window: fileURL, loaded: podcastAudioFile.podcast.url)
     }
 
     /// The open file is the app's own MP3 copy, so edits can be written into it without asking.
     var canAutosave: Bool {
-        guard let url = fileURL ?? podcastAudioFile.podcast.url else { return false }
+        guard let url = autosaveURL else { return false }
         return Self.isOwnFile(url) && podcastAudioFile.canSaveInPlace(to: url)
     }
 
