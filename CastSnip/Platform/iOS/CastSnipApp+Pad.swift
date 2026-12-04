@@ -120,9 +120,8 @@ extension CastSnipApp {
             autosave()
             SessionRestore.save(url: fileURL ?? podcastAudioFile.podcast.url, playhead: SessionRestore.currentPlayhead)
         case .active:
-            let stopped = BackgroundWork.shared.interrupted
-            BackgroundWork.shared.resumeInterrupted()
-            if !stopped.isEmpty { pad.show("Picked up where you left off: \(stopped.joined(separator: ", ")).") }
+            let restarted = BackgroundWork.shared.resumeInterrupted()
+            if !restarted.isEmpty { pad.show("Picked up where you left off: \(restarted.joined(separator: ", ")).") }
         default:
             break
         }
@@ -326,24 +325,39 @@ extension CastSnipApp {
     /// Writes the clips into a folder in Exports and offers the share sheet. If the system stops
     /// the export in the background, it starts again on return.
     private func runAircheckExport(from source: URL, chapters: [Chapter]) {
-        guard let folder = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips") else { return }
+        let folder: URL
+        do {
+            folder = try ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips")
+        } catch {
+            pad.progressTitle = nil
+            logger.error("Aircheck export destination failed: \(error.localizedDescription)")
+            podcastAudioFile.errorMessage = error.localizedDescription
+            return
+        }
+
         pad.progressTitle = "Exporting chapter clips…"
+        let backgroundWork = BackgroundWork.shared
+        var job: BackgroundWork.Job?
         let work = Task { @MainActor in
+            guard let job else { return }
             do {
-                let clips = try await AircheckExporter.exportFolder(from: source, chapters: chapters, to: folder)
+                let staged = try await AircheckExporter.stageFolder(from: source, chapters: chapters)
+                defer { staged.discard() }
+                let clips = try staged.publish(to: folder)
+                backgroundWork.end(job)
                 pad.progressTitle = nil
                 PlatformWorkspace.revealOrShare(clips)
-            } catch is CancellationError {
-                // Stopped in the background: the restarted export owns the progress overlay.
             } catch {
+                // An expired attempt leaves the overlay to its replacement.
+                guard !Task.isCancelled else { return }
+                backgroundWork.end(job, success: false)
                 pad.progressTitle = nil
                 logger.error("Aircheck export failed: \(error.localizedDescription)")
                 podcastAudioFile.errorMessage = error.localizedDescription
             }
         }
-        let job = BackgroundWork.shared.begin("Exporting chapter clips", cancel: { work.cancel() },
-                                              resume: { self.runAircheckExport(from: source, chapters: chapters) })
-        Task { await work.value; BackgroundWork.shared.end(job) }
+        job = backgroundWork.begin("Exporting chapter clips", cancel: { work.cancel() },
+                                   resume: { self.runAircheckExport(from: source, chapters: chapters) })
     }
 }
 

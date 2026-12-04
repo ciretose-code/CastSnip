@@ -21,7 +21,10 @@ struct BackgroundWorkTests {
         let work = BackgroundWork()
         var cancelled = false
         var resumed = false
-        let job = work.begin("Encoding show.mp3", cancel: { cancelled = true }, resume: { resumed = true })
+        let job = work.begin("Encoding show.mp3", cancel: { cancelled = true }, resume: {
+            resumed = true
+            work.begin("Encoding show.mp3", cancel: {})
+        })
         let task = FakeContinuedTask()
         job.continued = task
 
@@ -31,14 +34,16 @@ struct BackgroundWorkTests {
         #expect(job.continued == nil)
         #expect(cancelled)
         #expect(!work.isBusy)
-        #expect(work.interrupted == ["Encoding show.mp3"])
+        #expect(!resumed)
 
         // The job's own cleanup after cancellation must not complete the task again.
         work.end(job, success: false)
         #expect(task.completions == [false])
 
-        work.resumeInterrupted()
+        #expect(work.resumeInterrupted() == ["Encoding show.mp3"])
         #expect(resumed)
+        #expect(work.resumeInterrupted().isEmpty)
+        for replacement in work.running { work.end(replacement) }
     }
 
     @Test func expiredJobWithoutRestartIsNotReportedAsPickedUp() {
@@ -50,7 +55,35 @@ struct BackgroundWorkTests {
 
         #expect(cancelled)
         #expect(!work.isBusy)
-        #expect(work.interrupted.isEmpty, "nothing restarts, so nothing is reported as picked up")
+        #expect(work.resumeInterrupted().isEmpty)
+    }
+
+    @Test func failedRestartIsNotReportedAsPickedUp() {
+        let work = BackgroundWork()
+        var triedToRestart = false
+        let job = work.begin("Exporting chapter clips", cancel: {}, resume: { triedToRestart = true })
+        let otherJob = work.begin("Suggesting titles", cancel: {})
+        defer { work.end(otherJob) }
+
+        work.continuedTaskExpired(job)
+
+        #expect(work.resumeInterrupted().isEmpty)
+        #expect(triedToRestart)
+        #expect(work.running.map(\.id) == [otherJob.id])
+    }
+
+    @Test func expiryAfterCompletionDoesNotQueueARestart() {
+        let work = BackgroundWork()
+        var cancelled = false
+        let job = work.begin("Exporting chapter clips", cancel: { cancelled = true }, resume: {
+            work.begin("Exporting chapter clips", cancel: {})
+        })
+
+        work.end(job)
+        work.continuedTaskExpired(job)
+
+        #expect(!cancelled)
+        #expect(work.resumeInterrupted().isEmpty)
     }
 
     @Test func endCompletesContinuedTaskWithResult() {

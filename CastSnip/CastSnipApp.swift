@@ -71,6 +71,10 @@ struct CastSnipApp: App {
     #if os(iOS)
     @Environment(\.scenePhase) private var scenePhase
     @State var pad = PadAppState()
+
+    init() {
+        AircheckExporter.removeAbandonedAttempts()
+    }
     #endif
     
     var body: some Scene {

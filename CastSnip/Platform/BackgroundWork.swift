@@ -57,16 +57,14 @@ final class BackgroundWork {
     }
 
     private(set) var running: [Job] = []
-    /// Jobs the system stopped in the background that run again on return.
-    private(set) var interrupted: [String] = []
-    @ObservationIgnored private var toResume: [() -> Void] = []
+    private var toResume: [(name: String, start: () -> Void)] = []
     /// Shown while work runs and the app is in the background or comes back.
     static let slowerNote = "Work continues for a short while in the background, more slowly. Keep CastSnip open to finish sooner."
 
     var isBusy: Bool { !running.isEmpty }
 
-    /// Starts tracking a job. `cancel` stops it; `resume` (if given) runs it again when the app
-    /// returns after the system stopped it. Call `end` when the job finishes or fails.
+    /// Starts tracking a job. `cancel` stops it; `resume` (if given) starts and registers a
+    /// replacement synchronously when the app returns. Call `end` when the job finishes or fails.
     @discardableResult
     func begin(_ name: String, continued: Bool = false, cancel: @escaping () -> Void, resume: (() -> Void)? = nil) -> Job {
         let job = Job(name: name, cancel: cancel, resume: resume)
@@ -111,9 +109,8 @@ final class BackgroundWork {
     private func expire(_ job: Job) {
         guard running.contains(where: { $0 === job }) else { return }
         job.cancel()
-        if let r = job.resume {
-            interrupted.append(job.name)   // shown as picked up on return, so only jobs that restart
-            toResume.append(r)
+        if let resume = job.resume {
+            toResume.append((job.name, resume))
         }
         end(job, success: false)
     }
@@ -123,12 +120,15 @@ final class BackgroundWork {
         expire(job)
     }
 
-    /// The app is in front again: run the jobs the system stopped.
-    func resumeInterrupted() {
+    /// Runs queued restarts and returns the names of jobs that started a replacement.
+    func resumeInterrupted() -> [String] {
         let jobs = toResume
         toResume = []
-        interrupted = []
-        for r in jobs { r() }
+        return jobs.compactMap { job in
+            let runningIDs = Set(running.map(\.id))
+            job.start()
+            return running.contains { !runningIDs.contains($0.id) } ? job.name : nil
+        }
     }
 
     #if os(iOS)

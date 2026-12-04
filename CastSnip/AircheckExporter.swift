@@ -58,17 +58,62 @@ enum AircheckExporter {
         return urls
     }
 
-    /// Writes the clips into a hidden folder beside `folder` and moves it into place once every
-    /// clip is written, so an export stopped part-way never leaves a half-filled folder under the
-    /// real name. Returns the clips at their final location (`folder`, or a free name beside it).
-    static func exportFolder(from source: URL, chapters: [Chapter], to folder: URL) async throws -> [URL] {
-        var names: [String] = []
-        let final = try await ExportsFolder.writeAtomically(to: folder) { staging in
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            names = try await export(from: source, chapters: chapters, to: staging).map(\.lastPathComponent)
-            return staging
+    private static var stagingDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ChapterClipExports", isDirectory: true)
+    }
+
+    struct StagedFolder {
+        fileprivate let directory: URL
+        fileprivate let filenames: [String]
+
+        /// Publishes the complete folder. The caller can finish its background job in the same
+        /// main-actor turn, before an expiration handler can queue a restart.
+        @MainActor
+        func publish(to folder: URL) throws -> [URL] {
+            try Task.checkCancellation()
+            let final = ImportedFilesStore.freeName(folder.lastPathComponent, in: folder.deletingLastPathComponent())
+            try FileManager.default.moveItem(at: directory, to: final)
+            return filenames.map { final.appendingPathComponent($0) }
         }
-        return names.map { final.appendingPathComponent($0) }
+
+        func discard() {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    /// Writes each attempt into its own folder. The caller discards it when finished.
+    static func stageFolder(from source: URL, chapters: [Chapter],
+                            in stagingRoot: URL = stagingDirectory) async throws -> StagedFolder {
+        let directory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            let clips = try await export(from: source, chapters: chapters, to: directory)
+            return StagedFolder(directory: directory, filenames: clips.map(\.lastPathComponent))
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    /// Clears unfinished exports at process launch, before any new attempts can start.
+    static func removeAbandonedAttempts(in stagingRoot: URL = stagingDirectory, legacyExports: URL = ExportsFolder.url) {
+        let files = FileManager.default
+        try? files.removeItem(at: stagingRoot)
+
+        // Earlier clip exports staged folders in Exports alongside the encoder's temporary files.
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let entries = (try? files.contentsOfDirectory(at: legacyExports, includingPropertiesForKeys: Array(keys))) ?? []
+        let prefix = ".partial-"
+        for entry in entries where entry.lastPathComponent.hasPrefix(prefix) {
+            let name = entry.lastPathComponent.dropFirst(prefix.count)
+            guard UUID(uuidString: String(name.prefix(36))) != nil,
+                  name.dropFirst(36).first == "-",
+                  name.dropFirst(37).range(of: #" Clips( [0-9]+)?$"#, options: .regularExpression) != nil,
+                  let values = try? entry.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
+            try? files.removeItem(at: entry)
+        }
     }
 
     private static func exportChapter(from source: URL, chapter: Chapter, to directory: URL) throws -> URL {

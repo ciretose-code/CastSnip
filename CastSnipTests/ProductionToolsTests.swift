@@ -375,33 +375,88 @@ struct AircheckExporterTests {
         await #expect(throws: CancellationError.self) { _ = try await export.value }
     }
 
-    @Test func clipsFolderAppearsOnlyWhenEveryClipIsWritten() async throws {
+    @Test @MainActor func clipsFolderAppearsOnlyWhenEveryClipIsWritten() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("castsnip-aircheck-folder-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let source = directory.appendingPathComponent("source.wav")
+        let basename = String(repeating: "a", count: 220)
+        let source = directory.appendingPathComponent(basename + ".wav")
         try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
         let midroll = Chapter(title: "Midroll", startTime: 500, endTime: 1_500)
         let closer = Chapter(title: "Closer", startTime: 1_500, endTime: 2_500)
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let folder = directory.appendingPathComponent(basename + " Clips", isDirectory: true)
 
-        let clips = try await AircheckExporter.exportFolder(from: source, chapters: [midroll, closer],
-                                                            to: directory.appendingPathComponent("show Clips"))
+        let staged = try await AircheckExporter.stageFolder(from: source, chapters: [midroll, closer], in: stagingRoot)
+        defer { staged.discard() }
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        let clips = try staged.publish(to: folder)
         #expect(clips.map(\.lastPathComponent) == [AircheckExporter.filename(for: midroll),
                                                   AircheckExporter.filename(for: closer)])
         for clip in clips {
-            #expect(clip.deletingLastPathComponent().lastPathComponent == "show Clips")
+            #expect(clip.deletingLastPathComponent().path == folder.path)
             #expect(FileManager.default.fileExists(atPath: clip.path))
         }
 
         let stopped = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            return try await AircheckExporter.exportFolder(from: source, chapters: [midroll, closer],
-                                                           to: directory.appendingPathComponent("other Clips"))
+            let attempt = try await AircheckExporter.stageFolder(from: source, chapters: [midroll, closer], in: stagingRoot)
+            attempt.discard()
         }
         await #expect(throws: CancellationError.self) { _ = try await stopped.value }
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
-        #expect(names == ["show Clips", "source.wav"], "no staging folder or half-filled folder left behind")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stagingRoot.path).isEmpty)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(Set(names) == ["Staging", folder.lastPathComponent, source.lastPathComponent])
+    }
+
+    @Test @MainActor func cancellationAfterWritingPreventsPublication() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-late-cancel-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 1)
+        let chapter = Chapter(title: "Intro", startTime: 0, endTime: 500)
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let folder = directory.appendingPathComponent("show Clips", isDirectory: true)
+
+        let stopped = Task { @MainActor in
+            let attempt = try await AircheckExporter.stageFolder(from: source, chapters: [chapter], in: stagingRoot)
+            defer { attempt.discard() }
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try attempt.publish(to: folder)
+        }
+
+        await #expect(throws: CancellationError.self) { _ = try await stopped.value }
+        #expect(!files.fileExists(atPath: folder.path))
+        #expect(try files.contentsOfDirectory(atPath: stagingRoot.path).isEmpty)
+    }
+
+    @Test func launchCleanupRemovesOnlyAbandonedClipExports() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-abandoned-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: directory) }
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let exports = directory.appendingPathComponent("Exports", isDirectory: true)
+        let abandoned = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let legacy = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show Clips 2", isDirectory: true)
+        let published = exports.appendingPathComponent("show Clips", isDirectory: true)
+        let unrelated = exports.appendingPathComponent(".partial-\(UUID().uuidString)-other", isDirectory: true)
+        let partialEncode = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show.mp3")
+        for folder in [abandoned, legacy, published, unrelated] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: folder.appendingPathComponent("clip.wav"))
+        }
+        try Data([1]).write(to: partialEncode)
+
+        AircheckExporter.removeAbandonedAttempts(in: stagingRoot, legacyExports: exports)
+
+        #expect(!files.fileExists(atPath: stagingRoot.path))
+        let remaining = try files.contentsOfDirectory(atPath: exports.path)
+        #expect(Set(remaining) == [published.lastPathComponent, unrelated.lastPathComponent, partialEncode.lastPathComponent])
     }
 }
 
