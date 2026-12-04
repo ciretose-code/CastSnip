@@ -129,20 +129,21 @@ final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIP
         if let t = renderer.time(atX: g.location(in: self).x) { onAddChapter?(t) }
     }
 
-    /// One finger: drag a chapter edge when it starts on one, otherwise scrub.
+    /// A one-finger drag near a chapter edge retimes it with the grab offset preserved.
+    /// A drag starting elsewhere scrubs.
     @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
         let x = g.location(in: self).x
         switch g.state {
         case .began:
             let start = x - g.translation(in: self).x
-            renderer.dragMarkerID = renderer.marker(nearX: start, grabDistance: grabDistance)?.id
+            renderer.beginMarkerDrag(nearX: start, grabDistance: grabDistance)
             fallthrough
         case .changed:
-            guard let t = renderer.time(atX: x) else { return }
             if let id = renderer.dragMarkerID {
+                guard let t = renderer.markerDragTime(atX: x) else { return }
                 renderer.applyOptimisticMarkerTime(id, time: t)
                 onMarkerMove?(id, t)
-            } else {
+            } else if let t = renderer.time(atX: x) {
                 onSeek?(t)
             }
         case .ended, .cancelled, .failed:
