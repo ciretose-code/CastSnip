@@ -123,30 +123,99 @@ struct ImportedFilesStoreTests {
         #expect(store.lastError == nil, "a batch with no failures clears the error")
     }
 
-    @Test func aDropAddsEachFilesFailureToTheErrorShown() throws {
+    @Test func aBatchReportsStagingAndImportFailuresTogether() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
         store.freeSpace = { 200 * 1_048_576 + 1_500 }
         let big = root.appendingPathComponent("big.mp3"), small = root.appendingPathComponent("small.mp3")
-        let text = root.appendingPathComponent("notes.txt")
         try Data(repeating: 1, count: 2000).write(to: big)
         try Data(repeating: 2, count: 1000).write(to: small)
-        try Data("x".utf8).write(to: text)
+        store.lastError = "Earlier import failed"
 
-        // Dropped files arrive one call at a time.
-        store.lastError = nil
-        store.importAll([big], keepingEarlierErrors: true)
-        store.importAll([small], keepingEarlierErrors: true)
-        #expect(store.lastError?.contains("big.mp3") == true, "a later file in the same drop doesn't erase it")
-        store.importAll([text], keepingEarlierErrors: true)
+        store.importBatch([.stagingFailure(name: "offline.mp3", message: "File unavailable"), .file(big), .file(small)])
+
         let error = try #require(store.lastError)
-        #expect(error.contains("big.mp3") && error.contains("notes.txt"))
-        #expect(error.components(separatedBy: "\n").count == 2)
+        let lines = error.components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines.first == "offline.mp3: File unavailable")
+        #expect(lines.last?.hasPrefix("big.mp3: Not enough free space") == true)
+        #expect(store.files.map(\.name) == ["small.mp3"])
+    }
 
-        store.importAll([small])
+    #if os(iOS)
+    @Test func overlappingDropsPublishTheirOwnReports() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { 200 * 1_048_576 + 1_500 }
+        let big = root.appendingPathComponent("big.mp3"), small = root.appendingPathComponent("small.mp3")
+        try Data(repeating: 1, count: 2000).write(to: big)
+        try Data(repeating: 2, count: 1000).write(to: small)
+        let (ready, releaseSmallFile) = AsyncStream<Void>.makeStream()
+        defer { releaseSmallFile.finish() }
+        let (completedDrops, completion) = AsyncStream<Int>.makeStream()
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(5))
+            completion.finish()
+        }
+        defer { timeout.cancel() }
+
+        PadDrop.receiveAudioBatch([audioProvider(named: "offline"), audioProvider(named: "big", url: big)]) { items in
+            store.importBatch(items)
+            completion.yield(1)
+        }
+        PadDrop.receiveAudioBatch([audioProvider(named: "small", url: small, ready: ready)]) { items in
+            store.importBatch(items)
+            completion.yield(2)
+        }
+
+        var reports = completedDrops.makeAsyncIterator()
+        let first = await reports.next()
+        try #require(first == 1, "The first drop finishes while the second is still loading")
+        let error = try #require(store.lastError)
+        let lines = error.components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines.first?.hasPrefix("offline.mp3: The dropped file couldn’t be loaded") == true)
+        #expect(lines.last?.hasPrefix("big.mp3: Not enough free space") == true)
+
+        releaseSmallFile.finish()
+        let second = await reports.next()
+        try #require(second == 2, "The second drop finishes after its file is available")
+        #expect(store.files.map(\.name) == ["small.mp3"])
         #expect(store.lastError == nil)
     }
+
+    @Test func aDropReportsAStagingCopyFailureByName() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missing = root.appendingPathComponent("missing.mp3")
+
+        let item = PadDrop.stageAudio(missing, suggestedName: "Episode 1", type: "public.mp3", loadError: nil)
+
+        guard case .stagingFailure(let name, let message) = item else {
+            Issue.record("Expected a staging failure")
+            return
+        }
+        #expect(name == "Episode 1.mp3")
+        #expect(message.hasPrefix("The dropped file couldn’t be copied"))
+    }
+
+    private func audioProvider(named name: String, url: URL? = nil, ready: AsyncStream<Void>? = nil) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.suggestedName = name
+        provider.registerFileRepresentation(forTypeIdentifier: "public.mp3", fileOptions: [], visibility: .all) { finish in
+            Task {
+                if let ready {
+                    for await _ in ready { break }
+                }
+                finish(url, false, url == nil ? CocoaError(.fileReadNoSuchFile) : nil)
+            }
+            return nil
+        }
+        return provider
+    }
+    #endif
 }
 
 struct ExportsAndRestoreTests {

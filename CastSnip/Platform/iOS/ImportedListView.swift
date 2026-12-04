@@ -66,10 +66,7 @@ struct ImportedListView: View {
         }
         .onAppear { store.reload() }
         .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
-            // Clear the previous error once so failures can accumulate as dropped files arrive.
-            store.lastError = nil
-            PadDrop.receiveAudio(providers) { url in store.importAll([url], keepingEarlierErrors: true) }
-            return true
+            PadDrop.receiveAudioBatch(providers) { store.importBatch($0) }
         }
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3).padding(8)
             .opacity(isTargeted ? 0.7 : 0).allowsHitTesting(false))
@@ -187,24 +184,64 @@ struct ImportedFilesSettingsView: View {
 /// Audio dropped from Files or another app: the dropped file is a temporary copy that lives
 /// only during the callback, so it is copied to a holding folder first, then imported.
 enum PadDrop {
+    @MainActor
     static func receiveAudio(_ providers: [NSItemProvider], then open: @escaping @MainActor (URL) -> Void) {
-        for p in providers {
-            guard let type = PadNavigation.dropAudioTypeIdentifiers
-                .first(where: { p.hasItemConformingToTypeIdentifier($0) }) else { continue }
-            _ = p.loadFileRepresentation(forTypeIdentifier: type) { tmp, _ in
-                guard let tmp else { return }
-                let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
-                let name = PadNavigation.stagedDropName(suggested: p.suggestedName, temporary: tmp, typeIdentifier: type)
-                let copy = holding.appendingPathComponent(name)
-                do {
-                    try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
-                    try FileManager.default.copyItem(at: tmp, to: copy)
-                } catch { return }
+        receiveAudioBatch(providers) { items in
+            for case .file(let url) in items { open(url) }
+        }
+    }
+
+    /// Starts loading during the drop. Staged files are available until `finish` returns.
+    @MainActor
+    @discardableResult
+    static func receiveAudioBatch(_ providers: [NSItemProvider],
+                                  then finish: @escaping @MainActor ([ImportedFilesStore.BatchItem]) -> Void) -> Bool {
+        let audio = providers.compactMap { provider -> (NSItemProvider, String)? in
+            guard let type = PadNavigation.dropAudioTypeIdentifiers.first(where: provider.hasItemConformingToTypeIdentifier)
+            else { return nil }
+            return (provider, type)
+        }
+        guard !audio.isEmpty else { return false }
+
+        var items = [ImportedFilesStore.BatchItem?](repeating: nil, count: audio.count)
+        var remaining = audio.count
+        for (index, (provider, type)) in audio.enumerated() {
+            let suggestedName = provider.suggestedName
+            _ = provider.loadFileRepresentation(forTypeIdentifier: type) { temporary, error in
+                let item = stageAudio(temporary, suggestedName: suggestedName, type: type, loadError: error)
                 Task { @MainActor in
-                    open(copy)
-                    try? FileManager.default.removeItem(at: holding)
+                    items[index] = item
+                    remaining -= 1
+                    guard remaining == 0 else { return }
+                    let batch = items.compactMap { $0 }
+                    finish(batch)
+                    for case .file(let url) in batch {
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    }
                 }
             }
+        }
+        return true
+    }
+
+    static func stageAudio(_ temporary: URL?, suggestedName: String?, type: String,
+                           loadError: (any Error)?) -> ImportedFilesStore.BatchItem {
+        let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: temporary, typeIdentifier: type)
+        guard let temporary else {
+            let message = loadError.map { "The dropped file couldn’t be loaded: \($0.localizedDescription)" }
+                ?? "The dropped file couldn’t be loaded."
+            return .stagingFailure(name: name, message: message)
+        }
+
+        let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
+        let copy = holding.appendingPathComponent(name)
+        do {
+            try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: temporary, to: copy)
+            return .file(copy)
+        } catch {
+            try? FileManager.default.removeItem(at: holding)
+            return .stagingFailure(name: name, message: "The dropped file couldn’t be copied: \(error.localizedDescription)")
         }
     }
 }

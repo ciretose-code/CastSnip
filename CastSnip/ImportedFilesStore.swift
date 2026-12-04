@@ -42,6 +42,11 @@ enum ImportError: LocalizedError, Equatable {
 final class ImportedFilesStore {
     static let shared = ImportedFilesStore()
 
+    enum BatchItem: Sendable {
+        case file(URL)
+        case stagingFailure(name: String, message: String)
+    }
+
     /// Audio types CastSnip opens.
     static let audioTypes: [UTType] = [.mp3, .wav, .aiff, .mpeg4Audio]
     static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
@@ -90,6 +95,11 @@ final class ImportedFilesStore {
     /// downloaded first). An identical file (same name and size) that's already imported is reused.
     @discardableResult
     func importFile(_ source: URL) throws -> URL {
+        try importFile(source, clearingErrorOnSuccess: true)
+    }
+
+    @discardableResult
+    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool) throws -> URL {
         if contains(source) { return source }
         guard Self.isAudio(source) else { throw ImportError.notAudio(source.lastPathComponent) }
         let access = source.startAccessingSecurityScopedResource()
@@ -109,22 +119,29 @@ final class ImportedFilesStore {
         if source.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
             try? FileManager.default.removeItem(at: source)
         }
-        lastError = nil
+        if clearingErrorOnSuccess { lastError = nil }
         reload()
         return url
     }
 
     /// Imports each of `urls` and reports failed files one per line in `lastError`.
-    /// A successful batch clears the error by default. Set `keepingEarlierErrors` to retain
-    /// failures from earlier calls when a drop delivers files one at a time.
-    func importAll(_ urls: [URL], keepingEarlierErrors: Bool = false) {
+    func importAll(_ urls: [URL]) {
+        importBatch(urls.map { .file($0) })
+    }
+
+    /// Imports the staged files and publishes one report for all failures in this batch.
+    func importBatch(_ items: [BatchItem]) {
         var failures: [String] = []
-        if keepingEarlierErrors, let earlier = lastError { failures.append(earlier) }
-        for url in urls {
-            do {
-                try importFile(url)
-            } catch {
-                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+        for item in items {
+            switch item {
+            case .file(let url):
+                do {
+                    try importFile(url, clearingErrorOnSuccess: false)
+                } catch {
+                    failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
+            case .stagingFailure(let name, let message):
+                failures.append("\(name): \(message)")
             }
         }
         lastError = failures.isEmpty ? nil : failures.joined(separator: "\n")

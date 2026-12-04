@@ -65,12 +65,12 @@ enum PadNavigation {
 
     /// Uses only the last path component of the suggested name so the copy stays in its holding
     /// folder. The provider's format takes precedence over the temporary file's suffix.
-    static func stagedDropName(suggested: String?, temporary: URL, typeIdentifier: String = "public.audio") -> String {
+    static func stagedDropName(suggested: String?, temporary: URL?, typeIdentifier: String = "public.audio") -> String {
         let suggestedName = suggested.map { ($0 as NSString).lastPathComponent } ?? ""
         let usesSuggestedName = !["", ".", "..", "/"].contains(suggestedName)
-        let name = usesSuggestedName ? suggestedName : temporary.lastPathComponent
+        let name = usesSuggestedName ? suggestedName : (temporary?.lastPathComponent ?? "Dropped audio")
         let nameExtension = (name as NSString).pathExtension.lowercased()
-        let temporaryExtension = temporary.pathExtension
+        let temporaryExtension = temporary?.pathExtension ?? ""
         let lowercasedTemporaryExtension = temporaryExtension.lowercased()
         let format = dropAudioFormats.first { $0.identifier == typeIdentifier }
             ?? dropAudioFormats.first { $0.extensions.contains(lowercasedTemporaryExtension) }
