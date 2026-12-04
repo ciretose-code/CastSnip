@@ -22,6 +22,16 @@ import UIKit
 import BackgroundTasks
 #endif
 
+/// The parts of a continued-processing task that BackgroundWork uses.
+protocol ContinuedTaskHandle: AnyObject {
+    var progress: Progress { get }
+    func setTaskCompleted(success: Bool)
+}
+
+#if os(iOS)
+extension BGContinuedProcessingTask: ContinuedTaskHandle {}
+#endif
+
 @MainActor
 @Observable
 final class BackgroundWork {
@@ -33,9 +43,10 @@ final class BackgroundWork {
         let cancel: () -> Void
         let resume: (() -> Void)?
         var fraction: Double = 0
+        /// The system's continued-processing task, if it granted one. Kept until `end` completes it.
+        var continued: ContinuedTaskHandle?
         #if os(iOS)
         var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-        var continued: BGContinuedProcessingTask?
         #endif
 
         init(name: String, cancel: @escaping () -> Void, resume: (() -> Void)?) {
@@ -76,20 +87,18 @@ final class BackgroundWork {
     /// Progress (0…1) for the system's progress UI when the job runs as a continued task.
     func report(_ job: Job, fraction: Double) {
         job.fraction = fraction
-        #if os(iOS)
         if let c = job.continued {
             c.progress.totalUnitCount = 1000
             c.progress.completedUnitCount = Int64(max(0, min(1, fraction)) * 1000)
         }
-        #endif
     }
 
     func end(_ job: Job, success: Bool = true) {
         guard let i = running.firstIndex(where: { $0 === job }) else { return }
         running.remove(at: i)
-        #if os(iOS)
         job.continued?.setTaskCompleted(success: success)
         job.continued = nil
+        #if os(iOS)
         if job.backgroundTask != .invalid {
             UIApplication.shared.endBackgroundTask(job.backgroundTask)
             job.backgroundTask = .invalid
@@ -105,6 +114,11 @@ final class BackgroundWork {
         interrupted.append(job.name)
         if let r = job.resume { toResume.append(r) }
         end(job, success: false)
+    }
+
+    /// Keep the handle attached during expiration so `end` can complete the system task.
+    func continuedTaskExpired(_ job: Job) {
+        expire(job)
     }
 
     /// The app is in front again: run the jobs the system stopped.
@@ -132,8 +146,7 @@ final class BackgroundWork {
                 task.expirationHandler = { [weak self, weak job] in
                     Task { @MainActor in
                         guard let self, let job else { return }
-                        job.continued = nil
-                        self.expire(job)
+                        self.continuedTaskExpired(job)
                     }
                 }
             }
