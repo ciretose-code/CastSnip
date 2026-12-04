@@ -23,7 +23,8 @@ extension AutoEditSession {
     public func detectContent(_ plan: EditPlan, transcript: Transcript, options: ContentPassOptions = .init(),
                               peaks: [[Float]]? = nil) -> EditPlan {
         let proposals = ContentPass.proposals(transcript: transcript, peaks: peaks ?? restartPeaks(), options: options)
-        let fresh = proposals.map { ReviewEdit(content: $0, rate: plan.sampleRate) }
+        let duration = Double(plan.totalFrames) / plan.sampleRate
+        let fresh = proposals.compactMap { $0.clamped(to: duration) }.map { ReviewEdit(content: $0, rate: plan.sampleRate) }
         var kinds: Set<ReviewEdit.Kind> = []
         if options.longRestarts { kinds.insert(.restart) }
         if options.editCues { kinds.insert(.editCue) }

@@ -18,6 +18,16 @@ public struct ContentProposal: Codable, Sendable, Equatable {
         self.kind = kind; self.track = track; self.start = start; self.end = end; self.score = score
         self.reason = reason; self.flags = flags
     }
+
+    /// The proposal kept inside a recording `duration` seconds long, or nil when nothing of it
+    /// is left. A section's end is padded past its last word, so a phrase that ends the
+    /// recording would otherwise reach beyond the audio.
+    public func clamped(to duration: Double) -> ContentProposal? {
+        var p = self
+        p.start = max(0, start)
+        p.end = min(duration, end)
+        return p.end > p.start ? p : nil
+    }
 }
 
 /// What the join check found for one content edit (simulated mute + Tighten).
@@ -159,8 +169,11 @@ extension AutoEditSession {
     /// after the end; a word may be clipped); a speech level change over `levelDB` across the
     /// join (3 s either side; room tone too when Remove Silence is off); the other host's
     /// speech crossing an edge; a breath in the kept pause; Tighten not closing the gap.
-    public func joinCheck(_ plan: EditPlan, start: Int64, end: Int64, speaker: Int?,
+    public func joinCheck(_ plan: EditPlan, start requestedStart: Int64, end requestedEnd: Int64, speaker: Int?,
                           edgeSeconds: Double = 0.06, levelDB: Double = 6) -> JoinCheck {
+        // An edit can't reach outside the recording; a range that does would index past the level buffers below.
+        let start = min(max(0, requestedStart), plan.totalFrames)
+        let end = min(max(start, requestedEnd), plan.totalFrames)
         let rate = plan.sampleRate
         let w = max(1, Int((0.01 * rate).rounded()))
         let pad = Int64((3.0 * rate).rounded())
@@ -180,7 +193,11 @@ extension AutoEditSession {
         for t in tracks {
             let thr = pow(10, plan.settings.silenceThresholdDB[t] / 20)
             let r = raw[t]
-            func loud(_ a: Int, _ b: Int) -> Bool { (max(0, a)..<min(r.count, b)).contains { r[$0] > thr } }
+            // nothing is loud in a span that lies outside the buffer (an edge at the very start or end)
+            func loud(_ a: Int, _ b: Int) -> Bool {
+                let from = max(0, a), to = min(r.count, b)
+                return from < to && (from..<to).contains { r[$0] > thr }
+            }
             let s = bin(start), e = bin(end)
             // on the kept side of each edge: the previous word's tail runs up to the start, or
             // B's onset starts right at the end (the edge fade would clip it)

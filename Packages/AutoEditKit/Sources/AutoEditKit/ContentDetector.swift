@@ -162,8 +162,10 @@ public struct ContentDetector: Sendable {
         ]
     }
 
-    /// Every phrase-start pair 1.5-45 s apart, with features.
+    /// Every phrase-start pair 1.5-45 s apart, with features. Needs both hosts' tracks: the
+    /// features compare each speaker with the other, so anything less gives no candidates.
     public func candidates(tracks: [[TranscriptWord]], peaks: [[Float]]) -> [Candidate] {
+        guard tracks.count >= 2, peaks.count >= 2 else { return [] }
         let louds = peaks.map { $0.map { $0 >= params.short.threshold } }
         var out: [Candidate] = []
         for (t, words) in tracks.enumerated() where t < 2 {

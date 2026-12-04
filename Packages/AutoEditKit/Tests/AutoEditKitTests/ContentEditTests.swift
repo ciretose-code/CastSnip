@@ -231,4 +231,62 @@ final class ContentEditTests: XCTestCase {
         let tight = session.tighten(on)
         XCTAssertLessThan(Double(tight.outputFrames) / rate, 12 - 3.5)
     }
+
+    // MARK: Edges of the recording, incomplete transcripts
+
+    func testMetaPhraseThatEndsTheRecordingStaysInsideIt() throws {
+        // "are we recording?" is the last thing said, 50 ms before the audio stops, after a quiet stretch.
+        // The section's end is padded 200 ms past the last word, which is past the end of the audio.
+        let a = try track("end-a.wav", seconds: 12, bursts: [(0, 2), (10.7, 11.95)])
+        let quiet = try track("end-b.wav", seconds: 12, bursts: [])
+        let session = try AutoEditSession(tracks: [a, quiet])
+        let plan = try session.load()
+        let w = words([(" So", 0.2, 0.5), (" that's", 0.6, 0.9), (" it.", 1.0, 1.6), (" Hold", 10.7, 11.0), (" on,", 11.0, 11.3),
+                       (" are", 11.3, 11.5), (" we", 11.5, 11.7), (" recording?", 11.7, 11.95)])
+        XCTAssertGreaterThan(try XCTUnwrap(ContentSections.meta(tracks: [w, []]).first).end, 12, "the fixture must reach past the audio")
+        var options = ContentPassOptions()
+        options.longRestarts = false
+        let out = session.detectContent(plan, transcript: Transcript(engine: "test", locale: "en_US", tracks: [w, []]), options: options)
+        let trims = out.edits.filter { $0.kind == .contentTrim }
+        XCTAssertEqual(trims.count, 1)
+        XCTAssertEqual(trims.first?.endFrame, plan.totalFrames)
+        XCTAssertEqual(trims.first?.proposal?.endFrame, plan.totalFrames)
+        XCTAssertEqual(trims.first?.startFrame, Int64(10.7 * rate))
+    }
+
+    func testJoinCheckAcceptsARangeThatReachesOutsideTheRecording() throws {
+        let a = try track("out-a.wav", seconds: 12, bursts: [(0, 2), (10.7, 11.95)])
+        let quiet = try track("out-b.wav", seconds: 12, bursts: [])
+        let session = try AutoEditSession(tracks: [a, quiet])
+        let plan = try session.load()
+        func f(_ s: Double) -> Int64 { Int64(s * rate) }
+        let inside = session.joinCheck(plan, start: f(10.5), end: plan.totalFrames, speaker: 0)
+        XCTAssertEqual(session.joinCheck(plan, start: f(10.5), end: f(12.15), speaker: 0), inside)
+        XCTAssertEqual(session.joinCheck(plan, start: f(10.5), end: f(40), speaker: nil),
+                       session.joinCheck(plan, start: f(10.5), end: plan.totalFrames, speaker: nil))
+        _ = session.joinCheck(plan, start: f(-3), end: f(1), speaker: 0)
+        _ = session.joinCheck(plan, start: f(30), end: f(31), speaker: 0)
+    }
+
+    func testProposalClampedToTheRecording() {
+        let p = ContentProposal(kind: .contentTrim, track: 0, start: 10.7, end: 12.15, score: 1, reason: "meta talk · 1 s")
+        XCTAssertEqual(p.clamped(to: 12)?.end, 12)
+        XCTAssertEqual(p.clamped(to: 12)?.start, 10.7)
+        XCTAssertEqual(p.clamped(to: 20), p)
+        XCTAssertNil(p.clamped(to: 10.7))
+        XCTAssertNil(p.clamped(to: 5))
+    }
+
+    func testRestartDetectionWithoutBothTracksProposesNothing() {
+        // A transcript or level data for one track only (a damaged cache): no candidates, no crash.
+        let level = peaks(restartPair)
+        XCTAssertFalse(ContentDetector().candidates(tracks: [restartPair, []], peaks: [level, level]).isEmpty)
+        XCTAssertEqual(ContentDetector().candidates(tracks: [restartPair], peaks: [level]).count, 0)
+        XCTAssertEqual(ContentDetector().candidates(tracks: [restartPair, []], peaks: [level]).count, 0)
+        XCTAssertEqual(ContentDetector().detect(tracks: [restartPair], peaks: [level, level]).count, 0)
+        var options = ContentPassOptions()
+        options.sections = false
+        XCTAssertEqual(ContentPass.proposals(transcript: Transcript(engine: "test", locale: "en_US", tracks: [restartPair]),
+                                             peaks: [level], options: options), [])
+    }
 }
