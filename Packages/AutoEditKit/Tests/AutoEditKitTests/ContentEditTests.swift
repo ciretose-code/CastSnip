@@ -143,6 +143,39 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(again.clearingContent().edits.count, 0)
     }
 
+    func testARunLeavesTheSectionsOfADetectorThatIsOffAlone() {
+        func trim(_ what: String, _ start: Double, _ end: Double) -> ReviewEdit {
+            ReviewEdit(content: ContentProposal(kind: .contentTrim, track: what == "meta" ? 0 : nil, start: start, end: end, score: 1,
+                                                reason: what, flags: [what]), rate: 1000)
+        }
+        // a first run with both on: one meta section, two crosstalk sections; one crosstalk is accepted, one deleted
+        var p = plan().applyingContent([trim("meta", 1, 2), trim("crosstalk", 5, 8), trim("crosstalk", 12, 15)],
+                                       kinds: [.contentTrim], sections: ["meta", "crosstalk"])
+        let accepted = p.edits.firstIndex { $0.proposal?.startFrame == 5000 }!
+        p.edits[accepted].isEnabled = true; p.edits[accepted].decision = .accepted
+        p.deletedEdits = [p.edits.remove(at: p.edits.firstIndex { $0.proposal?.startFrame == 12000 }!)]
+
+        // crosstalk switched off: the run looks for meta talk only and finds a different section
+        let metaOnly = p.applyingContent([trim("meta", 3, 4)], kinds: [.contentTrim], sections: ["meta"])
+        XCTAssertEqual(metaOnly.edits.map { $0.proposal?.startFrame }, [3000, 5000], "new meta in, old meta out, crosstalk stays")
+        XCTAssertEqual(metaOnly.edits.last?.decision, .accepted)
+        XCTAssertEqual(metaOnly.edits.last?.isEnabled, true)
+        XCTAssertEqual(metaOnly.deletedEdits.count, 1, "a crosstalk section you deleted stays deleted")
+
+        // crosstalk back on and found again: the accepted one keeps its decision, the deleted one does not come back
+        let both = metaOnly.applyingContent([trim("meta", 3, 4), trim("crosstalk", 5, 8), trim("crosstalk", 12, 15)],
+                                            kinds: [.contentTrim], sections: ["meta", "crosstalk"])
+        XCTAssertEqual(both.edits.map { $0.proposal?.startFrame }, [3000, 5000])
+        XCTAssertEqual(both.edits.last?.decision, .accepted)
+
+        // crosstalk only, nothing found: its sections go, meta stays
+        let crosstalkOnly = both.applyingContent([], kinds: [.contentTrim], sections: ["crosstalk"])
+        XCTAssertEqual(crosstalkOnly.edits.map { $0.proposal?.startFrame }, [3000])
+
+        // no `sections`: both sorts are replaced, as before
+        XCTAssertEqual(both.applyingContent([], kinds: [.contentTrim]).edits.count, 0)
+    }
+
     func testReviewLogRoundTripsNewKindsAndMuteBoth() throws {
         var p = plan()
         var e = ReviewEdit(content: ContentProposal(kind: .editCue, track: 1, start: 2, end: 5, score: 1, reason: "edit cue · 3 s"), rate: 1000)

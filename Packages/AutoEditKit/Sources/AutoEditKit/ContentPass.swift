@@ -29,7 +29,11 @@ extension AutoEditSession {
         if options.longRestarts { kinds.insert(.restart) }
         if options.editCues { kinds.insert(.editCue) }
         if options.sections || options.crosstalk { kinds.insert(.contentTrim) }
-        let applied = plan.applyingContent(fresh, kinds: kinds)
+        // meta talk and crosstalk are both content trims: replace only the sort this run looked for
+        var sections: Set<String> = []
+        if options.sections { sections.insert("meta") }
+        if options.crosstalk { sections.insert("crosstalk") }
+        let applied = plan.applyingContent(fresh, kinds: kinds, sections: sections)
         return checkingJoins(applied)
     }
 }

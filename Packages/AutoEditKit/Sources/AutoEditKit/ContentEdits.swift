@@ -127,9 +127,17 @@ extension EditPlan {
 
     /// Replace the detector's content edits of `kinds` with `fresh` ones. An edit whose
     /// range comes back keeps your decision; edits you added or deleted stay as they were.
-    public func applyingContent(_ fresh: [ReviewEdit], kinds: Set<ReviewEdit.Kind> = ContentEdits.kinds) -> EditPlan {
+    /// Meta talk and crosstalk share one kind, so `sections` says which of them this run
+    /// looked for ("meta", "crosstalk"); sections of the other sort are left alone, as the
+    /// edits of any detector that is switched off are. Nil replaces both.
+    public func applyingContent(_ fresh: [ReviewEdit], kinds: Set<ReviewEdit.Kind> = ContentEdits.kinds,
+                                sections: Set<String>? = nil) -> EditPlan {
         func key(_ e: ReviewEdit) -> String { "\(e.kind.rawValue)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)" }
-        let mine = { (e: ReviewEdit) in e.isDetectedContent && kinds.contains(e.kind) }
+        let mine = { (e: ReviewEdit) -> Bool in
+            guard e.isDetectedContent, kinds.contains(e.kind) else { return false }
+            guard e.kind == .contentTrim, let sections else { return true }
+            return !sections.isDisjoint(with: e.proposal?.flags ?? [])
+        }
         let freshKeys = Set(fresh.map(key))
         let kept = Set(edits.filter { mine($0) && freshKeys.contains(key($0)) }.map(key))
         let deleted = Set(deletedEdits.filter(mine).map(key))
