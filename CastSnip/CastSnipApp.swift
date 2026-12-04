@@ -27,6 +27,23 @@ struct DocumentOpenState: Equatable {
     }
 }
 
+/// Loading the file the window is on. Opens can overlap and their loads finish in any order,
+/// so after each load this checks that what is loaded is what the window wants, and loads
+/// again until it is. Whichever load finishes last therefore ends on the newest open.
+enum DocumentLoad {
+    @MainActor
+    static func settle(_ first: URL, wanted: () -> URL?, loaded: () -> URL?, load: (URL) async -> Void) async {
+        var target = first
+        while true {
+            await load(target)
+            // done when the window wants this file, or wants nothing, or already shows what it wants;
+            // a file that fails to load is not tried twice in a row
+            guard let now = wanted(), now != target, loaded() != now else { return }
+            target = now
+        }
+    }
+}
+
 @main
 struct CastSnipApp: App {
     
@@ -328,12 +345,11 @@ struct CastSnipApp: App {
         #endif
     }
 
-    /// Loads `url`; if another file was opened meanwhile, loads that one again so the newest
-    /// open always finishes last (two quick opens can otherwise finish out of order).
+    /// Loads `url`; if another file was opened meanwhile, loads that one, and keeps going until
+    /// what is loaded is what the window is on (see `DocumentLoad`).
     func loadDocument(_ url: URL) async {
-        await podcastAudioFile.loadPodcast(from: url)
-        if let now = fileURL, now != url, podcastAudioFile.podcast.url != now {
-            await podcastAudioFile.loadPodcast(from: now)
+        await DocumentLoad.settle(url, wanted: { fileURL }, loaded: { podcastAudioFile.podcast.url }) { target in
+            await podcastAudioFile.loadPodcast(from: target)
         }
     }
 
