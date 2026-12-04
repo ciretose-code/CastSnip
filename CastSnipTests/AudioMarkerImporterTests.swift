@@ -101,6 +101,25 @@ struct AudioMarkerImporterTests {
         #expect(chapters.allSatisfy { $0.podcastDuration == 1_000 })
     }
 
+    @Test func iXMLSyncPointFarOutOfRangeDoesNotCrashTheImport() async throws {
+        // A 64-bit position whose value times 1,000 does not fit in 64 bits (a damaged file).
+        let wav = IXMLMarkerFixture.file(
+            sampleRate: 8_000,
+            frames: 8_000,
+            markers: [
+                .init(sample: 0, comment: "Intro"),
+                .init(sample: UInt64.max / 2, comment: "Far"),
+            ]
+        )
+        let url = try writeTemp(wav, ext: "wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let chapters = try await AudioMarkerImporter.chapters(from: url, durationMillis: 1_000)
+
+        #expect(chapters.map(\.title) == ["Intro", "Far"])
+        #expect(chapters.map(\.startTime) == [0, UInt32.max])
+    }
+
     @Test func unlabeledIXMLSyncPointsBecomeNumberedMarkers() async throws {
         let wav = IXMLMarkerFixture.file(
             sampleRate: 8_000,

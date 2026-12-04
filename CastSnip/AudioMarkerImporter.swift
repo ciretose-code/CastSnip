@@ -381,7 +381,10 @@ enum AudioMarkerImporter {
 
     private static func millis(samples: UInt64, sampleRate: UInt32) -> UInt32 {
         guard sampleRate > 0 else { return 0 }
-        let value = (samples * 1_000) / UInt64(sampleRate)
+        // a damaged or hostile marker can carry any 64-bit position: no trap on the multiply
+        let (product, overflow) = samples.multipliedReportingOverflow(by: 1_000)
+        guard !overflow else { return .max }
+        let value = product / UInt64(sampleRate)
         return value > UInt64(UInt32.max) ? .max : UInt32(value)
     }
 
