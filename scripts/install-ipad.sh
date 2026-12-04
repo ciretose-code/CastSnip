@@ -19,11 +19,18 @@ fi
 if (( build )); then
   xcodegen -q
   # netrc: avoids xcodebuild hanging on a Keychain prompt for package downloads.
-  xcodebuild -project CastSnip.xcodeproj -scheme CastSnip-iPad -configuration "$CONFIG" \
+  LOG=${TMPDIR:-/tmp}/castsnip-install-ipad.log
+  if ! xcodebuild -project CastSnip.xcodeproj -scheme CastSnip-iPad -configuration "$CONFIG" \
     -destination "generic/platform=iOS" -derivedDataPath "$DERIVED" \
-    -packageAuthorizationProvider netrc -allowProvisioningUpdates build | grep -E "error:|BUILD" || true
+    -packageAuthorizationProvider netrc -allowProvisioningUpdates build > "$LOG" 2>&1; then
+    grep -E "error:|BUILD" "$LOG" || true
+    # stop here: an app left in DerivedData by an earlier build is not this build
+    echo "Build failed; nothing was installed. Log: $LOG"; exit 1
+  fi
+  grep -E "BUILD" "$LOG" || true
 fi
 APP="$DERIVED/Build/Products/$CONFIG-iphoneos/CastSnip.app"
+[[ -d "$APP" ]] || { echo "No built app at $APP. Run again without --no-build."; exit 1; }
 BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$APP/Info.plist")
 xcrun devicectl device install app --device "$DEVICE" "$APP"
 (( launch )) && xcrun devicectl device process launch --device "$DEVICE" "$BUNDLE_ID"
