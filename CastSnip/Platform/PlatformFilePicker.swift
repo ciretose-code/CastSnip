@@ -31,16 +31,39 @@ enum PlatformFilePicker {
 @Observable
 final class FilePickerCenter {
     static let shared = FilePickerCenter()
-    var current: FilePickerRequest?
+    /// The request whose picker is showing.
+    private(set) var current: FilePickerRequest?
+    /// The request whose picker has gone away but whose result hasn't arrived yet. SwiftUI
+    /// dismisses the picker (sets `isPresented` to false) before it calls `onCompletion`, so the
+    /// request has to outlive the dismissal or the picked files have nowhere to go.
+    @ObservationIgnored private var awaitingResult: FilePickerRequest?
+    @ObservationIgnored private let bookmarks: SecurityScopedBookmarkStore
 
-    func present(_ r: FilePickerRequest) { current = r }
+    init(bookmarks: SecurityScopedBookmarkStore = .shared) {
+        self.bookmarks = bookmarks
+    }
+
+    var isPresenting: Bool { current != nil }
+
+    func present(_ r: FilePickerRequest) {
+        awaitingResult = nil   // a picker that was cancelled never reports; its request ends here
+        current = r
+    }
+
+    /// The picker went away: either a result follows (`finish`), or the user cancelled and nothing does.
+    func dismissed() {
+        guard let r = current else { return }
+        awaitingResult = r
+        current = nil
+    }
 
     /// The picker's result: access each file for this run, then hand the URLs over.
     func finish(_ result: Result<[URL], Error>) {
-        guard let r = current else { return }
+        guard let r = current ?? awaitingResult else { return }
         current = nil
+        awaitingResult = nil
         guard case .success(let urls) = result, !urls.isEmpty else { return }
-        for u in urls { SecurityScopedBookmarkStore.shared.rememberAndAccess(u) }
+        for u in urls { bookmarks.rememberAndAccess(u) }
         r.done(urls)
     }
 }
@@ -54,7 +77,7 @@ struct FilePickerHost: ViewModifier {
         content
         #else
         content.fileImporter(
-            isPresented: Binding(get: { center.current != nil }, set: { if !$0 { center.current = nil } }),
+            isPresented: Binding(get: { center.isPresenting }, set: { if !$0 { center.dismissed() } }),
             allowedContentTypes: center.current?.types ?? [.item],
             allowsMultipleSelection: center.current?.allowsMultiple ?? false
         ) { result in
