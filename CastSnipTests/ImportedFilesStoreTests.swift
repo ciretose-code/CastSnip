@@ -37,7 +37,8 @@ struct ImportedFilesStoreTests {
 
         store.remove(store.files[0])
         #expect(store.files.count == 1)
-        #expect(!store.files.contains { $0.url.lastPathComponent.hasSuffix(".partial") })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == store.files.map(\.name),
+                "the folder holds only the listed file, nothing hidden beside it")
     }
 
     @Test func sameNameAndSizeWithOtherBytesIsADifferentFile() throws {
@@ -101,6 +102,27 @@ struct ImportedFilesStoreTests {
         #expect(store.files.isEmpty)
         let message = ImportError.notEnoughSpace(needed: 300 * 1_048_576, free: 1024).errorDescription ?? ""
         #expect(message.contains("Not enough free space"))
+    }
+
+    @Test func aCopyThatFailsPartWayLeavesNothingInTheImportFolder() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let imported = root.appendingPathComponent("Imported")
+        let store = ImportedFilesStore(directory: imported)
+        store.freeSpace = { nil }
+        // A folder with an audio name passes the extension check. Its unreadable file makes the
+        // copy fail after the staging item has been created in the import folder.
+        let source = root.appendingPathComponent("episode.mp3", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let locked = source.appendingPathComponent("audio")
+        try Data(repeating: 1, count: 1000).write(to: locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
+
+        #expect(throws: ImportError.self) { try store.importFile(source) }
+        #expect(store.files.isEmpty)
+        let left = try FileManager.default.contentsOfDirectory(atPath: imported.path)
+        #expect(left.isEmpty, "no staging item is left in the import folder, hidden or not")
     }
 
     @Test func aLaterSuccessInABatchKeepsTheEarlierFailure() throws {
