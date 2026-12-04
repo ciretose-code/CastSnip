@@ -97,23 +97,9 @@ enum AircheckExporter {
     }
 
     /// Clears unfinished exports at process launch, before any new attempts can start.
-    static func removeAbandonedAttempts(in stagingRoot: URL = stagingDirectory, legacyExports: URL = ExportsFolder.url) {
-        let files = FileManager.default
-        try? files.removeItem(at: stagingRoot)
-
-        // Earlier clip exports staged folders in Exports alongside the encoder's temporary files.
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        let entries = (try? files.contentsOfDirectory(at: legacyExports, includingPropertiesForKeys: Array(keys))) ?? []
-        let prefix = ".partial-"
-        for entry in entries where entry.lastPathComponent.hasPrefix(prefix) {
-            let name = entry.lastPathComponent.dropFirst(prefix.count)
-            guard UUID(uuidString: String(name.prefix(36))) != nil,
-                  name.dropFirst(36).first == "-",
-                  name.dropFirst(37).range(of: #" Clips( [0-9]+)?$"#, options: .regularExpression) != nil,
-                  let values = try? entry.resourceValues(forKeys: keys),
-                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
-            try? files.removeItem(at: entry)
-        }
+    /// Cleanup is limited to private staging because published clips folders in Exports can have any name.
+    static func removeAbandonedAttempts(in stagingRoot: URL = stagingDirectory) {
+        try? FileManager.default.removeItem(at: stagingRoot)
     }
 
     private static func exportChapter(from source: URL, chapter: Chapter, to directory: URL) throws -> URL {

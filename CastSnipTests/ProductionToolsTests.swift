@@ -434,7 +434,7 @@ struct AircheckExporterTests {
         #expect(try files.contentsOfDirectory(atPath: stagingRoot.path).isEmpty)
     }
 
-    @Test func launchCleanupRemovesOnlyAbandonedClipExports() throws {
+    @Test @MainActor func launchCleanupRemovesOnlyThePrivateStagingFolder() async throws {
         let files = FileManager.default
         let directory = files.temporaryDirectory
             .appendingPathComponent("castsnip-aircheck-abandoned-\(UUID().uuidString)", isDirectory: true)
@@ -442,21 +442,33 @@ struct AircheckExporterTests {
         let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
         let exports = directory.appendingPathComponent("Exports", isDirectory: true)
         let abandoned = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        let legacy = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show Clips 2", isDirectory: true)
-        let published = exports.appendingPathComponent("show Clips", isDirectory: true)
-        let unrelated = exports.appendingPathComponent(".partial-\(UUID().uuidString)-other", isDirectory: true)
+        try files.createDirectory(at: abandoned, withIntermediateDirectories: true)
+        try Data([1]).write(to: abandoned.appendingPathComponent("clip.wav"))
+        try files.createDirectory(at: exports, withIntermediateDirectories: true)
+
+        // A source named like an encoder's temporary file publishes a folder with a matching name.
+        let basename = ".partial-\(UUID().uuidString)-show"
+        let source = directory.appendingPathComponent(basename + ".wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 1)
+        let chapter = Chapter(title: "Intro", startTime: 0, endTime: 500)
+        let staged = try await AircheckExporter.stageFolder(from: source, chapters: [chapter], in: stagingRoot)
+        defer { staged.discard() }
+        let clips = try staged.publish(to: exports.appendingPathComponent(basename + " Clips", isDirectory: true))
+
+        let lookalike = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show Clips 2", isDirectory: true)
+        try files.createDirectory(at: lookalike, withIntermediateDirectories: true)
+        try Data([1]).write(to: lookalike.appendingPathComponent("clip.wav"))
         let partialEncode = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show.mp3")
-        for folder in [abandoned, legacy, published, unrelated] {
-            try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data([1]).write(to: folder.appendingPathComponent("clip.wav"))
-        }
         try Data([1]).write(to: partialEncode)
 
-        AircheckExporter.removeAbandonedAttempts(in: stagingRoot, legacyExports: exports)
+        AircheckExporter.removeAbandonedAttempts(in: stagingRoot)
 
         #expect(!files.fileExists(atPath: stagingRoot.path))
+        for clip in clips {
+            #expect(files.fileExists(atPath: clip.path))
+        }
         let remaining = try files.contentsOfDirectory(atPath: exports.path)
-        #expect(Set(remaining) == [published.lastPathComponent, unrelated.lastPathComponent, partialEncode.lastPathComponent])
+        #expect(Set(remaining) == [basename + " Clips", lookalike.lastPathComponent, partialEncode.lastPathComponent])
     }
 }
 
