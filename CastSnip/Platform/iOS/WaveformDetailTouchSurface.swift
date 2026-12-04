@@ -129,7 +129,7 @@ final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIP
         if let t = renderer.time(atX: g.location(in: self).x) { onAddChapter?(t) }
     }
 
-    /// A one-finger drag near a chapter edge retimes it with the grab offset preserved.
+    /// A one-finger drag near a chapter edge retimes it only when the finger moves horizontally.
     /// A drag starting elsewhere scrubs.
     @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
         let x = g.location(in: self).x

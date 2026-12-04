@@ -79,12 +79,6 @@ enum WaveformDetailHitTest {
         )
     }
 
-    /// The horizontal position of `time` in points relative to the visible window.
-    static func x(forTime time: TimeInterval, width: CGFloat, model: WaveformDetailModel) -> CGFloat? {
-        guard width > 0, model.viewportDuration > 0 else { return nil }
-        return CGFloat((time - model.viewportStart) / model.viewportDuration) * width
-    }
-
     /// The nearest unlocked, visible marker within `grabDistance` of `x`.
     static func marker(nearX x: CGFloat, width: CGFloat, model: WaveformDetailModel,
                        grabDistance: CGFloat) -> WaveformView.Marker? {
@@ -133,8 +127,15 @@ final class WaveformDetailRenderer {
     /// The marker being dragged: its strip isn't rebaked while the handle follows the drag.
     var dragMarkerID: UUID?
 
-    /// The distance in points from the marker's line to the start of the drag.
-    private(set) var dragGrabOffset: CGFloat = 0
+    private struct MarkerDrag {
+        let startTime: TimeInterval
+        let startX: CGFloat
+        let secondsPerPoint: TimeInterval
+        let timeRange: ClosedRange<TimeInterval>
+        var lastX: CGFloat
+    }
+
+    private var markerDrag: MarkerDrag?
 
     private struct BakeKey: Equatable {
         var stripStart: TimeInterval
@@ -239,24 +240,35 @@ final class WaveformDetailRenderer {
         WaveformDetailHitTest.marker(nearX: x, width: bounds.width, model: model, grabDistance: grabDistance)
     }
 
-    /// Stores the nearest grabbable marker and the grab's offset from its line.
+    /// Captures the nearest grabbable marker and the starting viewport's scale and limits.
     @discardableResult
     func beginMarkerDrag(nearX x: CGFloat, grabDistance: CGFloat) -> UUID? {
         guard let marker = marker(nearX: x, grabDistance: grabDistance),
-              let markerX = WaveformDetailHitTest.x(forTime: marker.time, width: bounds.width, model: model)
+              let firstTime = time(atX: 0),
+              let lastTime = time(atX: bounds.width)
         else {
             dragMarkerID = nil
-            dragGrabOffset = 0
+            markerDrag = nil
             return nil
         }
         dragMarkerID = marker.id
-        dragGrabOffset = x - markerX
+        markerDrag = MarkerDrag(
+            startTime: marker.time,
+            startX: x,
+            secondsPerPoint: model.viewportDuration / Double(bounds.width),
+            timeRange: firstTime...lastTime,
+            lastX: x
+        )
         return marker.id
     }
 
-    /// The dragged marker's time with the finger at `x` and the grab offset preserved.
+    /// Returns a marker update for horizontal movement using the geometry at the start of the drag.
     func markerDragTime(atX x: CGFloat) -> TimeInterval? {
-        time(atX: x - dragGrabOffset)
+        guard dragMarkerID != nil, var drag = markerDrag, x != drag.lastX else { return nil }
+        drag.lastX = x
+        markerDrag = drag
+        let time = drag.startTime + Double(x - drag.startX) * drag.secondsPerPoint
+        return min(max(time, drag.timeRange.lowerBound), drag.timeRange.upperBound)
     }
 
     // MARK: - Bake
