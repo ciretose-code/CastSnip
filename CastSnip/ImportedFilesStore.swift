@@ -48,7 +48,7 @@ final class ImportedFilesStore {
 
     let directory: URL
     private(set) var files: [ImportedFile] = []
-    /// The last import's error, for the Imported list to show.
+    /// The last import's errors (one line per failed file in a batch), for the Imported list to show.
     var lastError: String?
     /// A file just received from another app, shown highlighted in the Imported list.
     var highlighted: URL?
@@ -112,6 +112,22 @@ final class ImportedFilesStore {
         lastError = nil
         reload()
         return url
+    }
+
+    /// Imports each of `urls` and reports failed files one per line in `lastError`.
+    /// A successful batch clears the error by default. Set `keepingEarlierErrors` to retain
+    /// failures from earlier calls when a drop delivers files one at a time.
+    func importAll(_ urls: [URL], keepingEarlierErrors: Bool = false) {
+        var failures: [String] = []
+        if keepingEarlierErrors, let earlier = lastError { failures.append(earlier) }
+        for url in urls {
+            do {
+                try importFile(url)
+            } catch {
+                failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        lastError = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
     private func copyIn(_ readable: URL, name: String) throws -> URL {

@@ -102,6 +102,51 @@ struct ImportedFilesStoreTests {
         let message = ImportError.notEnoughSpace(needed: 300 * 1_048_576, free: 1024).errorDescription ?? ""
         #expect(message.contains("Not enough free space"))
     }
+
+    @Test func aLaterSuccessInABatchKeepsTheEarlierFailure() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { 200 * 1_048_576 + 1_500 }   // room for the small file only
+        let big = root.appendingPathComponent("big.mp3"), small = root.appendingPathComponent("small.mp3")
+        try Data(repeating: 1, count: 2000).write(to: big)
+        try Data(repeating: 2, count: 1000).write(to: small)
+
+        store.importAll([big, small])
+        #expect(store.files.map(\.name) == ["small.mp3"])
+        let error = try #require(store.lastError, "the failed file is still reported after the next one succeeds")
+        #expect(error.contains("big.mp3"))
+        #expect(error.contains("Not enough free space"))
+        #expect(!error.contains("small.mp3"))
+
+        store.importAll([small])
+        #expect(store.lastError == nil, "a batch with no failures clears the error")
+    }
+
+    @Test func aDropAddsEachFilesFailureToTheErrorShown() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { 200 * 1_048_576 + 1_500 }
+        let big = root.appendingPathComponent("big.mp3"), small = root.appendingPathComponent("small.mp3")
+        let text = root.appendingPathComponent("notes.txt")
+        try Data(repeating: 1, count: 2000).write(to: big)
+        try Data(repeating: 2, count: 1000).write(to: small)
+        try Data("x".utf8).write(to: text)
+
+        // Dropped files arrive one call at a time.
+        store.lastError = nil
+        store.importAll([big], keepingEarlierErrors: true)
+        store.importAll([small], keepingEarlierErrors: true)
+        #expect(store.lastError?.contains("big.mp3") == true, "a later file in the same drop doesn't erase it")
+        store.importAll([text], keepingEarlierErrors: true)
+        let error = try #require(store.lastError)
+        #expect(error.contains("big.mp3") && error.contains("notes.txt"))
+        #expect(error.components(separatedBy: "\n").count == 2)
+
+        store.importAll([small])
+        #expect(store.lastError == nil)
+    }
 }
 
 struct ExportsAndRestoreTests {

@@ -66,7 +66,9 @@ struct ImportedListView: View {
         }
         .onAppear { store.reload() }
         .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
-            PadDrop.receiveAudio(providers) { url in importAll([url]) }
+            // Clear the previous error once so failures can accumulate as dropped files arrive.
+            store.lastError = nil
+            PadDrop.receiveAudio(providers) { url in store.importAll([url], keepingEarlierErrors: true) }
             return true
         }
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3).padding(8)
@@ -140,9 +142,7 @@ struct ImportedListView: View {
     }
 
     private func importAll(_ urls: [URL]) {
-        for u in urls {
-            do { try store.importFile(u) } catch { store.lastError = error.localizedDescription }
-        }
+        store.importAll(urls)
     }
 }
 
