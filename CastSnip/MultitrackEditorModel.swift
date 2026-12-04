@@ -372,9 +372,14 @@ final class MultitrackEditorModel {
             if Task.isCancelled { return }
             let tightened = session.tighten(p)
             await MainActor.run {
-                guard let current = self.plan, current.edits == p.edits else { return }
+                // Playing an edit while this ran marks it as played, which changes `edits` without
+                // changing the audio. That must not throw the re-tighten away (Y accepts an edit and
+                // plays the next one, every time), so the comparison ignores the mark and keeps it.
+                func audio(_ edits: [ReviewEdit]) -> [ReviewEdit] { edits.map { var e = $0; e.auditioned = false; return e } }
+                guard let current = self.plan, audio(current.edits) == audio(p.edits) else { return }
                 var t = tightened
                 t.chapters = current.chapters   // chapter changes made while re-tightening stay
+                t.edits = current.edits         // and so do played marks
                 self.plan = t
                 self.player?.update(t)
                 self.scheduleTopicMatch()

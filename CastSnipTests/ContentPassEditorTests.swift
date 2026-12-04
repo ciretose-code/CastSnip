@@ -166,6 +166,35 @@ struct ContentPassEditorTests {
         #expect(model.plan?.edits.first { $0.id == cue.id }?.note.contains("covers 1 shorter edit") == true)
     }
 
+    @Test func acceptingAnEditStaysTightenedWhenTheNextOneIsPlayed() async throws {
+        // Y accepts an edit and moves to the next one, which marks that one as played while
+        // the accepted edit is still being re-tightened in the background.
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        model.tighten()
+        try await waitReady(model)
+        let found = content(model)
+        try #require(found.count >= 2)
+        let first = found[0], next = found[1]
+        let before = try #require(model.plan).outputFrames
+        var accepted = try #require(model.plan)
+        let i = try #require(accepted.edits.firstIndex { $0.id == first.id })
+        accepted.edits[i].isEnabled = true
+        accepted.edits[i].decision = .accepted
+        model.editsChanged(accepted, actionName: "test")   // schedules the re-tighten
+        model.markAuditioned(next.id)                       // what playing the next edit does
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let after = try #require(model.plan)
+        #expect(after.edits.first { $0.id == next.id }?.auditioned == true, "the played mark is kept")
+        #expect(after.edits.first { $0.id == first.id }?.isEnabled == true)
+        let removed = Double(before - after.outputFrames) / after.sampleRate
+        let span = Double(first.endFrame - first.startFrame) / after.sampleRate
+        #expect(removed > span / 2, "Tighten closed the accepted edit's gap (removed \(removed) s of a \(span) s edit)")
+    }
+
     @Test func nothingOnAsksForSettings() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
