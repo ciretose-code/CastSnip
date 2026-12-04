@@ -173,6 +173,11 @@ enum AudioMarkerImporter {
             if depth >= 2 { text += string }
         }
 
+        /// Appends CDATA to the same field text as ordinary character data.
+        func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+            if depth >= 2 { text += String(decoding: CDATABlock, as: UTF8.self) }
+        }
+
         func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
             guard depth > 0 else { return }
             if depth == 2, let f = field {

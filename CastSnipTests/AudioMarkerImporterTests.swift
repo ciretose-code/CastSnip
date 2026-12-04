@@ -139,6 +139,24 @@ struct AudioMarkerImporterTests {
         #expect(chapters.map(\.endTime) == [250, 2_000])
     }
 
+    @Test func iXMLSyncPointCommentsInCDATAKeepTheirText() async throws {
+        let wav = IXMLMarkerFixture.file(
+            sampleRate: 8_000,
+            frames: 8_000,
+            markers: [
+                .init(sample: 0, comment: "<![CDATA[Cold open]]>"),
+                .init(sample: 4_000, comment: "Part 2: <![CDATA[Q&A <live>]]>"),
+            ]
+        )
+        let url = try writeTemp(wav, ext: "wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let chapters = try await AudioMarkerImporter.chapters(from: url, durationMillis: 1_000)
+
+        #expect(chapters.map(\.title) == ["Cold open", "Part 2: Q&A <live>"])
+        #expect(chapters.map(\.startTime) == [0, 500])
+    }
+
     @Test func cuePointsArePreferredWhenIXMLMarkersAreAlsoPresent() async throws {
         let wav = IXMLMarkerFixture.file(
             sampleRate: 8_000,
