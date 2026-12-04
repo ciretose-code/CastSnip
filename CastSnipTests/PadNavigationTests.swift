@@ -70,6 +70,19 @@ struct PadNavigationTests {
         #expect(PadNavigation.stagedDropName(suggested: "notes", temporary: URL(fileURLWithPath: "/tmp/x")) == "notes")
     }
 
+    @Test func droppedFileNameKeepsASuggestedExtensionOnce() {
+        let temp = URL(fileURLWithPath: "/tmp/provider/CFNetworkDownload_x.mp3")
+        let staged = PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: temp)
+        #expect(staged == "pod42.mp3")
+        #expect(ShowAutofillStore.parse(staged)?.prefix == "pod")
+        #expect(ShowAutofillStore.parse(staged)?.episode == "42")
+        #expect(PadNavigation.stagedDropName(suggested: "POD42.MP3", temporary: temp) == "POD42.MP3")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42", temporary: temp) == "pod42.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: "Episode 1.5", temporary: temp) == "Episode 1.5.mp3")
+        let wavTemp = URL(fileURLWithPath: "/tmp/provider/drop.wav")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: wavTemp) == "pod42.mp3.wav")
+    }
+
     @Test func coldLaunchWithAURLBeatsRestore() {
         let gate = LaunchRestoreGate()
         gate.noteIncoming()

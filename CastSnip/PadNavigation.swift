@@ -55,12 +55,14 @@ enum PadNavigation {
 
     /// The name a dropped file's staged copy gets. `suggested` comes from the app the file was
     /// dragged from, so only its last path component is used: a name with folders or ".." in it
-    /// must not be able to place the copy outside the holding folder.
+    /// must not be able to place the copy outside the holding folder. The temporary file's
+    /// extension is added unless the suggested name already ends in it (in any case).
     static func stagedDropName(suggested: String?, temporary: URL) -> String {
         let ext = temporary.pathExtension
         let last = suggested.map { ($0 as NSString).lastPathComponent } ?? ""
         guard !["", ".", "..", "/"].contains(last) else { return temporary.lastPathComponent }
-        return ext.isEmpty ? last : last + "." + ext
+        let hasExt = (last as NSString).pathExtension.caseInsensitiveCompare(ext) == .orderedSame
+        return ext.isEmpty || hasExt ? last : last + "." + ext
     }
 
     /// What a tap on an Imported row does: open the file, or (in Select mode) toggle it for a
