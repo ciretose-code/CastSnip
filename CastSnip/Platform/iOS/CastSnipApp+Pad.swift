@@ -28,6 +28,8 @@ final class PadAppState {
     var note: String?
     /// Restoring the last episode at launch waits for (and yields to) an incoming file.
     let restoreGate = LaunchRestoreGate()
+    /// A leave-dialog Save waiting on an encode.
+    let saveByEncoding = SaveByEncoding()
 
     struct EncodeOptions: Identifiable {
         let id = UUID()
@@ -154,14 +156,14 @@ extension CastSnipApp {
 
     // MARK: Save, Save As
 
-    /// Save: tags into the file when it's an MP3 (after the long-silence check); otherwise
-    /// Encode. `done(true)` once written.
+    /// Save writes tags into an MP3 after the long-silence check. For other formats, `done`
+    /// waits for the encode. `done(true)` runs once the MP3 is written.
     func padSave(done: @escaping (Bool) -> Void) {
         if let multitrack = workspace.multitrack { multitrack.saveNow(); done(true); return }
         guard let url = fileURL ?? podcastAudioFile.podcast.url else { done(false); return }
         guard podcastAudioFile.canSaveInPlace(to: url) else {
+            pad.saveByEncoding.begin(done)
             padEncodeOptions()
-            done(false)
             return
         }
         confirmSilence { go in
@@ -209,19 +211,29 @@ extension CastSnipApp {
     /// Encodes into Exports, opens the MP3 and offers the share sheet. Kept awake while it
     /// runs; if the system stops it in the background it starts again on return.
     func padEncode(format: EncodeFormat, includeTags: Bool) {
-        guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        pad.saveByEncoding.encodeStarted()
+        guard let source = fileURL ?? podcastAudioFile.podcast.url else {
+            pad.saveByEncoding.finish(saved: false)
+            return
+        }
         let isShow = ShowDefaultsStore.shared.isShowFile(source.lastPathComponent)
         if !isShow { encodeBitrate.apply(format) }
         tagging.includeTags = includeTags
         confirmSilence { go in
-            guard go else { return }
+            guard go else {
+                self.pad.saveByEncoding.finish(saved: false)
+                return
+            }
             self.runEncode(from: source, format: format)
         }
     }
 
     private func runEncode(from source: URL, format: EncodeFormat) {
         let name = source.deletingPathExtension().lastPathComponent + ".mp3"
-        guard let dest = try? ExportsFolder.destination(for: name) else { return }
+        guard let dest = try? ExportsFolder.destination(for: name) else {
+            pad.saveByEncoding.finish(saved: false)
+            return
+        }
         let podcast = podcastAudioFile.podcast, includeTags = tagging.includeTags
         pad.progressTitle = "Encoding \(name)…"
         pad.progress = 0
@@ -251,14 +263,18 @@ extension CastSnipApp {
                     podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
                 }
                 PlatformWorkspace.revealOrShare([written])
+                // An AAC fallback keeps the window on the file so its warning stays visible.
+                pad.saveByEncoding.finish(saved: written.pathExtension.lowercased() == "mp3")
             } catch is CancellationError {
                 if let job { BackgroundWork.shared.end(job, success: false) }
                 pad.progressTitle = nil
+                // The resumed encode resolves any waiting Save after a background interruption.
             } catch {
                 if let job { BackgroundWork.shared.end(job, success: false) }
                 pad.progressTitle = nil
                 logger.error("Encode failed: \(error.localizedDescription)")
                 podcastAudioFile.errorMessage = error.localizedDescription
+                pad.saveByEncoding.finish(saved: false)
             }
         }
         job = BackgroundWork.shared.begin("Encoding \(name)", continued: true, cancel: { work.cancel() },
@@ -336,7 +352,7 @@ struct PadRoot<Content: View>: View {
         .sheet(isPresented: $pad.showSettings) {
             PadSettingsView(silenceSettings: silenceSettings)
         }
-        .sheet(item: $pad.encodeOptions) { options in
+        .sheet(item: $pad.encodeOptions, onDismiss: { pad.saveByEncoding.optionsClosed() }) { options in
             EncodeOptionsSheet(options: options) { format, tags in
                 pad.encodeOptions = nil
                 encode(format, tags)

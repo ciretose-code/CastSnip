@@ -4,7 +4,8 @@
 //
 //  iPad navigation decisions, kept apart from the views so they can be tested:
 //  what an incoming file (Open in… / Share) does, whether the last episode is restored
-//  at launch, and what tapping a row in the Imported list does.
+//  at launch, what tapping a row in the Imported list does, and what a Save that has to
+//  encode waits for.
 //
 
 import Foundation
@@ -116,5 +117,37 @@ final class LaunchRestoreGate {
         guard !decided else { return false }
         decided = true
         return !incomingArrived && !somethingOpen
+    }
+}
+
+/// A Save that has to encode first (the episode is a WAV, AIFF or M4A). Opening another
+/// file or going back to Episodes waits until the MP3 is written. The callback runs once
+/// when the encode completes, fails, or is cancelled before it starts.
+@MainActor
+final class SaveByEncoding {
+    private var done: ((Bool) -> Void)?
+    private var encoding = false
+
+    var isWaiting: Bool { done != nil }
+
+    /// Save opened the encode options. A newer Save resolves the previous one as unsaved.
+    func begin(_ done: @escaping (Bool) -> Void) {
+        finish(saved: false)
+        self.done = done
+    }
+
+    /// Encode was tapped, so the Save now waits for the encode result.
+    func encodeStarted() { encoding = done != nil }
+
+    /// Closing the options without choosing Encode ends the Save.
+    func optionsClosed() {
+        if !encoding { finish(saved: false) }
+    }
+
+    func finish(saved: Bool) {
+        let done = self.done
+        self.done = nil
+        encoding = false
+        done?(saved)
     }
 }
