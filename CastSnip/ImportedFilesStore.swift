@@ -49,7 +49,7 @@ final class ImportedFilesStore {
 
     /// Audio types CastSnip opens.
     static let audioTypes: [UTType] = [.mp3, .wav, .aiff, .mpeg4Audio]
-    static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
+    nonisolated static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
 
     let directory: URL
     private(set) var files: [ImportedFile] = []
@@ -71,7 +71,7 @@ final class ImportedFilesStore {
         reload()
     }
 
-    static func isAudio(_ url: URL) -> Bool {
+    nonisolated static func isAudio(_ url: URL) -> Bool {
         audioExtensions.contains(url.pathExtension.lowercased())
     }
 

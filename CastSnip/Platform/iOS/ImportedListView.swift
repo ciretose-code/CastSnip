@@ -183,6 +183,7 @@ struct ImportedFilesSettingsView: View {
 
 /// Audio dropped from Files or another app: the dropped file is a temporary copy that lives
 /// only during the callback, so it is copied to a holding folder first, then imported.
+/// An item that carries only a file URL is copied from that URL when it names an audio file.
 enum PadDrop {
     @MainActor
     static func receiveAudio(_ providers: [NSItemProvider], then open: @escaping @MainActor (URL) -> Void) {
@@ -196,19 +197,20 @@ enum PadDrop {
     @discardableResult
     static func receiveAudioBatch(_ providers: [NSItemProvider],
                                   then finish: @escaping @MainActor ([ImportedFilesStore.BatchItem]) -> Void) -> Bool {
-        let audio = providers.compactMap { provider -> (NSItemProvider, String)? in
-            guard let type = PadNavigation.dropAudioTypeIdentifiers.first(where: provider.hasItemConformingToTypeIdentifier)
-            else { return nil }
-            return (provider, type)
+        // A nil type means the provider offers a file URL without an audio type.
+        let accepted = providers.compactMap { provider -> (NSItemProvider, String?)? in
+            if let type = PadNavigation.dropAudioTypeIdentifiers.first(where: provider.hasItemConformingToTypeIdentifier) {
+                return (provider, type)
+            }
+            return provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) ? (provider, nil) : nil
         }
-        guard !audio.isEmpty else { return false }
+        guard !accepted.isEmpty else { return false }
 
-        var items = [ImportedFilesStore.BatchItem?](repeating: nil, count: audio.count)
-        var remaining = audio.count
-        for (index, (provider, type)) in audio.enumerated() {
+        var items = [ImportedFilesStore.BatchItem?](repeating: nil, count: accepted.count)
+        var remaining = accepted.count
+        for (index, (provider, type)) in accepted.enumerated() {
             let suggestedName = provider.suggestedName
-            _ = provider.loadFileRepresentation(forTypeIdentifier: type) { temporary, error in
-                let item = stageAudio(temporary, suggestedName: suggestedName, type: type, loadError: error)
+            let collect: @Sendable (ImportedFilesStore.BatchItem) -> Void = { item in
                 Task { @MainActor in
                     items[index] = item
                     remaining -= 1
@@ -217,6 +219,24 @@ enum PadDrop {
                     finish(batch)
                     for case .file(let url) in batch {
                         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    }
+                }
+            }
+            if let type {
+                _ = provider.loadFileRepresentation(forTypeIdentifier: type) { temporary, error in
+                    collect(stageAudio(temporary, suggestedName: suggestedName, type: type, loadError: error))
+                }
+            } else {
+                let loadURL: @MainActor @Sendable ((any Error)?) -> Void = { dataError in
+                    _ = provider.loadObject(ofClass: URL.self) { url, error in
+                        collect(stageFileURL(url, suggestedName: suggestedName, loadError: error ?? dataError))
+                    }
+                }
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, dataError in
+                    if let data, let url = URL(dataRepresentation: data, relativeTo: nil, isAbsolute: true) {
+                        collect(stageFileURL(url, suggestedName: suggestedName, loadError: nil))
+                    } else {
+                        Task { @MainActor in loadURL(dataError) }
                     }
                 }
             }
@@ -243,5 +263,20 @@ enum PadDrop {
             try? FileManager.default.removeItem(at: holding)
             return .stagingFailure(name: name, message: "The dropped file couldn’t be copied: \(error.localizedDescription)")
         }
+    }
+
+    /// Copies the local audio file named by a dropped file URL.
+    static func stageFileURL(_ url: URL?, suggestedName: String?,
+                             loadError: (any Error)?) -> ImportedFilesStore.BatchItem {
+        guard let url, url.isFileURL else {
+            return stageAudio(nil, suggestedName: suggestedName, type: "public.audio", loadError: loadError)
+        }
+        guard ImportedFilesStore.isAudio(url) else {
+            let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: url)
+            return .stagingFailure(name: name, message: ImportError.notAudio(name).localizedDescription)
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        return stageAudio(url, suggestedName: suggestedName, type: "public.audio", loadError: nil)
     }
 }

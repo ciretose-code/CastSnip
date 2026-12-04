@@ -201,6 +201,54 @@ struct ImportedFilesStoreTests {
         #expect(message.hasPrefix("The dropped file couldn’t be copied"))
     }
 
+    @Test func aDropOfOnlyAFileURLImportsTheAudioItNames() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { 200 * 1_048_576 + 1_500 }
+        let source = root.appendingPathComponent("Dropped from")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let wav = source.appendingPathComponent("host-a.wav"), notes = source.appendingPathComponent("notes.txt")
+        try Data(repeating: 3, count: 1000).write(to: wav)
+        try Data("x".utf8).write(to: notes)
+        let wavProvider = fileURLProvider(wav)
+        try #require(!PadNavigation.dropAudioTypeIdentifiers.contains(where: wavProvider.hasItemConformingToTypeIdentifier),
+                     "the provider carries only a file URL")
+        let (finished, finish) = AsyncStream<Void>.makeStream()
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(5))
+            finish.finish()
+        }
+        defer { timeout.cancel() }
+
+        let accepted = PadDrop.receiveAudioBatch([wavProvider, fileURLProvider(notes)]) { items in
+            store.importBatch(items)
+            finish.yield()
+        }
+
+        #expect(accepted, "a file-URL drop is taken")
+        var done = finished.makeAsyncIterator()
+        try #require(await done.next() != nil, "the drop finishes")
+        #expect(store.files.map(\.name) == ["host-a.wav"])
+        let imported = try #require(store.files.first)
+        #expect(try Data(contentsOf: imported.url) == Data(repeating: 3, count: 1000))
+        #expect(FileManager.default.fileExists(atPath: wav.path), "the dropped file stays where it was")
+        #expect(FileManager.default.fileExists(atPath: source.path), "only the holding folder is cleaned up")
+        let error = try #require(store.lastError, "the non-audio file is reported")
+        #expect(error.components(separatedBy: "\n").count == 1)
+        #expect(error.hasPrefix("notes.txt: "))
+        #expect(error.contains("isn't an audio file"))
+    }
+
+    @Test func aDropWithNeitherAudioNorAFileURLIsRefused() {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: "public.plain-text", visibility: .all) { completion in
+            completion(Data("x".utf8), nil)
+            return nil
+        }
+        #expect(!PadDrop.receiveAudioBatch([provider]) { _ in Issue.record("nothing to import") })
+    }
+
     private func audioProvider(named name: String, url: URL? = nil, ready: AsyncStream<Void>? = nil) -> NSItemProvider {
         let provider = NSItemProvider()
         provider.suggestedName = name
@@ -211,6 +259,16 @@ struct ImportedFilesStoreTests {
                 }
                 finish(url, false, url == nil ? CocoaError(.fileReadNoSuchFile) : nil)
             }
+            return nil
+        }
+        return provider
+    }
+
+    /// A provider that offers a file URL as its only representation.
+    private func fileURLProvider(_ url: URL) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { completion in
+            completion(url.dataRepresentation, nil)
             return nil
         }
         return provider
