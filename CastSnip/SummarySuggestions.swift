@@ -114,14 +114,15 @@ final class SummarySuggestionModel {
                                          transcript: titles.transcript, transcriptSource: titles.transcriptSource)
     }
 
-    /// Draft a summary (Regenerate: `regenerate`, a different sample).
-    func suggest(for audioFile: AudioFile, regenerate: Bool = false) {
+    /// Draft a summary, using a different sample when regenerating.
+    /// If the language model is unavailable, draft the paragraph and chapter list from the chapter titles.
+    func suggest(for audioFile: AudioFile, regenerate: Bool = false, languageModel: FeatureAvailability = .available) {
         guard task == nil else { return }
         let podcast = audioFile.podcast
         reset(for: podcast.url)
         if regenerate { regenerations += 1 }
         let seed: UInt64? = regenerate ? regenerations : nil
-        let generate = self.generate
+        let generate = languageModel.isAvailable ? self.generate : nil
         let before = podcast.summary
         phase = .preparing
         task = Task { [weak self] in
@@ -270,11 +271,11 @@ struct SummarySuggestionsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Button {
-                    model.suggest(for: audioFile)
+                    model.suggest(for: audioFile, languageModel: features.languageModel)
                 } label: {
                     Label("Suggest Summary", systemImage: "sparkles")
                 }
-                .disabled(audioFile.podcast.url == nil || model.isWorking || !features.languageModel.isAvailable)
+                .disabled(audioFile.podcast.url == nil || model.isWorking)
                 .help("Draft the show-notes paragraph (on device) and the chapter list from the chapters, notes and transcript")
                 .accessibilityIdentifier("suggestSummary")
                 Button("Copy HTML") { model.copyHTML(from: audioFile) }
@@ -326,8 +327,10 @@ struct SummarySuggestionsView: View {
             HStack {
                 Button("Use") { model.use(in: audioFile, undoManager: undoManager) }
                     .help("Replace the episode summary with this paragraph (plain text, as the MP3 tag holds it)")
-                Button("Regenerate") { model.suggest(for: audioFile, regenerate: true) }
-                    .disabled(model.isWorking)
+                Button("Regenerate") {
+                    model.suggest(for: audioFile, regenerate: true, languageModel: features.languageModel)
+                }
+                .disabled(model.isWorking)
                 Button("Copy HTML") { model.copyHTML(from: audioFile) }
                     .help("Copy the Libsyn description: the summary field's paragraph (or this draft's, if the field is empty) and the current chapter list with links")
             }

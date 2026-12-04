@@ -131,6 +131,33 @@ struct SummarySuggestionsTests {
         #expect(summary.inputs?.transcriptSource == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func withTheLanguageModelUnavailableSuggestDraftsTheTemplateWithoutAskingTheModel() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let prompts = PromptLog()
+        let (titles, summary) = models(dir, generate: { request in
+            prompts.add(request.prompt)
+            return "Solar Lamps and Cloud Ovens each get their own chapter as we cover both topics in this episode."
+        })
+        let file = try episode(dir)
+        titles.open(url: file.podcast.url, duration: 20)
+
+        summary.suggest(for: file, languageModel: .unavailable(.appleIntelligenceNotEnabled))
+        await summary.work()
+        let draft = try #require(summary.draft)
+        #expect(draft.source == .template)
+        #expect(draft.note == "no language model")
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Solar Lamps and Cloud Ovens.")
+        #expect(draft.chapterList.contains(">Solar Lamps</a></li>") && draft.chapterList.contains(">Cloud Ovens</a></li>"))
+        #expect(prompts.all.isEmpty, "the unavailable model is not asked")
+        #expect(summary.phase == .ready)
+
+        summary.suggest(for: file, regenerate: true, languageModel: .available)
+        await summary.work()
+        #expect(summary.draft?.source == .model)
+        #expect(prompts.all.count == 1)
+    }
+
     @Test(.timeLimit(.minutes(1))) func copyHTMLPutsTheWholeDescriptionWithEveryLinkOnThePasteboard() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
