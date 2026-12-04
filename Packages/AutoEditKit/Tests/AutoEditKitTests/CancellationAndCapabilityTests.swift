@@ -154,6 +154,19 @@ final class CapabilityTests: XCTestCase {
         XCTAssertFalse(FeatureAvailability.unavailable(.osTooOld).isAvailable)
     }
 
+    func testMissingSpeechModelCanStillRun() {
+        // starting transcription downloads the speech model, so that state can run
+        XCTAssertTrue(FeatureAvailability.available.canRun)
+        XCTAssertTrue(FeatureAvailability.unavailable(.assetsNotInstalled("en_US")).canRun)
+        XCTAssertFalse(FeatureAvailability.unavailable(.assetsNotInstalled("en_US")).isAvailable)
+        // nothing the app can start fixes these
+        let blocked: [UnavailableReason] = [.osTooOld, .deviceNotEligible, .appleIntelligenceNotEnabled, .modelNotReady,
+                                            .speechUnavailable, .unsupportedLocale("xx"),
+                                            .modelMissing("/m"), .modelInvalid("bad"), .other("why")]
+        for r in blocked { XCTAssertFalse(FeatureAvailability.unavailable(r).canRun, "\(r)") }
+        XCTAssertTrue(UnavailableReason.assetsNotInstalled("en_US").description.contains("first time you transcribe"))
+    }
+
     func testLanguageModelReasonMapping() throws {
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, iOS 26.0, *) else { throw XCTSkip("needs macOS 26") }

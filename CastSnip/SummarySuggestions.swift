@@ -345,7 +345,7 @@ struct SummarySuggestionsView: View {
                 } label: {
                     Label("Transcribe for a Better Summary", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.titles.audioURL == nil || !features.speech.isAvailable)
+                .disabled(model.isWorking || model.titles.audioURL == nil || !features.speech.canRun)
                 .help("Transcribe this episode on device (once; Suggest Titles and chapter titles use the same transcript), then Regenerate")
                 UnavailableNote(availability: features.speech)
             }

@@ -287,9 +287,10 @@ struct TitleSuggestionsView: View {
     @State private var clip = TitleClipPlayer()
     @State private var showAll = false
 
-    /// Transcription runs here, or this window already has the transcript.
+    /// Transcription runs here (downloading the speech model first if needed), or this
+    /// window already has the transcript.
     private var canTranscribe: Bool {
-        features.speech.isAvailable || workspace.chapterTitles.transcript != nil
+        features.speech.canRun || workspace.chapterTitles.transcript != nil
     }
 
     var body: some View {

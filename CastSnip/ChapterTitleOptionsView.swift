@@ -110,7 +110,7 @@ struct ChapterTitleOptionsSection: View {
                 } label: {
                     Label("Find Spoken Titles", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.audioURL == nil || !features.speech.isAvailable)
+                .disabled(model.isWorking || model.audioURL == nil || !features.speech.canRun)
                 .help("Transcribe this episode on device (once; Suggest Titles uses the same transcript) to offer phrases said in each chapter")
                 if model.isWorking { ProgressView().controlSize(.small) }
             }
