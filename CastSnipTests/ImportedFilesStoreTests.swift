@@ -104,25 +104,26 @@ struct ImportedFilesStoreTests {
         #expect(message.contains("Not enough free space"))
     }
 
-    @Test func aCopyThatFailsPartWayLeavesNothingInTheImportFolder() throws {
+    @Test func aFailedFinalMoveLeavesOnlyTheOriginalImport() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let imported = root.appendingPathComponent("Imported")
+        try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
+        // The 255-byte name fits, but adding " 2" makes the final destination too long.
+        let name = String(repeating: "a", count: 251) + ".mp3"
+        let original = imported.appendingPathComponent(name)
+        let originalData = Data(repeating: 1, count: 1000)
+        try originalData.write(to: original)
+        let source = root.appendingPathComponent(name)
+        try Data(repeating: 2, count: 2000).write(to: source)
+
         let store = ImportedFilesStore(directory: imported)
         store.freeSpace = { nil }
-        // A folder with an audio name passes the extension check. Its unreadable file makes the
-        // copy fail after the staging item has been created in the import folder.
-        let source = root.appendingPathComponent("episode.mp3", isDirectory: true)
-        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
-        let locked = source.appendingPathComponent("audio")
-        try Data(repeating: 1, count: 1000).write(to: locked)
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
 
         #expect(throws: ImportError.self) { try store.importFile(source) }
-        #expect(store.files.isEmpty)
         let left = try FileManager.default.contentsOfDirectory(atPath: imported.path)
-        #expect(left.isEmpty, "no staging item is left in the import folder, hidden or not")
+        #expect(left == [name], "only the original import remains, with no hidden staging file")
+        #expect(try Data(contentsOf: original) == originalData)
     }
 
     @Test func aLaterSuccessInABatchKeepsTheEarlierFailure() throws {
