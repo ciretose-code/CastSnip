@@ -32,7 +32,11 @@ struct SummarySuggestionsTests {
     nonisolated static let ovens = "now the bakery ovens have cloud accounts and the ovens bake bread online while bakers log in to check the cloud ovens"
     nonisolated static let paragraph = "Lighthouse keepers fit solar lamps along the coast (finally?), and bakery ovens get cloud accounts."
 
-    private func models(_ dir: URL, generate: EpisodeSummaryDrafter.Generate?) -> (ChapterTitlesModel, SummarySuggestionModel) {
+    private func models(
+        _ dir: URL,
+        generate: EpisodeSummaryDrafter.Generate?,
+        checkLanguageModelAvailability: @escaping () -> FeatureAvailability = { .available }
+    ) -> (ChapterTitlesModel, SummarySuggestionModel) {
         let support = dir.appendingPathComponent("AppSupport", isDirectory: true)
         let titles = ChapterTitlesModel(directory: support)
         titles.fetchesArticleTitlesOnAttach = false
@@ -47,7 +51,9 @@ struct SummarySuggestionsTests {
             }
             return TitleTranscript(engine: "fake", duration: 20, words: words(lamps, from: 1.1, segment: 0) + words(ovens, from: 10.6, segment: 1))
         }
-        let summary = SummarySuggestionModel(titles: titles, directory: support)
+        let summary = SummarySuggestionModel(
+            titles: titles, directory: support, checkLanguageModelAvailability: checkLanguageModelAvailability
+        )
         summary.generate = generate
         return (titles, summary)
     }
@@ -131,20 +137,24 @@ struct SummarySuggestionsTests {
         #expect(summary.inputs?.transcriptSource == nil)
     }
 
-    @Test(.timeLimit(.minutes(1))) func withTheLanguageModelUnavailableSuggestDraftsTheTemplateWithoutAskingTheModel() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [UnavailableReason.appleIntelligenceNotEnabled, .modelNotReady])
+    func suggestAndRegenerateCheckCurrentLanguageModelAvailability(_ reason: UnavailableReason) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let prompts = PromptLog()
+        var availability = FeatureAvailability.available
         let (titles, summary) = models(dir, generate: { request in
             prompts.add(request.prompt)
             return "Solar Lamps and Cloud Ovens each get their own chapter as we cover both topics in this episode."
-        })
+        }, checkLanguageModelAvailability: { availability })
         let file = try episode(dir)
         titles.open(url: file.podcast.url, duration: 20)
 
-        summary.suggest(for: file, languageModel: .unavailable(.appleIntelligenceNotEnabled))
+        availability = .unavailable(reason)
+        summary.suggest(for: file)
         await summary.work()
         let draft = try #require(summary.draft)
+        #expect(summary.languageModelAvailability == .unavailable(reason))
         #expect(draft.source == .template)
         #expect(draft.note == "no language model")
         #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Solar Lamps and Cloud Ovens.")
@@ -152,8 +162,10 @@ struct SummarySuggestionsTests {
         #expect(prompts.all.isEmpty, "the unavailable model is not asked")
         #expect(summary.phase == .ready)
 
-        summary.suggest(for: file, regenerate: true, languageModel: .available)
+        availability = .available
+        summary.suggest(for: file, regenerate: true)
         await summary.work()
+        #expect(summary.languageModelAvailability == .available)
         #expect(summary.draft?.source == .model)
         #expect(prompts.all.count == 1)
     }

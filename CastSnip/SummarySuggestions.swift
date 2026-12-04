@@ -43,6 +43,7 @@ final class SummarySuggestionModel {
     private(set) var phase: Phase = .idle
     private(set) var draft: EpisodeSummaryDraft?
     private(set) var inputs: EpisodeSummaryInputs?
+    private(set) var languageModelAvailability: FeatureAvailability
     /// The draft was used (Use) for the current file.
     private(set) var usedDraft = false
 
@@ -54,6 +55,7 @@ final class SummarySuggestionModel {
 
     @ObservationIgnored let titles: ChapterTitlesModel
     @ObservationIgnored private let directory: URL?
+    @ObservationIgnored private let checkLanguageModelAvailability: () -> FeatureAvailability
     @ObservationIgnored private var labels: EpisodeSummaryLabelLog?
     @ObservationIgnored private var entry: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -62,9 +64,12 @@ final class SummarySuggestionModel {
 
     /// `titles`: the window's chapter title model (its transcript, notes and articles).
     /// `directory`: where labels go (default Application Support/AutoEdit).
-    init(titles: ChapterTitlesModel, directory: URL? = nil) {
+    init(titles: ChapterTitlesModel, directory: URL? = nil,
+         checkLanguageModelAvailability: @escaping () -> FeatureAvailability = Capabilities.languageModel) {
         self.titles = titles
         self.directory = directory
+        self.checkLanguageModelAvailability = checkLanguageModelAvailability
+        self.languageModelAvailability = checkLanguageModelAvailability()
     }
 
     var labelsDirectory: URL {
@@ -116,13 +121,14 @@ final class SummarySuggestionModel {
 
     /// Draft a summary, using a different sample when regenerating.
     /// If the language model is unavailable, draft the paragraph and chapter list from the chapter titles.
-    func suggest(for audioFile: AudioFile, regenerate: Bool = false, languageModel: FeatureAvailability = .available) {
+    func suggest(for audioFile: AudioFile, regenerate: Bool = false) {
         guard task == nil else { return }
+        languageModelAvailability = checkLanguageModelAvailability()
         let podcast = audioFile.podcast
         reset(for: podcast.url)
         if regenerate { regenerations += 1 }
         let seed: UInt64? = regenerate ? regenerations : nil
-        let generate = languageModel.isAvailable ? self.generate : nil
+        let generate = languageModelAvailability.isAvailable ? self.generate : nil
         let before = podcast.summary
         phase = .preparing
         task = Task { [weak self] in
@@ -271,7 +277,7 @@ struct SummarySuggestionsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Button {
-                    model.suggest(for: audioFile, languageModel: features.languageModel)
+                    model.suggest(for: audioFile)
                 } label: {
                     Label("Suggest Summary", systemImage: "sparkles")
                 }
@@ -284,7 +290,7 @@ struct SummarySuggestionsView: View {
                 if model.isWorking { ProgressView().controlSize(.small) }
                 Spacer()
             }
-            UnavailableNote(availability: features.languageModel)
+            UnavailableNote(availability: model.languageModelAvailability)
             if SummarySuggestionModel.looksLikeHTML(audioFile.podcast.summary) {
                 HStack(spacing: 6) {
                     Label("This summary holds HTML; the MP3 tag should be plain text.", systemImage: "exclamationmark.triangle")
@@ -327,9 +333,7 @@ struct SummarySuggestionsView: View {
             HStack {
                 Button("Use") { model.use(in: audioFile, undoManager: undoManager) }
                     .help("Replace the episode summary with this paragraph (plain text, as the MP3 tag holds it)")
-                Button("Regenerate") {
-                    model.suggest(for: audioFile, regenerate: true, languageModel: features.languageModel)
-                }
+                Button("Regenerate") { model.suggest(for: audioFile, regenerate: true) }
                 .disabled(model.isWorking)
                 Button("Copy HTML") { model.copyHTML(from: audioFile) }
                     .help("Copy the Libsyn description: the summary field's paragraph (or this draft's, if the field is empty) and the current chapter list with links")
