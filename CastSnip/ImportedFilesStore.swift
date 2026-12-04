@@ -103,9 +103,10 @@ final class ImportedFilesStore {
         }
         if let coordinationError { throw ImportError.copyFailed(coordinationError.localizedDescription) }
         let url = try result.get()
-        // Open in… may hand over a copy in Documents/Inbox: it's ours to remove once imported
-        if source.standardizedFileURL.deletingLastPathComponent().lastPathComponent == "Inbox",
-           source.standardizedFileURL.path.hasPrefix(directory.deletingLastPathComponent().standardizedFileURL.path) {
+        // Open in… hands over a copy in the app's own Documents/Inbox: that one is ours to remove
+        // once imported. A folder that only happens to be called Inbox is left alone.
+        let inbox = directory.deletingLastPathComponent().appendingPathComponent("Inbox", isDirectory: true)
+        if source.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
             try? FileManager.default.removeItem(at: source)
         }
         lastError = nil
@@ -117,9 +118,17 @@ final class ImportedFilesStore {
         // file attributes, not URL resource values (URLs cache those per instance)
         func fileSize(_ u: URL) -> Int64? { (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value }
         let size = fileSize(readable) ?? 0
-        let existing = directory.appendingPathComponent(name)
-        if let s = fileSize(existing), s == size, size > 0 {
-            return existing
+        // The same file again is reused, under whichever name an earlier import gave it. Same name
+        // and size is not enough to call it the same: a new export of an episode at a constant
+        // bitrate has both, so the bytes are compared.
+        var n = 1
+        while size > 0 {
+            let earlier = Self.numbered(name, n, in: directory)
+            guard FileManager.default.fileExists(atPath: earlier.path) else { break }
+            if fileSize(earlier) == size, FileManager.default.contentsEqual(atPath: earlier.path, andPath: readable.path) {
+                return earlier
+            }
+            n += 1
         }
         // the copy plus room for the decoded track cache and an export (about 3x a compressed file)
         let needed = size + max(size * 2, 200 * 1_048_576)
@@ -144,14 +153,16 @@ final class ImportedFilesStore {
 
     /// `name`, or `name 2`, `name 3` … when taken.
     nonisolated static func freeName(_ name: String, in dir: URL) -> URL {
+        var n = 1
+        while FileManager.default.fileExists(atPath: numbered(name, n, in: dir).path) { n += 1 }
+        return numbered(name, n, in: dir)
+    }
+
+    /// The `n`th name for `name` in `dir`: `name` itself, then `name 2`, `name 3` ….
+    nonisolated static func numbered(_ name: String, _ n: Int, in dir: URL) -> URL {
+        guard n > 1 else { return dir.appendingPathComponent(name) }
         let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
-        var candidate = dir.appendingPathComponent(name)
-        var n = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-            n += 1
-        }
-        return candidate
+        return dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
     }
 }
 
@@ -174,8 +185,11 @@ enum ExportsFolder {
         let temp = dir.appendingPathComponent(".partial-\(UUID().uuidString)-\(dest.lastPathComponent)")
         do {
             let written = try await write(temp)
-            let final = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)
-            if FileManager.default.fileExists(atPath: final.path) { try FileManager.default.removeItem(at: final) }
+            let wanted = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)
+            // Never replace a file that is already there. `dest` was free when the job started, but
+            // the writer may have fallen back to another format (whose name was never checked), or
+            // another export may have finished since.
+            let final = ImportedFilesStore.freeName(wanted.lastPathComponent, in: dir)
             try FileManager.default.moveItem(at: written, to: final)
             return final
         } catch {

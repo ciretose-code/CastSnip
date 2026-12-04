@@ -40,6 +40,52 @@ struct ImportedFilesStoreTests {
         #expect(!store.files.contains { $0.url.lastPathComponent.hasSuffix(".partial") })
     }
 
+    @Test func sameNameAndSizeWithOtherBytesIsADifferentFile() throws {
+        // A new export of the same episode at a constant bitrate: same name, same size, new audio.
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        let source = root.appendingPathComponent("episode.mp3")
+        let old = Data(repeating: 1, count: 1000), new = Data(repeating: 2, count: 1000)
+        try old.write(to: source)
+        let first = try store.importFile(source)
+        try new.write(to: source)
+        let second = try store.importFile(source)
+        #expect(second.lastPathComponent == "episode 2.mp3")
+        #expect(try Data(contentsOf: first) == old, "the earlier import is untouched")
+        #expect(try Data(contentsOf: second) == new, "the new audio is what was imported")
+        #expect(try store.importFile(source) == second, "the same new file again is reused, not copied a third time")
+        #expect(store.files.count == 2)
+    }
+
+    @Test func onlyTheAppsOwnInboxCopyIsRemovedAfterImport() throws {
+        let root = try temp()   // stands for Documents: Imported and Inbox sit side by side in it
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        let inbox = root.appendingPathComponent("Inbox"), elsewhere = root.appendingPathComponent("Shared/Inbox")
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+
+        let handedOver = inbox.appendingPathComponent("a.mp3")
+        try Data(repeating: 1, count: 500).write(to: handedOver)
+        let a = try store.importFile(handedOver)
+        #expect(!FileManager.default.fileExists(atPath: handedOver.path), "Open in's copy is removed")
+        #expect(try Data(contentsOf: a) == Data(repeating: 1, count: 500))
+
+        let users = elsewhere.appendingPathComponent("b.mp3")
+        try Data(repeating: 3, count: 500).write(to: users)
+        _ = try store.importFile(users)
+        #expect(FileManager.default.fileExists(atPath: users.path), "a folder that is only named Inbox keeps its file")
+
+        // Open in of a new export with the same name and size as an imported file: the Inbox copy
+        // goes, and its bytes are in Imported under a new name, not thrown away.
+        try Data(repeating: 9, count: 500).write(to: handedOver)
+        let again = try store.importFile(handedOver)
+        #expect(again.lastPathComponent == "a 2.mp3")
+        #expect(try Data(contentsOf: again) == Data(repeating: 9, count: 500))
+        #expect(!FileManager.default.fileExists(atPath: handedOver.path))
+    }
+
     @Test func refusesNonAudioAndLowSpace() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -81,6 +127,31 @@ struct ExportsAndRestoreTests {
         }
         let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
         #expect(names == ["b.m4a", "episode.mp3"], "no partial file left behind")
+    }
+
+    @Test func atomicWriteNeverReplacesAFileThatIsAlreadyThere() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("exports-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let earlierAAC = dir.appendingPathComponent("episode.m4a"), earlierMP3 = dir.appendingPathComponent("episode.mp3")
+        try Data("earlier aac".utf8).write(to: earlierAAC)
+        // the MP3 name is free, the encoder falls back to AAC, and that name is taken
+        let fallback = try await ExportsFolder.writeAtomically(to: earlierMP3) { temp in
+            let w = temp.deletingPathExtension().appendingPathExtension("m4a")
+            try Data("new aac".utf8).write(to: w); return w
+        }
+        #expect(fallback.lastPathComponent == "episode 2.m4a")
+        #expect(try Data(contentsOf: earlierAAC) == Data("earlier aac".utf8))
+        #expect(try Data(contentsOf: fallback) == Data("new aac".utf8))
+        // the destination itself was taken while the job ran
+        try Data("earlier mp3".utf8).write(to: earlierMP3)
+        let late = try await ExportsFolder.writeAtomically(to: earlierMP3) { temp in
+            try Data("new mp3".utf8).write(to: temp); return temp
+        }
+        #expect(late.lastPathComponent == "episode 2.mp3")
+        #expect(try Data(contentsOf: earlierMP3) == Data("earlier mp3".utf8))
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        #expect(names == ["episode 2.m4a", "episode 2.mp3", "episode.m4a", "episode.mp3"])
     }
 
     @Test func restoresTheLastDocumentOnlyWhileItExists() throws {
