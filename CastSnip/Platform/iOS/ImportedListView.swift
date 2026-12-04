@@ -9,6 +9,7 @@
 //
 
 import SwiftUI
+import Synchronization
 import UniformTypeIdentifiers
 
 struct ImportedListView: View {
@@ -227,21 +228,45 @@ enum PadDrop {
                     collect(stageAudio(temporary, suggestedName: suggestedName, type: type, loadError: error))
                 }
             } else {
-                let loadURL: @MainActor @Sendable ((any Error)?) -> Void = { dataError in
-                    _ = provider.loadObject(ofClass: URL.self) { url, error in
-                        collect(stageFileURL(url, suggestedName: suggestedName, loadError: error ?? dataError))
-                    }
-                }
-                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, dataError in
-                    if let data, let url = URL(dataRepresentation: data, relativeTo: nil, isAbsolute: true) {
-                        collect(stageFileURL(url, suggestedName: suggestedName, loadError: nil))
-                    } else {
-                        Task { @MainActor in loadURL(dataError) }
-                    }
+                loadFileURL(from: provider) { url, error in
+                    collect(stageFileURL(url, suggestedName: suggestedName, loadError: error))
                 }
             }
         }
         return true
+    }
+
+    /// Starts both supported requests during the drop and resolves one URL after they complete.
+    private static func loadFileURL(from provider: NSItemProvider,
+                                    then finish: @escaping @Sendable (URL?, (any Error)?) -> Void) {
+        let loadsObject = provider.canLoadObject(ofClass: URL.self)
+        typealias Response = (url: URL?, error: (any Error)?)
+        let responses = Mutex((remaining: loadsObject ? 2 : 1, object: Response(nil, nil), data: Response(nil, nil)))
+        @Sendable func receive(_ response: Response, fromObject: Bool) {
+            let resolved = responses.withLock { state -> Response? in
+                if fromObject {
+                    state.object = response
+                } else {
+                    state.data = response
+                }
+                state.remaining -= 1
+                guard state.remaining == 0 else { return nil }
+                // The URL object can carry security scope for the original file.
+                let url = state.object.url.flatMap { $0.isFileURL ? $0 : nil } ?? state.data.url
+                return (url, state.object.error ?? state.data.error)
+            }
+            if let resolved { finish(resolved.url, resolved.error) }
+        }
+
+        if loadsObject {
+            _ = provider.loadObject(ofClass: URL.self) { url, error in
+                receive((url, error), fromObject: true)
+            }
+        }
+        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+            let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil, isAbsolute: true) }
+            receive((url, error), fromObject: false)
+        }
     }
 
     static func stageAudio(_ temporary: URL?, suggestedName: String?, type: String,
@@ -252,17 +277,26 @@ enum PadDrop {
                 ?? "The dropped file couldn’t be loaded."
             return .stagingFailure(name: name, message: message)
         }
+        return stageAudio(temporary, named: name)
+    }
 
+    private static func stageAudio(_ source: URL, named name: String) -> ImportedFilesStore.BatchItem {
         let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
         let copy = holding.appendingPathComponent(name)
         do {
             try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(at: temporary, to: copy)
+            try FileManager.default.copyItem(at: source, to: copy)
             return .file(copy)
         } catch {
             try? FileManager.default.removeItem(at: holding)
-            return .stagingFailure(name: name, message: "The dropped file couldn’t be copied: \(error.localizedDescription)")
+            return stagingCopyFailure(name: name, error: error)
         }
+    }
+
+    private static func stagingCopyFailure(name: String, error: (any Error)?) -> ImportedFilesStore.BatchItem {
+        let message = error.map { "The dropped file couldn’t be copied: \($0.localizedDescription)" }
+            ?? "The dropped file couldn’t be copied."
+        return .stagingFailure(name: name, message: message)
     }
 
     /// Copies the local audio file named by a dropped file URL.
@@ -271,12 +305,26 @@ enum PadDrop {
         guard let url, url.isFileURL else {
             return stageAudio(nil, suggestedName: suggestedName, type: "public.audio", loadError: loadError)
         }
+        let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: url)
         guard ImportedFilesStore.isAudio(url) else {
-            let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: url)
             return .stagingFailure(name: name, message: ImportError.notAudio(name).localizedDescription)
         }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        return stageAudio(url, suggestedName: suggestedName, type: "public.audio", loadError: nil)
+
+        var staged: ImportedFilesStore.BatchItem?
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readable in
+            do {
+                guard try readable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    staged = .stagingFailure(name: name, message: "The dropped item isn’t a regular file.")
+                    return
+                }
+                staged = stageAudio(readable, named: name)
+            } catch {
+                staged = stagingCopyFailure(name: name, error: error)
+            }
+        }
+        return staged ?? stagingCopyFailure(name: name, error: coordinationError)
     }
 }

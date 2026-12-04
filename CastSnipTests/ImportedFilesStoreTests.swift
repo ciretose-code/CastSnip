@@ -201,6 +201,21 @@ struct ImportedFilesStoreTests {
         #expect(message.hasPrefix("The dropped file couldn’t be copied"))
     }
 
+    @Test func aFileURLDropReportsAnUnavailableSourceByName() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missing = root.appendingPathComponent("missing.wav")
+
+        let item = PadDrop.stageFileURL(missing, suggestedName: "Episode 1", loadError: nil)
+
+        guard case .stagingFailure(let name, let message) = item else {
+            Issue.record("Expected a staging failure")
+            return
+        }
+        #expect(name == "Episode 1.wav")
+        #expect(message.hasPrefix("The dropped file couldn’t be copied"))
+    }
+
     @Test func aDropOfOnlyAFileURLImportsTheAudioItNames() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -209,8 +224,10 @@ struct ImportedFilesStoreTests {
         let source = root.appendingPathComponent("Dropped from")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         let wav = source.appendingPathComponent("host-a.wav"), notes = source.appendingPathComponent("notes.txt")
+        let folder = source.appendingPathComponent("session.wav", isDirectory: true)
         try Data(repeating: 3, count: 1000).write(to: wav)
         try Data("x".utf8).write(to: notes)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let wavProvider = fileURLProvider(wav)
         try #require(!PadNavigation.dropAudioTypeIdentifiers.contains(where: wavProvider.hasItemConformingToTypeIdentifier),
                      "the provider carries only a file URL")
@@ -221,7 +238,7 @@ struct ImportedFilesStoreTests {
         }
         defer { timeout.cancel() }
 
-        let accepted = PadDrop.receiveAudioBatch([wavProvider, fileURLProvider(notes)]) { items in
+        let accepted = PadDrop.receiveAudioBatch([wavProvider, fileURLProvider(notes), fileURLProvider(folder)]) { items in
             store.importBatch(items)
             finish.yield()
         }
@@ -234,10 +251,45 @@ struct ImportedFilesStoreTests {
         #expect(try Data(contentsOf: imported.url) == Data(repeating: 3, count: 1000))
         #expect(FileManager.default.fileExists(atPath: wav.path), "the dropped file stays where it was")
         #expect(FileManager.default.fileExists(atPath: source.path), "only the holding folder is cleaned up")
-        let error = try #require(store.lastError, "the non-audio file is reported")
-        #expect(error.components(separatedBy: "\n").count == 1)
-        #expect(error.hasPrefix("notes.txt: "))
-        #expect(error.contains("isn't an audio file"))
+        #expect(FileManager.default.fileExists(atPath: folder.path), "the dropped folder stays where it was")
+        let error = try #require(store.lastError)
+        let lines = error.components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines.first?.hasPrefix("notes.txt: ") == true)
+        #expect(lines.first?.contains("isn't an audio file") == true)
+        #expect(lines.last == "session.wav: The dropped item isn’t a regular file.")
+    }
+
+    @Test func aDropStartsLoadingTheURLObjectBeforeReturning() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wav = root.appendingPathComponent("host-a.wav")
+        let contents = Data(repeating: 3, count: 1000)
+        try contents.write(to: wav)
+        let provider = URLObjectProvider(object: wav as NSURL)
+        try #require(provider.hasItemConformingToTypeIdentifier("public.file-url"))
+        try #require(provider.canLoadObject(ofClass: URL.self))
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { 200 * 1_048_576 + 1_500 }
+        let (finished, finish) = AsyncStream<Int>.makeStream()
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(5))
+            finish.finish()
+        }
+        defer { timeout.cancel() }
+
+        let accepted = PadDrop.receiveAudioBatch([provider]) { items in
+            store.importBatch(items)
+            finish.yield(items.count)
+        }
+
+        #expect(accepted)
+        #expect(provider.startedObjectLoad, "the URL object request starts during the drop action")
+        var done = finished.makeAsyncIterator()
+        try #require(await done.next() == 1, "the provider contributes one batch item")
+        let imported = try #require(store.files.first)
+        #expect(try Data(contentsOf: imported.url) == contents)
+        #expect(store.lastError == nil)
     }
 
     @Test func aDropWithNeitherAudioNorAFileURLIsRefused() {
@@ -272,6 +324,22 @@ struct ImportedFilesStoreTests {
             return nil
         }
         return provider
+    }
+
+    private final class URLObjectProvider: NSItemProvider, @unchecked Sendable {
+        private(set) var startedObjectLoad = false
+
+        override func loadDataRepresentation(forTypeIdentifier typeIdentifier: String,
+                                             completionHandler: @escaping @Sendable (Data?, (any Error)?) -> Void) -> Progress {
+            completionHandler(nil, CocoaError(.fileReadUnknown))
+            return Progress(totalUnitCount: 1)
+        }
+
+        override func loadObject(ofClass aClass: any NSItemProviderReading.Type,
+                                 completionHandler: @escaping @Sendable ((any NSItemProviderReading)?, (any Error)?) -> Void) -> Progress {
+            startedObjectLoad = true
+            return super.loadObject(ofClass: aClass, completionHandler: completionHandler)
+        }
     }
     #endif
 }
