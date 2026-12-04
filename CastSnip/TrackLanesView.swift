@@ -227,7 +227,7 @@ struct TrackLanesView: View {
             let rect: CGRect
             switch e.scope {
             case .track(let t): rect = CGRect(x: x0, y: rulerHeight + CGFloat(t) * laneHeight + 2, width: x1 - x0, height: laneHeight - 4)
-            case .both: rect = CGRect(x: x0, y: lanesTop + 2, width: x1 - x0, height: lanesBottom - lanesTop - 4)
+            case .both, .muteBoth: rect = CGRect(x: x0, y: lanesTop + 2, width: x1 - x0, height: lanesBottom - lanesTop - 4)
             }
             let color = EditPalette.color(e.kind)
             let selected = e.id == model.selectedEditID
@@ -417,7 +417,7 @@ private struct LaneInteraction: NSViewRepresentable {
 
         @MainActor private func edit(_ e: ReviewEdit, coversLaneAt y: CGFloat) -> Bool {
             switch e.scope {
-            case .both: return lane(y) != nil
+            case .both, .muteBoth: return lane(y) != nil
             case .track(let t): return lane(y) == t
             }
         }

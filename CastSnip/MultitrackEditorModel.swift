@@ -35,11 +35,11 @@ final class MultitrackEditorModel {
     // Sources
     private(set) var trackURLs: [URL] = []
     private(set) var session: AutoEditSession?
-    private var player: EditPlayer?
+    private(set) var player: EditPlayer?
     private(set) var plan: EditPlan?
-    private(set) var status: Status = .empty
+    var status: Status = .empty
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
-    private(set) var lastAction: String?
+    var lastAction: String?
     /// Set once the user exports; untouched confident edits then count as weak accepts.
     private(set) var exported = false
     private(set) var reviewLogURL: URL?
@@ -47,11 +47,16 @@ final class MultitrackEditorModel {
     var reviewFileName: String? { plan.map { ReviewLog.fileName(for: $0.sources) } }
     private var saveTask: Task<Void, Never>?
     /// On-device word transcript of both tracks (False Starts, Repeats, Chapters), made once per pair of tracks.
-    @ObservationIgnored private var transcript: Transcript?
+    @ObservationIgnored private(set) var transcript: Transcript?
     /// The background transcription started when tracks load (shared by every pass that needs it).
     @ObservationIgnored private var transcriptTask: Task<Transcript, Error>?
     /// The private Flagged Words list (`.shared`; tests set a store on a temporary file).
     @ObservationIgnored var flaggedWordsStore: FlaggedWordsStore?
+    /// Content pass settings and the edit-cue list (tests inject one on a temporary file).
+    @ObservationIgnored var contentPassStore: ContentPassStore?
+    var contentPass: ContentPassStore { contentPassStore ?? .shared }
+    /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
+    @ObservationIgnored var previewingPlan = false
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
     /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
     @ObservationIgnored private var autoFlagged = false
@@ -199,7 +204,8 @@ final class MultitrackEditorModel {
         (plan?.edits ?? []).filter {
             kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && (showAlreadySilent || !isAlreadySilent($0))
         }
-        .sorted { $0.startFrame < $1.startFrame }
+        // content edits whose join check warns come first (they need a listen)
+        .sorted { ($0.joinWarnings.isEmpty ? 1 : 0, $0.startFrame) < ($1.joinWarnings.isEmpty ? 1 : 0, $1.startFrame) }
     }
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
@@ -217,7 +223,7 @@ final class MultitrackEditorModel {
         if !plan.tightenCuts.isEmpty { parts.append("\(plan.tightenCuts.count) pauses tightened") }
         let fillers = plan.edits.filter { $0.kind == .filler }
         if !fillers.isEmpty { parts.append("\(fillers.filter(\.isEnabled).count)/\(fillers.count) fillers removed") }
-        for kind in [ReviewEdit.Kind.falseStart, .repeatPhrase, .flaggedWord] {
+        for kind in [ReviewEdit.Kind.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim] {
             let found = plan.edits.filter { $0.kind == kind && $0.proposal != nil }
             if !found.isEmpty {
                 parts.append(kind == .flaggedWord
@@ -353,9 +359,10 @@ final class MultitrackEditorModel {
     }
 
     /// Edits changed: keep Tighten in sync (a disabled filler must not stay inside a cut).
-    private func editsChanged(_ new: EditPlan, actionName: String) {
+    func editsChanged(_ new: EditPlan, actionName: String) {
         var p = new
         p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
+        p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
         setPlan(p, actionName: actionName)
         guard tightenActive, let session else { return }
@@ -377,7 +384,7 @@ final class MultitrackEditorModel {
 
     // MARK: Passes
 
-    private func run(_ label: String, actionName: String, _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
+    func run(_ label: String, actionName: String, _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
                      after: @escaping (MultitrackEditorModel) -> Void = { _ in }) {
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
@@ -1392,8 +1399,21 @@ final class MultitrackEditorModel {
         playhead = max(0, seconds(e.startFrame) - ctx)
     }
 
+    /// The user played this edit (saved with the review).
+    func markAuditioned(_ id: UUID) {
+        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), !p.edits[i].auditioned else { return }
+        p.edits[i].auditioned = true
+        plan = p
+        scheduleReviewSave()
+    }
+
     func auditionSelected(original: Bool) {
         guard let e = selectedEdit else { return }
+        // long content edits: across the post-Tighten join (P), or what's removed (O)
+        if Self.contentKinds.contains(e.kind) {
+            if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
+            return
+        }
         if var p = plan, let i = p.edits.firstIndex(where: { $0.id == e.id }), !p.edits[i].auditioned {
             p.edits[i].auditioned = true
             plan = p
@@ -1434,6 +1454,10 @@ final class MultitrackEditorModel {
 
     func stop() {
         player?.pause()
+        if previewingPlan, let plan {
+            previewingPlan = false
+            player?.update(plan)
+        }
         isPlaying = false
         timer?.invalidate()
         timer = nil
@@ -1572,7 +1596,7 @@ final class MultitrackEditorModel {
         }
     }
 
-    private func scheduleReviewSave() {
+    func scheduleReviewSave() {
         saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)

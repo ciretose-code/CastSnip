@@ -58,6 +58,7 @@ struct AutoEditSettingsView: View {
                 Text("Brings each host's speech to the target loudness for playback and export, never pushing peaks above −1 dB. Silences are ignored when measuring.")
             }
             FlaggedWordsSection()
+            EditCuesSection()
             Section("Review") {
                 number("Play around each edit", $store.auditionSeconds, "s", 1)
                 Toggle("Play the edit when jumping to it", isOn: $store.autoPlayOnJump)
