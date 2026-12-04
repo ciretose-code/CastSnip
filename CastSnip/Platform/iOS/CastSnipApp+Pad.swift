@@ -320,20 +320,29 @@ extension CastSnipApp {
             podcastAudioFile.errorMessage = "No chapters to export. Select a chapter or give chapters a title."
             return
         }
+        runAircheckExport(from: source, chapters: chapters)
+    }
+
+    /// Writes the clips into a folder in Exports and offers the share sheet. If the system stops
+    /// the export in the background, it starts again on return.
+    private func runAircheckExport(from source: URL, chapters: [Chapter]) {
         guard let folder = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips") else { return }
         pad.progressTitle = "Exporting chapter clips…"
         let work = Task { @MainActor in
-            defer { pad.progressTitle = nil }
             do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let clips = try await AircheckExporter.export(from: source, chapters: chapters, to: folder)
+                let clips = try await AircheckExporter.exportFolder(from: source, chapters: chapters, to: folder)
+                pad.progressTitle = nil
                 PlatformWorkspace.revealOrShare(clips)
+            } catch is CancellationError {
+                // Stopped in the background: the restarted export owns the progress overlay.
             } catch {
+                pad.progressTitle = nil
                 logger.error("Aircheck export failed: \(error.localizedDescription)")
                 podcastAudioFile.errorMessage = error.localizedDescription
             }
         }
-        let job = BackgroundWork.shared.begin("Exporting chapter clips", cancel: { work.cancel() })
+        let job = BackgroundWork.shared.begin("Exporting chapter clips", cancel: { work.cancel() },
+                                              resume: { self.runAircheckExport(from: source, chapters: chapters) })
         Task { await work.value; BackgroundWork.shared.end(job) }
     }
 }

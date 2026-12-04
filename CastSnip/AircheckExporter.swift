@@ -58,6 +58,19 @@ enum AircheckExporter {
         return urls
     }
 
+    /// Writes the clips into a hidden folder beside `folder` and moves it into place once every
+    /// clip is written, so an export stopped part-way never leaves a half-filled folder under the
+    /// real name. Returns the clips at their final location (`folder`, or a free name beside it).
+    static func exportFolder(from source: URL, chapters: [Chapter], to folder: URL) async throws -> [URL] {
+        var names: [String] = []
+        let final = try await ExportsFolder.writeAtomically(to: folder) { staging in
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            names = try await export(from: source, chapters: chapters, to: staging).map(\.lastPathComponent)
+            return staging
+        }
+        return names.map { final.appendingPathComponent($0) }
+    }
+
     private static func exportChapter(from source: URL, chapter: Chapter, to directory: URL) throws -> URL {
         let file = try AVAudioFile(forReading: source)
         let format = file.processingFormat
@@ -88,6 +101,7 @@ enum AircheckExporter {
         var remaining = AVAudioFrameCount(endFrame - startFrame)
         let chunk: AVAudioFrameCount = 8192
         while remaining > 0 {
+            try Task.checkCancellation()   // iPad: the system can stop an export in the background
             let count = min(chunk, remaining)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else {
                 throw ExportError.unreadableSource

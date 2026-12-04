@@ -41,6 +41,18 @@ struct BackgroundWorkTests {
         #expect(resumed)
     }
 
+    @Test func expiredJobWithoutRestartIsNotReportedAsPickedUp() {
+        let work = BackgroundWork()
+        var cancelled = false
+        let job = work.begin("Exporting chapter clips", cancel: { cancelled = true })
+
+        work.continuedTaskExpired(job)
+
+        #expect(cancelled)
+        #expect(!work.isBusy)
+        #expect(work.interrupted.isEmpty, "nothing restarts, so nothing is reported as picked up")
+    }
+
     @Test func endCompletesContinuedTaskWithResult() {
         let work = BackgroundWork()
         let job = work.begin("Exporting chapter clips", cancel: {})

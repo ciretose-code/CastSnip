@@ -358,6 +358,51 @@ struct AircheckExporterTests {
             #expect(FileManager.default.fileExists(atPath: url.path))
         }
     }
+
+    @Test func stopsWhenTheTaskIsCancelled() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 2)
+        let chapter = Chapter(title: "Midroll", startTime: 0, endTime: 1_500)
+
+        let export = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await AircheckExporter.export(from: source, chapters: [chapter], to: directory)
+        }
+        await #expect(throws: CancellationError.self) { _ = try await export.value }
+    }
+
+    @Test func clipsFolderAppearsOnlyWhenEveryClipIsWritten() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-folder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+        let midroll = Chapter(title: "Midroll", startTime: 500, endTime: 1_500)
+        let closer = Chapter(title: "Closer", startTime: 1_500, endTime: 2_500)
+
+        let clips = try await AircheckExporter.exportFolder(from: source, chapters: [midroll, closer],
+                                                            to: directory.appendingPathComponent("show Clips"))
+        #expect(clips.map(\.lastPathComponent) == [AircheckExporter.filename(for: midroll),
+                                                  AircheckExporter.filename(for: closer)])
+        for clip in clips {
+            #expect(clip.deletingLastPathComponent().lastPathComponent == "show Clips")
+            #expect(FileManager.default.fileExists(atPath: clip.path))
+        }
+
+        let stopped = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await AircheckExporter.exportFolder(from: source, chapters: [midroll, closer],
+                                                           to: directory.appendingPathComponent("other Clips"))
+        }
+        await #expect(throws: CancellationError.self) { _ = try await stopped.value }
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        #expect(names == ["show Clips", "source.wav"], "no staging folder or half-filled folder left behind")
+    }
 }
 
 private func encodeTestImage(_ color: PlatformColor) -> PlatformImage {

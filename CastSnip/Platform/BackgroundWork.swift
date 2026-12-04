@@ -57,7 +57,7 @@ final class BackgroundWork {
     }
 
     private(set) var running: [Job] = []
-    /// Jobs the system stopped in the background, to run again on return.
+    /// Jobs the system stopped in the background that run again on return.
     private(set) var interrupted: [String] = []
     @ObservationIgnored private var toResume: [() -> Void] = []
     /// Shown while work runs and the app is in the background or comes back.
@@ -111,8 +111,10 @@ final class BackgroundWork {
     private func expire(_ job: Job) {
         guard running.contains(where: { $0 === job }) else { return }
         job.cancel()
-        interrupted.append(job.name)
-        if let r = job.resume { toResume.append(r) }
+        if let r = job.resume {
+            interrupted.append(job.name)   // shown as picked up on return, so only jobs that restart
+            toResume.append(r)
+        }
         end(job, success: false)
     }
 
