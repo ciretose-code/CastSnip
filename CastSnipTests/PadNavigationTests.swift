@@ -79,8 +79,27 @@ struct PadNavigationTests {
         #expect(PadNavigation.stagedDropName(suggested: "POD42.MP3", temporary: temp) == "POD42.MP3")
         #expect(PadNavigation.stagedDropName(suggested: "pod42", temporary: temp) == "pod42.mp3")
         #expect(PadNavigation.stagedDropName(suggested: "Episode 1.5", temporary: temp) == "Episode 1.5.mp3")
+    }
+
+    @Test func droppedFileNameUsesTheProviderTypeForATemporarySuffix() {
+        let temp = URL(fileURLWithPath: "/tmp/provider/download.tmp")
+        let staged = PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: temp, typeIdentifier: "public.mp3")
+        #expect(staged == "pod42.mp3")
+        #expect(ImportedFilesStore.isAudio(temp.deletingLastPathComponent().appendingPathComponent(staged)))
+        #expect(ShowAutofillStore.parse(staged)?.episode == "42")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42", temporary: temp, typeIdentifier: "public.mp3") == "pod42.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: nil, temporary: temp, typeIdentifier: "public.mp3") == "download.mp3")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: temp) == "pod42.mp3")
+    }
+
+    @Test func droppedFileNameKeepsEquivalentAudioExtensionsAndCorrectsMismatches() {
+        let aiffTemp = URL(fileURLWithPath: "/tmp/provider/drop.aiff")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.aif", temporary: aiffTemp, typeIdentifier: "public.aiff-audio") == "pod42.aif")
         let wavTemp = URL(fileURLWithPath: "/tmp/provider/drop.wav")
-        #expect(PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: wavTemp) == "pod42.mp3.wav")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.wave", temporary: wavTemp) == "pod42.wave")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.mp3", temporary: wavTemp) == "pod42.wav")
+        #expect(PadNavigation.stagedDropName(suggested: "Episode 1.5", temporary: wavTemp) == "Episode 1.5.wav")
+        #expect(PadNavigation.stagedDropName(suggested: "pod42.wav", temporary: wavTemp, typeIdentifier: "public.mp3") == "pod42.mp3")
     }
 
     @Test func coldLaunchWithAURLBeatsRestore() {

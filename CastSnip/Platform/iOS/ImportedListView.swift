@@ -189,12 +189,13 @@ struct ImportedFilesSettingsView: View {
 enum PadDrop {
     static func receiveAudio(_ providers: [NSItemProvider], then open: @escaping @MainActor (URL) -> Void) {
         for p in providers {
-            guard let type = ["public.mp3", "com.microsoft.waveform-audio", "public.aiff-audio", "public.mpeg-4-audio", "public.audio"]
+            guard let type = PadNavigation.dropAudioTypeIdentifiers
                 .first(where: { p.hasItemConformingToTypeIdentifier($0) }) else { continue }
             _ = p.loadFileRepresentation(forTypeIdentifier: type) { tmp, _ in
                 guard let tmp else { return }
                 let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
-                let copy = holding.appendingPathComponent(PadNavigation.stagedDropName(suggested: p.suggestedName, temporary: tmp))
+                let name = PadNavigation.stagedDropName(suggested: p.suggestedName, temporary: tmp, typeIdentifier: type)
+                let copy = holding.appendingPathComponent(name)
                 do {
                     try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
                     try FileManager.default.copyItem(at: tmp, to: copy)

@@ -53,16 +53,36 @@ enum PadNavigation {
         return window.standardizedFileURL == loaded.standardizedFileURL ? loaded : nil
     }
 
-    /// The name a dropped file's staged copy gets. `suggested` comes from the app the file was
-    /// dragged from, so only its last path component is used: a name with folders or ".." in it
-    /// must not be able to place the copy outside the holding folder. The temporary file's
-    /// extension is added unless the suggested name already ends in it (in any case).
-    static func stagedDropName(suggested: String?, temporary: URL) -> String {
-        let ext = temporary.pathExtension
-        let last = suggested.map { ($0 as NSString).lastPathComponent } ?? ""
-        guard !["", ".", "..", "/"].contains(last) else { return temporary.lastPathComponent }
-        let hasExt = (last as NSString).pathExtension.caseInsensitiveCompare(ext) == .orderedSame
-        return ext.isEmpty || hasExt ? last : last + "." + ext
+    private static let dropAudioFormats: [(identifier: String, preferredExtension: String, extensions: Set<String>)] = [
+        ("public.mp3", "mp3", ["mp3"]),
+        ("com.microsoft.waveform-audio", "wav", ["wav", "wave"]),
+        ("public.aiff-audio", "aiff", ["aiff", "aif"]),
+        ("public.aifc-audio", "aifc", ["aifc"]),
+        ("public.mpeg-4-audio", "m4a", ["m4a"]),
+    ]
+
+    static let dropAudioTypeIdentifiers = dropAudioFormats.map(\.identifier) + ["public.audio"]
+
+    /// Uses only the last path component of the suggested name so the copy stays in its holding
+    /// folder. The provider's format takes precedence over the temporary file's suffix.
+    static func stagedDropName(suggested: String?, temporary: URL, typeIdentifier: String = "public.audio") -> String {
+        let suggestedName = suggested.map { ($0 as NSString).lastPathComponent } ?? ""
+        let usesSuggestedName = !["", ".", "..", "/"].contains(suggestedName)
+        let name = usesSuggestedName ? suggestedName : temporary.lastPathComponent
+        let nameExtension = (name as NSString).pathExtension.lowercased()
+        let temporaryExtension = temporary.pathExtension
+        let lowercasedTemporaryExtension = temporaryExtension.lowercased()
+        let format = dropAudioFormats.first { $0.identifier == typeIdentifier }
+            ?? dropAudioFormats.first { $0.extensions.contains(lowercasedTemporaryExtension) }
+        guard let format,
+              !format.extensions.contains(nameExtension) else { return name }
+
+        let extensionToUse = format.extensions.contains(lowercasedTemporaryExtension)
+            ? temporaryExtension : format.preferredExtension
+        // A dotted suggested title can end in something like "1.5".
+        let hasAudioExtension = dropAudioFormats.contains { $0.extensions.contains(nameExtension) }
+        let stem = usesSuggestedName && !hasAudioExtension ? name : (name as NSString).deletingPathExtension
+        return stem + "." + extensionToUse
     }
 
     /// What a tap on an Imported row does: open the file, or (in Select mode) toggle it for a
