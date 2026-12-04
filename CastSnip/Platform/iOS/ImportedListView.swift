@@ -157,7 +157,8 @@ struct ImportedFilesSettingsView: View {
                 ForEach(store.files) { f in
                     LabeledContent(f.name, value: ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file))
                 }
-                .onDelete { idx in for i in idx { store.remove(store.files[i]) } }
+                // collect first: each removal reloads the list, which would shift the remaining indexes
+                .onDelete { idx in for f in idx.map({ store.files[$0] }) { store.remove(f) } }
                 if store.files.isEmpty { Text("None").foregroundStyle(.secondary) }
             } header: { Text("Imported") } footer: {
                 Text("Copies of the audio you opened. Delete an episode's files once you've exported it; swipe to delete.")

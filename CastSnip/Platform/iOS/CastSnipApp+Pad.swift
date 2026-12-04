@@ -81,10 +81,10 @@ extension CastSnipApp {
     /// copy are saved first (as on going to the background); others ask Save / Don't Save.
     func leaveEpisode(then action: PendingDocumentAction) {
         if workspace.multitrack != nil { workspace.closeMultitrack(confirm: false) }
-        let steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
-        for step in steps {
-            switch step {
-            case .autosave: autosave()
+        var steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
+        while !steps.isEmpty {
+            switch steps.removeFirst() {
+            case .autosave: steps = PadNavigation.afterAutosave(written: autosave(), remaining: steps)
             case .ask: request(action)   // the Save / Don't Save / Cancel alert
             case .leave: perform(action)
             }
@@ -126,9 +126,11 @@ extension CastSnipApp {
     }
 
     /// Metadata edits on the app's own copy of an MP3 are written into it (as Save does).
-    func autosave() {
-        guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = fileURL ?? podcastAudioFile.podcast.url else { return }
-        _ = write(to: url)
+    /// False only when there were edits to write and writing them failed.
+    @discardableResult
+    func autosave() -> Bool {
+        guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = fileURL ?? podcastAudioFile.podcast.url else { return true }
+        return write(to: url, includeTags: true)
     }
 
     /// The open file is the app's own MP3 copy, so edits can be written into it without asking.
@@ -159,7 +161,7 @@ extension CastSnipApp {
         }
         confirmSilence { go in
             guard go else { done(false); return }
-            done(self.write(to: url))
+            done(self.write(to: url, includeTags: true))
         }
     }
 
@@ -169,7 +171,7 @@ extension CastSnipApp {
         guard AudioFile.isMP3(source) else { padEncodeOptions(); return }
         confirmSilence { go in
             guard go, let dest = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + ".mp3") else { return }
-            if self.write(to: dest) {
+            if self.write(to: dest, includeTags: true) {
                 RecentFilesStore.shared.remember(dest)
                 self.fileURL = dest
                 PlatformWorkspace.revealOrShare([dest])

@@ -535,10 +535,14 @@ struct CastSnipApp: App {
 
     #endif
 
+    /// Writes the episode to `url`. `includeTags` nil follows the "include ID3 tags" choice (the
+    /// Mac's save panel shows it). The iPad's Save, Save As and autosave pass true: they write
+    /// metadata edits into an MP3 and show no such choice, so the one left over from the last
+    /// Encode must not strip the tags.
     @discardableResult
-    func write(to url: URL) -> Bool {
+    func write(to url: URL, includeTags: Bool? = nil) -> Bool {
         do {
-            try podcastAudioFile.save(to: url, includeTags: tagging.includeTags)
+            try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
             #if os(macOS)
             NSApp.keyWindow?.isDocumentEdited = false
             #endif

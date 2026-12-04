@@ -29,6 +29,17 @@ struct PadNavigationTests {
         #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false) == [.ask])
     }
 
+    @Test func autosaveThatFailsAsksInsteadOfLeaving() {
+        let plan = PadNavigation.leave(hasUnsavedChanges: true, canAutosave: true)
+        #expect(plan.first == .autosave)
+        let rest = Array(plan.dropFirst())
+        // written: carry on and leave
+        #expect(PadNavigation.afterAutosave(written: true, remaining: rest) == [.leave])
+        // not written: the edits are still only in memory, so ask; never leave
+        #expect(PadNavigation.afterAutosave(written: false, remaining: rest) == [.ask])
+        #expect(!PadNavigation.afterAutosave(written: false, remaining: [.leave, .leave]).contains(.leave))
+    }
+
     @Test func coldLaunchWithAURLBeatsRestore() {
         let gate = LaunchRestoreGate()
         gate.noteIncoming()

@@ -36,6 +36,13 @@ enum PadNavigation {
         return canAutosave ? [.autosave, .leave] : [.ask]
     }
 
+    /// What is left to do once the autosave step has run. When the edits were written, the
+    /// rest of the plan stands. When they weren't (the write failed), ask instead of leaving,
+    /// so the edits are never dropped without a word.
+    static func afterAutosave(written: Bool, remaining: [LeaveStep]) -> [LeaveStep] {
+        written ? remaining : [.ask]
+    }
+
     /// What a tap on an Imported row does: open the file, or (in Select mode) toggle it for a
     /// host-track pair (at most two).
     static func tap(_ url: URL, selecting: Bool, selection: inout Set<URL>) -> URL? {
