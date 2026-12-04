@@ -1,0 +1,308 @@
+import Foundation
+
+/// A content-level suggestion: a long restart, a spoken edit cue, or a content section
+/// (meta talk, crosstalk). Always reviewed; nothing is applied automatically.
+///
+/// Applied by default as a **mute of both tracks** over the span (`ReviewEdit.Scope.muteBoth`),
+/// so Tighten closes the gap to the kept pause, the way a hand edit does. A time cut
+/// (`.both`) is the per-edit alternative.
+public struct ContentProposal: Codable, Sendable, Equatable {
+    public var kind: ReviewEdit.Kind         // .restart, .editCue or .contentTrim
+    public var track: Int?                   // the speaker (nil: both, e.g. crosstalk)
+    public var start: Double, end: Double    // seconds
+    public var score: Double
+    /// One line without transcript text ("restart · 14 s · B repeats A's opening").
+    public var reason: String
+    public var flags: [String]
+    public init(kind: ReviewEdit.Kind, track: Int?, start: Double, end: Double, score: Double, reason: String, flags: [String] = []) {
+        self.kind = kind; self.track = track; self.start = start; self.end = end; self.score = score
+        self.reason = reason; self.flags = flags
+    }
+}
+
+/// What the join check found for one content edit (simulated mute + Tighten).
+public struct JoinCheck: Codable, Sendable, Equatable {
+    public enum Warning: String, Codable, Sendable, CaseIterable {
+        case clipsWord          // voiced energy within ~60 ms of an edge
+        case levelJump          // speech level or room tone differs > 6 dB across the join
+        case otherHostCut       // the other host's speech crosses an edge
+        case breathInPause      // the kept pause lands on a breath
+        case gapStays           // Tighten can't close the gap (a track isn't quiet across it)
+        public var text: String {
+            switch self {
+            case .clipsWord: "may clip a word"
+            case .levelJump: "level changes across the cut"
+            case .otherHostCut: "cuts the other host mid-word"
+            case .breathInPause: "breath in the kept pause"
+            case .gapStays: "gap stays (not all quiet)"
+            }
+        }
+    }
+    public var warnings: [Warning]
+    /// Source frames of the shared cut Tighten would make across the edit (nil: none).
+    public var tightenStart: Int64?, tightenEnd: Int64?
+    public var isClean: Bool { warnings.isEmpty }
+}
+
+public enum ContentEdits {
+    public static let modelID = "content-v1"
+    public static let kinds: Set<ReviewEdit.Kind> = [.restart, .editCue, .contentTrim]
+    /// Short edits that nest under a content edit covering them.
+    public static let nestable: Set<ReviewEdit.Kind> = [.falseStart, .repeatPhrase, .flaggedWord, .filler]
+    static let nestedNote = "inside a suggested content edit"
+    static func containsNote(_ n: Int) -> String { "covers \(n) shorter edit\(n == 1 ? "" : "s")" }
+}
+
+extension ReviewEdit {
+    /// A reviewable content edit (starts off; mute both tracks by default).
+    public init(content p: ContentProposal, rate: Double, cut: Bool = false) {
+        let start = Int64((p.start * rate).rounded()), end = Int64((p.end * rate).rounded())
+        let fade = min(Int64((0.01 * rate).rounded()), (end - start) / 4)
+        self.init(kind: p.kind, scope: cut ? .both : .muteBoth, startFrame: start, endFrame: end, fadeFrames: fade,
+                  isEnabled: false, score: Float(p.score), confident: false, note: p.reason)
+        proposal = Proposal(modelID: ContentEdits.modelID, startFrame: start, endFrame: end, coreStartFrame: nil, coreEndFrame: nil,
+                            enabled: false, context: p.reason, role: nil,
+                            flags: p.flags + (p.track.map { ["track\($0)"] } ?? []), kind: p.kind.rawValue)
+    }
+
+    /// A content-pass edit made by the detector (not one the user added).
+    public var isDetectedContent: Bool { ContentEdits.kinds.contains(kind) && proposal?.modelID == ContentEdits.modelID }
+
+    /// Join-check warnings stored in the proposal flags ("join:<warning>").
+    public var joinWarnings: [JoinCheck.Warning] {
+        (proposal?.flags ?? []).compactMap { $0.hasPrefix("join:") ? JoinCheck.Warning(rawValue: String($0.dropFirst(5))) : nil }
+    }
+}
+
+extension EditPlan {
+    /// The content edit (restart, cue, section) that covers `e`, if `e` is a short edit nested in one.
+    public func contentParent(of e: ReviewEdit) -> ReviewEdit? {
+        guard ContentEdits.nestable.contains(e.kind) else { return nil }
+        return edits.first { c in
+            ContentEdits.kinds.contains(c.kind) && c.id != e.id && c.startFrame <= e.startFrame && e.endFrame <= c.endFrame
+        }
+    }
+
+    /// Short edits covered by content edit `c` (accepting `c` covers them).
+    public func contentChildren(of c: ReviewEdit) -> [ReviewEdit] {
+        guard ContentEdits.kinds.contains(c.kind) else { return [] }
+        return edits.filter { e in
+            e.id != c.id && ContentEdits.nestable.contains(e.kind) && c.startFrame <= e.startFrame && e.endFrame <= c.endFrame
+        }
+    }
+
+    /// Rewrite nesting notes: a short edit inside a content edit says so; the content edit
+    /// says how many it covers. Generic text only.
+    public mutating func linkContentEdits() {
+        let suffix = ContentEdits.nestedNote
+        func strip(_ note: String) -> [String] {
+            note.components(separatedBy: ", ").filter { !$0.isEmpty && $0 != suffix && !($0.hasPrefix("covers ") && $0.contains("shorter edit")) }
+        }
+        let snapshot = self
+        for i in edits.indices {
+            let e = edits[i]
+            if ContentEdits.kinds.contains(e.kind) {
+                var parts = strip(e.note)
+                let n = snapshot.contentChildren(of: e).count
+                if n > 0 { parts.append(ContentEdits.containsNote(n)) }
+                edits[i].note = parts.joined(separator: ", ")
+            } else if ContentEdits.nestable.contains(e.kind) {
+                var parts = strip(e.note)
+                if snapshot.contentParent(of: e) != nil { parts.append(suffix) }
+                let joined = parts.joined(separator: ", ")
+                if joined != e.note { edits[i].note = joined }
+            }
+        }
+    }
+
+    /// Replace the detector's content edits of `kinds` with `fresh` ones. An edit whose
+    /// range comes back keeps your decision; edits you added or deleted stay as they were.
+    public func applyingContent(_ fresh: [ReviewEdit], kinds: Set<ReviewEdit.Kind> = ContentEdits.kinds) -> EditPlan {
+        func key(_ e: ReviewEdit) -> String { "\(e.kind.rawValue)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)" }
+        let mine = { (e: ReviewEdit) in e.isDetectedContent && kinds.contains(e.kind) }
+        let freshKeys = Set(fresh.map(key))
+        let kept = Set(edits.filter { mine($0) && freshKeys.contains(key($0)) }.map(key))
+        let deleted = Set(deletedEdits.filter(mine).map(key))
+        var p = self
+        p.edits.removeAll { mine($0) && !freshKeys.contains(key($0)) }
+        p.deletedEdits.removeAll { mine($0) && !freshKeys.contains(key($0)) }
+        p.edits += fresh.filter { !kept.contains(key($0)) && !deleted.contains(key($0)) }
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        p.linkContentEdits()
+        p.updateSegments()
+        return p
+    }
+
+    /// Remove the detector's content edits of `kinds` (ones you added stay).
+    public func clearingContent(_ kinds: Set<ReviewEdit.Kind> = ContentEdits.kinds) -> EditPlan {
+        var p = self
+        p.edits.removeAll { $0.isDetectedContent && kinds.contains($0.kind) }
+        p.linkContentEdits()
+        p.updateSegments()
+        return p
+    }
+
+    /// Switch a content edit between "mute both + Tighten" (default) and a time cut.
+    public func settingContentCut(_ id: UUID, cut: Bool) -> EditPlan {
+        var p = self
+        guard let i = p.edits.firstIndex(where: { $0.id == id }), ContentEdits.kinds.contains(p.edits[i].kind) else { return self }
+        p.edits[i].scope = cut ? .both : .muteBoth
+        p.updateSegments()
+        return p
+    }
+}
+
+extension AutoEditSession {
+    /// Simulate the edit (mute both tracks over it, then Tighten locally) and check the join.
+    ///
+    /// Warnings: voiced energy within `edgeSeconds` of an edge on the kept side (half that
+    /// after the end; a word may be clipped); a speech level change over `levelDB` across the
+    /// join (3 s either side; room tone too when Remove Silence is off); the other host's
+    /// speech crossing an edge; a breath in the kept pause; Tighten not closing the gap.
+    public func joinCheck(_ plan: EditPlan, start: Int64, end: Int64, speaker: Int?,
+                          edgeSeconds: Double = 0.06, levelDB: Double = 6) -> JoinCheck {
+        let rate = plan.sampleRate
+        let w = max(1, Int((0.01 * rate).rounded()))
+        let pad = Int64((3.0 * rate).rounded())
+        let lo = max(0, start - pad), hi = min(plan.totalFrames, end + pad)
+        let fade = min(Int64((0.01 * rate).rounded()), (end - start) / 4)
+        let mutes = plan.mutes + (0..<2).map { Mute(track: $0, startFrame: start, endFrame: end, fadeFrames: fade, kind: "content") }
+        let rms = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: mutes, window: w) }
+        // the unedited audio (no Remove Silence mutes): speech near the edges, real room tone
+        let raw = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: [], window: w) }
+        func bin(_ f: Int64) -> Int { Int((f - lo) / Int64(w)) }
+        func db(_ x: Double) -> Double { 20 * log10(max(x, 1e-9)) }
+        var warnings: [JoinCheck.Warning] = []
+
+        // 1. voiced energy at an edge (before muting): the speaker's (or either) track
+        let tracks = speaker.map { [$0] } ?? [0, 1]
+        let edge = max(1, Int((edgeSeconds * rate).rounded()) / w)
+        for t in tracks {
+            let thr = pow(10, plan.settings.silenceThresholdDB[t] / 20)
+            let r = raw[t]
+            func loud(_ a: Int, _ b: Int) -> Bool { (max(0, a)..<min(r.count, b)).contains { r[$0] > thr } }
+            let s = bin(start), e = bin(end)
+            // on the kept side of each edge: the previous word's tail runs up to the start, or
+            // B's onset starts right at the end (the edge fade would clip it)
+            // (B's side: half the window; the edge fade is 10 ms and edges keep up to 120 ms of lead)
+            if loud(s - edge, s) || loud(e, e + max(1, edge / 2)) { warnings.append(.clipsWord); break }
+        }
+
+        // 2. level / room tone across the join (speaker track; raw audio outside the mute)
+        for t in tracks {
+            let r = raw[t]
+            // 3 s either side (the window is the edit ± 3 s); random points in an episode differ
+            // by more than 6 dB about 10-12% of the time
+            let before = Array(r[max(0, bin(start) - 300)..<max(0, bin(start))])
+            let after = Array(r[min(r.count, bin(end))..<min(r.count, bin(end) + 300)])
+            guard before.count > 20, after.count > 20 else { continue }
+            func pct(_ x: [Double], _ q: Double) -> Double { let s = x.sorted(); return s[min(s.count - 1, Int(Double(s.count) * q))] }
+            let thr = pow(10, plan.settings.silenceThresholdDB[t] / 20)
+            // room tone: the quiet bins either side; speech level: the median voiced bin either side
+            // Room tone only matters when Remove Silence is off (otherwise the kept pause is muted):
+            // the quiet bins in the 0.5 s next to each edge (digital silence is not room tone).
+            let roomTone = plan.silenceMutes.isEmpty
+            let qb = before.suffix(50).filter { $0 <= thr && $0 > 1e-5 }, qa = after.prefix(50).filter { $0 <= thr && $0 > 1e-5 }
+            let vb = before.filter { $0 > thr }, va = after.filter { $0 > thr }
+            let floorJump = roomTone && qb.count >= 10 && qa.count >= 10 ? abs(db(pct(qb, 0.5)) - db(pct(qa, 0.5))) : 0
+            let speechJump = vb.count >= 20 && va.count >= 20 ? abs(db(pct(vb, 0.5)) - db(pct(va, 0.5))) : 0
+            if floorJump > levelDB || speechJump > levelDB { warnings.append(.levelJump); break }
+        }
+
+        // 3. the other host's speech crossing an edge
+        let others = speaker.map { [1 - $0] } ?? []
+        for o in others {
+            let thr = pow(10, plan.settings.silenceThresholdDB[o] / 20)
+            let r = raw[o]
+            func loudAt(_ b: Int) -> Bool { b >= 0 && b < r.count && r[b] > thr }
+            for f in [start, end] {
+                let b = bin(f)
+                if (1...5).contains(where: { loudAt(b - $0) }) && (0..<5).contains(where: { loudAt(b + $0) }) {
+                    warnings.append(.otherHostCut); break
+                }
+            }
+        }
+
+        // 4/5. local Tighten over the muted span
+        let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
+        let n = min(rms[0].count, rms[1].count)
+        let minBins = Int((plan.settings.minimumPauseSeconds * rate).rounded()) / w + 1
+        let keep = Int64((plan.settings.keptPauseSeconds * rate).rounded())
+        var run: Int? = nil
+        var cut: (Int64, Int64)? = nil
+        for b in 0...n {
+            let quiet = b < n && max(rms[0][b], rms[1][b]) <= threshold
+            if quiet { if run == nil { run = b } } else if let a = run {
+                let fa = lo + Int64(a * w), fb = lo + Int64(b * w)
+                if b - a >= minBins && fa <= start + Int64(w) && fb >= end - Int64(w) {
+                    cut = (fa + keep / 2, fb - (keep - keep / 2))
+                }
+                run = nil
+            }
+        }
+        if let c = cut {
+            // kept pause: the unmuted audio either side of the tighten cut, inside the quiet run
+            // breath: 100 ms or more within 6 dB under the tighten threshold, away from the
+            // 60 ms next to the speech on either side (word tails and onsets)
+            let near = Int(0.06 * rate) / w
+            let level = pow(10, (plan.settings.tightenThresholdDB - 6) / 20)
+            func sustained(_ x: ArraySlice<Double>) -> Bool {
+                var run = 0
+                for v in x { run = v > level ? run + 1 : 0; if run >= 10 { return true } }
+                return false
+            }
+            for t in 0..<2 {
+                let r = rms[t]
+                let a0 = min(r.count, max(0, bin(c.0 - keep / 2) + near)), a1 = min(r.count, max(a0, bin(c.0)))
+                let b0 = min(r.count, max(0, bin(c.1))), b1 = min(r.count, max(b0, bin(c.1 + keep / 2) - near))
+                if sustained(r[a0..<a1]) || sustained(r[b0..<b1]) { warnings.append(.breathInPause); break }
+            }
+        } else {
+            warnings.append(.gapStays)
+        }
+        return JoinCheck(warnings: warnings, tightenStart: cut?.0, tightenEnd: cut?.1)
+    }
+
+    /// 10 ms RMS of `track` over source frames [lo, hi) after `mutes`.
+    func localRMS(_ track: Int, lo: Int64, hi: Int64, mutes: [Mute], window w: Int) -> [Double] {
+        let x = audio[track].samples
+        let mine = mutes.filter { $0.track == track && $0.endFrame > lo && $0.startFrame < hi }
+        let count = max(0, Int((hi - lo + Int64(w) - 1) / Int64(w)))
+        var out = [Double](repeating: 0, count: count)
+        for b in 0..<count {
+            let s = Int(lo) + b * w, e = min(x.count, s + w, Int(hi))
+            guard e > s else { continue }
+            var energy = 0.0
+            let active = mine.filter { $0.startFrame < Int64(e) && $0.endFrame > Int64(s) }
+            for i in s..<e {
+                var g: Float = 1
+                for m in active { g = min(g, m.gain(Int64(i))) }
+                let v = Double(x[i]) * Double(g)
+                energy += v * v
+            }
+            out[b] = (energy / Double(e - s)).squareRoot()
+        }
+        return out
+    }
+
+    /// Add join-check warnings to content edits (as proposal flags and in the note), so
+    /// the review list can sort warnings to the top. Generic text only.
+    public func checkingJoins(_ plan: EditPlan) -> EditPlan {
+        var p = plan
+        for i in p.edits.indices where ContentEdits.kinds.contains(p.edits[i].kind) && p.edits[i].scope == .muteBoth {
+            let e = p.edits[i]
+            let speaker = e.proposal?.flags.contains("track0") == true ? 0 : (e.proposal?.flags.contains("track1") == true ? 1 : nil)
+            var base = plan   // the audio around the edit without it (it may already be applied)
+            base.edits.removeAll { $0.id == e.id }
+            let check = joinCheck(base, start: e.startFrame, end: e.endFrame, speaker: speaker)
+            var flags = (e.proposal?.flags ?? []).filter { !$0.hasPrefix("join:") }
+            flags += check.warnings.map { "join:" + $0.rawValue }
+            p.edits[i].proposal?.flags = flags
+            let texts = JoinCheck.Warning.allCases.map(\.text)
+            var parts = e.note.components(separatedBy: ", ").filter { !$0.isEmpty && !texts.contains($0) }
+            parts += check.warnings.map(\.text)
+            p.edits[i].note = parts.joined(separator: ", ")
+        }
+        return p
+    }
+}

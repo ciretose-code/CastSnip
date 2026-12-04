@@ -34,6 +34,9 @@ public struct ReviewLog: Codable, Sendable {
         /// Mute fade (format 1 files written before this field: recomputed on restore).
         public var fadeFrames: Int64?
         public var note: String?
+        /// The edit mutes both tracks and keeps the time (`ReviewEdit.Scope.muteBoth`; `track` is nil).
+        /// nil in older files and for every other scope.
+        public var muteBoth: Bool? = nil
     }
     public var format = "autoedit-review"
     public var formatVersion = 1
@@ -116,7 +119,7 @@ public struct ReviewLog: Codable, Sendable {
             let track: Int? = { if case .track(let t) = e.scope { return t } else { return nil } }()
             let label: String
             if e.proposal == nil {
-                label = e.scope == .both ? "user_cut" : "user_mute"
+                label = e.scope == .both || e.scope == .muteBoth ? "user_cut" : "user_mute"
             } else if e.kind.rawValue != (e.proposal?.kind ?? ReviewEdit.Kind.filler.rawValue) && !deleted {
                 label = "retagged"
             } else if deleted || e.decision == .rejected {
@@ -131,7 +134,8 @@ public struct ReviewLog: Codable, Sendable {
             return Record(id: e.id, kind: e.kind.rawValue, track: track, label: label, decision: e.decision?.rawValue,
                           auditioned: e.auditioned, proposal: e.proposal, score: e.score, confident: e.confident,
                           finalStartFrame: e.startFrame, finalEndFrame: e.endFrame, finalEnabled: e.isEnabled && !deleted,
-                          deleted: deleted, fadeFrames: e.fadeFrames, note: e.note)
+                          deleted: deleted, fadeFrames: e.fadeFrames, note: e.note,
+                          muteBoth: e.scope == .muteBoth ? true : nil)
         }
         records = plan.edits.map { record($0, deleted: false) } + plan.deletedEdits.map { record($0, deleted: true) }
         silenceApplied = !plan.silenceMutes.isEmpty
@@ -189,7 +193,7 @@ public struct ReviewLog: Codable, Sendable {
     public func restoredEdits(sampleRate rate: Double) -> (edits: [ReviewEdit], deleted: [ReviewEdit]) {
         var edits: [ReviewEdit] = [], deleted: [ReviewEdit] = []
         for r in records {
-            let scope: ReviewEdit.Scope = r.track.map { .track($0) } ?? .both
+            let scope: ReviewEdit.Scope = r.track.map { .track($0) } ?? (r.muteBoth == true ? .muteBoth : .both)
             let fade: Int64 = r.fadeFrames ?? {
                 // early files: soft fade across the widened edge (detector) or 10 ms (user edits)
                 if let p = r.proposal, let cs = p.coreStartFrame, let ce = p.coreEndFrame {

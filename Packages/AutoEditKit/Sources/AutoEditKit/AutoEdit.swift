@@ -134,6 +134,8 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         case filler, falseStart, repeatPhrase, noise, cough, manual
         /// A word from the private Flagged Words list (review only; never a training label).
         case flaggedWord
+        /// Content pass (ContentDetector): a long restart, a spoken edit cue, a content section.
+        case restart, editCue, contentTrim
         public var title: String {
             switch self {
             case .filler: "Filler"
@@ -143,6 +145,9 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
             case .cough: "Cough/sneeze"
             case .manual: "Other"
             case .flaggedWord: "Flagged word"
+            case .restart: "Long restart"
+            case .editCue: "Edit cue"
+            case .contentTrim: "Content trim"
             }
         }
         /// Plural for lists and filters.
@@ -155,7 +160,8 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
             }
         }
     }
-    public enum Scope: Codable, Sendable, Equatable, Hashable { case track(Int), both }
+    /// `.muteBoth`: silence both tracks but keep the time (Tighten then closes the gap).
+    public enum Scope: Codable, Sendable, Equatable, Hashable { case track(Int), both, muteBoth }
 
     public var id: UUID
     public var kind: Kind
@@ -266,6 +272,9 @@ public struct EditPlan: Codable, Sendable {
         silenceMutes + edits.compactMap { e in
             guard e.isEnabled, case .track(let t) = e.scope else { return nil }
             return Mute(track: t, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue)
+        } + edits.flatMap { e -> [Mute] in
+            guard e.isEnabled, e.scope == .muteBoth else { return [] }
+            return (0..<2).map { Mute(track: $0, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue) }
         } + moves.map { Mute(track: $0.track, startFrame: $0.startFrame, endFrame: $0.endFrame, fadeFrames: $0.fadeFrames, kind: "moved") }
     }
 
