@@ -100,8 +100,8 @@ final class ChapterTitlesModel {
     @ObservationIgnored private var labels: ChapterTitleLabelLog?
     @ObservationIgnored private var picks: [UUID: UUID] = [:]
     @ObservationIgnored private var makingShortTitles = false
-    /// State handed from the file just encoded to the file it became (see `carryOver`).
-    @ObservationIgnored private var carried: (state: ChapterTitleFileState, transcript: ChapterTranscript?)?
+    /// Chapter title state waiting for each encoded file to be prepared.
+    @ObservationIgnored private var carried: [URL: (state: ChapterTitleFileState, transcript: ChapterTranscript?)] = [:]
 
     /// `directory`: where state, labels and transcripts go (default Application Support/AutoEdit).
     init(directory: URL? = nil) {
@@ -183,7 +183,8 @@ final class ChapterTitlesModel {
         audioSHA256 = sha
         var state = loadState(sha)
         var changed = false
-        if state == nil, let c = carried, abs(c.state.duration - duration) < 1 {
+        let carriedState = carried.removeValue(forKey: url.standardizedFileURL)
+        if state == nil, let c = carriedState, abs(c.state.duration - duration) < 1 {
             state = c.state
             if let t = c.transcript { try? store(transcript: t, sha: sha) }
             changed = true
@@ -198,7 +199,6 @@ final class ChapterTitlesModel {
             }
             changed = true
         }
-        carried = nil
         if let s = state {
             notes = s.notes
             notesFromEditor = s.notesFromEditor ?? false
@@ -270,9 +270,9 @@ final class ChapterTitlesModel {
 
     /// Encoding writes a new file (new SHA-256) with the same audio: its chapter title state
     /// (notes, articles, the editor's transcript) goes with it when it opens.
-    func carryOver() {
-        guard let sha = audioSHA256, let url = audioURL else { return }
-        carried = (currentState(sha: sha, name: url.lastPathComponent), transcript)
+    func carryOver(from source: URL, to output: URL) {
+        guard let sha = audioSHA256, audioURL?.standardizedFileURL == source.standardizedFileURL else { return }
+        carried[output.standardizedFileURL] = (currentState(sha: sha, name: source.lastPathComponent), transcript)
     }
 
     // MARK: Shared transcript (Suggest Titles and Summary use this window's)

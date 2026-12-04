@@ -121,33 +121,43 @@ final class LaunchRestoreGate {
 }
 
 /// A Save that has to encode first (the episode is a WAV, AIFF or M4A). Opening another
-/// file or going back to Episodes waits until the MP3 is written. The callback runs once
-/// when the encode completes, fails, or is cancelled before it starts.
+/// file or going back to Episodes waits for a tagged MP3 from the matching encode request.
 @MainActor
 final class SaveByEncoding {
-    private var done: ((Bool) -> Void)?
-    private var encoding = false
+    private var pending: (id: UUID, started: Bool, done: (Bool) -> Void)?
 
-    var isWaiting: Bool { done != nil }
+    var isWaiting: Bool { pending != nil }
 
     /// Save opened the encode options. A newer Save resolves the previous one as unsaved.
-    func begin(_ done: @escaping (Bool) -> Void) {
-        finish(saved: false)
-        self.done = done
+    func begin(_ id: UUID, done: @escaping (Bool) -> Void) {
+        let previous = pending
+        pending = (id, false, done)
+        previous?.done(false)
     }
 
-    /// Encode was tapped, so the Save now waits for the encode result.
-    func encodeStarted() { encoding = done != nil }
+    /// Encode was tapped in this Save's options. The Save now waits for its result.
+    func encodeStarted(_ id: UUID) -> Bool {
+        guard let pending, pending.id == id, !pending.started else { return false }
+        self.pending?.started = true
+        return true
+    }
 
     /// Closing the options without choosing Encode ends the Save.
-    func optionsClosed() {
-        if !encoding { finish(saved: false) }
+    func optionsClosed(_ id: UUID) {
+        guard pending?.started == false else { return }
+        finish(id, saved: false)
     }
 
-    func finish(saved: Bool) {
-        let done = self.done
-        self.done = nil
-        encoding = false
-        done?(saved)
+    /// A separate export can finish while a Save is waiting to use the current episode.
+    func canOpenOutput(for id: UUID?) -> Bool { pending?.id == id }
+
+    func finish(_ id: UUID?, written: URL, includeTags: Bool) {
+        finish(id, saved: includeTags && AudioFile.isMP3(written))
+    }
+
+    func finish(_ id: UUID?, saved: Bool) {
+        guard let id, let pending, pending.id == id else { return }
+        self.pending = nil
+        pending.done(saved)
     }
 }

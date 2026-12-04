@@ -33,10 +33,11 @@ final class PadAppState {
 
     struct EncodeOptions: Identifiable {
         let id = UUID()
+        let source: URL
+        let requiresTags: Bool
         var format: EncodeFormat
         var includeTags: Bool
         var isShowFile: Bool
-        var sourceName: String
     }
 
     func show(_ note: String) {
@@ -156,19 +157,19 @@ extension CastSnipApp {
 
     // MARK: Save, Save As
 
-    /// Save writes tags into an MP3 after the long-silence check. For other formats, `done`
-    /// waits for the encode. `done(true)` runs once the MP3 is written.
-    func padSave(done: @escaping (Bool) -> Void) {
-        if let multitrack = workspace.multitrack { multitrack.saveNow(); done(true); return }
-        guard let url = fileURL ?? podcastAudioFile.podcast.url else { done(false); return }
+    /// Save writes tags into an MP3 after the long-silence check. A Save before leaving
+    /// waits for a tagged MP3 if the episode needs encoding first.
+    func padSave(done: ((Bool) -> Void)? = nil) {
+        if let multitrack = workspace.multitrack { multitrack.saveNow(); done?(true); return }
+        guard let url = fileURL ?? podcastAudioFile.podcast.url else { done?(false); return }
         guard podcastAudioFile.canSaveInPlace(to: url) else {
-            pad.saveByEncoding.begin(done)
-            padEncodeOptions()
+            showEncodeOptions(for: url, onSave: done)
             return
         }
         confirmSilence { go in
-            guard go else { done(false); return }
-            done(self.write(to: url, includeTags: true))
+            guard go else { done?(false); return }
+            let written = self.write(to: url, includeTags: true)
+            done?(written)
         }
     }
 
@@ -200,41 +201,57 @@ extension CastSnipApp {
     /// Encode to MP3…: the format sheet (the Mac's save-panel choices) comes first.
     func padEncodeOptions() {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
+        showEncodeOptions(for: source)
+    }
+
+    private func showEncodeOptions(for source: URL, onSave: ((Bool) -> Void)? = nil) {
         let show = ShowDefaultsStore.shared
         let isShow = show.isShowFile(source.lastPathComponent)
         let sourceChannels = (try? AVAudioFile(forReading: source)).map { Int($0.fileFormat.channelCount) } ?? 2
         let start = encodeBitrate.initialFormat(sourceChannels: sourceChannels, showFormat: isShow ? show.encodeFormat : nil)
-        pad.encodeOptions = .init(format: start, includeTags: tagging.includeTags, isShowFile: isShow,
-                                  sourceName: source.lastPathComponent)
+        let options = PadAppState.EncodeOptions(source: source, requiresTags: onSave != nil, format: start,
+                                                includeTags: onSave != nil || tagging.includeTags, isShowFile: isShow)
+        if let onSave { pad.saveByEncoding.begin(options.id, done: onSave) }
+        pad.encodeOptions = options
     }
 
-    /// Encodes into Exports, opens the MP3 and offers the share sheet. Kept awake while it
-    /// runs; if the system stops it in the background it starts again on return.
-    func padEncode(format: EncodeFormat, includeTags: Bool) {
-        pad.saveByEncoding.encodeStarted()
-        guard let source = fileURL ?? podcastAudioFile.podcast.url else {
-            pad.saveByEncoding.finish(saved: false)
+    func padEncode(_ options: PadAppState.EncodeOptions) {
+        guard pad.encodeOptions?.id == options.id else { return }
+        let saveID = options.requiresTags ? options.id : nil
+        if let saveID, !pad.saveByEncoding.encodeStarted(saveID) { return }
+        pad.encodeOptions = nil
+        padEncode(format: options.format, includeTags: options.includeTags, source: options.source, saveID: saveID)
+    }
+
+    /// Encodes into Exports and offers the share sheet. If the system stops the encode in
+    /// the background, it starts again on return.
+    func padEncode(format: EncodeFormat, includeTags: Bool, source: URL? = nil, saveID: UUID? = nil) {
+        let podcast = podcastAudioFile.podcast
+        guard let loaded = PadNavigation.autosaveTarget(window: fileURL, loaded: podcast.url),
+              (source ?? loaded).standardizedFileURL == loaded.standardizedFileURL else {
+            pad.saveByEncoding.finish(saveID, saved: false)
             return
         }
+        let source = source ?? loaded
         let isShow = ShowDefaultsStore.shared.isShowFile(source.lastPathComponent)
         if !isShow { encodeBitrate.apply(format) }
-        tagging.includeTags = includeTags
+        if saveID == nil { tagging.includeTags = includeTags }
+        let includeTags = includeTags || saveID != nil
         confirmSilence { go in
             guard go else {
-                self.pad.saveByEncoding.finish(saved: false)
+                self.pad.saveByEncoding.finish(saveID, saved: false)
                 return
             }
-            self.runEncode(from: source, format: format)
+            self.runEncode(from: source, format: format, podcast: podcast, includeTags: includeTags, saveID: saveID)
         }
     }
 
-    private func runEncode(from source: URL, format: EncodeFormat) {
+    private func runEncode(from source: URL, format: EncodeFormat, podcast: Podcast, includeTags: Bool, saveID: UUID?) {
         let name = source.deletingPathExtension().lastPathComponent + ".mp3"
         guard let dest = try? ExportsFolder.destination(for: name) else {
-            pad.saveByEncoding.finish(saved: false)
+            pad.saveByEncoding.finish(saveID, saved: false)
             return
         }
-        let podcast = podcastAudioFile.podcast, includeTags = tagging.includeTags
         pad.progressTitle = "Encoding \(name)…"
         pad.progress = 0
         var job: BackgroundWork.Job?
@@ -253,18 +270,27 @@ extension CastSnipApp {
                 }
                 if let job { BackgroundWork.shared.end(job) }
                 pad.progressTitle = nil
-                workspace.chapterTitles.carryOver()
+                workspace.chapterTitles.carryOver(from: source, to: written)
                 MixOrigin.carry(from: source, to: written)
-                workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
-                fileURL = written
-                await podcastAudioFile.loadPodcast(from: written)
-                RecentFilesStore.shared.remember(written)
-                if written.pathExtension.lowercased() != "mp3" {
+                guard podcastAudioFile.podcast === podcast,
+                      (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL,
+                      !showDiscardAlert, pad.saveByEncoding.canOpenOutput(for: saveID) else {
+                    RecentFilesStore.shared.remember(written)
+                    PlatformWorkspace.revealOrShare([written])
+                    pad.saveByEncoding.finish(saveID, saved: false)
+                    return
+                }
+                workspace.summary.fileSaved(summary: podcast.summary)
+                if AudioFile.isMP3(written) {
+                    applyOpen(written)
+                } else {
+                    fileURL = written
+                    await podcastAudioFile.loadPodcast(from: written)
+                    RecentFilesStore.shared.remember(written)
                     podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
                 }
                 PlatformWorkspace.revealOrShare([written])
-                // An AAC fallback keeps the window on the file so its warning stays visible.
-                pad.saveByEncoding.finish(saved: written.pathExtension.lowercased() == "mp3")
+                pad.saveByEncoding.finish(saveID, written: written, includeTags: includeTags)
             } catch is CancellationError {
                 if let job { BackgroundWork.shared.end(job, success: false) }
                 pad.progressTitle = nil
@@ -274,11 +300,14 @@ extension CastSnipApp {
                 pad.progressTitle = nil
                 logger.error("Encode failed: \(error.localizedDescription)")
                 podcastAudioFile.errorMessage = error.localizedDescription
-                pad.saveByEncoding.finish(saved: false)
+                pad.saveByEncoding.finish(saveID, saved: false)
             }
         }
         job = BackgroundWork.shared.begin("Encoding \(name)", continued: true, cancel: { work.cancel() },
-                                          resume: { self.runEncode(from: source, format: format) })
+                                          resume: {
+                                              self.runEncode(from: source, format: format, podcast: podcast,
+                                                             includeTags: includeTags, saveID: saveID)
+                                          })
     }
 
     // MARK: Export Chapter Clips
@@ -323,7 +352,7 @@ extension SessionRestore {
 struct PadRoot<Content: View>: View {
     @Bindable var pad: PadAppState
     let silenceSettings: SilenceSettingsStore
-    let encode: (EncodeFormat, Bool) -> Void
+    let encode: (PadAppState.EncodeOptions) -> Void
     /// Back to the start screen (shown while an episode is open).
     let showEpisodes: (() -> Void)?
     @ViewBuilder var content: Content
@@ -352,11 +381,9 @@ struct PadRoot<Content: View>: View {
         .sheet(isPresented: $pad.showSettings) {
             PadSettingsView(silenceSettings: silenceSettings)
         }
-        .sheet(item: $pad.encodeOptions, onDismiss: { pad.saveByEncoding.optionsClosed() }) { options in
-            EncodeOptionsSheet(options: options) { format, tags in
-                pad.encodeOptions = nil
-                encode(format, tags)
-            }
+        .sheet(item: $pad.encodeOptions) { options in
+            EncodeOptionsSheet(options: options, encode: encode)
+                .onDisappear { pad.saveByEncoding.optionsClosed(options.id) }
         }
         .overlay {
             if let title = pad.progressTitle {
@@ -446,7 +473,7 @@ struct PadSettingsView: View {
 /// Encode to MP3: the Mac save panel's choices (bitrate, channels, sample rate, ID3 tags).
 struct EncodeOptionsSheet: View {
     @State var options: PadAppState.EncodeOptions
-    let encode: (EncodeFormat, Bool) -> Void
+    let encode: (PadAppState.EncodeOptions) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -467,16 +494,19 @@ struct EncodeOptionsSheet: View {
                 }
                 Section {
                     Toggle(ID3TaggingStore.checkboxTitle, isOn: $options.includeTags)
+                        .disabled(options.requiresTags)
                 } footer: {
-                    Text(ID3TaggingStore.checkboxHelp + ". The MP3 is saved in Files › On My iPad › CastSnip › Exports.")
+                    let tagsHelp = options.requiresTags ? "ID3 tags keep your chapter and metadata edits in the MP3"
+                        : ID3TaggingStore.checkboxHelp
+                    Text(tagsHelp + ". The MP3 is saved in Files › On My iPad › CastSnip › Exports.")
                 }
             }
-            .navigationTitle("Encode \(options.sourceName)")
+            .navigationTitle("Encode \(options.source.lastPathComponent)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Encode") { encode(options.format, options.includeTags) }
+                    Button("Encode") { encode(options) }
                 }
             }
         }

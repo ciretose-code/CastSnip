@@ -360,8 +360,7 @@ struct CastSnipApp: App {
         #if os(macOS)
         ContentView()
         #else
-        PadRoot(pad: pad, silenceSettings: silenceSettings,
-                encode: { format, tags in padEncode(format: format, includeTags: tags) },
+        PadRoot(pad: pad, silenceSettings: silenceSettings, encode: padEncode,
                 showEpisodes: (podcastAudioFile.podcast.url != nil || workspace.multitrack != nil) ? { padShowEpisodes() } : nil) {
             ContentView()
         }
@@ -377,7 +376,7 @@ struct CastSnipApp: App {
         )
         #else
         DocumentActions(
-            save: { padSave { _ in } },
+            save: { padSave() },
             encode: padEncodeOptions,
             exportAirchecks: padExportAirchecks
         )
@@ -671,7 +670,7 @@ struct CastSnipApp: App {
             if let window {
                 window.endSheet(alert.window)
             }
-            workspace.chapterTitles.carryOver()   // same audio, new file: notes and titles' inputs follow
+            workspace.chapterTitles.carryOver(from: source, to: written)
             MixOrigin.carry(from: source, to: written)   // the MP3 comes from the same multitrack edit
             workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
             fileURL = written

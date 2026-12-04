@@ -43,60 +43,87 @@ struct PadNavigationTests {
 
     @Test func saveThatEncodesLeavesOnlyOnceTheMP3IsWritten() {
         let save = SaveByEncoding()
+        let request = UUID()
         var results: [Bool] = []
-        save.begin { results.append($0) }
+        save.begin(request) { results.append($0) }
         #expect(results.isEmpty, "nothing happens while the encode options are up")
         // Encode was tapped, so the sheet closes while the encode is still running.
-        save.encodeStarted()
-        save.optionsClosed()
+        #expect(save.encodeStarted(request))
+        save.optionsClosed(request)
         #expect(results.isEmpty)
         #expect(save.isWaiting)
-        save.finish(saved: true)
+        save.finish(request, written: mp3, includeTags: true)
         #expect(results == [true], "go on to Episodes or the next file")
-        save.finish(saved: true)
-        save.optionsClosed()
+        save.finish(request, written: mp3, includeTags: true)
+        save.optionsClosed(request)
         #expect(results == [true], "resolved once")
         #expect(!save.isWaiting)
     }
 
     @Test func saveThatEncodesStaysWhenTheEncodeDoesNotHappen() {
+        let save = SaveByEncoding()
+        let cancelled = UUID()
+        let failed = UUID()
         // The options were cancelled or swiped away.
-        let cancelled = SaveByEncoding()
         var cancellationResults: [Bool] = []
-        cancelled.begin { cancellationResults.append($0) }
-        cancelled.optionsClosed()
+        save.begin(cancelled) { cancellationResults.append($0) }
+        save.optionsClosed(cancelled)
         #expect(cancellationResults == [false])
 
         // The encode failed or the silence warning was declined.
-        let failed = SaveByEncoding()
         var failureResults: [Bool] = []
-        failed.begin { failureResults.append($0) }
-        failed.encodeStarted()
-        failed.optionsClosed()
-        failed.finish(saved: false)
+        save.begin(failed) { failureResults.append($0) }
+        #expect(save.encodeStarted(failed))
+        save.optionsClosed(failed)
+        save.finish(failed, saved: false)
         #expect(failureResults == [false])
-
-        // A newer Save replaces one still waiting.
-        let replaced = SaveByEncoding()
-        var first: [Bool] = []
-        var second: [Bool] = []
-        replaced.begin { first.append($0) }
-        replaced.begin { second.append($0) }
-        #expect(first == [false])
-        #expect(second.isEmpty)
     }
 
-    @Test func encodeFromTheMenuDoesNotHoldALaterSave() {
+    @Test func untaggedMP3AndAACDoNotFinishSavingEdits() {
         let save = SaveByEncoding()
-        // Encode to MP3… was chosen without a Save waiting.
-        save.encodeStarted()
-        save.optionsClosed()
-        save.finish(saved: true)
-        #expect(!save.isWaiting)
+        let untagged = UUID()
+        let fallback = UUID()
         var results: [Bool] = []
-        save.begin { results.append($0) }
-        save.optionsClosed()
-        #expect(results == [false])
+        save.begin(untagged) { results.append($0) }
+        #expect(save.encodeStarted(untagged))
+        save.finish(untagged, written: mp3, includeTags: false)
+
+        save.begin(fallback) { results.append($0) }
+        #expect(save.encodeStarted(fallback))
+        let aac = mp3.deletingPathExtension().appendingPathExtension("m4a")
+        save.finish(fallback, written: aac, includeTags: true)
+        #expect(results == [false, false])
+    }
+
+    @Test func earlierMenuEncodeCannotCompleteALaterSave() {
+        let save = SaveByEncoding()
+        let request = UUID()
+        var results: [Bool] = []
+        #expect(save.canOpenOutput(for: nil))
+        save.begin(request) { results.append($0) }
+        #expect(!save.canOpenOutput(for: nil))
+        save.finish(nil, written: mp3, includeTags: true)
+        #expect(results.isEmpty)
+        #expect(save.encodeStarted(request))
+        #expect(save.canOpenOutput(for: request))
+        save.finish(request, written: mp3, includeTags: true)
+        #expect(results == [true])
+    }
+
+    @Test func replacedSaveCannotCompleteOrDismissNewerSave() {
+        let save = SaveByEncoding()
+        let first = UUID(), second = UUID()
+        var firstResults: [Bool] = [], secondResults: [Bool] = []
+        save.begin(first) { firstResults.append($0) }
+        #expect(save.encodeStarted(first))
+        save.begin(second) { secondResults.append($0) }
+        #expect(!save.canOpenOutput(for: first))
+        save.optionsClosed(first)
+        save.finish(first, written: mp3, includeTags: true)
+        #expect(firstResults == [false])
+        #expect(secondResults.isEmpty)
+        save.optionsClosed(second)
+        #expect(secondResults == [false])
     }
 
     @Test func autosaveOnlyWritesTheLoadedEpisodeIntoItsOwnFile() {
