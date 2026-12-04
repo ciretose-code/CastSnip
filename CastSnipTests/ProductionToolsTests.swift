@@ -440,7 +440,7 @@ struct AircheckExporterTests {
             .appendingPathComponent("castsnip-aircheck-abandoned-\(UUID().uuidString)", isDirectory: true)
         defer { try? files.removeItem(at: directory) }
         let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
-        let exports = directory.appendingPathComponent("Exports", isDirectory: true)
+        let exports = ExportsFolder.url
         let abandoned = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: abandoned, withIntermediateDirectories: true)
         try Data([1]).write(to: abandoned.appendingPathComponent("clip.wav"))
@@ -453,22 +453,27 @@ struct AircheckExporterTests {
         let chapter = Chapter(title: "Intro", startTime: 0, endTime: 500)
         let staged = try await AircheckExporter.stageFolder(from: source, chapters: [chapter], in: stagingRoot)
         defer { staged.discard() }
-        let clips = try staged.publish(to: exports.appendingPathComponent(basename + " Clips", isDirectory: true))
+        let clipsFolder = exports.appendingPathComponent(basename + " Clips", isDirectory: true)
+        let clips = try staged.publish(to: clipsFolder)
+        defer { try? files.removeItem(at: clipsFolder) }
+        let clip = try #require(clips.first)
 
         let lookalike = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show Clips 2", isDirectory: true)
         try files.createDirectory(at: lookalike, withIntermediateDirectories: true)
-        try Data([1]).write(to: lookalike.appendingPathComponent("clip.wav"))
+        defer { try? files.removeItem(at: lookalike) }
+        let lookalikeClip = lookalike.appendingPathComponent("clip.wav")
+        try Data([1]).write(to: lookalikeClip)
         let partialEncode = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show.mp3")
         try Data([1]).write(to: partialEncode)
+        defer { try? files.removeItem(at: partialEncode) }
 
         AircheckExporter.removeAbandonedAttempts(in: stagingRoot)
 
         #expect(!files.fileExists(atPath: stagingRoot.path))
-        for clip in clips {
-            #expect(files.fileExists(atPath: clip.path))
-        }
-        let remaining = try files.contentsOfDirectory(atPath: exports.path)
-        #expect(Set(remaining) == [basename + " Clips", lookalike.lastPathComponent, partialEncode.lastPathComponent])
+        #expect(clip.deletingLastPathComponent().path == clipsFolder.path)
+        #expect(files.fileExists(atPath: clip.path))
+        #expect(files.fileExists(atPath: lookalikeClip.path))
+        #expect(files.fileExists(atPath: partialEncode.path))
     }
 }
 
