@@ -40,30 +40,29 @@ struct MultitrackEditorView: View {
     @AppStorage("multitrackShowsEditList") private var showsEditList = true
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                header
-                Divider()
-                if model.plan == nil {
-                    emptyState
-                } else {
-                    TrackLanesView(model: model)
-                        .frame(minHeight: 220)
-                    OverviewStrip(model: model)
-                        .frame(height: 40)
-                        .padding(.horizontal, 4)
-                        .background(Color(nsColor: .windowBackgroundColor))
-                }
-                Divider()
-                footer
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if model.plan == nil {
+                emptyState
+            } else {
+                TrackLanesView(model: model)
+                    .frame(minHeight: 220)
+                OverviewStrip(model: model)
+                    .frame(height: 40)
+                    .padding(.horizontal, 4)
+                    .background(Color(nsColor: .windowBackgroundColor))
             }
-            .frame(minWidth: 640)
-            if showsEditList {
-                EditListView(model: model)
-                    .frame(minWidth: 260, idealWidth: 300, maxWidth: 420)
-            }
+            Divider()
+            footer
         }
-        .frame(minWidth: showsEditList ? 960 : 660, minHeight: 520)
+        .frame(minWidth: 640, minHeight: 520)
+        // A real inspector column: it starts below the toolbar (an HSplitView's divider ran up
+        // through it), and it keeps the drag-to-resize divider.
+        .inspector(isPresented: $showsEditList) {
+            EditListView(model: model)
+                .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+        }
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
             isInspectorShown: showsEditList,
