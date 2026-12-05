@@ -25,8 +25,10 @@ struct DialogRequest: Identifiable {
     var message: String
     var style: Style = .informational
     var choices: [Choice]
-    /// Called with the index of the chosen button (the last one, Cancel, when dismissed).
+    /// Called with the index of the chosen button (the last one, Cancel, when dismissed and `onDismiss` is nil).
     var answer: (Int) -> Void
+    /// Called instead of `answer` when the alert closes without a button being chosen.
+    var onDismiss: (() -> Void)? = nil
 
     enum Style { case informational, warning }
 }
@@ -87,7 +89,12 @@ final class DialogCenter {
 
     func dismiss(_ id: UUID) {
         guard let r = current, r.id == id else { return }
-        answer(r.choices.count - 1, for: id)
+        guard let onDismiss = r.onDismiss else {
+            answer(r.choices.count - 1, for: id)
+            return
+        }
+        current = queue.isEmpty ? nil : queue.removeFirst()
+        onDismiss()
     }
 }
 

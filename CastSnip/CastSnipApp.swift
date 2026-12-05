@@ -500,8 +500,8 @@ struct CastSnipApp: App {
     static func leaveWithoutSaving(_ action: PendingDocumentAction?, audioFile: AudioFile, drafts: EditDrafts,
                                    perform: (PendingDocumentAction) -> Void) {
         guard let action else { return }
-        if let error = drafts.discardEdits(in: audioFile) {
-            audioFile.errorMessage = error.localizedDescription + " Try leaving the episode again to retry."
+        if drafts.discardEdits(in: audioFile) != nil {
+            audioFile.errorMessage = EditDrafts.removalFailedMessage
             return
         }
         perform(action)

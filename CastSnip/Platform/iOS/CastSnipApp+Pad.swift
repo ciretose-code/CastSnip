@@ -129,6 +129,7 @@ extension CastSnipApp {
             keepUnsavedEdits()
             SessionRestore.save(url: fileURL ?? podcastAudioFile.podcast.url, playhead: SessionRestore.currentPlayhead)
         case .active:
+            EditDrafts.shared.askAboutChangedFile(podcastAudioFile, dialogs: .shared)
             let restarted = BackgroundWork.shared.resumeInterrupted()
             if !restarted.isEmpty { pad.show("Picked up where you left off: \(restarted.joined(separator: ", ")).") }
         default:
@@ -199,7 +200,8 @@ extension CastSnipApp {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         guard AudioFile.isMP3(source) else { padEncodeOptions(); return }
         confirmSilence { go in
-            guard go, let dest = try? ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + ".mp3") else { return }
+            guard go, let dest = try? EditDrafts.shared.freeDestination(
+                for: source.deletingPathExtension().lastPathComponent + ".mp3", in: ExportsFolder.url) else { return }
             if self.write(to: dest, includeTags: true) {
                 RecentFilesStore.shared.remember(dest)
                 self.fileURL = dest
@@ -410,6 +412,7 @@ extension SessionRestore {
 struct PadRoot<Content: View>: View {
     @Bindable var pad: PadAppState
     let silenceSettings: SilenceSettingsStore
+    @Environment(AudioFile.self) private var audioFile
     let encode: (PadAppState.EncodeOptions) -> Void
     /// Back to the start screen (shown while an episode is open).
     let showEpisodes: (() -> Void)?
@@ -432,6 +435,7 @@ struct PadRoot<Content: View>: View {
                     ToolbarItemGroup(placement: .topBarLeading) {
                         Button { pad.showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                         UndoRedoButtons()
+                            .disabled(audioFile.readOnlyReason != nil)
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)

@@ -78,6 +78,8 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if podcastAudioFile.podcast.url == nil {
             StartView()
+        } else if let reason = podcastAudioFile.readOnlyReason {
+            readOnlyNotice(reason)
         } else {
             editor
         }
@@ -195,6 +197,20 @@ struct ContentView: View {
             Button("OK") {
                 podcastAudioFile.errorMessage = nil
             }
+        } message: {
+            Text(podcastAudioFile.errorMessage ?? "")
+        }
+    }
+
+    /// Shown in place of the editor while the episode can't be edited.
+    private func readOnlyNotice(_ reason: String) -> some View {
+        ContentUnavailableView {
+            Label(podcastAudioFile.podcast.url?.lastPathComponent ?? "", systemImage: "lock")
+        } description: {
+            Text(reason)
+        }
+        .alert("Error Loading Podcast", isPresented: OptionalAlert.isPresented(Bindable(podcastAudioFile).errorMessage)) {
+            Button("OK") { podcastAudioFile.errorMessage = nil }
         } message: {
             Text(podcastAudioFile.errorMessage ?? "")
         }

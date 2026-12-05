@@ -27,6 +27,8 @@ class AudioFile: Identifiable {
     /// After a re-mix: chapters typed on the previous mix that found no place in this one.
     var carryOverNote: String?
     var hasUnsavedChanges = false
+    /// While set, the window shows this reason in place of the editor.
+    var readOnlyReason: String?
     @ObservationIgnored private(set) var editRevision: UInt64 = 0
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {
@@ -45,6 +47,7 @@ class AudioFile: Identifiable {
     func loadPodcast(from url: URL) async {
         isLoading = true
         errorMessage = nil
+        readOnlyReason = nil
         podcast = await loadingPodcast(from: url)
         
         if podcast.asset == nil {
@@ -156,6 +159,7 @@ class AudioFile: Identifiable {
         selectedChapter = nil
         hasUnsavedChanges = false
         errorMessage = nil
+        readOnlyReason = nil
         isLoading = false
     }
 
