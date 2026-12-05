@@ -1341,7 +1341,7 @@ final class MultitrackEditorModel {
     func addManual(cut: Bool, kind: ReviewEdit.Kind = .manual) {
         guard var p = plan, let sel = rangeSelection, sel.end - sel.start > 0.02 else { return }
         if !cut && sel.track == nil {
-            status = .failed("Drag on one track to mute (hold Option or drag on the ruler to select both tracks for a cut).")
+            note("Drag on one track to mute (hold Option or drag on the ruler to select both tracks for a cut).")
             return
         }
         let scope: ReviewEdit.Scope = cut ? .both : .track(sel.track ?? 0)
