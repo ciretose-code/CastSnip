@@ -104,7 +104,7 @@ final class Workspace {
     }
 
     /// Two files dropped or picked together have no order: sort by name (A first).
-    static func ordered(_ urls: [URL]) -> [URL] {
+    nonisolated static func ordered(_ urls: [URL]) -> [URL] {
         urls.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 }
