@@ -454,6 +454,13 @@ private struct LaneInteraction: NSViewRepresentable {
                 .flatMap { abs(xFor(model.displayTime($0)) - p.x) <= 3 ? $0 : nil }
         }
 
+        /// Selection follows the pointer. Both tracks only when it is on the lane the drag did not start on.
+        @MainActor private func updateSelectionDrag(start: Double, startLane: Int?, at p: CGPoint) {
+            let track = MultitrackEditorModel.RangeSelection.draggingTrack(from: startLane, pointerLane: lane(p.y))
+            let t = model.sourceTime(time(p.x))
+            model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
+        }
+
         @MainActor private func edit(_ e: ReviewEdit, coversLaneAt y: CGFloat) -> Bool {
             switch e.scope {
             case .both, .muteBoth: return lane(y) != nil
@@ -480,10 +487,7 @@ private struct LaneInteraction: NSViewRepresentable {
                     model.moveChapter(id, toOutput: model.outputFrame(ofDisplay: max(0, time(p.x))), commit: false)
                 case .select(let start, let track):
                     guard abs(p.x - downPoint.x) > 3 else { return }
-                    let promoted = MultitrackEditorModel.RangeSelection.draggingTrack(from: track, pointerLane: lane(p.y))
-                    if promoted != track { drag = .select(start: start, track: promoted) }
-                    let t = model.sourceTime(time(p.x))
-                    model.rangeSelection = .init(track: promoted, start: min(start, t), end: max(start, t))
+                    updateSelectionDrag(start: start, startLane: track, at: p)
                 case .none: break
                 }
                 autoscroll(with: event)
@@ -513,8 +517,12 @@ private struct LaneInteraction: NSViewRepresentable {
                         click(at: p, event: event)
                     }
                     model.moveGhost = nil
-                case .select:
-                    if abs(p.x - downPoint.x) <= 3 { click(at: p, event: event) }
+                case .select(let start, let track):
+                    if abs(p.x - downPoint.x) <= 3 {
+                        click(at: p, event: event)
+                    } else {
+                        updateSelectionDrag(start: start, startLane: track, at: p)
+                    }
                 case .none: break
                 }
                 drag = .none

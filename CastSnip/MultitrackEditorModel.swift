@@ -35,11 +35,11 @@ final class MultitrackEditorModel {
         var start: Double
         var end: Double
 
-        /// Lane a selection drag should keep. `nil` means both tracks.
-        /// Leaving the start lane for the other lane promotes to both. The caller stores
-        /// that result, so crossing back stays both. The ruler and the space outside the
-        /// lanes (`pointerLane == nil`) do not promote. An Option or ruler drag starts
-        /// as both (`startLane == nil`) and stays both.
+        /// Lane a selection drag should use right now. `nil` means both tracks.
+        /// Both tracks only while the pointer is on the other lane: start on A and end
+        /// on B, or the reverse. Moving back to the lane the drag started on returns to
+        /// that one track. The ruler and the space outside the lanes are not the other
+        /// track. An Option or ruler drag starts as both (`startLane == nil`) and stays both.
         static func draggingTrack(from startLane: Int?, pointerLane: Int?) -> Int? {
             guard let startLane else { return nil }
             if let pointerLane, pointerLane != startLane { return nil }
