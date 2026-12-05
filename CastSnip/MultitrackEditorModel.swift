@@ -1387,6 +1387,11 @@ final class MultitrackEditorModel {
         editsChanged(current, actionName: "Adjust Edit", changedEditID: id)
     }
 
+    /// Kinds offered by "Mute as…" for a selection.
+    static let muteAsKinds: [ReviewEdit.Kind] = ReviewEdit.Kind.allCases.filter {
+        ![.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim].contains($0)
+    }
+
     /// Mute the dragged range (as `kind`) on its track, or on both tracks when the
     /// selection spans both lanes. A cut removes the range from both tracks as one edit.
     /// User-added edits become training labels: a filler mute is a filler the model missed.

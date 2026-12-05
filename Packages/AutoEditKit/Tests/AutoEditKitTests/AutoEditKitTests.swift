@@ -186,6 +186,53 @@ final class ReviewLogTests: XCTestCase {
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         XCTAssertEqual(try dec.decode(ReviewLog.self, from: Data(contentsOf: url)).records.count, 7)
     }
+
+    func testPopIsItsOwnKindAndLabel() throws {
+        XCTAssertEqual(ReviewEdit.Kind(rawValue: "pop"), .pop)
+        XCTAssertEqual(ReviewEdit.Kind.pop.title, "Pop")
+        XCTAssertEqual(ReviewEdit.Kind.pop.plural, "Pops")
+        XCTAssertEqual(ReviewEdit.Kind.allCases, [.filler, .falseStart, .repeatPhrase, .noise, .cough, .pop, .manual,
+                                                  .flaggedWord, .restart, .editCue, .contentTrim])
+
+        var plan = EditPlan(sources: [SourceInfo(path: "/x/a.wav", sha256: "aa", sampleRate: 1000, frames: 10_000),
+                                      SourceInfo(path: "/x/b.wav", sha256: "bb", sampleRate: 1000, frames: 10_000)],
+                            settings: AutoEditSettings(), totalFrames: 10_000)
+        let marked = ReviewEdit(kind: .pop, scope: .track(1), startFrame: 2000, endFrame: 2080, fadeFrames: 10,
+                                isEnabled: true, note: "added by you")
+        var retagged = ReviewEdit(kind: .filler, scope: .track(0), startFrame: 5000, endFrame: 5300, fadeFrames: 10,
+                                  isEnabled: true, score: 0.7, confident: false)
+        retagged.proposal = .init(modelID: "m", startFrame: 5000, endFrame: 5300, coreStartFrame: 5100,
+                                  coreEndFrame: 5200, enabled: true, context: "isolated", role: "speaker", flags: [])
+        retagged.kind = .pop
+        plan.edits = [marked, retagged]
+
+        let log = ReviewLog(plan: plan, app: "test", exported: false)
+        XCTAssertEqual(log.records.map(\.kind), ["pop", "pop"])
+        XCTAssertEqual(log.records.map(\.label), ["user_mute", "retagged"])
+        XCTAssertEqual(log.records[1].proposal, retagged.proposal)
+        XCTAssertNil(log.records[1].proposal?.kind)   // nil identifies a filler proposal
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("review-pop-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try log.write(to: url)
+        let back = try ReviewLog.read(url).restoredEdits(sampleRate: 1000).edits
+        XCTAssertEqual(back.map(\.kind), [.pop, .pop])
+        XCTAssertEqual(back.map(\.scope), [.track(1), .track(0)])
+        XCTAssertEqual(back.map(\.startFrame), [2000, 5000])
+    }
+
+    func testUnknownKindRestoresAsOther() {
+        var plan = EditPlan(sources: [SourceInfo(path: "/x/a.wav", sha256: "aa", sampleRate: 1000, frames: 10_000),
+                                      SourceInfo(path: "/x/b.wav", sha256: "bb", sampleRate: 1000, frames: 10_000)],
+                            settings: AutoEditSettings(), totalFrames: 10_000)
+        plan.edits = [ReviewEdit(kind: .pop, scope: .track(0), startFrame: 1000, endFrame: 1100, fadeFrames: 10, isEnabled: true)]
+        var log = ReviewLog(plan: plan, app: "test", exported: false)
+        log.records[0].kind = "notAKindYet"
+        let back = log.restoredEdits(sampleRate: 1000).edits
+        XCTAssertEqual(back.map(\.kind), [.manual])
+        XCTAssertEqual(back[0].startFrame, 1000)
+        XCTAssertTrue(back[0].isEnabled)
+    }
 }
 
 final class LevelingTests: XCTestCase {
