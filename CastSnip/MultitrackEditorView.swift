@@ -125,6 +125,7 @@ struct MultitrackEditorView: View {
                      run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
                      about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
                      doneWord: "found")
+            contentMenu
             chaptersMenu
             notesMenu
         }
@@ -169,6 +170,29 @@ struct MultitrackEditorView: View {
         } primaryAction: { run() }
         .disabled(model.plan == nil || model.isBusy)
         .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); click to run again, or use the arrow to clear." : ""))
+    }
+
+    /// Content: long restarts, edit cues and content sections (toggles here and in Settings).
+    private var contentMenu: some View {
+        let count = model.contentCount
+        let store = model.contentPass
+        return Menu {
+            Button(count > 0 ? "Run Again" : "Run") { model.detectContent() }
+            Button("Clear") { model.clearContent() }.disabled(count == 0)
+            Divider()
+            Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
+            Toggle("Edit Cues" + (store.options.cuePhrases.isEmpty ? " (list empty)" : ""),
+                   isOn: Binding(get: { store.editCues }, set: { store.editCues = $0 }))
+            Toggle("Content Sections (meta talk)", isOn: Binding(get: { store.sections }, set: { store.sections = $0 }))
+            Toggle("Crosstalk", isOn: Binding(get: { store.crosstalk }, set: { store.crosstalk = $0 }))
+            Divider()
+            SettingsLink { Text("Edit Cues…") }
+        } label: {
+            Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
+        } primaryAction: { model.detectContent() }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays what will export. Join warnings are listed first."
+              + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
     }
 
     /// Chapters: suggest chapter starts on the edited timeline, add one at the playhead, clear suggestions.
@@ -565,7 +589,7 @@ struct EditListView: View {
             HStack {
                 Button("Missed Filler (F)") { model.addManual(cut: false, kind: .filler) }.disabled(sel.track == nil)
                 Menu("Mute as…") {
-                    ForEach(ReviewEdit.Kind.allCases.filter { $0 != .falseStart && $0 != .repeatPhrase && $0 != .flaggedWord }, id: \.self) { kind in
+                    ForEach(ReviewEdit.Kind.allCases.filter { ![.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim].contains($0) }, id: \.self) { kind in
                         Button(kind == .manual ? "Other (M)" : kind.title) { model.addManual(cut: false, kind: kind) }
                     }
                 } primaryAction: { model.addManual(cut: false) }
@@ -653,7 +677,7 @@ struct EditListView: View {
                         .help("Mute this on its track (or use a false start or repeat that covers it), then go to the next edit")
                     Button { model.judge(e.id, isFiller: false) } label: { Label("Fine (N)", systemImage: "checkmark.circle") }
                         .help("Checked: nothing to remove here. Keep the audio and go to the next edit")
-                } else if e.kind == .falseStart || e.kind == .repeatPhrase {
+                } else if [.falseStart, .repeatPhrase, .restart, .editCue, .contentTrim].contains(e.kind) {
                     Button { model.judge(e.id, isFiller: true) } label: { Label("Remove (Y)", systemImage: "checkmark.circle") }
                         .help("Yes, a \(e.kind.title.lowercased()) to remove: apply it, save as a label, go to the next edit")
                     Button { model.judge(e.id, isFiller: false) } label: { Label("Keep (N)", systemImage: "xmark.circle") }
@@ -665,9 +689,13 @@ struct EditListView: View {
                         .help("Not a filler: keep the audio, save as a 'not a filler' label, go to the next edit")
                 }
             }
-            HStack {
-                Button("Play Edit (P)") { model.auditionSelected(original: false) }
-                Button("Play Original (O)") { model.auditionSelected(original: true) }
+            if MultitrackEditorModel.contentKinds.contains(e.kind) {
+                contentControls(e)
+            } else {
+                HStack {
+                    Button("Play Edit (P)") { model.auditionSelected(original: false) }
+                    Button("Play Original (O)") { model.auditionSelected(original: true) }
+                }
             }
             HStack {
                 nudge("Start", e) { model.setBounds(e.id, start: model.seconds(e.startFrame) + $0, commit: true) }
@@ -678,6 +706,43 @@ struct EditListView: View {
         }
         .controlSize(.small)
         .padding(8)
+    }
+
+    /// Long edits: previews of the export and removed audio, how the edit is applied,
+    /// the uncertain start edge, join warnings and the short edits it covers.
+    @ViewBuilder private func contentControls(_ e: ReviewEdit) -> some View {
+        HStack {
+            Button("▶ Across the Cut (P)") { model.auditionAcrossCut(e.id) }
+                .help("Play 3 s before, skip the edit, then 3 s after, as it will export once applied (even before you apply it). Muted time stays unless Tighten is on.")
+            Button("▶ What's Removed (O)") { model.auditionRemoved(e.id) }
+                .help("Play the audio this edit removes")
+        }
+        Picker("Apply as", selection: Binding(get: { e.scope == .both }, set: { model.setContentCut(e.id, cut: $0) })) {
+            Text("Mute both").tag(false)
+            Text("Time cut").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the toolbar) is what closes the gap. Time cut: removes the span from both tracks exactly.")
+        if let note = model.gapStaysNote(e) {
+            Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        Button("Snap Start to Previous Sentence") { model.snapStartToPreviousSentence(e.id) }
+            .disabled(model.previousSentenceStart(e) == nil)
+            .help("The start is the uncertain edge: move it back to where the previous sentence starts (drag the handle for finer control)")
+        ForEach(e.joinWarnings, id: \.self) { w in
+            Label(w.text, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+        }
+        let children = model.plan?.contentChildren(of: e) ?? []
+        if !children.isEmpty {
+            Text("Covers \(children.count) shorter edit\(children.count == 1 ? "" : "s"): applying this removes them too.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(children) { c in
+                Button("Go to the \(c.kind.title.lowercased()) at \(MultitrackEditorModel.clock(model.displayTime(model.seconds(c.startFrame)), tenths: true))") {
+                    model.selectedEditID = c.id
+                }
+                .buttonStyle(.link).font(.caption)
+            }
+        }
     }
 
     /// Which listed word a flag matched (worked out now from the local list; never saved), and
@@ -713,6 +778,7 @@ struct EditListView: View {
     private func scope(_ e: ReviewEdit) -> String {
         switch e.scope {
         case .both: "both tracks (cut)"
+        case .muteBoth: "both tracks muted"
         case .track(let t): t == 0 ? "track A" : "track B"
         }
     }
@@ -757,6 +823,8 @@ private struct EditRow: View {
         case .both:
             // a detected false start/repeat cut: whose words they were
             if let f = edit.proposal?.flags, f.contains("track0") { "A (cut)" } else if let f = edit.proposal?.flags, f.contains("track1") { "B (cut)" } else { "A+B" }
+        case .muteBoth:
+            if let f = edit.proposal?.flags, f.contains("track0") { "A (mute both)" } else if let f = edit.proposal?.flags, f.contains("track1") { "B (mute both)" } else { "A+B (mute both)" }
         case .track(let t): t == 0 ? "A" : "B"
         }
     }

@@ -134,6 +134,8 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         case filler, falseStart, repeatPhrase, noise, cough, manual
         /// A word from the private Flagged Words list (review only; never a training label).
         case flaggedWord
+        /// Content pass (ContentDetector): a long restart, a spoken edit cue, a content section.
+        case restart, editCue, contentTrim
         public var title: String {
             switch self {
             case .filler: "Filler"
@@ -143,6 +145,9 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
             case .cough: "Cough/sneeze"
             case .manual: "Other"
             case .flaggedWord: "Flagged word"
+            case .restart: "Long restart"
+            case .editCue: "Edit cue"
+            case .contentTrim: "Content trim"
             }
         }
         /// Plural for lists and filters.
@@ -155,7 +160,8 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
             }
         }
     }
-    public enum Scope: Codable, Sendable, Equatable, Hashable { case track(Int), both }
+    /// `.muteBoth`: silence both tracks but keep the time (Tighten then closes the gap).
+    public enum Scope: Codable, Sendable, Equatable, Hashable { case track(Int), both, muteBoth }
 
     public var id: UUID
     public var kind: Kind
@@ -266,6 +272,9 @@ public struct EditPlan: Codable, Sendable {
         silenceMutes + edits.compactMap { e in
             guard e.isEnabled, case .track(let t) = e.scope else { return nil }
             return Mute(track: t, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue)
+        } + edits.flatMap { e -> [Mute] in
+            guard e.isEnabled, e.scope == .muteBoth else { return [] }
+            return (0..<2).map { Mute(track: $0, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue) }
         } + moves.map { Mute(track: $0.track, startFrame: $0.startFrame, endFrame: $0.endFrame, fadeFrames: $0.fadeFrames, kind: "moved") }
     }
 
@@ -622,7 +631,7 @@ public final class AutoEditSession: @unchecked Sendable {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private func window(_ rate: Double) -> Int { max(1, Int((0.01 * rate).rounded())) }
+    func window(_ rate: Double) -> Int { max(1, Int((0.01 * rate).rounded())) }
 
     /// Quiet ranges per track (RMS per 10 ms window <= threshold, >= minimum length) -> mutes.
     func stripSilence(_ s: AutoEditSettings) -> [Mute] {
@@ -658,14 +667,18 @@ public final class AutoEditSession: @unchecked Sendable {
     }
 
     /// 10 ms RMS of a track after applying `mutes` (only that track's mutes are used).
-    func binRMS(_ t: Int, mutes: [Mute]) -> [Double] {
+    func binRMS(_ t: Int, mutes: [Mute], bins: Range<Int>? = nil) -> [Double] {
         let x = audio[t].samples
         let w = window(audio[t].sampleRate)
-        let mine = mutes.filter { $0.track == t }.sorted { $0.startFrame < $1.startFrame }
         let n = (x.count + w - 1) / w
-        var out = [Double](repeating: 0, count: n)
+        let first = bins?.lowerBound ?? 0, last = min(n, bins?.upperBound ?? n)
+        guard first < last else { return [] }
+        let lo = Int64(first * w), hi = Int64(last * w)
+        let mine = mutes.filter { $0.track == t && $0.endFrame > lo && $0.startFrame < hi }
+            .sorted { $0.startFrame < $1.startFrame }
+        var out = [Double](repeating: 0, count: last - first)
         var mi = 0
-        for b in 0..<n {
+        for b in first..<last {
             let s = b * w, e = min(x.count, s + w)
             while mi < mine.count && mine[mi].endFrame <= Int64(s) { mi += 1 }
             var energy = 0.0  // Double, like the native scan
@@ -680,57 +693,75 @@ public final class AutoEditSession: @unchecked Sendable {
             } else {
                 for i in s..<e { energy += Double(x[i]) * Double(x[i]) }
             }
-            out[b] = (energy / Double(e - s)).squareRoot()
+            out[b - first] = (energy / Double(e - s)).squareRoot()
         }
         return out
     }
 
-    /// Shared pause cuts where both tracks (after mutes) stay quiet long enough.
-    func tightenCuts(_ plan: EditPlan) -> [Cut] {
+    /// Shortens an interior quiet stretch [start, end) longer than `minimumPauseSeconds`,
+    /// keeping half of `keptPauseSeconds` on either side. The lead-in and tail stay as recorded.
+    /// A stretch no longer than the kept pause is left alone.
+    static func pauseCut(_ start: Int64, _ end: Int64, plan: EditPlan) -> Cut? {
         let rate = plan.sampleRate
-        let total = plan.totalFrames
-        var cuts: [Cut] = []
-        let mutes = plan.mutes
-        var r = (0..<2).map { binRMS($0, mutes: mutes) }
-        let w = Int64(window(rate))
-        // moved clips make their destination non-silent (unless they sit in an inserted gap)
-        for m in plan.moves {
-            if plan.gapSegment(atOutput: plan.destination(m)) != nil { continue }
-            let destStart = m.anchorFrame + max(0, m.offsetFrames)
-            let x = audio[m.track].samples
-            var i: Int64 = 0
-            while i < m.lengthFrames {
-                let b = Int((destStart + i) / w)
-                let binEnd = (Int64(b) + 1) * w - destStart
-                var e = 0.0, k: Int64 = 0
-                while i < min(m.lengthFrames, binEnd) {
-                    let f = Int(m.startFrame + i)
-                    if f < x.count { let v = Double(x[f]) * Double(m.envelope(i)); e += v * v }
-                    i += 1; k += 1
-                }
-                if b >= 0 && b < r[m.track].count && k > 0 {
-                    let added = e / Double(w)
-                    r[m.track][b] = (r[m.track][b] * r[m.track][b] + added).squareRoot()
-                }
-            }
-        }
-        let n = max(r[0].count, r[1].count)
-        let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
         let minFrames = Int64((plan.settings.minimumPauseSeconds * rate).rounded()) + 1
         let keep = Int64((plan.settings.keptPauseSeconds * rate).rounded())
+        // A stretch no longer than the kept pause has nothing to remove (the cut would be empty or reversed).
+        guard end - start >= minFrames, end - start > keep, start > 0, end < plan.totalFrames else { return nil }
+        return Cut(startFrame: start + keep / 2, endFrame: end - (keep - keep / 2))
+    }
+
+    /// Tighten's RMS on the frame-zero grid. Samples past the end of either track are quiet.
+    func tightenRMS(_ plan: EditPlan, mutes: [Mute], bins: Range<Int>) -> [[Double]] {
+        var r = (0..<2).map { binRMS($0, mutes: mutes, bins: bins) }
+        let w = Int64(window(plan.sampleRate))
+        let firstFrame = Int64(bins.lowerBound) * w
+        // moved clips make their destination non-silent (unless they sit in an inserted gap)
+        for m in plan.moves {
+            let destStart = m.anchorFrame + max(0, m.offsetFrames)
+            let lastFrame = firstFrame + Int64(r[m.track].count) * w
+            let end = min(m.lengthFrames, lastFrame - destStart)
+            var i = max(0, firstFrame - destStart)
+            guard i < end, plan.gapSegment(atOutput: plan.destination(m)) == nil else { continue }
+            let x = audio[m.track].samples
+            while i < end {
+                let b = Int((destStart + i) / w)
+                let binEnd = (Int64(b) + 1) * w - destStart
+                var e = 0.0
+                while i < min(end, binEnd) {
+                    let f = Int(m.startFrame + i)
+                    if f < x.count { let v = Double(x[f]) * Double(m.envelope(i)); e += v * v }
+                    i += 1
+                }
+                let index = b - bins.lowerBound
+                let added = e / Double(w)
+                r[m.track][index] = (r[m.track][index] * r[m.track][index] + added).squareRoot()
+            }
+        }
+        for t in 0..<2 {
+            r[t].append(contentsOf: repeatElement(0, count: bins.count - r[t].count))
+        }
+        return r
+    }
+
+    /// Shared pause cuts where both tracks (after mutes) stay quiet long enough.
+    func tightenCuts(_ plan: EditPlan) -> [Cut] {
+        let w = window(plan.sampleRate)
+        let frames = max(audio[0].samples.count, audio[1].samples.count)
+        let n = (frames + w - 1) / w
+        let r = tightenRMS(plan, mutes: plan.mutes, bins: 0..<n)
+        let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
+        var cuts: [Cut] = []
         var runStart: Int64? = nil
         func flush(_ end: Int64) {
-            if let a = runStart, end - a >= minFrames, a > 0, end < total {
-                cuts.append(Cut(startFrame: a + keep / 2, endFrame: end - (keep - keep / 2)))
-            }
+            if let a = runStart, let c = Self.pauseCut(a, end, plan: plan) { cuts.append(c) }
             runStart = nil
         }
         for b in 0..<n {
-            let v = max(b < r[0].count ? r[0][b] : 0, b < r[1].count ? r[1][b] : 0)
-            let start = Int64(b) * w
+            let v = max(r[0][b], r[1][b])
+            let start = Int64(b * w)
             if v <= threshold { if runStart == nil { runStart = start } } else { flush(start) }
         }
-        flush(total)
+        flush(plan.totalFrames)
         return cuts
     }
 

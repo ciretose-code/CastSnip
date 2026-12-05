@@ -33,6 +33,9 @@ enum EditPalette {
         case .cough: cough
         case .manual: manual
         case .flaggedWord: flaggedWord
+        case .restart: restart
+        case .editCue: editCue
+        case .contentTrim: contentTrim
         }
     }
 
@@ -44,6 +47,10 @@ enum EditPalette {
     static let manual = Swatch(light: 0x1171A0, dark: 0x5BAEE1)        // cerulean
     /// Flagged words (review only, never applied by the pass): a signal crimson, plus a flag icon.
     static let flaggedWord = Swatch(light: 0xB8304F, dark: 0xF07890)   // crimson
+    /// Content pass (long restarts, edit cues, content sections): review only, mute both tracks.
+    static let restart = Swatch(light: 0x3C7C50, dark: 0x72B884)       // forest
+    static let editCue = Swatch(light: 0x8C6A2A, dark: 0xC9A562)       // bronze
+    static let contentTrim = Swatch(light: 0x5E6E80, dark: 0x98A8BA)   // slate
 
     // MARK: Timeline
 

@@ -1,0 +1,202 @@
+//
+//  ContentPassModel.swift
+//  CastSnip
+//
+//  The Content pass in the multitrack editor: long restarts ("we get a sentence or so in,
+//  stumble, and restart"), spoken edit cues and content sections (meta talk, crosstalk),
+//  from the on-device transcript (AutoEditKit `ContentPass`). Everything is listed for
+//  review and starts off. Accepting mutes both tracks over the span and the time stays.
+//  Tighten (the separate toolbar pass) is what closes the gap. A time cut is the per-edit
+//  alternative. Each edit carries a join check, and "▶ Across the cut" plays what the
+//  current plan will export (tightened only when Tighten is on).
+//
+//  The settings and the edit-cue list are saved in UserDefaults and
+//  Application Support/AutoEdit/EditCues.json (the list starts empty).
+//
+
+import Foundation
+import Observation
+import AutoEditKit
+
+@Observable
+final class ContentPassStore {
+    static let shared = ContentPassStore()
+
+    let url: URL
+    private let defaults: UserDefaults
+    var longRestarts: Bool { didSet { defaults.set(longRestarts, forKey: "contentLongRestarts") } }
+    var editCues: Bool { didSet { defaults.set(editCues, forKey: "contentEditCues") } }
+    var sections: Bool { didSet { defaults.set(sections, forKey: "contentSections") } }
+    var crosstalk: Bool { didSet { defaults.set(crosstalk, forKey: "contentCrosstalk") } }
+    /// Spoken edit-cue phrases (saved on every change). Empty until you add some.
+    var cuePhrases: [String] { didSet { save() } }
+    var lastError: String?
+
+    init(url: URL = EditCueList.defaultURL, defaults: UserDefaults = .standard) {
+        self.url = url
+        self.defaults = defaults
+        longRestarts = defaults.object(forKey: "contentLongRestarts") as? Bool ?? true
+        editCues = defaults.object(forKey: "contentEditCues") as? Bool ?? true
+        sections = defaults.object(forKey: "contentSections") as? Bool ?? true
+        crosstalk = defaults.object(forKey: "contentCrosstalk") as? Bool ?? false
+        cuePhrases = EditCueList.load(from: url).phrases
+    }
+
+    var options: ContentPassOptions {
+        var o = ContentPassOptions()
+        o.longRestarts = longRestarts; o.editCues = editCues; o.sections = sections; o.crosstalk = crosstalk
+        o.cuePhrases = cuePhrases.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return o
+    }
+
+    var anythingOn: Bool { longRestarts || sections || crosstalk || (editCues && !options.cuePhrases.isEmpty) }
+
+    /// Built-in examples not yet in the list.
+    var unusedExamples: [String] {
+        let have = Set(cuePhrases.map { $0.lowercased().trimmingCharacters(in: .whitespaces) })
+        return EditCueList.examples.filter { !have.contains($0) }
+    }
+
+    func add(_ phrase: String = "") { cuePhrases.append(phrase) }
+    func remove(at i: Int) { if cuePhrases.indices.contains(i) { cuePhrases.remove(at: i) } }
+
+    private func save() {
+        do {
+            try EditCueList(phrases: cuePhrases).save(to: url)
+            lastError = nil
+        } catch {
+            lastError = "Could not save the list: \(error.localizedDescription)"
+        }
+    }
+}
+
+extension MultitrackEditorModel {
+    static let contentKinds: [ReviewEdit.Kind] = [.restart, .editCue, .contentTrim]
+    /// Context played before and after "▶ Across the cut".
+    static let acrossContext = 3.0
+
+    /// Content pass: long restarts, edit cues, content sections (Settings choose which).
+    /// Re-running replaces the suggestions and keeps your decisions on ones that come back.
+    func detectContent() {
+        guard let plan else { return }
+        let options = contentPass.options
+        guard contentPass.anythingOn else {
+            status = .failed("Turn on Long Restarts or Content Sections (or add edit cues) in the Content menu or Settings → Auto Edit.")
+            return
+        }
+        let tightenAfter = tightenActive
+        let label = transcriptLabel("Finding content edits…", sources: plan.sources)
+        run(label, actionName: "Find Content Edits") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            let p = session.detectContent(plan, transcript: t, options: options)
+            return tightenAfter ? session.tighten(p) : p
+        } after: { model in
+            model.kindFilter.formUnion(Self.contentKinds)
+            let found = model.plan?.edits.filter(\.isDetectedContent) ?? []
+            let warn = found.filter { !$0.joinWarnings.isEmpty }.count
+            model.lastAction = found.isEmpty ? "No content edits found"
+                : "\(found.count) content edit\(found.count == 1 ? "" : "s") to review" + (warn > 0 ? " (\(warn) with join warnings, listed first)" : "")
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
+    /// Remove the detector's content edits (ones you added stay).
+    func clearContent() {
+        guard let p = plan?.clearingContent() else { return }
+        if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
+        editsChanged(p, actionName: "Clear Content Edits")
+    }
+
+    var contentCount: Int { plan?.edits.filter(\.isDetectedContent).count ?? 0 }
+
+    /// Mute both tracks (default, with the time kept until Tighten runs), or make a time cut.
+    func setContentCut(_ id: UUID, cut: Bool) {
+        guard let p = plan?.settingContentCut(id, cut: cut) else { return }
+        editsChanged(p, actionName: cut ? "Use Time Cut" : "Use Mute Both", changedEditID: id)
+    }
+
+    /// "▶ Across the cut" plays the edit with 3 s of context on each side, as the current
+    /// plan will export with the edit applied. Tighten runs only if it is on.
+    /// A newer play, stop, or change of session drops a pending preview.
+    func auditionAcrossCut(_ id: UUID) {
+        guard let session, let p = plan, let e = p.edits.first(where: { $0.id == id }) else { return }
+        markAuditioned(id)
+        // Stop now, so this request replaces what is playing (and an earlier pending preview)
+        // and the end of older playback can't cancel it.
+        stop()
+        let tighten = tightenActive
+        acrossCutTask = Task.detached(priority: .userInitiated) { [p] in
+            let preview = Self.acrossCutPlan(p, enabling: id, session: session, tighten: tighten)
+            await self.finishAcrossCutPreview(preview, for: e, session: session)
+        }
+    }
+
+    func finishAcrossCutPreview(_ preview: EditPlan, for edit: ReviewEdit, session: AutoEditSession) {
+        guard !Task.isCancelled else { return }
+        acrossCutTask = nil
+        // An import already in progress can replace the session after the preview starts.
+        guard self.session === session, let plan, let player else { return }
+        stop()
+        previewingPlan = true
+        player.update(preview)
+        let rate = preview.sampleRate, context = Self.acrossContext
+        let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
+        let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
+        playOutput(from: max(0, a - context), until: b + context)
+        if !isPlaying {
+            previewingPlan = false
+            player.update(plan)
+        }
+    }
+
+    /// The plan "▶ Across the cut" plays, with the edit enabled and Tighten rerun if it is on.
+    nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID, session: AutoEditSession, tighten: Bool) -> EditPlan {
+        var p = plan
+        if let i = p.edits.firstIndex(where: { $0.id == id }) { p.edits[i].isEnabled = true }
+        if tighten { return session.tighten(p) }
+        p.updateSegments()
+        return p
+    }
+
+    /// Explain why the time stays after a mute-both edit is played or applied with Tighten off.
+    func gapStaysNote(_ e: ReviewEdit) -> String? {
+        guard e.scope == .muteBoth, !tightenActive, e.isEnabled || e.auditioned else { return nil }
+        return "The gap stays until you run Tighten."
+    }
+
+    /// "▶ What's removed": the original audio of the span.
+    func auditionRemoved(_ id: UUID) {
+        guard let e = plan?.edits.first(where: { $0.id == id }) else { return }
+        markAuditioned(id)
+        play(from: seconds(e.startFrame), until: seconds(e.endFrame), original: true)
+    }
+
+    /// The speaker of a content edit (from its proposal), if one.
+    func contentSpeaker(_ e: ReviewEdit) -> Int? {
+        if case .track(let t) = e.scope { return t }
+        let f = e.proposal?.flags ?? []
+        return f.contains("track0") ? 0 : (f.contains("track1") ? 1 : nil)
+    }
+
+    /// Start of the sentence before the edit's start on the speaker's track (a word after a
+    /// sentence end or a pause of 0.5 s or more), in source seconds. Nil without a transcript.
+    func previousSentenceStart(_ e: ReviewEdit) -> Double? {
+        guard let t = transcript, let s = contentSpeaker(e), s < t.tracks.count else { return nil }
+        let words = t.tracks[s], start = seconds(e.startFrame)
+        var k = (words.lastIndex { $0.start < start - 0.05 }) ?? -1
+        while k > 0 {
+            let prev = words[k - 1].text.trimmingCharacters(in: .whitespaces)
+            if prev.hasSuffix(".") || prev.hasSuffix("?") || prev.hasSuffix("!") || words[k].start - words[k - 1].end >= 0.5 { break }
+            k -= 1
+        }
+        guard k >= 0 else { return nil }
+        let floor = k > 0 ? words[k - 1].end : 0
+        return max(floor, words[k].start - 0.1)
+    }
+
+    /// Move the edit's start to the previous sentence start (the uncertain edge of a restart).
+    func snapStartToPreviousSentence(_ id: UUID) {
+        guard let e = plan?.edits.first(where: { $0.id == id }), let s = previousSentenceStart(e) else { return }
+        setBounds(id, start: s, commit: true)
+    }
+}

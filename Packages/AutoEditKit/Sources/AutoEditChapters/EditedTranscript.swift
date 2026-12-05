@@ -14,9 +14,11 @@ extension ChapterTranscript {
     public init(edited transcript: Transcript, plan: EditPlan, pause: Double = 1.2) {
         let rate = plan.sampleRate
         let cuts = plan.cuts
-        let mutes = plan.silenceMutes + plan.edits.compactMap { e -> Mute? in
-            guard e.isEnabled, case .track(let t) = e.scope else { return nil }
-            return Mute(track: t, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue)
+        let mutes = plan.silenceMutes + plan.edits.flatMap { e -> [Mute] in
+            guard e.isEnabled else { return [] }
+            let tracks: [Int]
+            switch e.scope { case .track(let t): tracks = [t]; case .muteBoth: tracks = [0, 1]; case .both: tracks = [] }
+            return tracks.map { Mute(track: $0, startFrame: e.startFrame, endFrame: e.endFrame, fadeFrames: e.fadeFrames, kind: e.kind.rawValue) }
         }
         var words: [Word] = []
         for (t, track) in transcript.tracks.enumerated() {
