@@ -295,7 +295,9 @@ extension CastSnipApp {
                     fileURL = written
                     await podcastAudioFile.loadPodcast(from: written)
                     RecentFilesStore.shared.remember(written)
-                    podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
+                    if let message = EncodeCopy.aacFallbackMessage(for: written) {
+                        podcastAudioFile.errorMessage = message
+                    }
                 }
                 PlatformWorkspace.revealOrShare([written])
                 pad.saveByEncoding.finish(saveID, written: written, includeTags: includeTags)

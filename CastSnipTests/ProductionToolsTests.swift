@@ -121,7 +121,7 @@ struct PodcastEncoderTests {
         #expect(progressValues.allSatisfy { $0 >= 0 && $0 <= 1 })
     }
 
-    @Test func defaultEncodeFallsBackToAACWhenLAMEThrows() async throws {
+    @Test func defaultEncodeWarnsAboutOmittedTagsAfterAACFallback() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("castsnip-encode-lame-fail-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -131,10 +131,15 @@ struct PodcastEncoderTests {
         try ProductionAudioFixtures.writeSineWAV(to: input, duration: 0.4)
         let requested = directory.appendingPathComponent("episode.mp3")
 
+        let podcast = Podcast()
+        podcast.title = "Example Show"
+        podcast.episode = "Example Episode"
+
         var progressValues: [Double] = []
         let written = try await PodcastEncoder.encode(
             from: input,
             to: requested,
+            tagging: podcast,
             includeTags: false,
             encoder: { _, _, _ in
                 throw PodcastEncoder.EncodeError.failed("injected LAME failure")
@@ -147,6 +152,16 @@ struct PodcastEncoderTests {
         #expect(progressValues.contains { $0 == 0 || $0 > 0 })
         #expect(progressValues.contains { $0 >= 1 })
         #expect(progressValues.allSatisfy { $0 >= 0 && $0 <= 1 })
+
+        let asset = AVURLAsset(url: written)
+        let id3Metadata = try await asset.loadMetadata(for: .id3Metadata)
+        let commonMetadata = try await asset.load(.commonMetadata)
+        #expect(id3Metadata.isEmpty)
+        #expect(!commonMetadata.contains { $0.commonKey == .commonKeyAlbumName || $0.commonKey == .commonKeyTitle })
+
+        let message = try #require(EncodeCopy.aacFallbackMessage(for: written))
+        #expect(message.contains("omits Show, Episode, and other episode tags"))
+        #expect(EncodeCopy.aacFallbackMessage(for: requested) == nil)
     }
 
     @Test func aacFallbackWritesM4AAndReportsProgress() async throws {
