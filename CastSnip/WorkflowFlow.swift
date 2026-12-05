@@ -72,6 +72,8 @@ enum FlowLayoutMetrics {
     static let outerPadding: CGFloat = 32
     static let minColumn: CGFloat = 300
     static let maxColumn: CGFloat = 440
+    /// Height of the dashed action boxes: a heading and two lines of detail.
+    static let boxHeight: CGFloat = 80
 
     static func columnWidth(available: CGFloat) -> CGFloat {
         min(maxColumn, max(minColumn, (available - gap - outerPadding * 2) / 2))

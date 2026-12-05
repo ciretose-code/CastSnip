@@ -121,7 +121,7 @@ struct StartView: View {
 }
 
 #if os(macOS)
-/// A two-column grid, always left to right and centered in the window:
+/// A two-column grid, always left to right, centered across the window and pinned to the top:
 ///   Edit card ──merge→ Finish card      (same size)
 ///   Choose Tracks box   Finish-a-mix box (same size)
 ///   Continue cards
@@ -146,8 +146,9 @@ private struct FlowStartView: View {
                         ContinueList().frame(width: column)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)   // rows take their content's height; extra window height isn't spread over them
                 .padding(FlowLayoutMetrics.outerPadding)
-                .frame(minWidth: geo.size.width, minHeight: geo.size.height)   // centers when smaller than the window
+                .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .top)   // centered across, pinned to the top
             }
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -172,9 +173,18 @@ private struct StageCard<Content: View>: View {
 }
 
 private extension View {
-    /// The dashed action boxes under each stage card; every box fills its grid cell, so pairs match in size.
-    func flowBox(_ tint: Color) -> some View {
-        frame(maxWidth: .infinity, maxHeight: .infinity)
+    /// The dashed action boxes under each stage card: a fixed height that fits two lines of text, so pairs always match.
+    func flowBox(_ tint: Color) -> some View { modifier(FlowBox(tint: tint)) }
+}
+
+private struct FlowBox: ViewModifier {
+    let tint: Color
+    @ScaledMetric private var height = FlowLayoutMetrics.boxHeight
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
             .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(tint.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
@@ -182,6 +192,8 @@ private extension View {
 }
 
 private struct FinishCard: View {
+    @State private var isTargeted = false
+
     var body: some View {
         StageCard(label: WorkflowCopy.finishLabel, tint: .finishLine) {
             Text(WorkflowCopy.finishTitle).font(.title2.weight(.semibold))
@@ -203,6 +215,14 @@ private struct FinishCard: View {
                 .background(Color.finishLine, in: RoundedRectangle(cornerRadius: 8))
         }
         .accessibilityElement(children: .combine)
+        .contentShape(Rectangle())
+        .openAudioDrop(isTargeted: $isTargeted)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Color.finishLine, lineWidth: 3)
+                .opacity(isTargeted ? 0.7 : 0)
+                .allowsHitTesting(false)
+        )
     }
 }
 
@@ -233,6 +253,7 @@ private struct ChooseTracksBox: View {
         }
         .padding(14)
         .flowBox(.blue)
+        .hostTracksDrop(pending: $pending, cornerRadius: 12)
     }
 }
 
@@ -280,7 +301,6 @@ private struct ContinueList: View {
 private struct EditCard: View {
     @Environment(Workspace.self) private var workspace
     @Binding var pending: URL?
-    @State private var isTargeted = false
 
     private var lanes: HostLanes { HostLanes(pending: pending) }
 
@@ -303,16 +323,31 @@ private struct EditCard: View {
                 .offset(x: width)
             }
         }
-        .contentShape(Rectangle())
-        .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
-            load(providers)
-            return true
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 14)
-                .strokeBorder(Color.accentColor, lineWidth: 3)
-                .opacity(isTargeted ? 0.7 : 0)
-        )
+        .hostTracksDrop(pending: $pending, cornerRadius: 14)
+    }
+}
+
+/// Two audio files dropped together, or one at a time (A then B), open the multitrack editor.
+/// Shared by the Edit card and the Choose Tracks box.
+private struct HostTracksDrop: ViewModifier {
+    @Environment(Workspace.self) private var workspace
+    @Binding var pending: URL?
+    let cornerRadius: CGFloat
+    @State private var isTargeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
+                load(providers)
+                return true
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .strokeBorder(Color.accentColor, lineWidth: 3)
+                    .opacity(isTargeted ? 0.7 : 0)
+                    .allowsHitTesting(false)
+            )
     }
 
     private func load(_ providers: [NSItemProvider]) {
@@ -340,6 +375,12 @@ private struct EditCard: View {
                 }
             }
         }
+    }
+}
+
+private extension View {
+    func hostTracksDrop(pending: Binding<URL?>, cornerRadius: CGFloat) -> some View {
+        modifier(HostTracksDrop(pending: pending, cornerRadius: cornerRadius))
     }
 }
 #endif
