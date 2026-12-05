@@ -7,8 +7,8 @@
 //  from the on-device transcript (AutoEditKit `ContentPass`). Everything is listed for
 //  review and starts off. Accepting mutes both tracks over the span and the time stays.
 //  Tighten (the separate toolbar pass) is what closes the gap. A time cut is the per-edit
-//  alternative. Each edit carries a join check, and "▶ Across the cut" plays what the
-//  current plan will export (tightened only when Tighten is on).
+//  alternative. Each edit carries a join check. "▶ Across the cut" previews the
+//  enabled edit using the export settings.
 //
 //  The settings and the edit-cue list are saved in UserDefaults and
 //  Application Support/AutoEdit/EditCues.json (the list starts empty).
@@ -113,8 +113,7 @@ extension MultitrackEditorModel {
         editsChanged(p, actionName: cut ? "Use Time Cut" : "Use Mute Both", changedEditID: id)
     }
 
-    /// "▶ Across the cut" plays the edit with 3 s of context on each side, as the current
-    /// plan will export with the edit applied. Tighten runs only if it is on.
+    /// "▶ Across the cut" plays the edit as it will export with 3 s of context on each side.
     /// A newer play, stop, or change of session drops a pending preview.
     func auditionAcrossCut(_ id: UUID) {
         guard let session, let p = plan, let e = p.edits.first(where: { $0.id == id }) else { return }
@@ -122,7 +121,7 @@ extension MultitrackEditorModel {
         // Stop now, so this request replaces what is playing (and an earlier pending preview)
         // and the end of older playback can't cancel it.
         stop()
-        let tighten = tightenActive
+        let tighten = exportTightenSettings
         acrossCutTask = Task.detached(priority: .userInitiated) { [p] in
             let preview = Self.acrossCutPlan(p, enabling: id, session: session, tighten: tighten)
             await self.finishAcrossCutPreview(preview, for: e, session: session)
@@ -153,11 +152,12 @@ extension MultitrackEditorModel {
         }
     }
 
-    /// The plan "▶ Across the cut" plays, with the edit enabled and Tighten rerun if it is on.
-    nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID, session: AutoEditSession, tighten: Bool) -> EditPlan {
+    /// Enable the edit and apply the export Tighten policy to the preview.
+    nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID, session: AutoEditSession,
+                                        tighten: AutoEditSettings?) -> EditPlan {
         var p = plan
         if let i = p.edits.firstIndex(where: { $0.id == id }) { p.edits[i].isEnabled = true }
-        if tighten { return session.tighten(p) }
+        if let tighten { return tightenedForExport(p, session: session, settings: tighten) }
         p.updateSegments()
         return p
     }

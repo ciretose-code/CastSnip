@@ -353,8 +353,12 @@ final class MultitrackEditorModel {
 
     /// Whether Tighten on export is enabled and the current inputs or cuts differ from the last pass.
     var exportTightensPauses: Bool {
-        guard settings.tightenOnExport, let plan else { return false }
-        return lastTighten != TightenInputs(plan, settings: settings.settings)
+        guard let tighten = exportTightenSettings, let plan else { return false }
+        return lastTighten != TightenInputs(plan, settings: tighten)
+    }
+
+    var exportTightenSettings: AutoEditSettings? {
+        settings.tightenOnExport ? settings.settings : nil
     }
 
     static func clock(_ seconds: Double, tenths: Bool = false) -> String {
@@ -1100,15 +1104,15 @@ final class MultitrackEditorModel {
         return "\(p.outputFrames)-\(p.cuts.count)-\(p.edits.filter(\.isEnabled).count)-\(p.silenceMutes.count)-\(p.moves.count)-\(p.gaps.count)"
     }
 
-    /// Map the two-track transcript onto the edit. An export uses its own timeline and skips the edit cache.
-    private func editedTranscript(for rendered: EditPlan? = nil) -> ChapterTranscript? {
-        guard let plan = rendered ?? plan else { return nil }
-        let key = rendered == nil ? editKey : nil
-        if let key, let c = editedTranscriptCache, c.key == key { return c.transcript }
+    /// Map the two-track transcript onto the current edit.
+    private func editedTranscript() -> ChapterTranscript? {
+        guard let plan else { return nil }
+        let key = editKey
+        if let c = editedTranscriptCache, c.key == key { return c.transcript }
         guard let t = transcript ?? Self.savedTranscript(for: plan.sources) else { return nil }
         if transcript == nil { transcript = t }
         let edited = ChapterTranscript(edited: t, plan: plan)
-        if let key { editedTranscriptCache = (key, edited) }
+        editedTranscriptCache = (key, edited)
         return edited
     }
 
@@ -1979,13 +1983,13 @@ final class MultitrackEditorModel {
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
         guard let session, let current = plan else { return }
         status = .busy("Rendering…")
-        let tighten = settings.tightenOnExport ? settings.settings : nil
-        renderExport(current, session: session, tighten: tighten, to: output, then: then)
+        renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
     }
 
     private func renderExport(_ editorPlan: EditPlan, session: AutoEditSession, tighten: AutoEditSettings?, to output: AutoEditSession.Output,
                               then: @escaping (AutoEditSession.RenderReport) -> Void) {
         let plan = exportPlan(editorPlan)
+        let sourceTranscript = transcript
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
@@ -1996,9 +2000,11 @@ final class MultitrackEditorModel {
                     if case .twoTracks(let dir) = output {
                         // Keep the editor's review labels and map chapter times through the rendered pause cuts.
                         var reviewed = editorPlan
+                        reviewed.settings = rendered.settings
                         reviewed.tightenCuts = rendered.tightenCuts
                         reviewed.updateSegments()
                         var log = ReviewLog(plan: reviewed, app: "CastSnip", exported: true)
+                        if tighten != nil { log.tightenApplied = true }
                         log.attach(self.notes)
                         try? log.write(to: dir.appendingPathComponent(ReviewLog.fileName(for: reviewed.sources)))
                     }
@@ -2009,7 +2015,9 @@ final class MultitrackEditorModel {
                         try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: self.notes).write(to: ChapterSidecar.url(forMix: url))
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
-                        if let edited = self.editedTranscript(for: rendered) { try? edited.write(to: transcriptURL) }
+                        if let source = sourceTranscript ?? Self.savedTranscript(for: rendered.sources) {
+                            try? ChapterTranscript(edited: source, plan: rendered).write(to: transcriptURL)
+                        }
                     }
                     self.status = .ready
                     then(report)
