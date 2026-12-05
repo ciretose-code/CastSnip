@@ -1,2 +1,6 @@
-// Shared debug settings. Optional local team override:
+// Shared debug settings.
+// iPad target defaults (override in Local.xcconfig with your own team and bundle ID prefix).
+CASTSNIP_IPAD_TEAM =
+CASTSNIP_IPAD_BUNDLE_ID = com.ciretose.podcast.CastSnip-iPad
+// Optional local team override:
 #include? "Local.xcconfig"

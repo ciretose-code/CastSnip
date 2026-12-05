@@ -16,7 +16,11 @@
 //    (`ChapterTitleLabelLog`, per audio SHA-256).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import AutoEditTitles
@@ -47,6 +51,23 @@ final class ChapterTitlesModel {
         case transcribing(Double)
         case ready
         case failed(String)
+    }
+
+    private enum CarryOverError: LocalizedError {
+        case readOutput(Error)
+        case writeState(Error)
+        case writeTranscript(Error)
+
+        var errorDescription: String? {
+            switch self {
+            case .readOutput(let error):
+                return "Could not read the encoded audio to save chapter data. \(error.localizedDescription)"
+            case .writeState(let error):
+                return "Could not save chapter notes and titles for the encoded audio. \(error.localizedDescription)"
+            case .writeTranscript(let error):
+                return "Could not save the transcript for the encoded audio. \(error.localizedDescription)"
+            }
+        }
     }
 
     /// A chapter's range on the file's timeline (seconds).
@@ -96,8 +117,8 @@ final class ChapterTitlesModel {
     @ObservationIgnored private var labels: ChapterTitleLabelLog?
     @ObservationIgnored private var picks: [UUID: UUID] = [:]
     @ObservationIgnored private var makingShortTitles = false
-    /// State handed from the file just encoded to the file it became (see `carryOver`).
-    @ObservationIgnored private var carried: (state: ChapterTitleFileState, transcript: ChapterTranscript?)?
+    /// Chapter title state waiting for each encoded file to be prepared.
+    @ObservationIgnored private var carried: [URL: (state: ChapterTitleFileState, transcript: ChapterTranscript?)] = [:]
 
     /// `directory`: where state, labels and transcripts go (default Application Support/AutoEdit).
     init(directory: URL? = nil) {
@@ -179,7 +200,8 @@ final class ChapterTitlesModel {
         audioSHA256 = sha
         var state = loadState(sha)
         var changed = false
-        if state == nil, let c = carried, abs(c.state.duration - duration) < 1 {
+        let carriedState = carried.removeValue(forKey: url.standardizedFileURL)
+        if state == nil, let c = carriedState, abs(c.state.duration - duration) < 1 {
             state = c.state
             if let t = c.transcript { try? store(transcript: t, sha: sha) }
             changed = true
@@ -194,7 +216,6 @@ final class ChapterTitlesModel {
             }
             changed = true
         }
-        carried = nil
         if let s = state {
             notes = s.notes
             notesFromEditor = s.notesFromEditor ?? false
@@ -231,7 +252,14 @@ final class ChapterTitlesModel {
     func transcribe() {
         guard transcribeTask == nil, transcript == nil, let url = audioURL else { return }
         let transcripts = transcriptsDirectory, transcriber = self.transcriber
+        // iPad: awake while it runs; stopped in the background, it runs again on return
+        let job = BackgroundWork.shared.begin("Transcribing \(url.lastPathComponent)",
+                                              cancel: { [weak self] in self?.transcribeTask?.cancel() },
+                                              resume: { [weak self] in
+                                                  if self?.audioURL == url, self?.transcript == nil { self?.phase = .ready; self?.transcribe() }
+                                              })
         transcribeTask = Task { [weak self] in
+            defer { BackgroundWork.shared.end(job) }
             guard let sha = await self?.ensurePrepared(), let self, self.audioURL == url else { return }
             defer { self.transcribeTask = nil }
             guard self.transcript == nil else { return }
@@ -258,10 +286,39 @@ final class ChapterTitlesModel {
     }
 
     /// Encoding writes a new file (new SHA-256) with the same audio: its chapter title state
-    /// (notes, articles, the editor's transcript) goes with it when it opens.
-    func carryOver() {
-        guard let sha = audioSHA256, let url = audioURL else { return }
-        carried = (currentState(sha: sha, name: url.lastPathComponent), transcript)
+    /// (notes, articles, the editor's transcript) goes with it. It is also kept under the new
+    /// file's SHA-256, so it is there after a relaunch or a rename even if the file is never
+    /// opened in this window.
+    func carryOver(from source: URL, to output: URL) async throws {
+        guard let sha = audioSHA256, audioURL?.standardizedFileURL == source.standardizedFileURL else { return }
+        let state = currentState(sha: sha, name: source.lastPathComponent)
+        let transcript = self.transcript
+        carried[output.standardizedFileURL] = (state, transcript)
+        let outputSHA: String
+        do {
+            outputSHA = try await Task.detached(priority: .userInitiated) { try TitleTranscriptCache.sha256(of: output) }.value
+        } catch {
+            throw CarryOverError.readOutput(error)
+        }
+        if loadState(outputSHA) == nil {
+            var kept = state
+            kept.audioSHA256 = outputSHA
+            kept.audioName = output.lastPathComponent
+            kept.updated = Date()
+            do {
+                try writeState(kept)
+            } catch {
+                throw CarryOverError.writeState(error)
+            }
+        }
+        if let transcript, loadOwnTranscript(outputSHA) == nil,
+           TitleTranscriptCache.load(app: "CastSnip", audioSHA256: outputSHA, in: transcriptsDirectory) == nil {
+            do {
+                try store(transcript: transcript, sha: outputSHA)
+            } catch {
+                throw CarryOverError.writeTranscript(error)
+            }
+        }
     }
 
     // MARK: Shared transcript (Suggest Titles and Summary use this window's)
@@ -401,6 +458,12 @@ final class ChapterTitlesModel {
     }
 
     func chooseNotesFile(chapterURLs: [String] = []) {
+        #if os(iOS)
+        PlatformFilePicker.open(types: MultitrackEditorModel.notesContentTypes) { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            Task { await self.attachNotes(from: url, chapterURLs: chapterURLs) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = MultitrackEditorModel.notesContentTypes
         panel.allowsMultipleSelection = false
@@ -409,6 +472,7 @@ final class ChapterTitlesModel {
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { await attachNotes(from: url, chapterURLs: chapterURLs) }
+        #endif
     }
 
     // MARK: Article titles
@@ -477,11 +541,15 @@ final class ChapterTitlesModel {
         guard let sha = audioSHA256 else { return }
         var s = currentState(sha: sha, name: audioURL?.lastPathComponent ?? "")
         s.updated = Date()
+        try? writeState(s)
+    }
+
+    private func writeState(_ s: ChapterTitleFileState) throws {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.dateEncodingStrategy = .iso8601
-        try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-        try? e.encode(s).write(to: stateURL(sha), options: .atomic)
+        try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+        try e.encode(s).write(to: stateURL(s.audioSHA256), options: .atomic)
     }
 
     private func loadOwnTranscript(_ sha: String) -> ChapterTranscript? { try? ChapterTranscript.read(ownTranscriptURL(sha)) }

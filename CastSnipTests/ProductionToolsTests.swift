@@ -1,7 +1,11 @@
 import Testing
 import Foundation
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 @testable import CastSnip
 
 struct SilenceDetectorTests {
@@ -179,8 +183,8 @@ struct PodcastEncoderTests {
         try ProductionAudioFixtures.writeSineWAV(to: input, duration: 0.4)
         let requested = directory.appendingPathComponent("episode.mp3")
 
-        let cover = encodeTestImage(NSColor.red)
-        let chapterArt = encodeTestImage(NSColor.blue)
+        let cover = encodeTestImage(.red)
+        let chapterArt = encodeTestImage(.blue)
         let podcast = Podcast()
         podcast.title = "Mostly Security"
         podcast.episode = "329: Cool"
@@ -354,15 +358,270 @@ struct AircheckExporterTests {
             #expect(FileManager.default.fileExists(atPath: url.path))
         }
     }
+
+    @Test func stopsWhenTheTaskIsCancelled() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 2)
+        let chapter = Chapter(title: "Midroll", startTime: 0, endTime: 1_500)
+
+        let export = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await AircheckExporter.export(from: source, chapters: [chapter], to: directory)
+        }
+        await #expect(throws: CancellationError.self) { _ = try await export.value }
+    }
+
+    @Test @MainActor func clipsFolderAppearsOnlyWhenEveryClipIsWritten() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-folder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let basename = String(repeating: "a", count: 220)
+        let source = directory.appendingPathComponent(basename + ".wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+        let midroll = Chapter(title: "Midroll", startTime: 500, endTime: 1_500)
+        let closer = Chapter(title: "Closer", startTime: 1_500, endTime: 2_500)
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let folder = directory.appendingPathComponent(basename + " Clips", isDirectory: true)
+
+        let staged = try await AircheckExporter.stageFolder(from: source, chapters: [midroll, closer], in: stagingRoot)
+        defer { staged.discard() }
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        let clips = try staged.publish(to: folder)
+        #expect(clips.map(\.lastPathComponent) == [AircheckExporter.filename(for: midroll),
+                                                  AircheckExporter.filename(for: closer)])
+        for clip in clips {
+            #expect(clip.deletingLastPathComponent().path == folder.path)
+            #expect(FileManager.default.fileExists(atPath: clip.path))
+        }
+
+        let stopped = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let attempt = try await AircheckExporter.stageFolder(from: source, chapters: [midroll, closer], in: stagingRoot)
+            attempt.discard()
+        }
+        await #expect(throws: CancellationError.self) { _ = try await stopped.value }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stagingRoot.path).isEmpty)
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(Set(names) == ["Staging", folder.lastPathComponent, source.lastPathComponent])
+    }
+
+    @Test @MainActor func cancellationAfterWritingPreventsPublication() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-late-cancel-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 1)
+        let chapter = Chapter(title: "Intro", startTime: 0, endTime: 500)
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let folder = directory.appendingPathComponent("show Clips", isDirectory: true)
+
+        let stopped = Task { @MainActor in
+            let attempt = try await AircheckExporter.stageFolder(from: source, chapters: [chapter], in: stagingRoot)
+            defer { attempt.discard() }
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try attempt.publish(to: folder)
+        }
+
+        await #expect(throws: CancellationError.self) { _ = try await stopped.value }
+        #expect(!files.fileExists(atPath: folder.path))
+        #expect(try files.contentsOfDirectory(atPath: stagingRoot.path).isEmpty)
+    }
+
+    @Test @MainActor func launchCleanupRemovesOnlyThePrivateStagingFolder() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-abandoned-\(UUID().uuidString)", isDirectory: true)
+        defer { try? files.removeItem(at: directory) }
+        let stagingRoot = directory.appendingPathComponent("Staging", isDirectory: true)
+        let exports = ExportsFolder.url
+        let abandoned = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: abandoned, withIntermediateDirectories: true)
+        try Data([1]).write(to: abandoned.appendingPathComponent("clip.wav"))
+        try files.createDirectory(at: exports, withIntermediateDirectories: true)
+
+        // A source named like an encoder's temporary file publishes a folder with a matching name.
+        let basename = ".partial-\(UUID().uuidString)-show"
+        let source = directory.appendingPathComponent(basename + ".wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 1)
+        let chapter = Chapter(title: "Intro", startTime: 0, endTime: 500)
+        let staged = try await AircheckExporter.stageFolder(from: source, chapters: [chapter], in: stagingRoot)
+        defer { staged.discard() }
+        let clipsFolder = exports.appendingPathComponent(basename + " Clips", isDirectory: true)
+        let clips = try staged.publish(to: clipsFolder)
+        defer { try? files.removeItem(at: clipsFolder) }
+        let clip = try #require(clips.first)
+
+        let lookalike = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show Clips 2", isDirectory: true)
+        try files.createDirectory(at: lookalike, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: lookalike) }
+        let lookalikeClip = lookalike.appendingPathComponent("clip.wav")
+        try Data([1]).write(to: lookalikeClip)
+        let partialEncode = exports.appendingPathComponent(".partial-\(UUID().uuidString)-show.mp3")
+        try Data([1]).write(to: partialEncode)
+        defer { try? files.removeItem(at: partialEncode) }
+
+        AircheckExporter.removeAbandonedAttempts(in: stagingRoot)
+
+        #expect(!files.fileExists(atPath: stagingRoot.path))
+        #expect(clip.deletingLastPathComponent().path == clipsFolder.path)
+        #expect(files.fileExists(atPath: clip.path))
+        #expect(files.fileExists(atPath: lookalikeClip.path))
+        #expect(files.fileExists(atPath: partialEncode.path))
+    }
+
+    @Test @MainActor func restartStopsWhenTheSourceNowHoldsOtherAudio() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-replaced-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+
+        await #expect(throws: AircheckExporter.ExportError.sourceChanged) {
+            _ = try await restartExport(from: source, in: directory) { _ in
+                let replacement = directory.appendingPathComponent("replacement.wav")
+                try ProductionAudioFixtures.writeWAV(to: replacement, duration: 3) { index, rate in
+                    Float(sin(2 * Double.pi * 220 * Double(index) / rate))
+                }
+                try Data(contentsOf: replacement).write(to: source, options: .atomic)
+            }
+        }
+        #expect(!files.fileExists(atPath: directory.appendingPathComponent("Clips").path))
+    }
+
+    @Test @MainActor func restartAfterImmediateExpiryCanStillExportAnUnchangedSource() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-expired-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+
+        let clips = try await restartExport(from: source, in: directory) { _ in }
+
+        let clip = try #require(clips.first)
+        #expect(files.fileExists(atPath: clip.path))
+    }
+
+    @Test @MainActor func restartRejectsAnInPlaceTruncation() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-truncated-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+
+        await #expect(throws: AircheckExporter.ExportError.sourceChanged) {
+            _ = try await restartExport(from: source, in: directory) { _ in
+                let writer = try FileHandle(forWritingTo: source)
+                try writer.truncate(atOffset: 0)
+                try writer.close()
+            }
+        }
+        #expect(!files.fileExists(atPath: directory.appendingPathComponent("Clips").path))
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func restartAcceptsChapterTagChangesOnlyFromTheAppsSave(appSaved: Bool) async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-retagged-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.mp3")
+        let sample = try #require(Bundle.main.url(forResource: "intro", withExtension: "mp3"))
+        let audio = try Data(contentsOf: sample)
+        let before = Podcast()
+        before.chapters = [Chapter(title: "Intro", startTime: 0, endTime: 500)]
+        try ID3Writer.taggedMP3(from: audio, podcast: before).write(to: source)
+        let original = try Data(contentsOf: source)
+        let after = Podcast()
+        after.chapters = [Chapter(title: "Intro", startTime: 0, endTime: 1_000)]
+        let rewrite: (AircheckExporter.FolderExport) throws -> Void = { export in
+            let tag = try ID3Writer.write(podcast: after, from: source, to: source)
+            if appSaved { export.didSaveTags(tag, to: source) }
+            let rewritten = try Data(contentsOf: source)
+            #expect(rewritten != original)
+            #expect(ID3Writer.mpegAudioPayload(from: rewritten) == ID3Writer.mpegAudioPayload(from: original))
+        }
+
+        if appSaved {
+            let export = try AircheckExporter.FolderExport(from: source, chapters: after.chapters)
+            try rewrite(export)
+            _ = try await export.openVerifiedSource(restarting: true)
+        } else {
+            await #expect(throws: AircheckExporter.ExportError.sourceChanged) {
+                _ = try await restartExport(from: source, chapters: before.chapters, in: directory, rewrite)
+            }
+            #expect(!files.fileExists(atPath: directory.appendingPathComponent("Clips").path))
+        }
+    }
+
+    @Test @MainActor func allStagedClipsReadFromTheOpenedSourceAfterPathReplacement() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-opened-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.wav")
+        let replacement = directory.appendingPathComponent("replacement.wav")
+        try ProductionAudioFixtures.writeWAV(to: source, duration: 3) { _, _ in 0.25 }
+        try ProductionAudioFixtures.writeWAV(to: replacement, duration: 3) { _, _ in -0.25 }
+        let opened = try AircheckExporter.OpenedSource(source)
+        try Data(contentsOf: replacement).write(to: source, options: .atomic)
+        let chapters = [Chapter(title: "Intro", startTime: 0, endTime: 500),
+                        Chapter(title: "Midroll", startTime: 1_000, endTime: 1_500)]
+        let staged = try await opened.stageFolder(chapters: chapters, in: directory.appendingPathComponent("Staging"))
+        defer { staged.discard() }
+
+        let clips = try staged.publish(to: directory.appendingPathComponent("Clips"))
+
+        #expect(clips.count == chapters.count)
+        for url in clips {
+            let clip = try AVAudioFile(forReading: url)
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: clip.processingFormat, frameCapacity: 1))
+            try clip.read(into: buffer)
+            let channels = try #require(buffer.floatChannelData)
+            #expect(buffer.frameLength == 1)
+            #expect(channels[0][0] == 0.25)
+        }
+    }
+
+    @MainActor
+    private func restartExport(from source: URL, chapters: [Chapter] = [Chapter(title: "Intro", startTime: 0, endTime: 500)],
+                               in directory: URL, _ whileExpired: (AircheckExporter.FolderExport) throws -> Void) async throws -> [URL] {
+        let work = BackgroundWork()
+        let export = try AircheckExporter.FolderExport(from: source, chapters: chapters)
+        let (results, completion) = AsyncStream.makeStream(of: Result<[URL], Error>.self)
+        export.start(using: work, to: directory.appendingPathComponent("Clips"),
+                     in: directory.appendingPathComponent("Staging")) { result in
+            completion.yield(result)
+            completion.finish()
+        }
+        let job = try #require(work.running.first)
+        work.continuedTaskExpired(job)
+        try whileExpired(export)
+        try #require(work.resumeInterrupted() == ["Exporting chapter clips"])
+
+        var iterator = results.makeAsyncIterator()
+        let result = await iterator.next()
+        #expect(!work.isBusy)
+        return try #require(result).get()
+    }
 }
 
-private func encodeTestImage(_ color: NSColor) -> NSImage {
-    let image = NSImage(size: NSSize(width: 2, height: 2))
-    image.lockFocus()
-    color.setFill()
-    NSBezierPath(rect: NSRect(x: 0, y: 0, width: 2, height: 2)).fill()
-    image.unlockFocus()
-    return image
+private func encodeTestImage(_ color: PlatformColor) -> PlatformImage {
+    TestImage.solid(color, side: 2)
 }
 
 enum ProductionAudioFixtures {

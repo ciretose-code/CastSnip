@@ -8,7 +8,11 @@
 //  which recognizes whose key is on the clipboard, saves it and tests it.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import SwiftUI
 
@@ -92,7 +96,7 @@ struct ChapterArtSettingsView: View {
                             .disabled(model.checkingKeys.contains(p) || (!model.hasKey(p) && (keys[p] ?? "").isEmpty))
                             .help("One read of \(model.model(for: p)) with this key: proves the key works without making an image")
                     }
-                    .buttonStyle(.link)
+                    .linkButtonStyle()
                     if let check = model.keyChecks[p] {
                         Label(check.message, systemImage: check.isOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.caption)
@@ -113,7 +117,7 @@ struct ChapterArtSettingsView: View {
     }
 
     private func paste() {
-        let text = NSPasteboard.general.string(forType: .string)
+        let text = PlatformPasteboard.general.string
         Task {
             switch await model.pasteKey(text) {
             case .saved(let p, let masked): pasteNote = "Saved \(p == .gemini ? "Gemini" : "OpenAI") key \(masked)"

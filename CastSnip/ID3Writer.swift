@@ -6,7 +6,11 @@
 //
 
 import Foundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 enum ID3WriterError: Error, LocalizedError {
     case noAudioPayload
@@ -90,12 +94,14 @@ enum ID3Writer {
         tagData(for: podcast) + mpegAudioPayload(from: source)
     }
 
+    /// Returns the leading tag bytes written to the destination.
+    @discardableResult
     static func write(
         podcast: Podcast,
         from sourceURL: URL,
         to destinationURL: URL,
         includeTags: Bool = true
-    ) throws {
+    ) throws -> Data {
         let source: Data
         do {
             source = try Data(contentsOf: sourceURL)
@@ -108,22 +114,18 @@ enum ID3Writer {
             throw ID3WriterError.noAudioPayload
         }
 
-        let output = includeTags ? tagData(for: podcast) + audio : audio
+        let tag = includeTags ? tagData(for: podcast) : Data()
+        let output = includeTags ? tag + audio : audio
         do {
             try output.write(to: destinationURL, options: .atomic)
         } catch {
             throw ID3WriterError.writeFailed(error.localizedDescription)
         }
+        return tag
     }
 
-    static func jpegData(from image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
-        else {
-            return nil
-        }
-        return jpeg
+    static func jpegData(from image: PlatformImage) -> Data? {
+        image.jpegRepresentation(compression: 0.85)
     }
 
     private static func frame(_ identifier: String, body: Data) -> Data {

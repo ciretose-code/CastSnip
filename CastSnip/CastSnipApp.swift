@@ -7,7 +7,11 @@
 
 import SwiftUI
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import UniformTypeIdentifiers
 import OSLog
 
@@ -23,42 +27,72 @@ struct DocumentOpenState: Equatable {
     }
 }
 
+/// Loading the file the window is on. Opens can overlap and their loads finish in any order,
+/// so after each load this checks that what is loaded is what the window wants, and loads
+/// again until it is. Whichever load finishes last therefore ends on the newest open.
+enum DocumentLoad {
+    @MainActor
+    static func settle(_ first: URL, wanted: () -> URL?, loaded: () -> URL?, load: (URL) async -> Void) async {
+        var target = first
+        while true {
+            await load(target)
+            // done when the window wants this file, or wants nothing, or already shows what it wants;
+            // a file that fails to load is not tried twice in a row
+            guard let now = wanted(), now != target, loaded() != now else { return }
+            target = now
+        }
+    }
+}
+
 @main
 struct CastSnipApp: App {
     
-    private let logger = Logger(subsystem: "com.castsnip", category: "App")
+    let logger = Logger(subsystem: "com.castsnip", category: "App")
+    #if os(macOS)
     @NSApplicationDelegateAdaptor(CastSnipAppDelegate.self) private var appDelegate
+    #endif
     
     @State var podcastAudioFile = AudioFile()
     @State var fileURL: URL?
     /// Bumped on every open, including the file that is already open, so the scene reloads from disk.
-    @State private var documentReloadID = 0
-    @State private var recentFiles = RecentFilesStore.shared
-    @State private var tagging = ID3TaggingStore.shared
-    @State private var encodeBitrate = EncodeBitrateStore.shared
-    @State private var silenceSettings = SilenceSettingsStore.shared
-    @StateObject private var releaseChecks = ReleaseCheckManager()
-    @State private var pendingAction: PendingDocumentAction?
-    @State private var showDiscardAlert = false
-    @State private var showShortcutsHelp = false
-    @State private var showAutofillBrowser = false
-    @State private var workspace = Workspace()
+    @State var documentReloadID = 0
+    @State var recentFiles = RecentFilesStore.shared
+    @State var tagging = ID3TaggingStore.shared
+    @State var encodeBitrate = EncodeBitrateStore.shared
+    @State var silenceSettings = SilenceSettingsStore.shared
+    #if os(macOS)
+    @StateObject var releaseChecks = ReleaseCheckManager()
+    #endif
+    @State var pendingAction: PendingDocumentAction?
+    @State var showDiscardAlert = false
+    @State var showShortcutsHelp = false
+    @State var showAutofillBrowser = false
+    @State var workspace = Workspace()
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    @State var pad = PadAppState()
+
+    init() {
+        AircheckExporter.removeAbandonedAttempts()
+    }
+    #endif
     
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            rootView
                 .environment(podcastAudioFile)
                 .environment(workspace)
                 .environment(\.openPodcast, requestOpen(url:))
                 .environment(\.openPodcastPanel, requestOpenFromPanel)
-                .environment(\.documentActions, DocumentActions(
-                    save: { _ = saveCurrentDocument() },
-                    encode: encodeToMP3,
-                    exportAirchecks: exportAirchecks
-                ))
+                .environment(\.documentActions, documentActions)
+                #if os(macOS)
                 .frame(minWidth: 900, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
+                #endif
                 .navigationTitle(windowTitle)
+                .dialogHost()
+                .filePickerHost()
                 .task {
+                    #if os(macOS)
                     appDelegate.configure(
                         audioFile: podcastAudioFile,
                         currentURL: { fileURL },
@@ -66,6 +100,7 @@ struct CastSnipApp: App {
                         saveAs: { saveAs() }
                     )
                     releaseChecks.startAutomaticChecks()
+                    #endif
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
                     }
@@ -84,21 +119,46 @@ struct CastSnipApp: App {
                     }
                     #endif
                     if let url = fileURL {
-                        await podcastAudioFile.loadPodcast(from: url)
+                        await loadDocument(url)
                     }
+                    #if os(iOS)
+                    // the last episode comes back unless the launch brought a file (Open in…)
+                    try? await Task.sleep(for: LaunchRestoreGate.grace)
+                    if pad.restoreGate.shouldRestore(somethingOpen: fileURL != nil || podcastAudioFile.podcast.url != nil
+                                                     || workspace.multitrack != nil) {
+                        restoreSession()
+                    }
+                    #endif
+                    #if os(iOS) && DEBUG
+                    // Developer hook: -UITestOpen <mp3> -UITestEncode x encodes into Exports right away
+                    if UITestLaunchArguments().encodeURL != nil, fileURL != nil {
+                        padEncode(format: EncodeFormat.showDefault, includeTags: true)
+                    }
+                    #endif
                 }
+                #if os(macOS)
                 .onChange(of: podcastAudioFile.hasUnsavedChanges) {
                     NSApp.keyWindow?.isDocumentEdited = podcastAudioFile.hasUnsavedChanges
                 }
                 .onChange(of: fileURL) {
                     NSApp.keyWindow?.representedURL = fileURL
                 }
+                #else
+                .onOpenURL { url in receive(url) }
+                .onChange(of: scenePhase) { _, phase in sceneChanged(phase) }
+                #endif
                 .alert(discardAlertTitle, isPresented: $showDiscardAlert) {
                     Button("Save") {
+                        #if os(macOS)
                         if saveCurrentDocument(), let pendingAction {
                             perform(pendingAction)
                         }
                         pendingAction = nil
+                        #else
+                        let action = pendingAction
+                        pendingAction = nil
+                        padSave(done: Self.leaveSaveCompletion(for: action, perform: perform))
+                        #endif
                     }
                     Button("Don't Save", role: .destructive) {
                         if let pendingAction {
@@ -124,16 +184,25 @@ struct CastSnipApp: App {
         .onChange(of: documentReloadID) {
             guard documentReloadID > 0, let url = fileURL else { return }
             Task {
-                await podcastAudioFile.loadPodcast(from: url)
+                await loadDocument(url)
             }
         }
         .commands {
+            #if os(macOS)
             CommandGroup(after: .appInfo) {
                 Button(releaseChecks.isChecking ? "Checking for Updates…" : "Check for Updates…") {
                     releaseChecks.checkForUpdates()
                 }
                 .disabled(releaseChecks.isChecking)
             }
+            #else
+            // Replace the system Settings… command to keep a single ⌘, shortcut.
+            // UIKit rejects duplicate shortcuts while building the main menu.
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { pad.showSettings = true }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            #endif
 
             CommandGroup(replacing: .newItem) {
                 Button("New") {
@@ -200,22 +269,26 @@ struct CastSnipApp: App {
 
             CommandGroup(replacing: .saveItem) {
                 Button("Save") {
-                    _ = saveCurrentDocument()
+                    documentActions.save()
                 }
                 .keyboardShortcut("S", modifiers: .command)
                 .disabled(workspace.multitrack == nil && fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
                 Button("Save As...") {
+                    #if os(macOS)
                     _ = saveAs()
+                    #else
+                    padSaveAs()
+                    #endif
                 }
                 .keyboardShortcut("S", modifiers: [.command, .shift])
                 Toggle(ID3TaggingStore.checkboxTitle, isOn: Bindable(tagging).includeTags)
                     .help(ID3TaggingStore.checkboxHelp)
                 Button("Encode to MP3…") {
-                    encodeToMP3()
+                    documentActions.encode()
                 }
                 .disabled(fileURL == nil && podcastAudioFile.podcast.url == nil)
                 Button("Export Chapter Clips…") {
-                    exportAirchecks()
+                    documentActions.exportAirchecks()
                 }
                 .disabled(fileURL == nil && podcastAudioFile.podcast.url == nil)
                 Button("Close") {
@@ -245,8 +318,11 @@ struct CastSnipApp: App {
                 }
             }
         }
+        #if os(macOS)
         .defaultSize(width: 1180, height: 760)
+        #endif
 
+        #if os(macOS)
         Settings {
             TabView {
                 SilenceSettingsView(store: silenceSettings)
@@ -272,19 +348,58 @@ struct CastSnipApp: App {
             }
             .frame(minWidth: 420, minHeight: 240)
         }
+        #endif
     }
 
-    private enum PendingDocumentAction {
+    /// Loads `url`; if another file was opened meanwhile, loads that one, and keeps going until
+    /// what is loaded is what the window is on (see `DocumentLoad`).
+    func loadDocument(_ url: URL) async {
+        await DocumentLoad.settle(url, wanted: { fileURL }, loaded: { podcastAudioFile.podcast.url }) { target in
+            await podcastAudioFile.loadPodcast(from: target)
+        }
+    }
+
+    /// The window's content: the editor, plus on iPad the navigation bar (Settings, Undo,
+    /// Redo), the Imported list's sheets and the encode progress.
+    @ViewBuilder
+    private var rootView: some View {
+        #if os(macOS)
+        ContentView()
+        #else
+        PadRoot(pad: pad, silenceSettings: silenceSettings, encode: padEncode,
+                showEpisodes: (podcastAudioFile.podcast.url != nil || workspace.multitrack != nil) ? { padShowEpisodes() } : nil) {
+            ContentView()
+        }
+        #endif
+    }
+
+    private var documentActions: DocumentActions {
+        #if os(macOS)
+        DocumentActions(
+            save: { _ = saveCurrentDocument() },
+            encode: encodeToMP3,
+            exportAirchecks: exportAirchecks
+        )
+        #else
+        DocumentActions(
+            save: { padSave() },
+            encode: padEncodeOptions,
+            exportAirchecks: padExportAirchecks
+        )
+        #endif
+    }
+
+    enum PendingDocumentAction {
         case open(URL)
         case close
     }
 
-    private var windowTitle: String {
+    var windowTitle: String {
         guard let name = fileURL?.lastPathComponent else { return "CastSnip" }
         return podcastAudioFile.hasUnsavedChanges ? "\(name) — Edited" : name
     }
 
-    private var discardAlertTitle: String {
+    var discardAlertTitle: String {
         switch pendingAction {
         case .close:
             return "Save changes before closing?"
@@ -293,7 +408,12 @@ struct CastSnipApp: App {
         }
     }
 
-    private func requestOpenFromPanel() {
+    func requestOpenFromPanel() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: ImportedFilesStore.audioTypes) { urls in
+            if let url = urls.first { importAndOpen(url) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.mp3, .wav, .aiff, .mpeg4Audio]
         panel.allowsMultipleSelection = false
@@ -301,13 +421,17 @@ struct CastSnipApp: App {
         panel.canChooseFiles = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
         requestOpen(url: url)
+        #endif
     }
 
-    private func requestOpen(url: URL) {
+    func requestOpen(url: URL) {
+        #if os(iOS)
+        if !Self.isOwnFile(url) { importAndOpen(url); return }   // a Files/Drive file: work on a copy
+        #endif
         request(.open(url))
     }
 
-    private func requestOpenRecent(_ url: URL) {
+    func requestOpenRecent(_ url: URL) {
         if let resolved = SecurityScopedBookmarkStore.shared.resolveAndAccess(path: url.path) {
             requestOpen(url: resolved)
         } else {
@@ -315,7 +439,7 @@ struct CastSnipApp: App {
         }
     }
 
-    private func requestClose() {
+    func requestClose() {
         if workspace.multitrack != nil {
             workspace.closeMultitrack()
             return
@@ -323,7 +447,7 @@ struct CastSnipApp: App {
         request(.close)
     }
 
-    private func request(_ action: PendingDocumentAction) {
+    func request(_ action: PendingDocumentAction) {
         if podcastAudioFile.hasUnsavedChanges {
             pendingAction = action
             showDiscardAlert = true
@@ -332,7 +456,7 @@ struct CastSnipApp: App {
         }
     }
 
-    private func perform(_ action: PendingDocumentAction) {
+    func perform(_ action: PendingDocumentAction) {
         switch action {
         case .open(let url):
             applyOpen(url)
@@ -341,30 +465,46 @@ struct CastSnipApp: App {
         }
     }
 
-    private func applyOpen(_ url: URL) {
+    /// An encoding Save can finish after the session was recorded in the background.
+    static func leaveSaveCompletion(for action: PendingDocumentAction?, defaults: UserDefaults = .standard,
+                                    perform: @escaping (PendingDocumentAction) -> Void) -> (Bool) -> Void {
+        { saved in
+            guard saved, let action else { return }
+            perform(action)
+            SessionRestore.save(after: action, defaults: defaults)
+        }
+    }
+
+    func applyOpen(_ url: URL) {
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
         var state = DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID)
         state.open(url)
         fileURL = state.fileURL
         documentReloadID = state.reloadID
+        #if os(macOS)
         NSApp.keyWindow?.representedURL = url
+        #endif
     }
 
-    private func openSampleEpisode() {
+    func openSampleEpisode() {
         guard let url = SampleEpisode.url() else { return }
         requestOpen(url: url)
     }
 
-    private func applyClose() {
+    func applyClose() {
         fileURL = nil
         podcastAudioFile.closeDocument()
+        #if os(macOS)
         NSApp.keyWindow?.representedURL = nil
         NSApp.keyWindow?.isDocumentEdited = false
+        #endif
     }
 
+    #if os(macOS)
+
     @discardableResult
-    private func saveCurrentDocument() -> Bool {
+    func saveCurrentDocument() -> Bool {
         if let multitrack = workspace.multitrack {
             multitrack.saveNow()
             return true
@@ -378,14 +518,14 @@ struct CastSnipApp: App {
     }
 
     @discardableResult
-    private func saveInPlace() -> Bool {
+    func saveInPlace() -> Bool {
         guard let url = fileURL else { return saveAs() }
         guard confirmSilenceOrContinue() else { return false }
         return write(to: url)
     }
 
     @discardableResult
-    private func saveAs() -> Bool {
+    func saveAs() -> Bool {
         // not an MP3 (e.g. the editor's WAV mix): Save As means Encode to MP3
         if let url = fileURL ?? podcastAudioFile.podcast.url, !AudioFile.isMP3(url) {
             encodeToMP3()
@@ -410,7 +550,7 @@ struct CastSnipApp: App {
     }
 
     @discardableResult
-    private func writeSaveDestination(_ url: URL) -> Bool {
+    func writeSaveDestination(_ url: URL) -> Bool {
         let directory = url.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: directory.path) {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -424,11 +564,20 @@ struct CastSnipApp: App {
         return didWrite
     }
 
+    #endif
+
+    /// Writes the episode to `url`. `includeTags` nil follows the "include ID3 tags" choice (the
+    /// Mac's save panel shows it). The iPad's Save, Save As and autosave pass true: they write
+    /// metadata edits into an MP3 and show no such choice, so the one left over from the last
+    /// Encode must not strip the tags.
     @discardableResult
-    private func write(to url: URL) -> Bool {
+    func write(to url: URL, includeTags: Bool? = nil, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
         do {
-            try podcastAudioFile.save(to: url, includeTags: tagging.includeTags)
+            let tag = try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
+            didSaveTags(tag)
+            #if os(macOS)
             NSApp.keyWindow?.isDocumentEdited = false
+            #endif
             workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)   // the summary label's final text
             return true
         } catch {
@@ -438,8 +587,9 @@ struct CastSnipApp: App {
         }
     }
 
+    #if os(macOS)
     /// Warns on long accidental gaps. Detection failure logs and continues.
-    private func confirmSilenceOrContinue() -> Bool {
+    func confirmSilenceOrContinue() -> Bool {
         guard let message = SilenceDetector.warningMessage(for: podcastAudioFile, settings: silenceSettings) else {
             return true
         }
@@ -452,7 +602,7 @@ struct CastSnipApp: App {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    private func encodeToMP3() {
+    func encodeToMP3() {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         let uiTest = UITestLaunchArguments()
         if !uiTest.isActive {
@@ -489,7 +639,7 @@ struct CastSnipApp: App {
         beginEncode(from: source, to: dest, format: chosen)
     }
 
-    private func beginEncode(from source: URL, to dest: URL,
+    func beginEncode(from source: URL, to dest: URL,
                              format: EncodeFormat = EncodeFormat(bitrate: .kbps192, channels: .stereo, sampleRate: .source)) {
         let directory = dest.deletingLastPathComponent()
         if !FileManager.default.fileExists(atPath: directory.path) {
@@ -501,22 +651,28 @@ struct CastSnipApp: App {
         }
     }
 
-    private func performEncode(from source: URL, to dest: URL, format: EncodeFormat) async {
+    func performEncode(from source: URL, to dest: URL, format: EncodeFormat) async {
         let rate = format.bitrate
         let alert = NSAlert()
         alert.messageText = "Encoding…"
         alert.informativeText = "Creating a podcast file (\(rate.rawValue) kbps CBR \(format.channels.menuTitle.lowercased())\(format.sampleRate.hertz.map { ", \(Double($0) / 1000) kHz" } ?? "") MP3 via in-process LAME)."
-        alert.window.setAccessibilityIdentifier(EditorAccessibility.encoding)
+        let dismiss = alert.addButton(withTitle: "OK")
+        dismiss.isHidden = true
+        dismiss.isEnabled = false
         let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 16))
         bar.minValue = 0
         bar.maxValue = 1
         bar.isIndeterminate = false
         bar.doubleValue = 0
         alert.accessoryView = bar
+        alert.window.setAccessibilityIdentifier(EditorAccessibility.encoding)
 
         let window = NSApp.keyWindow
         if let window {
             alert.beginSheetModal(for: window) { _ in }
+        }
+        defer {
+            if let window { window.endSheet(alert.window) }
         }
 
         do {
@@ -534,10 +690,7 @@ struct CastSnipApp: App {
                     }
                 }
             )
-            if let window {
-                window.endSheet(alert.window)
-            }
-            workspace.chapterTitles.carryOver()   // same audio, new file: notes and titles' inputs follow
+            try await workspace.chapterTitles.carryOver(from: source, to: written)
             MixOrigin.carry(from: source, to: written)   // the MP3 comes from the same multitrack edit
             workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
             fileURL = written
@@ -547,15 +700,12 @@ struct CastSnipApp: App {
                 podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
             }
         } catch {
-            if let window {
-                window.endSheet(alert.window)
-            }
             logger.error("Encode failed: \(error.localizedDescription)")
             podcastAudioFile.errorMessage = error.localizedDescription
         }
     }
 
-    private func exportAirchecks() {
+    func exportAirchecks() {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         let chapters = AircheckExporter.chaptersToExport(
             selected: Array(podcastAudioFile.selectedChapters),
@@ -585,20 +735,23 @@ struct CastSnipApp: App {
         }
     }
     
-    private func openCastSnipWebsite() {
+    #endif
+
+    func openCastSnipWebsite() {
         let address = "https://castsnip.com"
         guard let url = URL(string: address) else {
             logger.error("Invalid URL: \(address)")
             return
         }
-        NSWorkspace.shared.open(url)
+        PlatformWorkspace.open(url)
     }
 
-    private func openLAMECredits() {
-        NSWorkspace.shared.open(HelpCredits.lameURL)
+    func openLAMECredits() {
+        PlatformWorkspace.open(HelpCredits.lameURL)
     }
 }
 
+#if os(macOS)
 final class CastSnipAppDelegate: NSObject, NSApplicationDelegate {
     private var audioFile: AudioFile?
     private var currentURL: () -> URL? = { nil }
@@ -640,6 +793,7 @@ final class CastSnipAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 }
+#endif
 
 /// The editor's menu items (View zoom/inspector, Chapter menu). They live in their own
 /// `Commands` so the focused `EditorCommands` is NOT a stored property of `CastSnipApp`.

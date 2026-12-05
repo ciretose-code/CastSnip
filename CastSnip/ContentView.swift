@@ -7,7 +7,11 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import QuartzCore
 import AutoEditKit
 
@@ -52,9 +56,19 @@ struct ContentView: View {
 
     var body: some View {
         if let multitrack = workspace.multitrack {
+            #if os(macOS)
             MultitrackEditorView(model: multitrack,
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
+            #else
+            ContentUnavailableView {
+                Label("Multitrack editing comes to iPad later", systemImage: "waveform.badge.plus")
+            } description: {
+                Text(multitrack.trackURLs.map(\.lastPathComponent).joined(separator: " + "))
+            } actions: {
+                Button("Close") { workspace.closeMultitrack(confirm: false) }
+            }
+            #endif
         } else if podcastAudioFile.isLoading {
             VStack {
                 ProgressView("Loading podcast...")
@@ -93,17 +107,23 @@ struct ContentView: View {
                 .frame(maxHeight: .infinity)
             }
 
+            #if os(macOS)
             if showInspector {
                 inspectorWidthDivider
-                EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
-                    let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
-                    podcastAudioFile.markAsModified()
-                    return applied
-                }
+                inspector
                 .frame(width: inspectorWidth)
                 .frame(maxHeight: .infinity)
             }
+            #endif
         }
+        #if os(iOS)
+        // A trailing column in regular width; a sheet in compact width (Split View, Slide Over).
+        .inspector(isPresented: $showInspector) {
+            inspector
+                .inspectorColumnWidth(min: 300, ideal: InspectorWidthStore.defaultWidth, max: 520)
+        }
+        .task { await DeviceFeatures.shared.refreshIfNeeded() }
+        #endif
         .toolbar { toolbarContent }
         .focusedSceneValue(\.editorCommands, editorCommands)
         .onAppear {
@@ -132,6 +152,13 @@ struct ContentView: View {
             clampViewportDuration()
             shouldSnapViewport = true
             updateViewport()
+            #if os(iOS)
+            // reopened after iPadOS ended the app: back to where the playhead was
+            if let t = SessionRestore.pendingPlayhead, player.duration > 0 {
+                SessionRestore.pendingPlayhead = nil
+                player.seek(to: min(t, player.duration))
+            }
+            #endif
         }
         .onChange(of: selectedViewportIndex) { _, _ in
             applySelectedViewport()
@@ -177,6 +204,14 @@ struct ContentView: View {
             }
         } message: {
             Text(podcastAudioFile.errorMessage ?? "")
+        }
+    }
+
+    private var inspector: some View {
+        EditorInspector(pane: $inspectorPane, playheadMillis: transportPlayheadMillis) { chapter, proposed in
+            let applied = ChapterTimeline.moveStart(of: chapter, to: proposed, in: podcastAudioFile.podcast.chapters, durationMillis: durationMillis)
+            podcastAudioFile.markAsModified()
+            return applied
         }
     }
 
@@ -261,7 +296,7 @@ struct ContentView: View {
             .onZoom { zoomIn in
                 zoom(in: zoomIn)
             }
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.4))
+            .background(Color(platformColor: .platformTextBackground).opacity(0.4))
 
             transportBar
         }
@@ -275,9 +310,11 @@ struct ContentView: View {
             .contentShape(Rectangle())
             .padding(.horizontal, -3)
             .zIndex(1)
+            #if os(macOS)
             .onHover { inside in
                 if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
             }
+            #endif
             .gesture(
                 DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
@@ -457,6 +494,10 @@ struct ContentView: View {
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
+        #if os(iOS)
+        PadDrop.receiveAudio(Array(providers.prefix(1))) { url in openPodcast(url) }
+        return !providers.isEmpty
+        #else
         guard let provider = providers.first else { return false }
         let types = ["public.mp3", "public.wav", "public.aiff-audio", "public.mpeg-4-audio", "public.audio"]
         guard let type = types.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
@@ -471,6 +512,7 @@ struct ContentView: View {
             }
         }
         return true
+        #endif
     }
 
     
@@ -560,6 +602,9 @@ struct ContentView: View {
         }
         lastTransportPublishAt = now
         transportPlayheadMillis = UInt32(max(time, 0) * 1000)
+        #if os(iOS)
+        SessionRestore.currentPlayhead = max(time, 0)
+        #endif
     }
 }
 

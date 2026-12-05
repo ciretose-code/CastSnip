@@ -1,5 +1,9 @@
 import Testing
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import AutoEditKit
 @testable import CastSnip
@@ -18,10 +22,8 @@ struct ShowDefaultsTests {
         return (ShowDefaultsStore(defaults: defaults, artworkURL: art, buildDefaults: build), ShowAutofillStore(defaults: defaults))
     }
 
-    private func square(_ color: NSColor) -> NSImage {
-        let image = NSImage(size: NSSize(width: 8, height: 8))
-        image.lockFocus(); color.setFill(); NSRect(x: 0, y: 0, width: 8, height: 8).fill(); image.unlockFocus()
-        return image
+    private func square(_ color: PlatformColor) -> PlatformImage {
+        TestImage.solid(color, side: 8)
     }
 
     @Test func showArtworkFillsEmptyShowFilesOnly() throws {

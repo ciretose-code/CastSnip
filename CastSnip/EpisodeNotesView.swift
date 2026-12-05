@@ -7,7 +7,11 @@
 //  link, one-click title options).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import SwiftUI
@@ -35,7 +39,7 @@ struct NotesPanel: View {
                     Divider()
                     Button("Remove Notes", role: .destructive) { model.removeNotes() }
                 } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).fixedSize()
+                .borderlessMenuStyle().fixedSize()
                 .help("Replace, re-match, fetch article titles or remove the notes (the file is never changed)")
             }
             .padding(8)
@@ -83,10 +87,10 @@ private struct TopicRow: View {
                 Text(topic.body).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
             }
             ForEach(topic.links.prefix(4), id: \.url) { l in
-                Button { if let u = URL(string: l.url) { NSWorkspace.shared.open(u) } } label: {
+                Button { if let u = URL(string: l.url) { PlatformWorkspace.open(u) } } label: {
                     Label(l.text, systemImage: "link").font(.caption).lineLimit(1).truncationMode(.middle)
                 }
-                .buttonStyle(.link)
+                .linkButtonStyle()
                 .help((l.label.map { "\($0): " } ?? "") + l.url + "  (opens in your browser)")
             }
             if topic.links.count > 4 { Text("+\(topic.links.count - 4) more links").font(.caption2).foregroundStyle(.tertiary) }
@@ -161,11 +165,11 @@ struct ChapterNotesSection: View {
                                 Button((l.label.map { "\($0): " } ?? "") + l.text) { model.useLink(mark.id, l.url) }
                             }
                         } label: { Image(systemName: "link") }
-                        .menuStyle(.borderlessButton).fixedSize()
+                        .borderlessMenuStyle().fixedSize()
                         .help("Choose another of the topic's links")
                     }
                     if let u = mark.url.flatMap(URL.init(string:)), !(mark.url ?? "").isEmpty {
-                        Button { NSWorkspace.shared.open(u) } label: { Image(systemName: "arrow.up.right.square") }
+                        Button { PlatformWorkspace.open(u) } label: { Image(systemName: "arrow.up.right.square") }
                             .buttonStyle(.borderless).help("Open the link in your browser")
                     }
                 }

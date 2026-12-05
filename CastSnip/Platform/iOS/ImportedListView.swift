@@ -1,0 +1,330 @@
+//
+//  ImportedListView.swift
+//  CastSnip (iPad)
+//
+//  The start screen's Imported list: audio copied into the app (Open in… from Google Drive,
+//  Share, the Files picker, drops). Tap a file to open it in the metadata editor. In Select
+//  mode, check two files as a multitrack edit's host tracks (in the order the names suggest,
+//  track A first). Long-press for Edit Metadata and Delete.
+//
+
+import SwiftUI
+import Synchronization
+import UniformTypeIdentifiers
+
+struct ImportedListView: View {
+    @Environment(\.openPodcast) private var openPodcast
+    @Environment(Workspace.self) private var workspace
+    @State private var store = ImportedFilesStore.shared
+    @State private var selection = Set<URL>()
+    @State private var selecting = false
+    @State private var isTargeted = false
+
+    private var selected: [ImportedFile] { store.files.filter { selection.contains($0.url) } }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Imported").font(.title2.bold())
+                Spacer()
+                if !store.files.isEmpty {
+                    Button(selecting ? "Done" : "Select") {
+                        selecting.toggle()
+                        selection = []
+                    }
+                    .accessibilityIdentifier("importedSelect")
+                }
+                Button { PlatformFilePicker.open(types: ImportedFilesStore.audioTypes, allowsMultiple: true, done: importAll) } label: {
+                    Label("Import…", systemImage: "square.and.arrow.down")
+                }
+            }
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
+
+            if store.files.isEmpty {
+                ContentUnavailableView {
+                    Label("Nothing imported yet", systemImage: "tray")
+                } description: {
+                    Text("In Google Drive or Files, use Open in… or Share › CastSnip. Or tap Import… to pick files.")
+                }
+                .frame(maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    List(store.files) { f in
+                        row(f)
+                            .id(f.url)
+                            .listRowBackground(store.highlighted == f.url ? Color.accentColor.opacity(0.15) : nil)
+                    }
+                    .onChange(of: store.highlighted, initial: true) { _, url in
+                        if let url { withAnimation { proxy.scrollTo(url, anchor: .center) } }
+                    }
+                }
+            }
+
+            if let error = store.lastError {
+                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal, 20).padding(.bottom, 6)
+            }
+            actions
+        }
+        .onAppear { store.reload() }
+        .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
+            PadDrop.receiveAudioBatch(providers) { store.importBatch($0) }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3).padding(8)
+            .opacity(isTargeted ? 0.7 : 0).allowsHitTesting(false))
+    }
+
+    private func row(_ f: ImportedFile) -> some View {
+        Button {
+            if let url = PadNavigation.tap(f.url, selecting: selecting, selection: &selection) {
+                store.highlighted = nil
+                openPodcast(url)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                if selecting {
+                    Image(systemName: selection.contains(f.url) ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selection.contains(f.url) ? Color.accentColor : .secondary)
+                        .font(.title3)
+                }
+                Image(systemName: AudioFile.isMP3(f.url) ? "music.note" : "waveform")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(f.name).lineLimit(1).truncationMode(.middle)
+                    Text("\(ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file)) · \(f.added.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !selecting {
+                    Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("imported-\(f.name)")
+        .contextMenu {
+            Button("Edit Metadata") { openPodcast(f.url) }
+            Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
+        }
+        .swipeActions {
+            Button("Delete", role: .destructive) { store.remove(f); selection.remove(f.url) }
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 12) {
+            if selecting {
+                Button {
+                    let urls = Workspace.ordered(selected.map(\.url))
+                    workspace.openHostTracks(urls)
+                } label: { Label("Edit Host Tracks", systemImage: "waveform.badge.plus") }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .disabled(true)   // the multitrack editor arrives on iPad in a later build (Phase 2.6)
+            }
+            Spacer(minLength: 8)
+            Text(hint).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+        }
+        .labelStyle(.titleAndIcon)
+        .lineLimit(1)
+        .padding(16)
+        .background(.bar)
+    }
+
+    private var hint: String {
+        guard selecting else { return "Tap a file to edit its metadata. Tap Select to pick two host tracks." }
+        switch selected.count {
+        case 2: return "Host tracks: \(Workspace.ordered(selected.map(\.url)).map(\.lastPathComponent).joined(separator: " (A), ")) (B). Multitrack editing on iPad comes later."
+        default: return "Check both hosts' tracks (\(selected.count) of 2)."
+        }
+    }
+
+    private func importAll(_ urls: [URL]) {
+        store.importAll(urls)
+    }
+}
+
+/// Settings › Storage: what's imported and exported, and deleting it.
+struct ImportedFilesSettingsView: View {
+    @State private var store = ImportedFilesStore.shared
+    @State private var exports: [URL] = []
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(store.files) { f in
+                    LabeledContent(f.name, value: ByteCountFormatter.string(fromByteCount: f.size, countStyle: .file))
+                }
+                // collect first: each removal reloads the list, which would shift the remaining indexes
+                .onDelete { idx in for f in idx.map({ store.files[$0] }) { store.remove(f) } }
+                if store.files.isEmpty { Text("None").foregroundStyle(.secondary) }
+            } header: { Text("Imported") } footer: {
+                Text("Copies of the audio you opened. Delete an episode's files once you've exported it; swipe to delete.")
+            }
+            Section {
+                ForEach(exports, id: \.self) { u in Text(u.lastPathComponent) }
+                    .onDelete { idx in
+                        for i in idx { try? FileManager.default.removeItem(at: exports[i]) }
+                        reloadExports()
+                    }
+                if exports.isEmpty { Text("None").foregroundStyle(.secondary) }
+            } header: { Text("Exports") } footer: {
+                Text("Also in Files › On My iPad › CastSnip › Exports.")
+            }
+        }
+        .onAppear { store.reload(); reloadExports() }
+    }
+
+    private func reloadExports() {
+        exports = ((try? FileManager.default.contentsOfDirectory(at: ExportsFolder.url, includingPropertiesForKeys: nil,
+                                                                  options: [.skipsHiddenFiles])) ?? [])
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+}
+
+/// Audio dropped from Files or another app: the dropped file is a temporary copy that lives
+/// only during the callback, so it is copied to a holding folder first, then imported.
+/// An item that carries only a file URL is copied from that URL when it names an audio file.
+enum PadDrop {
+    @MainActor
+    static func receiveAudio(_ providers: [NSItemProvider], then open: @escaping @MainActor (URL) -> Void) {
+        receiveAudioBatch(providers) { items in
+            for case .file(let url) in items { open(url) }
+        }
+    }
+
+    /// Starts loading during the drop. Staged files are available until `finish` returns.
+    @MainActor
+    @discardableResult
+    static func receiveAudioBatch(_ providers: [NSItemProvider],
+                                  then finish: @escaping @MainActor ([ImportedFilesStore.BatchItem]) -> Void) -> Bool {
+        // A nil type means the provider offers a file URL without an audio type.
+        let accepted = providers.compactMap { provider -> (NSItemProvider, String?)? in
+            if let type = PadNavigation.dropAudioTypeIdentifiers.first(where: provider.hasItemConformingToTypeIdentifier) {
+                return (provider, type)
+            }
+            return provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) ? (provider, nil) : nil
+        }
+        guard !accepted.isEmpty else { return false }
+
+        var items = [ImportedFilesStore.BatchItem?](repeating: nil, count: accepted.count)
+        var remaining = accepted.count
+        for (index, (provider, type)) in accepted.enumerated() {
+            let suggestedName = provider.suggestedName
+            let collect: @Sendable (ImportedFilesStore.BatchItem) -> Void = { item in
+                Task { @MainActor in
+                    items[index] = item
+                    remaining -= 1
+                    guard remaining == 0 else { return }
+                    let batch = items.compactMap { $0 }
+                    finish(batch)
+                    for case .file(let url) in batch {
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                    }
+                }
+            }
+            if let type {
+                _ = provider.loadFileRepresentation(forTypeIdentifier: type) { temporary, error in
+                    collect(stageAudio(temporary, suggestedName: suggestedName, type: type, loadError: error))
+                }
+            } else {
+                loadFileURL(from: provider) { url, error in
+                    collect(stageFileURL(url, suggestedName: suggestedName, loadError: error))
+                }
+            }
+        }
+        return true
+    }
+
+    /// Starts both supported requests during the drop and resolves one URL after they complete.
+    private static func loadFileURL(from provider: NSItemProvider,
+                                    then finish: @escaping @Sendable (URL?, (any Error)?) -> Void) {
+        let loadsObject = provider.canLoadObject(ofClass: URL.self)
+        typealias Response = (url: URL?, error: (any Error)?)
+        let responses = Mutex((remaining: loadsObject ? 2 : 1, object: Response(nil, nil), data: Response(nil, nil)))
+        @Sendable func receive(_ response: Response, fromObject: Bool) {
+            let resolved = responses.withLock { state -> Response? in
+                if fromObject {
+                    state.object = response
+                } else {
+                    state.data = response
+                }
+                state.remaining -= 1
+                guard state.remaining == 0 else { return nil }
+                // The URL object can carry security scope for the original file.
+                let url = state.object.url.flatMap { $0.isFileURL ? $0 : nil } ?? state.data.url
+                return (url, state.object.error ?? state.data.error)
+            }
+            if let resolved { finish(resolved.url, resolved.error) }
+        }
+
+        if loadsObject {
+            _ = provider.loadObject(ofClass: URL.self) { url, error in
+                receive((url, error), fromObject: true)
+            }
+        }
+        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+            let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil, isAbsolute: true) }
+            receive((url, error), fromObject: false)
+        }
+    }
+
+    static func stageAudio(_ temporary: URL?, suggestedName: String?, type: String,
+                           loadError: (any Error)?) -> ImportedFilesStore.BatchItem {
+        let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: temporary, typeIdentifier: type)
+        guard let temporary else {
+            let message = loadError.map { "The dropped file couldn’t be loaded: \($0.localizedDescription)" }
+                ?? "The dropped file couldn’t be loaded."
+            return .stagingFailure(name: name, message: message)
+        }
+        return stageAudio(temporary, named: name)
+    }
+
+    private static func stageAudio(_ source: URL, named name: String) -> ImportedFilesStore.BatchItem {
+        let holding = FileManager.default.temporaryDirectory.appendingPathComponent("Dropped-\(UUID().uuidString)", isDirectory: true)
+        let copy = holding.appendingPathComponent(name)
+        do {
+            try FileManager.default.createDirectory(at: holding, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: copy)
+            return .file(copy)
+        } catch {
+            try? FileManager.default.removeItem(at: holding)
+            return stagingCopyFailure(name: name, error: error)
+        }
+    }
+
+    private static func stagingCopyFailure(name: String, error: (any Error)?) -> ImportedFilesStore.BatchItem {
+        let message = error.map { "The dropped file couldn’t be copied: \($0.localizedDescription)" }
+            ?? "The dropped file couldn’t be copied."
+        return .stagingFailure(name: name, message: message)
+    }
+
+    /// Copies the local audio file named by a dropped file URL.
+    static func stageFileURL(_ url: URL?, suggestedName: String?,
+                             loadError: (any Error)?) -> ImportedFilesStore.BatchItem {
+        guard let url, url.isFileURL else {
+            return stageAudio(nil, suggestedName: suggestedName, type: "public.audio", loadError: loadError)
+        }
+        let name = PadNavigation.stagedDropName(suggested: suggestedName, temporary: url)
+        guard ImportedFilesStore.isAudio(url) else {
+            return .stagingFailure(name: name, message: ImportError.notAudio(name).localizedDescription)
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+
+        var staged: ImportedFilesStore.BatchItem?
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readable in
+            do {
+                guard try readable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    staged = .stagingFailure(name: name, message: "The dropped item isn’t a regular file.")
+                    return
+                }
+                staged = stageAudio(readable, named: name)
+            } catch {
+                staged = stagingCopyFailure(name: name, error: error)
+            }
+        }
+        return staged ?? stagingCopyFailure(name: name, error: coordinationError)
+    }
+}

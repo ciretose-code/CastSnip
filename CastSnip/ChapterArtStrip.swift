@@ -8,7 +8,11 @@
 //  hides it, or opens its page. "Page" squares are snapshots of the linked page itself.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import AutoEditKit
 import ImagePlayground
@@ -21,7 +25,7 @@ struct ChapterArtStrip: View {
     /// Whether the chapter's picture now is this kept file (a candidate's square, fitted or hand-cropped JPEG).
     let isCurrent: (URL) -> Bool
     /// The picked image (already kept on disk at `url`) for the chapter.
-    let onPick: (ArtCandidate, URL, NSImage) -> Void
+    let onPick: (ArtCandidate, URL, PlatformImage) -> Void
 
     static let thumb: CGFloat = 64
     @State private var showHidden = false
@@ -112,8 +116,8 @@ struct ChapterArtStrip: View {
             use(c, fit: false)
         } label: {
             ZStack(alignment: .topTrailing) {
-                if let img = NSImage(data: c.square) {
-                    Image(nsImage: img).resizable().interpolation(.medium).aspectRatio(1, contentMode: .fill)
+                if let img = PlatformImage(data: c.square) {
+                    Image(platformImage: img).resizable().interpolation(.medium).aspectRatio(1, contentMode: .fill)
                         .frame(width: Self.thumb, height: Self.thumb).clipped()
                 } else {
                     Color.secondary.opacity(0.2).frame(width: Self.thumb, height: Self.thumb)
@@ -150,8 +154,8 @@ struct ChapterArtStrip: View {
             }
             Divider()
             if !hidden { Button("Hide (Not This One)") { model.hide(c, for: request) } }
-            if let page = c.pageURL { Button("Open Article") { NSWorkspace.shared.open(page) } }
-            if let img = c.imageURL { Button("Open Original Image") { NSWorkspace.shared.open(img) } }
+            if let page = c.pageURL { Button("Open Article") { PlatformWorkspace.open(page) } }
+            if let img = c.imageURL { Button("Open Original Image") { PlatformWorkspace.open(img) } }
         }
     }
 
@@ -230,7 +234,7 @@ struct ChapterArtStrip: View {
         } label: {
             Image(systemName: "ellipsis.circle")
         }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .borderlessMenuStyle().menuIndicator(.hidden).fixedSize()
         .help("Chapter art options")
     }
 }
@@ -265,11 +269,11 @@ struct ChapterArtSection: View {
 
     /// The chapter image and which candidate it came from, swapped as one undoable change.
     struct ArtState {
-        var image: NSImage?
-        var pick: (url: URL, image: NSImage)?
+        var image: PlatformImage?
+        var pick: (url: URL, image: PlatformImage)?
     }
 
-    private func set(_ image: NSImage, url: URL) {
+    private func set(_ image: PlatformImage, url: URL) {
         Self.setArt(ArtState(image: image, pick: (url, image)), for: chapter, in: audioFile, model: model, undoManager: undoManager)
     }
 
@@ -304,8 +308,8 @@ struct ChapterArtEditorSection: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
-            if let path = mark.artPath, let image = NSImage(contentsOfFile: path) {
-                Image(nsImage: image).resizable().aspectRatio(1, contentMode: .fill)
+            if let path = mark.artPath, let image = PlatformImage(contentsOfFile: path) {
+                Image(platformImage: image).resizable().aspectRatio(1, contentMode: .fill)
                     .frame(width: ChapterArtStrip.thumb, height: ChapterArtStrip.thumb)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .overlay(alignment: .topTrailing) {
@@ -338,20 +342,18 @@ enum ArtDrop {
                let url = await loadURL(p, type: .fileURL), url.isFileURL, let d = readImageFile(url) { return d }
             if let type = p.registeredTypeIdentifiers.compactMap(UTType.init).first(where: { $0.conforms(to: .image) }),
                let d = await loadData(p, type: type), ArtImage.decode(d) != nil { return d }
-            if p.canLoadObject(ofClass: NSImage.self), let image = await loadImage(p), let d = pngData(image) { return d }
+            if p.canLoadObject(ofClass: PlatformImage.self), let image = await loadImage(p), let d = pngData(image) { return d }
         }
         return nil
     }
 
     /// The clipboard's image: a copied image file, or image data (PNG/TIFF/JPEG …).
     @MainActor
-    static func imageData(from pasteboard: NSPasteboard) -> Data? {
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            for u in urls { if let d = readImageFile(u) { return d } }
-        }
-        for type in pasteboard.types ?? [] {
-            guard let ut = UTType(type.rawValue), ut.conforms(to: .image), let d = pasteboard.data(forType: type) else { continue }
-            if ut.conforms(to: .tiff), let png = pngData(NSImage(data: d)) { return png }
+    static func imageData(from pasteboard: PlatformPasteboard) -> Data? {
+        for u in pasteboard.fileURLs { if let d = readImageFile(u) { return d } }
+        for type in pasteboard.typeIdentifiers {
+            guard let ut = UTType(type), ut.conforms(to: .image), let d = pasteboard.data(for: ut) else { continue }
+            if ut.conforms(to: .tiff), let png = pngData(PlatformImage(data: d)) { return png }
             if ArtImage.decode(d) != nil { return d }
         }
         return nil
@@ -364,9 +366,8 @@ enum ArtDrop {
         return d
     }
 
-    static func pngData(_ image: NSImage?) -> Data? {
-        guard let image, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
+    static func pngData(_ image: PlatformImage?) -> Data? {
+        image?.pngRepresentation()
     }
 
     private static func loadURL(_ p: NSItemProvider, type: UTType) async -> URL? {
@@ -381,9 +382,9 @@ enum ArtDrop {
         }
     }
 
-    private static func loadImage(_ p: NSItemProvider) async -> NSImage? {
+    private static func loadImage(_ p: NSItemProvider) async -> PlatformImage? {
         await withCheckedContinuation { cont in
-            _ = p.loadObject(ofClass: NSImage.self) { obj, _ in cont.resume(returning: obj as? NSImage) }
+            _ = p.loadObject(ofClass: PlatformImage.self) { obj, _ in cont.resume(returning: obj as? PlatformImage) }
         }
     }
 }

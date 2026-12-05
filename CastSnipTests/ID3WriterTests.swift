@@ -5,7 +5,11 @@
 
 import Testing
 import Foundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import SwiftUI
 @testable import CastSnip
 
@@ -607,13 +611,8 @@ struct AudioFileDirtyStateTests {
     }
 }
 
-private func makeSolidJPEGImage() -> NSImage {
-    let image = NSImage(size: NSSize(width: 2, height: 2))
-    image.lockFocus()
-    NSColor.red.setFill()
-    NSBezierPath(rect: NSRect(x: 0, y: 0, width: 2, height: 2)).fill()
-    image.unlockFocus()
-    return image
+private func makeSolidJPEGImage() -> PlatformImage {
+    TestImage.solid(.red, side: 2)
 }
 
 private func chapFrameBody(id: String, start: UInt32, end: UInt32) -> Data {

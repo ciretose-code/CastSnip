@@ -7,7 +7,11 @@
 //  per-edit review (jump, audition, toggle, resize), undo, playback, export.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Observation
 import AutoEditKit
@@ -931,6 +935,11 @@ final class MultitrackEditorModel {
 
     /// NSOpenPanel for a notes file (Attach Notes… / Replace Notes…).
     func chooseNotesFile() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: Self.notesContentTypes) { [weak self] urls in
+            if let url = urls.first { self?.attachNotes(from: url) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.notesContentTypes
         panel.allowsMultipleSelection = false
@@ -939,6 +948,7 @@ final class MultitrackEditorModel {
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         attachNotes(from: url)
+        #endif
     }
 
     nonisolated static var notesContentTypes: [UTType] {
@@ -1565,7 +1575,12 @@ final class MultitrackEditorModel {
             if !Task.isCancelled { saveReviewNow() }
         }
         if terminationObserver == nil {   // also save the latest view when the app quits
-            terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+            #if os(macOS)
+            let quit = NSApplication.willTerminateNotification
+            #else
+            let quit = UIApplication.didEnterBackgroundNotification   // iPad: the app may be ended once in the background
+            #endif
+            terminationObserver = NotificationCenter.default.addObserver(forName: quit,
                                                                          object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.saveReviewNow() }
             }
@@ -1596,7 +1611,7 @@ final class MultitrackEditorModel {
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
-            let marks = trackURLs.compactMap { try? $0.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) }
+            let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
             try log.write(to: url)
             reviewLogURL = url
@@ -1643,7 +1658,7 @@ final class MultitrackEditorModel {
         var urls: [URL] = []
         for m in marks {
             var stale = false
-            guard let u = try? URL(resolvingBookmarkData: m, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
+            guard let u = try? URL(resolvingBookmarkData: m, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
                                    bookmarkDataIsStale: &stale) else { return nil }
             _ = u.startAccessingSecurityScopedResource()
             urls.append(u)
@@ -1652,6 +1667,9 @@ final class MultitrackEditorModel {
     }
 
     private static func askToContinue(_ log: ReviewLog) -> Bool {
+        #if os(iOS)
+        return true   // iPad (multitrack editing arrives in Phase 2.6): pick up the saved edit
+        #else
         let alert = NSAlert()
         alert.messageText = "Continue your saved edit?"
         let decided = log.records.filter { $0.decision != nil }.count
@@ -1659,6 +1677,7 @@ final class MultitrackEditorModel {
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Start Over")
         return alert.runModal() == .alertFirstButtonReturn
+        #endif
     }
 
     nonisolated private static func setAside(_ url: URL) {
