@@ -111,7 +111,7 @@ extension MultitrackEditorModel {
 
     /// Mute both tracks (default, with the time kept until Tighten runs), or make a time cut.
     func setContentCut(_ id: UUID, cut: Bool) {
-        guard let p = plan?.settingContentCut(id, cut: cut) else { return }
+        guard !isBusy, let p = plan?.settingContentCut(id, cut: cut) else { return }
         editsChanged(p, actionName: cut ? "Use Time Cut" : "Use Mute Both", changedEditID: id)
     }
 

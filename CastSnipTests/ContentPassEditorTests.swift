@@ -506,16 +506,14 @@ struct ContentPassEditorTests {
         try await waitReady(model)
         let (edit, other) = try warnedEdits(model)
 
-        model.detectContent()
-        model.setContentCut(other.id, cut: true)
-        try #require(model.plan?.edits.first { $0.id == other.id }?.scope == .both)
+        // Start the drag before the pass and finish it after the result is installed.
         model.beginDrag()
         let newStart = model.seconds(edit.startFrame) + 0.1
         model.setBounds(edit.id, start: newStart, commit: false)
+        model.detectContent()
         try await waitReady(model)
 
         let rechecked = try #require(model.plan?.edits.first { $0.id == other.id })
-        try #require(rechecked.scope == .muteBoth)
         try #require(!rechecked.joinWarnings.isEmpty)
 
         model.setBounds(edit.id, start: newStart, commit: false)

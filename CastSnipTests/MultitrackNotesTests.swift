@@ -97,6 +97,28 @@ struct MultitrackNotesTests {
         return m
     }
 
+    @Test(.timeLimit(.minutes(1))) func notesCantBeAttachedOrRemovedWhileAPassRuns() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        let url = try writeNotes(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1)])
+        model.status = .busy("Removing silence…")
+        #expect(!model.attachNotes(from: url))
+        #expect(model.notes == nil)
+        model.status = .ready
+        #expect(model.attachNotes(from: url))
+        model.matchTopicsNow()
+        let chapters = model.chapters
+        model.status = .busy("Removing silence…")
+        model.removeNotes()
+        #expect(model.notes != nil, "Notes stay attached while a pass runs")
+        #expect(model.chapters == chapters)
+        model.status = .ready
+        model.removeNotes()
+        #expect(model.notes == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func attachParsesWithoutChangingTheFile() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

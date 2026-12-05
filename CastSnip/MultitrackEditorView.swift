@@ -580,6 +580,7 @@ struct EditListView: View {
                     Text("Select an edit. To remove something that wasn't found, drag across it on a track, then press F (missed filler), M (mute) or X (cut).")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
+                        .disabled(model.isBusy)
                 }
                 .padding(8)
             }
@@ -630,6 +631,7 @@ struct EditListView: View {
             }
         }
         .controlSize(.small)
+        .disabled(model.isBusy)
         .padding(8)
     }
 
@@ -640,13 +642,16 @@ struct EditListView: View {
                 Spacer()
                 Button(role: .destructive) { model.deleteMove(m.id) } label: { Image(systemName: "trash") }
                     .help("Put it back where it was")
+                    .disabled(model.isBusy)
             }
             Text(String(format: "%.2f s, from %@", model.seconds(m.lengthFrames),
                         MultitrackEditorModel.clock(model.displayTime(model.seconds(m.startFrame)), tenths: true)))
             HStack {
                 Button("Play (P)") { model.auditionMove(m) }
                 Button("◀︎ 0.1 s") { if let p = model.plan { model.setMoveDestination(m.id, toOutput: p.destination(m) - model.frame(0.1), commit: true) } }
+                    .disabled(model.isBusy)
                 Button("0.1 s ▶︎") { if let p = model.plan { model.setMoveDestination(m.id, toOutput: p.destination(m) + model.frame(0.1), commit: true) } }
+                    .disabled(model.isBusy)
             }
             Text("Drag the clip to reposition it. Delete puts it back.").font(.caption).foregroundStyle(.secondary)
         }
@@ -669,6 +674,7 @@ struct EditListView: View {
             Text("Silence in both tracks. Drag audio into it.").font(.caption).foregroundStyle(.secondary)
         }
         .controlSize(.small)
+        .disabled(model.isBusy)
         .padding(8)
     }
 
@@ -679,11 +685,14 @@ struct EditListView: View {
             }
             .pickerStyle(.menu)
             .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler.")
+            .disabled(model.isBusy)
             HStack {
                 Text("\(e.kind.title) · \(scope(e))").font(.headline)
                 Spacer()
                 Button(e.isEnabled ? "Skip" : "Apply") { model.toggle(e.id) }
+                    .disabled(model.isBusy)
                 Button(role: .destructive) { model.delete(e.id) } label: { Image(systemName: "trash") }
+                    .disabled(model.isBusy)
             }
             HStack {
                 Text("\(MultitrackEditorModel.clock(model.displayTime(model.seconds(e.startFrame)), tenths: true)) – \(MultitrackEditorModel.clock(model.displayTime(model.seconds(e.endFrame)), tenths: true))")
@@ -708,6 +717,7 @@ struct EditListView: View {
                         .help("Not a filler: keep the audio, save as a 'not a filler' label, go to the next edit")
                 }
             }
+            .disabled(model.isBusy)
             if MultitrackEditorModel.contentKinds.contains(e.kind) {
                 contentControls(e)
             } else {
@@ -720,6 +730,7 @@ struct EditListView: View {
                 nudge("Start", e) { model.setBounds(e.id, start: model.seconds(e.startFrame) + $0, commit: true) }
                 nudge("End", e) { model.setBounds(e.id, end: model.seconds(e.endFrame) + $0, commit: true) }
             }
+            .disabled(model.isBusy)
             if !e.note.isEmpty { Text(e.note).font(.caption).foregroundStyle(.secondary) }
             flagDetails(e)
         }
@@ -742,11 +753,12 @@ struct EditListView: View {
         }
         .pickerStyle(.segmented)
         .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the toolbar) is what closes the gap. Time cut: removes the span from both tracks exactly.")
+        .disabled(model.isBusy)
         if let note = model.gapStaysNote(e) {
             Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         Button("Snap Start to Previous Sentence") { model.snapStartToPreviousSentence(e.id) }
-            .disabled(model.previousSentenceStart(e) == nil)
+            .disabled(model.isBusy || model.previousSentenceStart(e) == nil)
             .help("The start is the uncertain edge: move it back to where the previous sentence starts (drag the handle for finer control)")
         ForEach(e.joinWarnings, id: \.self) { w in
             Label(w.text, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
@@ -810,7 +822,7 @@ private struct EditRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
-                .labelsHidden().toggleStyle(.checkbox)
+                .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
             RoundedRectangle(cornerRadius: 2).fill(EditPalette.color(edit.kind)).frame(width: 4, height: 26)
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
@@ -946,6 +958,7 @@ private struct ChapterPanel: View {
                 Spacer()
                 Button(role: .destructive) { model.deleteChapter(mark.id) } label: { Image(systemName: "trash") }
                     .help(mark.isDetected ? "Remove (kept as a rejected suggestion)" : "Remove this chapter")
+                    .disabled(model.isBusy)
             }
             // the model's keywords are only a hint, shown as placeholder text
             TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: $draft)
@@ -954,12 +967,14 @@ private struct ChapterPanel: View {
                 .onSubmit(commit)
                 .onChange(of: titleFocused) { if !titleFocused { commit() } }
                 .help("Chapter title (Return to save). The grey text is the detector's keywords, not a suggested title.")
+                .disabled(model.isBusy)
             if mark.title.isEmpty {
                 Label(untitledNote, systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             ChapterNotesSection(mark: mark, model: model, onApply: { draft = $0 })
             ChapterArtEditorSection(mark: mark, model: model, title: draft)
+                .disabled(model.isBusy)
             HStack {
                 if mark.status == .pending {
                     Button { commit(); model.rejectChapter(mark.id) } label: { Label("Reject", systemImage: "xmark") }
@@ -975,15 +990,19 @@ private struct ChapterPanel: View {
                     Text("Added by you: exported as a chapter.").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .disabled(model.isBusy)
             HStack {
                 Button { model.playFromChapter(mark.id) } label: { Label("From Marker", systemImage: "play.fill") }
                     .help("Play the edited result from this chapter start")
                 Button("Hear (P)") { model.hearChapter(mark.id) }
                     .help("Play a few seconds around it")
                 Button("◀︎ 0.5 s") { model.nudgeChapter(mark.id, by: -0.5) }.help("Earlier (⌥⌘←)")
+                    .disabled(model.isBusy)
                 Button("0.5 s ▶︎") { model.nudgeChapter(mark.id, by: 0.5) }.help("Later (⌥⌘→)")
+                    .disabled(model.isBusy)
             }
             Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }
+                .disabled(model.isBusy)
             Text("⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Open shows them in the chapter list.")
                 .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }

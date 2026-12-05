@@ -40,6 +40,7 @@ struct NotesPanel: View {
                     Button("Remove Notes", role: .destructive) { model.removeNotes() }
                 } label: { Image(systemName: "ellipsis.circle") }
                 .borderlessMenuStyle().fixedSize()
+                .disabled(model.isBusy)
                 .help("Replace, re-match, fetch article titles or remove the notes (the file is never changed)")
             }
             .padding(8)
@@ -142,6 +143,7 @@ struct ChapterNotesSection: View {
                         }
                     }
                     .help("The notes topic this chapter is about. Matched by what is said in the chapter; choose another here.")
+                    .disabled(model.isBusy)
                     if mark.topicSource == "match", let c = mark.matchConfidence {
                         Text(c, format: .percent.precision(.fractionLength(0))).font(.caption).monospacedDigit()
                             .foregroundStyle(c < 0.35 ? .orange : .secondary)
@@ -158,6 +160,7 @@ struct ChapterNotesSection: View {
                         .onChange(of: urlFocused) { if !urlFocused { commitURL() } }
                         .onChange(of: mark.url) { if !urlFocused { urlDraft = mark.url ?? "" } }
                         .help("The chapter's link (written to the MP3 as the chapter URL). Filled from the topic's first link; type to change.")
+                        .disabled(model.isBusy)
                     if let links = model.topic(for: mark)?.links, links.count > 1 || mark.urlEdited == true {
                         Menu {
                             if mark.urlEdited == true { Button("Use the Topic's Link") { model.useTopicLink(mark.id) } }
@@ -167,6 +170,7 @@ struct ChapterNotesSection: View {
                         } label: { Image(systemName: "link") }
                         .borderlessMenuStyle().fixedSize()
                         .help("Choose another of the topic's links")
+                        .disabled(model.isBusy)
                     }
                     if let u = mark.url.flatMap(URL.init(string:)), !(mark.url ?? "").isEmpty {
                         Button { PlatformWorkspace.open(u) } label: { Image(systemName: "arrow.up.right.square") }
@@ -193,6 +197,7 @@ struct ChapterNotesSection: View {
                     .buttonStyle(.plain)
                     .font(.caption)
                     .help(o.help + ". Click to use it as the title.")
+                    .disabled(model.isBusy)
                 }
             }
             if model.notes != nil, model.topic(for: mark).map({ model.notes?.articleTitle(for: $0) == nil && !$0.links.isEmpty }) == true {

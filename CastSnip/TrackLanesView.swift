@@ -361,7 +361,7 @@ private struct LaneInteraction: NSViewRepresentable {
                 let p = convert(event.locationInWindow, from: nil)
                 downPoint = p
                 // grab a handle of the selected edit?
-                if let e = model.selectedEdit {
+                if !model.isBusy, let e = model.selectedEdit {
                     for (isStart, f) in [(true, e.startFrame), (false, e.endFrame)] {
                         if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
                             model.beginDrag()
@@ -389,7 +389,7 @@ private struct LaneInteraction: NSViewRepresentable {
                     }
                 }
                 // drag an existing selection to move it
-                if let sel = model.rangeSelection, let st = sel.track, lane(p.y) == st {
+                if !model.isBusy, let sel = model.rangeSelection, let st = sel.track, lane(p.y) == st {
                     let s0 = model.displayTime(sel.start), s1 = model.displayTime(sel.end)
                     if display >= s0 && display <= s1 {
                         drag = .moveSelection(selection: sel, start: display)

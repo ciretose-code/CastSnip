@@ -242,6 +242,9 @@ final class MultitrackEditorModel {
     var duration: Double { plan.map { Double($0.totalFrames) / $0.sampleRate } ?? 0 }
     var editedDuration: Double { plan.map { Double($0.outputFrames) / $0.sampleRate } ?? 0 }
     var rate: Double { plan?.sampleRate ?? 48000 }
+
+    /// While busy (a pass, import or render), user edits to the plan are refused: a pass
+    /// installs a result built from the plan as it was when it started.
     var isBusy: Bool { if case .busy = status { return true } else { return false } }
 
     /// Also list detections that Remove Silence already mutes (≥ 90% inside a silence).
@@ -807,7 +810,7 @@ final class MultitrackEditorModel {
     func displayTime(_ m: ChapterMark) -> Double { plan.map { displayTime(ofOutput: $0.outputFrame(of: m)) } ?? 0 }
 
     private func updateChapter(_ id: UUID, actionName: String?, _ change: (inout ChapterMark, EditPlan) -> Void) {
-        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
         let before = p.chapters[i]
         change(&p.chapters[i], p)
         guard p.chapters[i] != before else { return }
@@ -816,13 +819,14 @@ final class MultitrackEditorModel {
 
     /// ⌘↩: accept the selected suggestion (it will be exported), then go to the next pending one.
     func acceptChapter(_ id: UUID) {
+        guard !isBusy else { return }
         updateChapter(id, actionName: "Accept Chapter") { m, _ in m.status = .accepted }
         stepChapter(1, pendingOnly: true)
     }
 
     /// ⌥⌘⌫: not a chapter start (kept as a label, not exported), then the next pending one.
     func rejectChapter(_ id: UUID) {
-        guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
+        guard !isBusy, let m = plan?.chapters.first(where: { $0.id == id }) else { return }
         guard m.isDetected else { deleteChapter(id); return }   // your own marks are simply removed
         updateChapter(id, actionName: "Reject Chapter") { m, _ in m.status = .rejected }
         stepChapter(1, pendingOnly: true)
@@ -858,13 +862,13 @@ final class MultitrackEditorModel {
     }
 
     func nudgeChapter(_ id: UUID, by seconds: Double) {
-        guard let p = plan, let m = p.chapters.first(where: { $0.id == id }) else { return }
+        guard !isBusy, let p = plan, let m = p.chapters.first(where: { $0.id == id }) else { return }
         moveChapter(id, toOutput: p.outputFrame(of: m) + frame(seconds), commit: true)
         hearChapter(id, before: 1.5)
     }
 
     func endChapterDrag(_ id: UUID) {
-        guard let origin = dragOrigin, let current = plan else { return }
+        guard !isBusy, let origin = dragOrigin, let current = plan else { return }
         dragOrigin = nil
         plan = origin
         if current.chapters != origin.chapters { setPlan(current, actionName: "Move Chapter") }
@@ -873,7 +877,7 @@ final class MultitrackEditorModel {
 
     /// Add an accepted chapter at the playhead (edited timeline).
     func addChapterAtPlayhead() {
-        guard var p = plan else { return }
+        guard !isBusy, var p = plan else { return }
         let m = p.placing(ChapterMark(anchorFrame: 0, status: .accepted), atOutput: p.outputFrame(ofSource: frame(playhead)))
         p.chapters.append(m)
         showChapters = true
@@ -883,7 +887,7 @@ final class MultitrackEditorModel {
 
     /// Remove a mark. A detected suggestion becomes a rejection (kept as a label).
     func deleteChapter(_ id: UUID) {
-        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }) else { return }
         let next = chapterNeighbour(of: id, offset: 1, pendingOnly: false)
         if p.chapters[i].isDetected { p.chapters[i].status = .rejected } else { p.chapters.remove(at: i) }
         setPlan(p, actionName: "Delete Chapter")
@@ -948,7 +952,7 @@ final class MultitrackEditorModel {
     }
 
     private func markChapterAuditioned(_ id: UUID) {
-        guard var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }), !p.chapters[i].auditioned else { return }
+        guard !isBusy, var p = plan, let i = p.chapters.firstIndex(where: { $0.id == id }), !p.chapters[i].auditioned else { return }
         p.chapters[i].auditioned = true
         plan = p   // not an undo step
         scheduleReviewSave()
@@ -960,6 +964,7 @@ final class MultitrackEditorModel {
     /// Topics are matched to chapters and the first links' page titles fetched.
     @discardableResult
     func attachNotes(from url: URL) -> Bool {
+        guard !isBusy else { return false }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -1008,7 +1013,7 @@ final class MultitrackEditorModel {
 
     /// Detach the notes (the file is untouched). Titles stay; links that came from a topic go.
     func removeNotes() {
-        guard notes != nil else { return }
+        guard !isBusy, notes != nil else { return }
         notes = nil
         showsNotesPanel = false
         if var p = plan {
@@ -1125,6 +1130,7 @@ final class MultitrackEditorModel {
 
     /// Choose the chapter's topic from the popup (nil = none). Undoable; a user label.
     func setTopic(_ id: UUID, to topicID: UUID?) {
+        guard !isBusy else { return }
         let link = notes?.topic(topicID)?.links.first?.url
         updateChapter(id, actionName: "Choose Topic") { m, _ in
             m.topicID = topicID
@@ -1253,7 +1259,7 @@ final class MultitrackEditorModel {
     // MARK: Individual edits
 
     func toggle(_ id: UUID) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled.toggle()
         p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
         editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
@@ -1262,7 +1268,7 @@ final class MultitrackEditorModel {
     /// Explicit verdict (Y / N): sets the label, applies or skips the edit, moves to the next one.
     /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
     func judge(_ id: UUID, isFiller: Bool) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled = isFiller
         p.edits[i].decision = isFiller ? .accepted : .rejected
         let kind = p.edits[i].kind
@@ -1280,7 +1286,7 @@ final class MultitrackEditorModel {
 
     /// Move the dragged selection on one track so it starts at output frame `dest`.
     func moveSelection(toOutput dest: Int64) {
-        guard var p = plan, let sel = rangeSelection, let track = sel.track, sel.end - sel.start > 0.02 else { return }
+        guard !isBusy, var p = plan, let sel = rangeSelection, let track = sel.track, sel.end - sel.start > 0.02 else { return }
         let (anchor, offset) = p.anchor(forOutput: max(0, dest))
         let m = Move(track: track, startFrame: frame(sel.start), endFrame: frame(sel.end), anchorFrame: anchor,
                      offsetFrames: offset, fadeFrames: frame(min(0.01, (sel.end - sel.start) / 4)))
@@ -1293,7 +1299,7 @@ final class MultitrackEditorModel {
 
     /// Reposition a moved clip (live while dragging; one undo step via beginDrag/endDrag).
     func setMoveDestination(_ id: UUID, toOutput dest: Int64, commit: Bool) {
-        guard var p = plan, let i = p.moves.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.moves.firstIndex(where: { $0.id == id }) else { return }
         let (anchor, offset) = p.anchor(forOutput: max(0, dest))
         p.moves[i].anchorFrame = anchor
         p.moves[i].offsetFrames = offset
@@ -1301,7 +1307,7 @@ final class MultitrackEditorModel {
     }
 
     func endMoveDrag() {
-        guard let origin = dragOrigin, let current = plan else { return }
+        guard !isBusy, let origin = dragOrigin, let current = plan else { return }
         dragOrigin = nil
         plan = origin
         editsChanged(current, actionName: "Move Audio")
@@ -1309,7 +1315,7 @@ final class MultitrackEditorModel {
 
     /// Insert room in both tracks at the playhead (the selection's length, or 0.5 s).
     func insertGap() {
-        guard var p = plan else { return }
+        guard !isBusy, var p = plan else { return }
         let length = rangeSelection.map { max(0.1, $0.end - $0.start) } ?? 0.5
         let g = Gap(atFrame: frame(playhead), lengthFrames: frame(length))
         p.gaps.append(g)
@@ -1320,13 +1326,14 @@ final class MultitrackEditorModel {
     }
 
     func setGapLength(_ id: UUID, seconds: Double) {
-        guard var p = plan, let i = p.gaps.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.gaps.firstIndex(where: { $0.id == id }) else { return }
         p.gaps[i].lengthFrames = frame(max(0.05, seconds))
         editsChanged(p, actionName: "Change Room")
     }
 
     /// U: the selected phrase talks over the other host → play it after they finish.
     func untangleSelection() {
+        guard !isBusy else { return }
         guard let session, let p = plan, let sel = rangeSelection, let track = sel.track else {
             note("Select the interrupting phrase on one track first (drag across it), then press U.")
             return
@@ -1347,14 +1354,14 @@ final class MultitrackEditorModel {
     }
 
     func deleteMove(_ id: UUID) {
-        guard var p = plan else { return }
+        guard !isBusy, var p = plan else { return }
         p.moves.removeAll { $0.id == id }
         selectedMoveID = nil
         editsChanged(p, actionName: "Remove Move")
     }
 
     func deleteGap(_ id: UUID) {
-        guard var p = plan else { return }
+        guard !isBusy, var p = plan else { return }
         p.gaps.removeAll { $0.id == id }
         selectedGapID = nil
         editsChanged(p, actionName: "Remove Room")
@@ -1380,14 +1387,14 @@ final class MultitrackEditorModel {
 
     /// Retag an edit (e.g. a detected "filler" that is really a breath → Other).
     func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
         p.edits[i].kind = kind
         kindFilter.insert(kind)
         editsChanged(p, actionName: "Change Edit Type")
     }
 
     func delete(_ id: UUID) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         let next = neighbour(of: id, offset: 1)
         var removed = p.edits.remove(at: i)
         if removed.proposal != nil {
@@ -1401,7 +1408,7 @@ final class MultitrackEditorModel {
 
     /// Resize an edit (seconds, source time). Fades shrink to fit.
     func setBounds(_ id: UUID, start: Double? = nil, end: Double? = nil, commit: Bool) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         var e = p.edits[i]
         let minLength = frame(0.02)
         if let start { e.startFrame = min(max(0, frame(start)), e.endFrame - minLength) }
@@ -1420,11 +1427,14 @@ final class MultitrackEditorModel {
 
     /// Begin a handle drag: remember the plan so the whole drag is one undo step.
     private var dragOrigin: EditPlan?
-    func beginDrag() { dragOrigin = plan }
+    func beginDrag() {
+        guard !isBusy else { return }
+        dragOrigin = plan
+    }
     /// A drag that didn't move anything (a click).
     func cancelDrag() { dragOrigin = nil }
     func endDrag(_ id: UUID) {
-        guard let origin = dragOrigin, var current = plan else { return }
+        guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
         if let i = current.edits.firstIndex(where: { $0.id == id }),
            current.edits[i] != origin.edits.first(where: { $0.id == id }) {
@@ -1444,7 +1454,7 @@ final class MultitrackEditorModel {
     /// selection spans both lanes. A cut removes the range from both tracks as one edit.
     /// User-added edits become training labels: a filler mute is a filler the model missed.
     func addManual(cut: Bool, kind: ReviewEdit.Kind = .manual) {
-        guard var p = plan, let sel = rangeSelection, sel.end - sel.start > 0.02 else { return }
+        guard !isBusy, var p = plan, let sel = rangeSelection, sel.end - sel.start > 0.02 else { return }
         let fade = frame(min(0.01, (sel.end - sel.start) / 4))
         let start = frame(sel.start), end = frame(sel.end)
         let scopes: [ReviewEdit.Scope]
@@ -1542,7 +1552,7 @@ final class MultitrackEditorModel {
 
     /// The user played this edit (saved with the review).
     func markAuditioned(_ id: UUID) {
-        guard var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), !p.edits[i].auditioned else { return }
+        guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), !p.edits[i].auditioned else { return }
         p.edits[i].auditioned = true
         plan = p
         scheduleReviewSave()
@@ -1639,7 +1649,7 @@ final class MultitrackEditorModel {
 
     /// Apply changed level settings now (Settings → Auto Edit → Levels).
     func applyLevelSettings() {
-        guard let session, var p = plan else { return }
+        guard !isBusy, let session, var p = plan else { return }
         let s = settings.settings
         guard p.settings.levelTracks != s.levelTracks || p.settings.levelTargetDB != s.levelTargetDB
                 || p.settings.levelMaxBoostDB != s.levelMaxBoostDB else { return }
