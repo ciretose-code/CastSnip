@@ -690,6 +690,19 @@ final class MultitrackEditorModel {
         }
     }
 
+    /// Applied edits in the Clean Up menu (silence, fillers, tighten), for its toolbar label.
+    var cleanUpCount: Int {
+        guard let plan else { return 0 }
+        return plan.silenceMutes.count + plan.edits.filter { $0.kind == .filler }.count + plan.tightenCuts.count
+    }
+
+    /// Detected edits in the Find menu (false starts, repeats, flagged words, content), for its toolbar label.
+    var findCount: Int {
+        guard let plan else { return 0 }
+        let transcriptKinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase, .flaggedWord]
+        return plan.edits.filter { transcriptKinds.contains($0.kind) && $0.proposal != nil }.count + contentCount
+    }
+
     // MARK: False starts and repeats
 
     /// Suggest false starts or repeats (`kind`) from an on-device transcript of both
@@ -706,6 +719,29 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(kind)
             let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
             if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
+    /// Find menu ▸ Run All: False Starts, Repeats, Content and (when the list has words) Flagged
+    /// Words in one run, from a single transcript, as one undo step. Content and Flagged Words
+    /// are skipped quietly when nothing is switched on for them, so the rest still run.
+    func detectAllFindPasses() {
+        guard let plan else { return }
+        let content = contentPass.anythingOn ? contentPass.options : nil
+        let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
+        let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
+        run(label, actionName: "Find All") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
+            if let content { p = session.detectContent(p, transcript: t, options: content) }
+            if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+            p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
+            return p
+        } after: { model in
+            model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
+            if flagging != nil { model.afterFlagging(announceNone: false) }
+            model.lastAction = model.findCount == 0 ? "Nothing found" : "\(model.findCount) found to review"
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
         }
     }
