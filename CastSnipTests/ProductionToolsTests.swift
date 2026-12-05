@@ -219,10 +219,12 @@ struct PodcastEncoderTests {
 
         let frames = try ID3Parser.readFrames(from: Data(contentsOf: written))
         let texts = Dictionary(uniqueKeysWithValues: frames.compactMap { frame -> (String, String)? in
-            guard ["TALB", "TIT2", "TPE1"].contains(frame.name) else { return nil }
+            guard ["TALB", "TPE2", "TIT1", "TIT2", "TPE1"].contains(frame.name) else { return nil }
             return (frame.name, ID3Parser.decodeTextFrameBody(frame.body))
         })
         #expect(texts["TALB"] == "Mostly Security")
+        #expect(texts["TPE2"] == "Mostly Security")
+        #expect(texts["TIT1"] == "Mostly Security")
         #expect(texts["TIT2"] == "329: Cool")
         #expect(texts["TPE1"] == "Ciretose")
         #expect(frames.contains { $0.name == "APIC" })

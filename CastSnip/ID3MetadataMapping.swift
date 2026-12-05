@@ -36,4 +36,20 @@ enum ID3MetadataMapping {
             break
         }
     }
+
+    /// Frames that also carry the show name, in the order they fill an empty Show.
+    /// `applyString` ignores them. The load path collects them and calls
+    /// `applyShowTitleFallback` once the whole tag has been read.
+    static let showTitleFallbackKeys = ["TPE2", "TIT1"]
+
+    /// Fills an empty Show from the first non-empty fallback frame, TPE2 then TIT1.
+    static func applyShowTitleFallback(_ values: [String: String], to podcast: Podcast) {
+        guard podcast.title.isEmpty else { return }
+        for key in showTitleFallbackKeys {
+            if let value = values[key], !value.isEmpty {
+                podcast.title = value
+                return
+            }
+        }
+    }
 }
