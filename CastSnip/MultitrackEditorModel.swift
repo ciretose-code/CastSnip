@@ -7,7 +7,11 @@
 //  per-edit review (jump, audition, toggle, resize), undo, playback, export.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Observation
 import AutoEditKit
@@ -57,6 +61,8 @@ final class MultitrackEditorModel {
     var contentPass: ContentPassStore { contentPassStore ?? .shared }
     /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
     @ObservationIgnored var previewingPlan = false
+    /// "▶ Across the cut" while its preview is being built. Any newer play or stop cancels it.
+    @ObservationIgnored var acrossCutTask: Task<Void, Never>?
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
     /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
     @ObservationIgnored private var autoFlagged = false
@@ -275,14 +281,17 @@ final class MultitrackEditorModel {
         editedTranscriptCache = nil
         lastMatchKey = nil
         let settings = settings.settings
+        let reviewsFolder = reviewsFolder
         Task.detached(priority: .userInitiated) {
             do {
                 let session = try AutoEditSession(tracks: urls)
                 var plan = try session.load(settings: settings)
                 let player = try EditPlayer(session: session)
-                let saved = Self.savedEdit(for: plan.sources)
+                let saved = Self.savedEdit(for: plan.sources, in: reviewsFolder)
                 let resume = await MainActor.run { () -> Bool in
                     guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
+                            || !(saved.log.moves ?? []).isEmpty || !(saved.log.gaps ?? []).isEmpty
+                            || saved.log.silenceApplied == true || saved.log.tightenApplied == true
                             || saved.log.notes != nil else { return false }
                     return restore ?? Self.askToContinue(saved.log)
                 }
@@ -300,6 +309,7 @@ final class MultitrackEditorModel {
                     self.tightenActive = tightened
                     self.setPlan(plan, undoable: false)
                     if resume {
+                        self.reviewLogURL = saved?.url
                         self.notes = saved?.log.notes
                         self.makeShortTitles()
                         self.lastAction = "Continued your saved edit"
@@ -359,8 +369,15 @@ final class MultitrackEditorModel {
     }
 
     /// Edits changed: keep Tighten in sync (a disabled filler must not stay inside a cut).
-    func editsChanged(_ new: EditPlan, actionName: String) {
+    func editsChanged(_ new: EditPlan, actionName: String, changedEditID: UUID? = nil) {
         var p = new
+        // A drag's undo snapshot can predate a Content pass that rechecked other edits.
+        if let id = changedEditID,
+           let old = plan?.edits.first(where: { $0.id == id }),
+           let i = p.edits.firstIndex(where: { $0.id == id }),
+           old.startFrame != p.edits[i].startFrame || old.endFrame != p.edits[i].endFrame || old.scope != p.edits[i].scope {
+            p.edits[i].clearJoinWarnings()
+        }
         p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
         p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
@@ -370,18 +387,21 @@ final class MultitrackEditorModel {
         retightenTask = Task.detached(priority: .userInitiated) { [p] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             if Task.isCancelled { return }
-            let tightened = session.tighten(p)
+            let cuts = session.tighten(p).tightenCuts
             await MainActor.run {
-                // Playing an edit while this ran marks it as played, which changes `edits` without
-                // changing the audio. That must not throw the re-tighten away (Y accepts an edit and
-                // plays the next one, every time), so the comparison ignores the mark and keeps it.
-                func audio(_ edits: [ReviewEdit]) -> [ReviewEdit] { edits.map { var e = $0; e.auditioned = false; return e } }
-                guard let current = self.plan, audio(current.edits) == audio(p.edits) else { return }
-                var t = tightened
-                t.chapters = current.chapters   // chapter changes made while re-tightening stay
-                t.edits = current.edits         // and so do played marks
-                self.plan = t
-                self.player?.update(t)
+                guard !Task.isCancelled else { return }
+                defer { self.retightenTask = nil }
+                // Chapter changes and played marks can arrive while Tighten scans the audio.
+                guard self.tightenActive, self.session === session, var current = self.plan,
+                      current.mutes == p.mutes, current.segments == p.segments, current.moves == p.moves,
+                      current.settings.tightenThresholdDB == p.settings.tightenThresholdDB,
+                      current.settings.minimumPauseSeconds == p.settings.minimumPauseSeconds,
+                      current.settings.keptPauseSeconds == p.settings.keptPauseSeconds else { return }
+                current.tightenCuts = cuts
+                current.updateSegments()
+                self.plan = current
+                // Keep the preview in the player until stop() restores the committed plan.
+                if !self.previewingPlan { self.player?.update(current) }
                 self.scheduleTopicMatch()
             }
         }
@@ -943,6 +963,11 @@ final class MultitrackEditorModel {
 
     /// NSOpenPanel for a notes file (Attach Notes… / Replace Notes…).
     func chooseNotesFile() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: Self.notesContentTypes) { [weak self] urls in
+            if let url = urls.first { self?.attachNotes(from: url) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.notesContentTypes
         panel.allowsMultipleSelection = false
@@ -951,6 +976,7 @@ final class MultitrackEditorModel {
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         attachNotes(from: url)
+        #endif
     }
 
     nonisolated static var notesContentTypes: [UTType] {
@@ -1273,6 +1299,7 @@ final class MultitrackEditorModel {
 
     /// Play a stretch of the edited timeline (seconds of output time; nil = until stopped).
     func playOutput(from start: Double, until end: Double?) {
+        cancelPendingPreview()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
@@ -1323,7 +1350,7 @@ final class MultitrackEditorModel {
         if commit { e.decision = .adjusted; e.isEnabled = true }
         p.edits[i] = e
         if commit {
-            editsChanged(p, actionName: "Adjust Edit")
+            editsChanged(p, actionName: "Adjust Edit", changedEditID: id)
         } else {
             p.updateSegments()
             plan = p           // live while dragging; undo is registered on commit
@@ -1345,7 +1372,7 @@ final class MultitrackEditorModel {
             current.edits[i].isEnabled = true
         }
         plan = origin
-        editsChanged(current, actionName: "Adjust Edit")
+        editsChanged(current, actionName: "Adjust Edit", changedEditID: id)
     }
 
     /// Mute the dragged range on its track (as `kind`), or cut it from both tracks.
@@ -1414,7 +1441,7 @@ final class MultitrackEditorModel {
 
     func auditionSelected(original: Bool) {
         guard let e = selectedEdit else { return }
-        // long content edits: across the post-Tighten join (P), or what's removed (O)
+        // long content edits: across the cut as it will export (P), or what's removed (O)
         if Self.contentKinds.contains(e.kind) {
             if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
             return
@@ -1430,6 +1457,12 @@ final class MultitrackEditorModel {
 
     // MARK: Playback
 
+    /// Newer playback replaces a preview that is still being built.
+    private func cancelPendingPreview() {
+        acrossCutTask?.cancel()
+        acrossCutTask = nil
+    }
+
     func togglePlay() {
         if isPlaying { stop(); return }
         // paused inside an inserted gap: resume from there, not from the gap's end
@@ -1441,6 +1474,7 @@ final class MultitrackEditorModel {
     }
 
     func play(from start: Double, until end: Double? = nil, original: Bool = false) {
+        cancelPendingPreview()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
@@ -1458,6 +1492,7 @@ final class MultitrackEditorModel {
     }
 
     func stop() {
+        cancelPendingPreview()
         player?.pause()
         if previewingPlan, let plan {
             previewingPlan = false
@@ -1594,7 +1629,12 @@ final class MultitrackEditorModel {
             if !Task.isCancelled { saveReviewNow() }
         }
         if terminationObserver == nil {   // also save the latest view when the app quits
-            terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+            #if os(macOS)
+            let quit = NSApplication.willTerminateNotification
+            #else
+            let quit = UIApplication.didEnterBackgroundNotification   // iPad: the app may be ended once in the background
+            #endif
+            terminationObserver = NotificationCenter.default.addObserver(forName: quit,
                                                                          object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.saveReviewNow() }
             }
@@ -1615,17 +1655,22 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    /// Folder for loading and saving reviews. Tests can use a temporary folder.
+    @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
+
     func saveReviewNow() {
-        guard savesReviews, let plan, !plan.edits.isEmpty || !plan.deletedEdits.isEmpty || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty
+        // A session with a review file rewrites it even after the last edits are cleared.
+        guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
+                || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
                 || notes != nil else { return }
-        let dir = Self.reviewsDirectory
+        let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
-            let marks = trackURLs.compactMap { try? $0.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) }
+            let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
             try log.write(to: url)
             reviewLogURL = url
@@ -1652,8 +1697,8 @@ final class MultitrackEditorModel {
         var canReopen: Bool { log.trackBookmarks?.count == 2 }
     }
 
-    nonisolated static func savedEdit(for sources: [SourceInfo]) -> SavedEdit? {
-        let url = reviewsDirectory.appendingPathComponent(ReviewLog.fileName(for: sources))
+    nonisolated static func savedEdit(for sources: [SourceInfo], in folder: URL = reviewsDirectory) -> SavedEdit? {
+        let url = folder.appendingPathComponent(ReviewLog.fileName(for: sources))
         guard let log = try? ReviewLog.read(url) else { return nil }
         return SavedEdit(url: url, log: log)
     }
@@ -1672,7 +1717,7 @@ final class MultitrackEditorModel {
         var urls: [URL] = []
         for m in marks {
             var stale = false
-            guard let u = try? URL(resolvingBookmarkData: m, options: [.withSecurityScope, .withoutUI], relativeTo: nil,
+            guard let u = try? URL(resolvingBookmarkData: m, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
                                    bookmarkDataIsStale: &stale) else { return nil }
             _ = u.startAccessingSecurityScopedResource()
             urls.append(u)
@@ -1681,6 +1726,9 @@ final class MultitrackEditorModel {
     }
 
     private static func askToContinue(_ log: ReviewLog) -> Bool {
+        #if os(iOS)
+        return true   // iPad (multitrack editing arrives in Phase 2.6): pick up the saved edit
+        #else
         let alert = NSAlert()
         alert.messageText = "Continue your saved edit?"
         let decided = log.records.filter { $0.decision != nil }.count
@@ -1688,6 +1736,7 @@ final class MultitrackEditorModel {
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Start Over")
         return alert.runModal() == .alertFirstButtonReturn
+        #endif
     }
 
     nonisolated private static func setAside(_ url: URL) {
@@ -1699,8 +1748,23 @@ final class MultitrackEditorModel {
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
         guard let session, let current = plan else { return }
-        let plan = exportPlan(current)
         status = .busy("Rendering…")
+        guard retightenTask != nil else {
+            renderExport(exportPlan(current), session: session, to: output, then: then)
+            return
+        }
+        Task {
+            // A newer edit can replace the pending calculation while export is waiting.
+            while self.session === session, let pending = retightenTask {
+                await pending.value
+            }
+            guard self.session === session, let current = plan else { return }
+            renderExport(exportPlan(current), session: session, to: output, then: then)
+        }
+    }
+
+    private func renderExport(_ plan: EditPlan, session: AutoEditSession, to output: AutoEditSession.Output,
+                              then: @escaping (AutoEditSession.RenderReport) -> Void) {
         Task.detached(priority: .userInitiated) {
             do {
                 let report = try session.render(plan, to: output)

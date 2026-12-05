@@ -8,7 +8,11 @@
 import SwiftUI
 import AVFoundation
 import Accelerate
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct WaveformView: View {
     let audioFile: AVAudioFile?
@@ -288,8 +292,14 @@ struct WaveformView: View {
         )
         .frame(height: detailHeight)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
-        .help("Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch to zoom")
+        .help(Self.detailHelp)
     }
+
+    #if os(macOS)
+    static let detailHelp = "Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch to zoom"
+    #else
+    static let detailHelp = "Tap to seek · drag to scrub · drag a chapter edge to retime · double-tap to add a chapter · two fingers to pan · pinch to zoom"
+    #endif
 
     private struct ViewportWindow {
         let start: TimeInterval

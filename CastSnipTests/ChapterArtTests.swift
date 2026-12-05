@@ -7,7 +7,11 @@
 //  labelled; the editor's pick is undoable and reaches the mix's chapters on Mix & Open.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import AutoEditKit
 import CoreGraphics

@@ -39,10 +39,11 @@ extension AutoEditSession {
 }
 
 public enum ContentPass {
-    /// Proposals in time order. Restarts are ranked by the model; meta sections that
-    /// overlap a restart are dropped; restarts + sections are capped at `maxPerEpisode`
-    /// (sections get at most 2 of those places). Edit cues are extra (only when the list
-    /// has phrases).
+    /// Proposals in time order. Restarts + sections are capped at `maxPerEpisode`.
+    /// Restarts are ranked by the model and leave up to 2 places for sections (fewer when
+    /// fewer sections are found); sections then take every place the restarts did not use,
+    /// shortest first, so with long restarts off they can fill all of them. Sections that
+    /// overlap a restart are dropped. Edit cues are extra (only when the list has phrases).
     public static func proposals(transcript: Transcript, peaks: [[Float]], options o: ContentPassOptions) -> [ContentProposal] {
         let tracks = transcript.tracks
         var detector = ContentDetector()

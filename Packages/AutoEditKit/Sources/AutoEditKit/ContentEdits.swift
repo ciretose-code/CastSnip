@@ -37,7 +37,7 @@ public struct JoinCheck: Codable, Sendable, Equatable {
         case levelJump          // speech level or room tone differs > 6 dB across the join
         case otherHostCut       // the other host's speech crosses an edge
         case breathInPause      // the kept pause lands on a breath
-        case gapStays           // Tighten can't close the gap (a track isn't quiet across it)
+        case gapStays           // Tighten can't close the gap (e.g. a track is loud or the quiet reaches a recording edge)
         public var text: String {
             switch self {
             case .clipsWord: "may clip a word"
@@ -81,6 +81,13 @@ extension ReviewEdit {
     /// Join-check warnings stored in the proposal flags ("join:<warning>").
     public var joinWarnings: [JoinCheck.Warning] {
         (proposal?.flags ?? []).compactMap { $0.hasPrefix("join:") ? JoinCheck.Warning(rawValue: String($0.dropFirst(5))) : nil }
+    }
+
+    /// Remove the join-check warnings from the proposal flags and note text.
+    public mutating func clearJoinWarnings() {
+        proposal?.flags.removeAll { $0.hasPrefix("join:") }
+        let texts = JoinCheck.Warning.allCases.map(\.text)
+        note = note.components(separatedBy: ", ").filter { !texts.contains($0) }.joined(separator: ", ")
     }
 }
 
@@ -127,20 +134,31 @@ extension EditPlan {
 
     /// Replace the detector's content edits of `kinds` with `fresh` ones. An edit whose
     /// range comes back keeps your decision; edits you added or deleted stay as they were.
+    /// Matching uses the original proposal kind and bounds, preserving type changes and
+    /// suppressing duplicate suggestions.
     /// Meta talk and crosstalk share one kind, so `sections` says which of them this run
     /// looked for ("meta", "crosstalk"); sections of the other sort are left alone, as the
     /// edits of any detector that is switched off are. Nil replaces both.
     public func applyingContent(_ fresh: [ReviewEdit], kinds: Set<ReviewEdit.Kind> = ContentEdits.kinds,
                                 sections: Set<String>? = nil) -> EditPlan {
-        func key(_ e: ReviewEdit) -> String { "\(e.kind.rawValue)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)" }
-        let mine = { (e: ReviewEdit) -> Bool in
-            guard e.isDetectedContent, kinds.contains(e.kind) else { return false }
-            guard e.kind == .contentTrim, let sections else { return true }
+        // The proposal keeps the detector's original kind when the Type picker changes `kind`.
+        func proposed(_ e: ReviewEdit) -> ReviewEdit.Kind {
+            e.proposal?.kind.flatMap(ReviewEdit.Kind.init(rawValue:)) ?? e.kind
+        }
+        func key(_ e: ReviewEdit) -> String {
+            "\(proposed(e).rawValue)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)"
+        }
+        let found = { (e: ReviewEdit) -> Bool in
+            let kind = proposed(e)
+            guard e.proposal?.modelID == ContentEdits.modelID, kinds.contains(kind) else { return false }
+            guard kind == .contentTrim, let sections else { return true }
             return !sections.isDisjoint(with: e.proposal?.flags ?? [])
         }
+        // Only edits with their original type are eligible for removal.
+        let mine = { (e: ReviewEdit) -> Bool in found(e) && e.kind == proposed(e) }
         let freshKeys = Set(fresh.map(key))
-        let kept = Set(edits.filter { mine($0) && freshKeys.contains(key($0)) }.map(key))
-        let deleted = Set(deletedEdits.filter(mine).map(key))
+        let kept = Set(edits.filter { found($0) && freshKeys.contains(key($0)) }.map(key))
+        let deleted = Set(deletedEdits.filter(found).map(key))
         var p = self
         p.edits.removeAll { mine($0) && !freshKeys.contains(key($0)) }
         p.deletedEdits.removeAll { mine($0) && !freshKeys.contains(key($0)) }
@@ -160,7 +178,7 @@ extension EditPlan {
         return p
     }
 
-    /// Switch a content edit between "mute both + Tighten" (default) and a time cut.
+    /// Switch a content edit between "mute both" (default) and a time cut.
     public func settingContentCut(_ id: UUID, cut: Bool) -> EditPlan {
         var p = self
         guard let i = p.edits.firstIndex(where: { $0.id == id }), ContentEdits.kinds.contains(p.edits[i].kind) else { return self }
@@ -183,12 +201,11 @@ extension AutoEditSession {
         let start = min(max(0, requestedStart), plan.totalFrames)
         let end = min(max(start, requestedEnd), plan.totalFrames)
         let rate = plan.sampleRate
-        let w = max(1, Int((0.01 * rate).rounded()))
+        let w = window(rate)
         let pad = Int64((3.0 * rate).rounded())
         let lo = max(0, start - pad), hi = min(plan.totalFrames, end + pad)
         let fade = min(Int64((0.01 * rate).rounded()), (end - start) / 4)
         let mutes = plan.mutes + (0..<2).map { Mute(track: $0, startFrame: start, endFrame: end, fadeFrames: fade, kind: "content") }
-        let rms = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: mutes, window: w) }
         // the unedited audio (no Remove Silence mutes): speech near the edges, real room tone
         let raw = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: [], window: w) }
         func bin(_ f: Int64) -> Int { Int((f - lo) / Int64(w)) }
@@ -250,17 +267,44 @@ extension AutoEditSession {
 
         // 4/5. local Tighten over the muted span
         let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
-        let n = min(rms[0].count, rms[1].count)
-        let minBins = Int((plan.settings.minimumPauseSeconds * rate).rounded()) / w + 1
-        let keep = Int64((plan.settings.keptPauseSeconds * rate).rounded())
+        let width = Int64(w)
+        func sourceBin(_ frame: Int64) -> Int { Int(frame / width) }
+        let firstBin = sourceBin(lo), pastLastBin = sourceBin(hi + width - 1)
+        let recordingBins = sourceBin(plan.totalFrames + width - 1)
+        let n = pastLastBin - firstBin
+        func sourceRMS(_ bins: Range<Int>) -> [[Double]] { tightenRMS(plan, mutes: mutes, bins: bins) }
+        func isQuiet(_ rms: [[Double]], at i: Int) -> Bool { max(rms[0][i], rms[1][i]) <= threshold }
+        let rms = sourceRMS(firstBin..<pastLastBin)
+
+        // Continue an open run in 100-bin chunks, stopping at the nearest loud bin.
+        func quietRunBoundary(from bin: Int, towardStart: Bool) -> Int64 {
+            var cursor = bin
+            while towardStart ? cursor > 0 : cursor < recordingBins {
+                let range = towardStart ? max(0, cursor - 100)..<cursor : cursor..<min(recordingBins, cursor + 100)
+                let levels = sourceRMS(range)
+                func loud(_ i: Int) -> Bool { !isQuiet(levels, at: i) }
+                let indices = levels[0].indices
+                let nearest = towardStart ? indices.last(where: loud) : indices.first(where: loud)
+                if let nearest {
+                    let boundary = range.lowerBound + nearest + (towardStart ? 1 : 0)
+                    return Int64(boundary) * width
+                }
+                cursor = towardStart ? range.lowerBound : range.upperBound
+            }
+            return towardStart ? 0 : plan.totalFrames
+        }
+
         var run: Int? = nil
-        var cut: (Int64, Int64)? = nil
+        var cut: Cut? = nil
         for b in 0...n {
-            let quiet = b < n && max(rms[0][b], rms[1][b]) <= threshold
+            let quiet = b < n && isQuiet(rms, at: b)
             if quiet { if run == nil { run = b } } else if let a = run {
-                let fa = lo + Int64(a * w), fb = lo + Int64(b * w)
-                if b - a >= minBins && fa <= start + Int64(w) && fb >= end - Int64(w) {
-                    cut = (fa + keep / 2, fb - (keep - keep / 2))
+                let fa = Int64(firstBin + a) * width
+                let fb = min(plan.totalFrames, Int64(firstBin + b) * width)
+                if fa <= start + width && fb >= end - width {
+                    let first = a == 0 ? quietRunBoundary(from: firstBin, towardStart: true) : fa
+                    let last = b == n ? quietRunBoundary(from: pastLastBin, towardStart: false) : fb
+                    if let c = Self.pauseCut(first, last, plan: plan) { cut = c }
                 }
                 run = nil
             }
@@ -269,23 +313,23 @@ extension AutoEditSession {
             // kept pause: the unmuted audio either side of the tighten cut, inside the quiet run
             // breath: 100 ms or more within 6 dB under the tighten threshold, away from the
             // 60 ms next to the speech on either side (word tails and onsets)
+            let keep = Int64((plan.settings.keptPauseSeconds * rate).rounded())
             let near = Int(0.06 * rate) / w
             let level = pow(10, (plan.settings.tightenThresholdDB - 6) / 20)
-            func sustained(_ x: ArraySlice<Double>) -> Bool {
+            func sustained(_ x: [Double]) -> Bool {
                 var run = 0
                 for v in x { run = v > level ? run + 1 : 0; if run >= 10 { return true } }
                 return false
             }
-            for t in 0..<2 {
-                let r = rms[t]
-                let a0 = min(r.count, max(0, bin(c.0 - keep / 2) + near)), a1 = min(r.count, max(a0, bin(c.0)))
-                let b0 = min(r.count, max(0, bin(c.1))), b1 = min(r.count, max(b0, bin(c.1 + keep / 2) - near))
-                if sustained(r[a0..<a1]) || sustained(r[b0..<b1]) { warnings.append(.breathInPause); break }
+            let a0 = sourceBin(c.startFrame - keep / 2) + near, a1 = sourceBin(c.startFrame)
+            let b0 = sourceBin(c.endFrame), b1 = sourceBin(c.endFrame + (keep - keep / 2)) - near
+            for (from, to) in [(a0, a1), (b0, b1)] where from < to {
+                if sourceRMS(from..<to).contains(where: sustained) { warnings.append(.breathInPause); break }
             }
         } else {
             warnings.append(.gapStays)
         }
-        return JoinCheck(warnings: warnings, tightenStart: cut?.0, tightenEnd: cut?.1)
+        return JoinCheck(warnings: warnings, tightenStart: cut?.startFrame, tightenEnd: cut?.endFrame)
     }
 
     /// 10 ms RMS of `track` over source frames [lo, hi) after `mutes`.

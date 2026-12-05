@@ -11,7 +11,11 @@
 //  so each colour holds at least 4:1 contrast against the lane background in both.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import SwiftUI
 import AutoEditKit
 
@@ -119,14 +123,6 @@ enum EditPalette {
     }
 
     static func dynamic(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return srgb(isDark ? dark : light)
-        })
-    }
-
-    private static func srgb(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+        Color(platformColor: .dynamic(light: .srgb(light), dark: .srgb(dark)))
     }
 }

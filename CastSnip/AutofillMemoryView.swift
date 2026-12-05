@@ -4,7 +4,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Observation
 
 enum AutofillMemoryCopy {
@@ -81,9 +85,10 @@ struct AutofillMemoryView: View {
 
     private var memoryBrowser: some View {
         VStack(spacing: 0) {
-            HSplitView {
+            PlatformHSplit {
                 memoryList
                     .frame(minWidth: 200)
+            } trailing: {
                 preview
                     .frame(minWidth: 220)
             }
@@ -173,9 +178,9 @@ struct AutofillMemoryView: View {
     }
 
     @ViewBuilder
-    private func previewImage(_ image: NSImage?) -> some View {
+    private func previewImage(_ image: PlatformImage?) -> some View {
         if let image {
-            Image(nsImage: image)
+            Image(platformImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(maxWidth: 160, maxHeight: 160)

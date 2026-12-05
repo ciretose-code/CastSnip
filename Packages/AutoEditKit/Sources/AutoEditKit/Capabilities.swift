@@ -14,6 +14,17 @@ public enum FeatureAvailability: Sendable, Equatable {
     case unavailable(UnavailableReason)
 
     public var isAvailable: Bool { self == .available }
+
+    /// Available now, or missing only a model the feature downloads itself when started
+    /// (the speech model for a supported language). Controls that start the feature stay
+    /// enabled in that case; the reason is still shown.
+    public var canRun: Bool {
+        switch self {
+        case .available, .unavailable(.assetsNotInstalled): true
+        case .unavailable: false
+        }
+    }
+
     public var reason: UnavailableReason? {
         if case .unavailable(let r) = self { return r }
         return nil
@@ -33,7 +44,7 @@ public enum UnavailableReason: Sendable, Equatable, CustomStringConvertible {
     case speechUnavailable
     /// The language isn't supported by on-device speech transcription.
     case unsupportedLocale(String)
-    /// The speech model for this language isn't downloaded yet (the system can download it).
+    /// The speech model for this language isn't downloaded yet; transcribing downloads it.
     case assetsNotInstalled(String)
     /// No filler model was found at the configured location.
     case modelMissing(String)
@@ -50,7 +61,7 @@ public enum UnavailableReason: Sendable, Equatable, CustomStringConvertible {
         case .modelNotReady: "The on-device model is still downloading. Try again later."
         case .speechUnavailable: "On-device speech transcription isn't available on this device."
         case .unsupportedLocale(let l): "On-device transcription doesn't support \(l)."
-        case .assetsNotInstalled(let l): "The speech model for \(l) isn't downloaded yet."
+        case .assetsNotInstalled(let l): "The speech model for \(l) downloads from Apple the first time you transcribe."
         case .modelMissing(let p): "No filler model found at \(p)."
         case .modelInvalid(let why): "The filler model can't be used: \(why)."
         case .other(let s): s

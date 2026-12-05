@@ -7,7 +7,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import UniformTypeIdentifiers
 
 struct EditorInspector: View {
@@ -231,6 +235,18 @@ private struct InspectorPromptField: View {
     @Binding var text: String
 
     var body: some View {
+        #if os(iOS)
+        // iPad: a filled-in field hides its prompt, so the name sits above it
+        VStack(alignment: .leading, spacing: 2) {
+            Text(hint).font(.caption).foregroundStyle(.secondary)
+            field
+        }
+        #else
+        field
+        #endif
+    }
+
+    private var field: some View {
         TextField("", text: $text, prompt: Text(hint))
             .labelsHidden()
             .multilineTextAlignment(.leading)
@@ -246,11 +262,11 @@ struct ArtworkWell: View {
     /// Shared size for episode and chapter artwork in the inspector.
     static let inspectorSize: CGFloat = 180
 
-    let image: NSImage?
+    let image: PlatformImage?
     let size: CGFloat
     let caption: String?
     let prompt: String
-    let onChange: (NSImage) -> Void
+    let onChange: (PlatformImage) -> Void
 
     @State private var isHovering = false
     @State private var isTargeted = false
@@ -259,7 +275,7 @@ struct ArtworkWell: View {
         VStack(spacing: 6) {
             ZStack {
                 if let image {
-                    Image(nsImage: image)
+                    Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                 } else {
@@ -294,6 +310,11 @@ struct ArtworkWell: View {
     }
 
     private func choose() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: [.image]) { urls in
+            if let url = urls.first, let image = PlatformImage.contentsOf(url) { onChange(image) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -301,10 +322,11 @@ struct ArtworkWell: View {
         panel.allowedContentTypes = [.image, .png, .jpeg]
         panel.message = prompt
         panel.begin { response in
-            if response == .OK, let url = panel.url, let image = NSImage(contentsOf: url) {
+            if response == .OK, let url = panel.url, let image = PlatformImage.contentsOf(url) {
                 onChange(image)
             }
         }
+        #endif
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {
@@ -313,12 +335,12 @@ struct ArtworkWell: View {
             ? UTType.image.identifier
             : UTType.fileURL.identifier
         provider.loadItem(forTypeIdentifier: type, options: nil) { item, _ in
-            var image: NSImage?
+            var image: PlatformImage?
             if let url = item as? URL {
-                image = NSImage(contentsOf: url)
+                image = PlatformImage.contentsOf(url)
             } else if let data = item as? Data {
-                image = NSImage(data: data) ?? URL(dataRepresentation: data, relativeTo: nil).flatMap(NSImage.init(contentsOf:))
-            } else if let nsImage = item as? NSImage {
+                image = PlatformImage(data: data) ?? URL(dataRepresentation: data, relativeTo: nil).flatMap(PlatformImage.contentsOf)
+            } else if let nsImage = item as? PlatformImage {
                 image = nsImage
             }
             if let image {

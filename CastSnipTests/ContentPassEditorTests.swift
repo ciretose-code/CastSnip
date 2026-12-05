@@ -5,7 +5,8 @@
 //  The Content pass in the multitrack editor: settings and the edit-cue list (empty by
 //  default, saved to its own file), a run on a made-up transcript (everything off, mute
 //  both tracks), switching to a time cut, nesting of short edits, the review label, and
-//  Clear. Made-up words only; no audio plays and nothing is saved to the review folder.
+//  Clear, and saving and reopening reviews after clearing the last edits. Made-up words
+//  only; no audio plays. The synthetic tracks can be exported without using an audio device.
 //
 
 import Foundation
@@ -45,15 +46,20 @@ struct ContentPassEditorTests {
         return Transcript(engine: "test", locale: "en-US", tracks: [a, b])
     }
 
-    private func loadedModel(_ dir: URL, cues: [String] = []) async throws -> MultitrackEditorModel {
+    /// The optional `quiet` range leaves a shared pause on both tracks for Silence and Tighten.
+    private func loadedModel(_ dir: URL, cues: [String] = [], quiet: Range<Double>? = nil) async throws -> MultitrackEditorModel {
         let rate = 8000.0
-        let tone = (0..<Int(rate * 16)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        var tone = (0..<Int(rate * 16)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        if let quiet {
+            for i in Int(quiet.lowerBound * rate)..<Int(quiet.upperBound * rate) { tone[i] = 0 }
+        }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
         let store = ContentPassStore(url: dir.appendingPathComponent("EditCues.json"), defaults: freshDefaults())
         store.cuePhrases = cues
         let model = MultitrackEditorModel()
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
         model.savesReviews = false
         model.transcribesInBackground = false
         model.playsAudio = false
@@ -77,6 +83,22 @@ struct ContentPassEditorTests {
 
     private func content(_ model: MultitrackEditorModel) -> [ReviewEdit] {
         model.plan?.edits.filter(\.isDetectedContent) ?? []
+    }
+
+    /// Give two detected edits a gap warning regardless of the Tighten result.
+    private func warnedEdits(_ model: MultitrackEditorModel) throws -> (ReviewEdit, ReviewEdit) {
+        var p = try #require(model.plan)
+        let indices = p.edits.indices.filter { p.edits[$0].isDetectedContent }.prefix(2)
+        try #require(indices.count == 2)
+        let warning = JoinCheck.Warning.gapStays
+        for i in indices where !p.edits[i].joinWarnings.contains(warning) {
+            p.edits[i].proposal?.flags.append("join:" + warning.rawValue)
+            p.edits[i].note += ", " + warning.text
+        }
+        model.editsChanged(p, actionName: "Seed Join Warnings")
+        let warned = content(model).filter { $0.joinWarnings.contains(warning) }
+        try #require(warned.count >= 2)
+        return (warned[0], warned[1])
     }
 
     @Test func storeDefaultsAndSavesTheCueList() throws {
@@ -148,6 +170,179 @@ struct ContentPassEditorTests {
         #expect(content(model).isEmpty)
     }
 
+    @Test func clearingTheLastContentEditsEmptiesTheSavedReview() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.savesReviews = true
+        defer { model.savesReviews = false }   // pending autosaves must not recreate the folder
+
+        // Content is the only pass. Accept one suggestion and save.
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        model.judge(cue.id, isFiller: true)
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL)
+        #expect(url.deletingLastPathComponent().standardizedFileURL == model.reviewsFolder.standardizedFileURL)
+        #expect(try ReviewLog.read(url).records.contains { $0.id == cue.id && $0.label == "positive" })
+
+        // Clearing the last edits still needs to update the review file.
+        model.clearContent()
+        let plan = try #require(model.plan)
+        #expect(plan.edits.isEmpty && plan.deletedEdits.isEmpty && plan.silenceMutes.isEmpty && plan.chapters.isEmpty)
+        model.saveReviewNow()
+
+        let saved = try ReviewLog.read(url)
+        #expect(saved.records.isEmpty)
+        #expect(saved.userWork == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func clearingContentPreservesSavedTimelineChanges(insertsRoom: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        model.judge(cue.id, isFiller: true)
+        if insertsRoom {
+            model.playhead = 10
+            model.insertGap()
+        } else {
+            model.rangeSelection = .init(track: 0, start: 1, end: 2)
+            model.moveSelection(toOutput: model.frame(10))
+        }
+        let beforeClear = try #require(model.plan)
+        try #require(beforeClear.gaps.count == (insertsRoom ? 1 : 0))
+        try #require(beforeClear.moves.count == (insertsRoom ? 0 : 1))
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL)
+        #expect(try ReviewLog.read(url).records.contains { $0.id == cue.id && $0.label == "positive" })
+
+        model.clearContent()
+        model.saveReviewNow()
+        let saved = try ReviewLog.read(url)
+        #expect(saved.records.isEmpty)
+        #expect(saved.gaps == beforeClear.gaps)
+        #expect(saved.moves == beforeClear.moves)
+
+        let reopened = MultitrackEditorModel()
+        reopened.reviewsFolder = model.reviewsFolder
+        reopened.savesReviews = false
+        reopened.transcribesInBackground = false
+        reopened.playsAudio = false
+        reopened.importTracks(model.trackURLs, restore: true)
+        try await waitReady(reopened)
+
+        let restored = try #require(reopened.plan)
+        #expect(reopened.reviewLogURL == url)
+        #expect(restored.gaps == beforeClear.gaps)
+        #expect(restored.moves == beforeClear.moves)
+        #expect(restored.edits.isEmpty && restored.deletedEdits.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func continuingRestoresAReviewWhoseOnlyWorkIsSilenceOrTighten(silence: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Tighten shortens this shared pause, and Silence mutes it.
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0)
+        if silence { model.removeSilence() } else { model.tighten() }
+        try await waitReady(model)
+        let applied = try #require(model.plan)
+        try #require(silence ? !applied.silenceMutes.isEmpty : !applied.tightenCuts.isEmpty)
+        try #require(applied.edits.isEmpty && applied.deletedEdits.isEmpty && applied.chapters.isEmpty
+                     && applied.moves.isEmpty && applied.gaps.isEmpty)
+
+        // Clear Content can leave a review with zero records and one pass applied.
+        try FileManager.default.createDirectory(at: model.reviewsFolder, withIntermediateDirectories: true)
+        let url = model.reviewsFolder.appendingPathComponent(ReviewLog.fileName(for: applied.sources))
+        let log = ReviewLog(plan: applied, app: "CastSnip", exported: false)
+        try #require(log.records.isEmpty && log.userWork == 0)
+        try #require(log.silenceApplied == silence && log.tightenApplied == !silence)
+        try log.write(to: url)
+
+        let reopened = MultitrackEditorModel()
+        reopened.reviewsFolder = model.reviewsFolder
+        reopened.savesReviews = false
+        reopened.transcribesInBackground = false
+        reopened.playsAudio = false
+        reopened.importTracks(model.trackURLs, restore: true)
+        try await waitReady(reopened)
+
+        let restored = try #require(reopened.plan)
+        #expect(reopened.reviewLogURL == url)
+        #expect(reopened.tightenActive == !silence)
+        #expect(restored.silenceMutes == applied.silenceMutes)
+        #expect(restored.tightenCuts == applied.tightenCuts)
+        #expect(restored.outputFrames == applied.outputFrames)
+    }
+
+    @Test(arguments: [true, false])
+    func aMoveOrGapAfterContinuingAClearedReviewIsSaved(insertsRoom: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+
+        // Save a Content-only review, then save again after clearing Content.
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        model.judge(cue.id, isFiller: true)
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL)
+        model.clearContent()
+        model.saveReviewNow()
+        let cleared = try ReviewLog.read(url)
+        try #require(cleared.records.isEmpty && cleared.silenceApplied == false && cleared.tightenApplied == false)
+
+        // The cleared review has no work to restore, so Continue starts a fresh session.
+        let reopened = MultitrackEditorModel()
+        reopened.reviewsFolder = model.reviewsFolder
+        reopened.savesReviews = true
+        defer { reopened.savesReviews = false }   // pending autosaves must not recreate the folder
+        reopened.transcribesInBackground = false
+        reopened.playsAudio = false
+        reopened.importTracks(model.trackURLs, restore: true)
+        try await waitReady(reopened)
+        try #require(reopened.reviewLogURL == nil)
+
+        if insertsRoom {
+            reopened.playhead = 10
+            reopened.insertGap()
+        } else {
+            reopened.rangeSelection = .init(track: 0, start: 1, end: 2)
+            reopened.moveSelection(toOutput: reopened.frame(10))
+        }
+        let edited = try #require(reopened.plan)
+        try #require(edited.gaps.count == (insertsRoom ? 1 : 0))
+        try #require(edited.moves.count == (insertsRoom ? 0 : 1))
+        reopened.saveReviewNow()
+
+        #expect(reopened.reviewLogURL == url)
+        let saved = try ReviewLog.read(url)
+        #expect(saved.gaps == edited.gaps)
+        #expect(saved.moves == edited.moves)
+
+        // The next Continue restores the saved timeline change.
+        let again = MultitrackEditorModel()
+        again.reviewsFolder = model.reviewsFolder
+        again.savesReviews = false
+        again.transcribesInBackground = false
+        again.playsAudio = false
+        again.importTracks(model.trackURLs, restore: true)
+        try await waitReady(again)
+        #expect(again.plan?.gaps == edited.gaps)
+        #expect(again.plan?.moves == edited.moves)
+    }
+
     @Test func shortEditsNestUnderAContentEdit() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -166,6 +361,164 @@ struct ContentPassEditorTests {
         #expect(model.plan?.edits.first { $0.id == cue.id }?.note.contains("covers 1 shorter edit") == true)
     }
 
+    @Test func rerunDoesNotAddARestartBesideOneGivenAnotherType() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let restart = try #require(content(model).first { $0.kind == .restart })
+        model.setKind(restart.id, .cough)
+        model.detectContent()
+        try await waitReady(model)
+        let edits = model.plan?.edits ?? []
+        #expect(edits.first { $0.id == restart.id }?.kind == .cough)
+        #expect(!edits.contains { $0.kind == .restart && $0.proposal?.startFrame == restart.proposal?.startFrame
+                                  && $0.proposal?.endFrame == restart.proposal?.endFrame },
+                "no new Long restart over the same span")
+    }
+
+    @Test(arguments: [false, true])
+    func changingAnEditsBoundsClearsOnlyItsJoinWarnings(drags: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let (edit, other) = try warnedEdits(model)
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        let newStart = model.seconds(edit.startFrame) + 0.1
+        undo.beginUndoGrouping()
+        if drags {
+            model.beginDrag()
+            model.setBounds(edit.id, start: newStart, commit: false)
+            model.endDrag(edit.id)
+        } else {
+            model.setBounds(edit.id, start: newStart, commit: true)
+        }
+        undo.endUndoGrouping()
+
+        let changed = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(changed.startFrame == model.frame(newStart))
+        #expect(changed.joinWarnings.isEmpty)
+        #expect(JoinCheck.Warning.allCases.allSatisfy { !changed.note.contains($0.text) })
+        #expect(changed.proposal?.flags == edit.proposal?.flags.filter { !$0.hasPrefix("join:") })
+
+        let after = try #require(model.plan?.edits.first { $0.id == other.id })
+        #expect(after.joinWarnings == other.joinWarnings)
+        #expect(other.joinWarnings.allSatisfy { after.note.contains($0.text) })
+        let visible = model.visibleEdits
+        let warnedIndex = try #require(visible.firstIndex { $0.id == other.id })
+        let changedIndex = try #require(visible.firstIndex { $0.id == edit.id })
+        #expect(warnedIndex < changedIndex)
+
+        undo.undo()
+        #expect(model.plan?.edits.first { $0.id == edit.id } == edit)
+        undo.redo()
+        let redone = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(redone.joinWarnings.isEmpty)
+        #expect(redone.startFrame == model.frame(newStart))
+    }
+
+    @Test func switchingToATimeCutClearsTheJoinWarnings() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let (edit, other) = try warnedEdits(model)
+        try #require(edit.joinWarnings.contains(.gapStays))
+
+        model.setContentCut(edit.id, cut: true)
+        let cut = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(cut.scope == .both && cut.joinWarnings.isEmpty)
+        #expect(!cut.note.contains(JoinCheck.Warning.gapStays.text))
+        #expect(model.plan?.edits.first { $0.id == other.id }?.joinWarnings == other.joinWarnings)
+
+        model.setContentCut(edit.id, cut: false)
+        #expect(model.plan?.edits.first { $0.id == edit.id }?.joinWarnings.isEmpty == true)
+    }
+
+    @Test(arguments: [false, true])
+    func changingAManualContentEditClearsItsJoinWarningNote(resizes: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: nil, start: 8, end: 8.15)
+        model.addManual(cut: true)
+        let id = try #require(model.selectedEditID)
+        model.setKind(id, .restart)
+        model.setContentCut(id, cut: false)
+        model.detectContent()
+        try await waitReady(model)
+
+        let checked = try #require(model.plan?.edits.first { $0.id == id })
+        try #require(checked.proposal == nil)
+        try #require(checked.note.contains(JoinCheck.Warning.gapStays.text))
+
+        if resizes {
+            model.setBounds(id, start: 8.05, commit: true)
+        } else {
+            model.setContentCut(id, cut: true)
+        }
+        let changed = try #require(model.plan?.edits.first { $0.id == id })
+        #expect(changed.startFrame == model.frame(resizes ? 8.05 : 8))
+        #expect(changed.scope == (resizes ? .muteBoth : .both))
+        #expect(changed.note == "added by you")
+    }
+
+    @Test func endingADragKeepsWarningsOnAnEditRecheckedDuringTheDrag() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let (edit, other) = try warnedEdits(model)
+
+        model.detectContent()
+        model.setContentCut(other.id, cut: true)
+        try #require(model.plan?.edits.first { $0.id == other.id }?.scope == .both)
+        model.beginDrag()
+        let newStart = model.seconds(edit.startFrame) + 0.1
+        model.setBounds(edit.id, start: newStart, commit: false)
+        try await waitReady(model)
+
+        let rechecked = try #require(model.plan?.edits.first { $0.id == other.id })
+        try #require(rechecked.scope == .muteBoth)
+        try #require(!rechecked.joinWarnings.isEmpty)
+
+        model.setBounds(edit.id, start: newStart, commit: false)
+        model.endDrag(edit.id)
+        let changed = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(changed.startFrame == model.frame(newStart))
+        #expect(changed.joinWarnings.isEmpty)
+        let after = try #require(model.plan?.edits.first { $0.id == other.id })
+        #expect(after.joinWarnings == rechecked.joinWarnings)
+        #expect(after.note == rechecked.note)
+    }
+
+    @Test func aDragBackToTheStartKeepsTheJoinWarnings() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let (edit, _) = try warnedEdits(model)
+
+        model.beginDrag()
+        model.setBounds(edit.id, start: model.seconds(edit.startFrame) + 0.3, commit: false)
+        model.setBounds(edit.id, start: model.seconds(edit.startFrame), commit: false)
+        model.endDrag(edit.id)
+
+        let back = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(back.startFrame == edit.startFrame && back.endFrame == edit.endFrame)
+        #expect(back.joinWarnings == edit.joinWarnings)
+        #expect(back.note == edit.note)
+    }
+
     @Test func acceptingAnEditStaysTightenedWhenTheNextOneIsPlayed() async throws {
         // Y accepts an edit and moves to the next one, which marks that one as played while
         // the accepted edit is still being re-tightened in the background.
@@ -180,19 +533,169 @@ struct ContentPassEditorTests {
         try #require(found.count >= 2)
         let first = found[0], next = found[1]
         let before = try #require(model.plan).outputFrames
-        var accepted = try #require(model.plan)
-        let i = try #require(accepted.edits.firstIndex { $0.id == first.id })
-        accepted.edits[i].isEnabled = true
-        accepted.edits[i].decision = .accepted
-        model.editsChanged(accepted, actionName: "test")   // schedules the re-tighten
-        model.markAuditioned(next.id)                       // what playing the next edit does
-        try await Task.sleep(nanoseconds: 1_000_000_000)
+        model.toggle(first.id)
+        model.markAuditioned(next.id)
+        let accepted = try #require(model.plan)
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let committed = session.tighten(accepted)
+        let preview = MultitrackEditorModel.acrossCutPlan(accepted, enabling: next.id, session: session, tighten: true)
+        try #require(preview.outputFrames != committed.outputFrames)
+        // Install the preview before the re-tighten finishes, without starting the audio device.
+        model.previewingPlan = true
+        player.update(preview)
+        for _ in 0..<40 where model.plan?.tightenCuts != committed.tightenCuts {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         let after = try #require(model.plan)
+        #expect(after.tightenCuts == committed.tightenCuts)
         #expect(after.edits.first { $0.id == next.id }?.auditioned == true, "the played mark is kept")
+        #expect(after.edits.first { $0.id == next.id }?.isEnabled == false)
         #expect(after.edits.first { $0.id == first.id }?.isEnabled == true)
         let removed = Double(before - after.outputFrames) / after.sampleRate
         let span = Double(first.endFrame - first.startFrame) / after.sampleRate
         #expect(removed > span / 2, "Tighten closed the accepted edit's gap (removed \(removed) s of a \(span) s edit)")
+        player.seek(to: after.totalFrames)
+        #expect(player.outputPosition == preview.outputFrames, "the next preview stays loaded")
+        model.stop()
+        player.seek(to: after.totalFrames)
+        #expect(player.outputPosition == after.outputFrames, "stopping restores the tightened edit")
+    }
+
+    @Test func muteBothWithTightenOffKeepsTheTimeAndPreviewMatchesExport() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        try #require(!model.tightenActive)
+        let edit = try #require(content(model).first)
+        #expect(edit.scope == .muteBoth)
+        #expect(model.gapStaysNote(edit) == nil, "nothing played or applied yet")
+        let session = try #require(model.session)
+
+        // Build the preview before applying the edit.
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
+                                                         session: session, tighten: model.tightenActive)
+        model.auditionAcrossCut(edit.id)
+        #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) != nil)
+
+        model.judge(edit.id, isFiller: true)
+        let exported = model.exportPlan(try #require(model.plan))
+        #expect(exported.tightenCuts.isEmpty, "applying a mute-both edit does not run Tighten")
+        #expect(preview.tightenCuts.isEmpty, "the preview does not run Tighten either")
+        #expect(preview.segments == exported.segments, "the preview plays what will export")
+        for track in 0..<2 {
+            let mute = Mute(track: track, startFrame: edit.startFrame, endFrame: edit.endFrame,
+                            fadeFrames: edit.fadeFrames, kind: edit.kind.rawValue)
+            #expect(preview.mutes.contains(mute))
+            #expect(exported.mutes.contains(mute))
+        }
+        #expect(exported.outputFrame(ofSource: edit.endFrame) - exported.outputFrame(ofSource: edit.startFrame)
+                == edit.endFrame - edit.startFrame, "the muted time stays")
+        let applied = try #require(model.plan?.edits.first { $0.id == edit.id })
+        #expect(model.gapStaysNote(applied) == "The gap stays until you run Tighten.")
+
+        model.setContentCut(edit.id, cut: true)
+        #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
+    }
+
+    @Test func muteBothWithTightenOnClosesTheGapInPreviewAndExport() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        model.tighten()
+        try await waitReady(model)
+        try #require(model.tightenActive)
+        let edit = try #require(content(model).first)
+        let session = try #require(model.session)
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
+                                                         session: session, tighten: model.tightenActive)
+        let span = edit.endFrame - edit.startFrame
+        #expect(preview.outputFrame(ofSource: edit.endFrame) - preview.outputFrame(ofSource: edit.startFrame) < span / 2,
+                "the preview closes the gap")
+
+        model.toggle(edit.id)
+        let mix = dir.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(.mix(url: mix)) { report = $0 }
+        try await waitReady(model)
+        let rendered = try #require(report)
+        #expect(rendered.outputSeconds == Double(preview.outputFrames) / preview.sampleRate)
+        let exported = model.exportPlan(try #require(model.plan))
+        #expect(!exported.tightenCuts.isEmpty)
+        #expect(preview.tightenCuts == exported.tightenCuts)
+        #expect(preview.segments == exported.segments, "preview and export close the same gap")
+        #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func aNewerPlayOrStopDropsAPendingAcrossTheCut(stops: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        try #require(!model.tightenActive)
+        let edit = try #require(content(model).first)
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let plan = try #require(model.plan)
+        // A plan the player can tell apart from the edit (Tighten closes the muted span).
+        let marker = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        try #require(marker.outputFrames != plan.outputFrames)
+
+        model.auditionAcrossCut(edit.id)
+        let pending = try #require(model.acrossCutTask)
+        // The newer request is either "▶ What's removed" or a stop.
+        if stops { model.stop() } else { model.auditionRemoved(edit.id) }
+        #expect(pending.isCancelled)
+        #expect(model.acrossCutTask == nil)
+        // Stand-in for what the newer request has loaded (no audio device in tests).
+        model.previewingPlan = true
+        player.update(marker)
+
+        await pending.value
+        #expect(model.previewingPlan, "the older preview did not stop the newer playback")
+        player.seek(to: plan.totalFrames)
+        #expect(player.outputPosition == marker.outputFrames, "the older preview was not installed")
+        model.stop()
+        player.seek(to: plan.totalFrames)
+        #expect(player.outputPosition == plan.outputFrames, "stopping restores the edit")
+    }
+
+    @Test func aPreviewFromThePreviousSessionLeavesTheCurrentPlayerAlone() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let session = try #require(model.session)
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
+                                                         session: session, tighten: model.tightenActive)
+
+        // Deliver the old preview after the replacement session is installed.
+        model.importTracks(model.trackURLs, restore: false)
+        try await waitReady(model)
+        let currentSession = try #require(model.session)
+        try #require(currentSession !== session)
+        let player = try #require(model.player)
+        let plan = try #require(model.plan)
+        var marker = plan
+        marker.tightenCuts = [Cut(startFrame: edit.startFrame, endFrame: edit.endFrame)]
+        marker.updateSegments()
+        try #require(marker.outputFrames != plan.outputFrames)
+        model.previewingPlan = true
+        player.update(marker)
+
+        model.finishAcrossCutPreview(preview, for: edit, session: session)
+
+        #expect(model.previewingPlan, "the previous session's preview did not stop playback")
+        player.seek(to: plan.totalFrames)
+        #expect(player.outputPosition == marker.outputFrames, "the current player's plan stayed loaded")
     }
 
     @Test func nothingOnAsksForSettings() async throws {

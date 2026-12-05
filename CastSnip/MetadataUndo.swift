@@ -8,7 +8,11 @@
 //  ⌘Z undoes exactly the last click and ⇧⌘Z redoes it.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 enum MetadataUndo {
     /// Apply `value` (whose previous value is `old`) and register undo/redo for it.

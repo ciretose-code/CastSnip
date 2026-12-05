@@ -7,7 +7,11 @@
 //  the chapter, looking like the multitrack editor's chapter panel.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import SwiftUI
@@ -17,6 +21,7 @@ struct ChapterTitleOptionsSection: View {
     @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
     let model: ChapterTitlesModel
+    @State private var features = DeviceFeatures.shared
 
     private var ranges: [ChapterTitlesModel.ChapterRange] {
         ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
@@ -105,10 +110,11 @@ struct ChapterTitleOptionsSection: View {
                 } label: {
                     Label("Find Spoken Titles", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.audioURL == nil)
+                .disabled(model.isWorking || model.audioURL == nil || !features.speech.canRun)
                 .help("Transcribe this episode on device (once; Suggest Titles uses the same transcript) to offer phrases said in each chapter")
                 if model.isWorking { ProgressView().controlSize(.small) }
             }
+            UnavailableNote(availability: features.speech)
         }
         if let status = model.statusText {
             Text(status).font(.caption).foregroundStyle(.secondary)
@@ -141,7 +147,7 @@ struct ChapterTitleOptionsSection: View {
         } label: {
             Image(systemName: model.notes == nil ? "doc.badge.plus" : "doc.text")
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .borderlessMenuStyle().fixedSize()
         .disabled(model.audioURL == nil)
         .help(model.notes.map { "Episode notes: \($0.fileName) (\($0.topics.count) topics)" }
               ?? "Attach the episode notes to offer topic and article titles (the notes file is never changed)")

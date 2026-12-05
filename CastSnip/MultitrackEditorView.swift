@@ -191,7 +191,7 @@ struct MultitrackEditorView: View {
             Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
         } primaryAction: { model.detectContent() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and Tighten closes the gap; ▶ Across the cut plays the result. Join warnings are listed first."
+        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays what will export. Join warnings are listed first."
               + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
     }
 
@@ -708,21 +708,24 @@ struct EditListView: View {
         .padding(8)
     }
 
-    /// Long edits: previews across the post-Tighten join, the removed audio, how it's applied,
+    /// Long edits: previews of the export and removed audio, how the edit is applied,
     /// the uncertain start edge, join warnings and the short edits it covers.
     @ViewBuilder private func contentControls(_ e: ReviewEdit) -> some View {
         HStack {
             Button("▶ Across the Cut (P)") { model.auditionAcrossCut(e.id) }
-                .help("Play 3 s before, skip the edit, then 3 s after, as it sounds applied with Tighten (even before you apply it)")
+                .help("Play 3 s before, skip the edit, then 3 s after, as it will export once applied (even before you apply it). Muted time stays unless Tighten is on.")
             Button("▶ What's Removed (O)") { model.auditionRemoved(e.id) }
                 .help("Play the audio this edit removes")
         }
         Picker("Apply as", selection: Binding(get: { e.scope == .both }, set: { model.setContentCut(e.id, cut: $0) })) {
-            Text("Mute both + Tighten").tag(false)
+            Text("Mute both").tag(false)
             Text("Time cut").tag(true)
         }
         .pickerStyle(.segmented)
-        .help("Mute both + Tighten (default): both tracks are silenced and Tighten closes the gap to the kept pause, as you edit by hand. Time cut: removes the span from both tracks exactly.")
+        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the toolbar) is what closes the gap. Time cut: removes the span from both tracks exactly.")
+        if let note = model.gapStaysNote(e) {
+            Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
         Button("Snap Start to Previous Sentence") { model.snapStartToPreviousSentence(e.id) }
             .disabled(model.previousSentenceStart(e) == nil)
             .help("The start is the uncertain edge: move it back to where the previous sentence starts (drag the handle for finer control)")
@@ -775,7 +778,7 @@ struct EditListView: View {
     private func scope(_ e: ReviewEdit) -> String {
         switch e.scope {
         case .both: "both tracks (cut)"
-        case .muteBoth: "both tracks muted (Tighten closes the gap)"
+        case .muteBoth: "both tracks muted"
         case .track(let t): t == 0 ? "track A" : "track B"
         }
     }

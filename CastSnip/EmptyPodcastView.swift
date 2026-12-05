@@ -5,7 +5,11 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct EmptyPodcastView: View {
     @Environment(\.openPodcast) private var openPodcast
@@ -48,6 +52,10 @@ struct EmptyPodcastView: View {
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
+        #if os(iOS)
+        PadDrop.receiveAudio(Array(providers.prefix(1))) { url in openPodcast(url) }
+        return !providers.isEmpty
+        #else
         guard let provider = providers.first else { return false }
         let types = ["public.mp3", "public.wav", "public.aiff-audio", "public.mpeg-4-audio", "public.audio"]
         guard let type = types.first(where: { provider.hasItemConformingToTypeIdentifier($0) }) else {
@@ -61,5 +69,6 @@ struct EmptyPodcastView: View {
             }
         }
         return true
+        #endif
     }
 }

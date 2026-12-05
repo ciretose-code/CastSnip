@@ -75,6 +75,8 @@ enum PodcastEncoder {
                     try ID3Writer.write(podcast: podcast, from: output, to: output, includeTags: true)
                 }
                 return output
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 if tool != nil { throw error }
                 if includeTags {

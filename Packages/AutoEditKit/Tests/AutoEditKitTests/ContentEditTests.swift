@@ -44,11 +44,70 @@ final class ContentEditTests: XCTestCase {
     }
 
     func testDetectProposesNonOverlappingSnappedEdits() {
-        let silent = [Float](repeating: 0.001, count: 2000)
-        let r = ContentDetector().detect(tracks: [restartPair, []], peaks: [peaks(restartPair), silent])
-        XCTAssertFalse(r.isEmpty)
+        // The same restart on each track, 10 s apart: one proposal per track.
+        let later = restartPair.map { TranscriptWord(text: $0.text, start: $0.start + 10, end: $0.end + 10) }
+        let r = ContentDetector().detect(tracks: [restartPair, later], peaks: [peaks(restartPair), peaks(later)])
+        XCTAssertEqual(r.count, 2, "the fixture must yield a proposal on each track")
+        XCTAssertEqual(r.map(\.track), [0, 1])
         for (a, b) in zip(r, r.dropFirst()) { XCTAssertLessThanOrEqual(a.end, b.start) }
         for p in r { XCTAssertTrue(p.reason.hasPrefix("restart · ")); XCTAssertGreaterThan(p.end, p.start) }
+    }
+
+    func testDetectChecksRestartOverlapAfterSnapping() throws {
+        // Contiguous words with no punctuation: a phrase starts only at `from`.
+        func run(_ text: String, from: Double) -> [TranscriptWord] {
+            text.split(separator: " ").enumerated().map { i, t in
+                TranscriptWord(text: " \(t)", start: from + 0.3 * Double(i), end: from + 0.3 * Double(i + 1))
+            }
+        }
+        let opening = "we were going to talk about the new release and then", again = "we were going to talk about the release"
+        // Track 0 starts phrases at 1 s and 5 s, and track 1 at 5 s and 9 s. The candidates touch at 5 s.
+        let a = run(opening, from: 1) + run(again, from: 5)
+        let b = run(opening, from: 5) + run(again, from: 9)
+        let d = ContentDetector()
+        XCTAssertEqual(d.candidates(tracks: [a, b], peaks: [peaks(a), peaks(b)]).count, 2, "the fixture must have one candidate per track")
+
+        // With the original onsets, both edges at 5 s snap to 4.88 s and the edits only touch.
+        let aligned = d.detect(tracks: [a, b], peaks: [peaks(a), peaks(b)])
+        XCTAssertEqual(aligned.map(\.track), [0, 1])
+        if aligned.count == 2 {
+            XCTAssertEqual(aligned[0].end, 4.88, accuracy: 1e-9)
+            XCTAssertEqual(aligned[1].start, 4.88, accuracy: 1e-9)
+        }
+
+        // The word spans overlap by 50 ms, but delaying track 1's onset leaves a 150 ms gap after snapping.
+        let shiftedB = run(opening, from: 4.95) + run(again, from: 9)
+        var delayedPeaks = peaks(shiftedB)
+        for f in 495..<515 { delayedPeaks[f] = 0.001 }
+        let separated = d.detect(tracks: [a, shiftedB], peaks: [peaks(a), delayedPeaks])
+        XCTAssertEqual(separated.map(\.track), [0, 1])
+        if separated.count == 2 {
+            XCTAssertEqual(separated[0].end, 4.88, accuracy: 1e-9)
+            XCTAssertEqual(separated[1].start, 5.03, accuracy: 1e-9)
+        }
+
+        // Delaying track 0's onset and advancing track 1's onset makes the edits overlap.
+        var pa = peaks(a), pb = peaks(b)
+        for f in 500..<520 { pa[f] = 0.001 }
+        for f in 470..<500 { pb[f] = 0.3 }
+        let r = d.detect(tracks: [a, b], peaks: [pa, pb])
+        XCTAssertEqual(r.count, 1)
+        for (x, y) in zip(r, r.dropFirst()) { XCTAssertLessThanOrEqual(x.end, y.start) }
+        let kept = try XCTUnwrap(r.first)
+        let spans: [(Int, Double, Double)] = [(0, 0.88, 5.08), (1, 4.68, 8.88)]
+        XCTAssertTrue(spans.contains { $0.0 == kept.track && abs($0.1 - kept.start) < 1e-9 && abs($0.2 - kept.end) < 1e-9 },
+                      "the kept edit is one of the two snapped spans: \(r)")
+    }
+
+    func testDetectDropsARestartWhoseSnappedSpanIsEmpty() {
+        // Both search windows include the lowest peak at 1.07 s, and neither has a quiet frame.
+        let w = words([(" We", 1.0, 1.1), (" We", 3.0, 3.3)])
+        var level = [Float](repeating: 0.3, count: 2000)
+        level[107] = 0.1
+        let silent = [Float](repeating: 0.001, count: 2000)
+        let d = ContentDetector()
+        XCTAssertEqual(d.candidates(tracks: [w, []], peaks: [level, silent]).count, 1, "the fixture must have a candidate")
+        XCTAssertTrue(d.detect(tracks: [w, []], peaks: [level, silent]).isEmpty)
     }
 
     func testEditCueStartsAfterTheLastLongPause() {
@@ -70,6 +129,28 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(EditCueList.examples.count, 9)
     }
 
+    func testEditCueUsesTheLongestMatchingPhrase() throws {
+        let w = words([(" Okay.", 0.5, 0.9), (" So", 3.0, 3.2), (" the", 3.2, 3.4), (" thing", 3.4, 3.8),
+                       (" cut", 4.3, 4.5), (" that", 4.5, 4.7), (" out.", 4.7, 5.0), (" The", 6.0, 6.2)])
+        // a shorter phrase that is a prefix of a longer one, in either order
+        for phrases in [["cut that", "cut that out"], ["cut that out", "cut that"]] {
+            let matches = EditCueDetector.detect(tracks: [w, []], patterns: EditCueList(phrases: phrases).patterns)
+            XCTAssertEqual(matches.count, 1, "\(phrases)")
+            let match = try XCTUnwrap(matches.first, "\(phrases)")
+            XCTAssertEqual(match.cueFirst, 4, "\(phrases)")
+            XCTAssertEqual(match.cueLast, 6, "\(phrases)")        // through "out."
+            XCTAssertEqual(match.end, 5.0, "\(phrases)")
+            XCTAssertEqual(match.startWord, 1, "\(phrases)")      // after the long pause
+        }
+        // the shorter phrase still matches on its own
+        let short = words([(" Okay.", 0.5, 0.9), (" So", 3.0, 3.2), (" cut", 4.3, 4.5), (" that.", 4.5, 4.7), (" The", 6.0, 6.2)])
+        let matches = EditCueDetector.detect(tracks: [short, []], patterns: EditCueList(phrases: ["cut that", "cut that out"]).patterns)
+        XCTAssertEqual(matches.count, 1)
+        let match = try XCTUnwrap(matches.first)
+        XCTAssertEqual(match.cueLast, 3)
+        XCTAssertEqual(match.end, 4.7)
+    }
+
     func testCrosstalkNeedsTwoSecondsWithoutASentenceEnd() {
         var a = [Float](repeating: 0.001, count: 1000), b = a
         for f in 100..<500 { a[f] = 0.3 }
@@ -89,6 +170,61 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(s.count, 1)
         XCTAssertEqual(s[0].start, 1.0); XCTAssertEqual(s[0].end, 2.2, accuracy: 1e-9)
         XCTAssertEqual(s[0].reason, "meta talk · 1 s")
+    }
+
+    func testMetaPhraseNeedsItsWordsTogether() {
+        // The other host speaks between "Hold," and "On a different topic."
+        for gap in [10.0, 60.0] {
+            let a = words([(" Hold,", 1.0, 1.3), (" On", 1.3 + gap, 1.5 + gap), (" a", 1.5 + gap, 1.6 + gap),
+                           (" different", 1.6 + gap, 2.0 + gap), (" topic.", 2.0 + gap, 2.4 + gap)])
+            let b = words((0..<Int(gap * 2)).map { (" word", 1.5 + Double($0) * 0.5, 1.5 + Double($0) * 0.5 + 0.45) })
+            XCTAssertTrue(ContentSections.meta(tracks: [a, b]).isEmpty, "gap \(gap)")
+        }
+        // A short pause inside the phrase still matches.
+        let close = words([(" Hold,", 1.0, 1.3), (" on,", 1.6, 1.8), (" sorry.", 1.8, 2.2)])
+        let s = ContentSections.meta(tracks: [close, []])
+        XCTAssertEqual(s.count, 1)
+        XCTAssertEqual(s.first?.start, 1.0)
+        XCTAssertEqual(s.first?.end ?? 0, 2.4, accuracy: 1e-9)
+    }
+
+    func testMetaSectionStaysWithinMaxSeconds() {
+        // After nearly 30 s of unbroken speech, the next word starts 0.55 s later, past the limit.
+        let run = (0..<74).map { index -> (String, Double, Double) in
+            let start = 0.4 + Double(index) * 0.4
+            return (" word", start, start + 0.35)
+        }
+        let w = words([(" Hold", 0.0, 0.2), (" on", 0.2, 0.4)] + run + [(" more.", 30.5, 30.9)])
+        let s = ContentSections.meta(tracks: [w, []])
+        XCTAssertEqual(s.count, 1)
+        XCTAssertEqual(s.first?.start, 0.0)
+        XCTAssertEqual(s.first?.end ?? 0, 30.0, accuracy: 1e-9)
+        XCTAssertEqual(s.first?.reason, "meta talk · 30 s")
+    }
+
+    func testMetaPhraseLongerThanMaxSecondsIsSkipped() {
+        let w = words([(" Can", 1.0, 1.3), (" you", 1.3, 1.6), (" hear", 1.6, 1.9), (" me?", 1.9, 2.2)])
+        let phrases = ["can you hear me"]
+        XCTAssertEqual(ContentSections.meta(tracks: [w, []], phrases: phrases).count, 1, "the fixture must match at the default limit")
+        XCTAssertTrue(ContentSections.meta(tracks: [w, []], phrases: phrases, maxSeconds: 1).isEmpty)
+    }
+
+    func testMetaPhraseFallsBackToShorterMatchWithinMaxSeconds() throws {
+        let w = words([(" Can", 1.0, 1.3), (" you", 1.3, 1.6), (" hear", 1.6, 1.9), (" me?", 1.9, 2.2)])
+        let sections = ContentSections.meta(tracks: [w, []], maxSeconds: 1)
+        XCTAssertEqual(sections.count, 1)
+        let section = try XCTUnwrap(sections.first)
+        XCTAssertEqual(section.start, 1.0)
+        XCTAssertEqual(section.end, 1.9)
+    }
+
+    func testMetaPhraseAtMaxSecondsSkipsLeadingContext() throws {
+        let w = words([(" Please", 0.0, 0.25), (" hold", 0.25, 0.75), (" on", 0.75, 1.25)])
+        let sections = ContentSections.meta(tracks: [w, []], maxSeconds: 1)
+        XCTAssertEqual(sections.count, 1)
+        let section = try XCTUnwrap(sections.first)
+        XCTAssertEqual(section.start, 0.25)
+        XCTAssertEqual(section.end, 1.25)
     }
 
     // MARK: Plan
@@ -141,6 +277,43 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(again.edits.count, 1)
         XCTAssertEqual(again.edits[0].decision, .accepted)
         XCTAssertEqual(again.clearingContent().edits.count, 0)
+    }
+
+    func testRerunMatchesAnEditByWhatTheDetectorProposed() {
+        func restart() -> ReviewEdit {
+            ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 5, score: 1, reason: "r"), rate: 1000)
+        }
+
+        // An accepted cough keeps its identity and decision when the restart is found again.
+        var p = plan().applyingContent([restart()])
+        let id = p.edits[0].id
+        p.edits[0].kind = .cough
+        p.edits[0].isEnabled = true
+        p.edits[0].decision = .accepted
+        let again = p.applyingContent([restart()])
+        XCTAssertEqual(again.edits.map(\.id), [id], "no new Long restart over the same span")
+        XCTAssertEqual(again.edits.first?.kind, .cough)
+        XCTAssertEqual(again.edits.first?.decision, .accepted)
+        XCTAssertEqual(p.applyingContent([]).edits.map(\.id), [id])
+
+        // An edit changed to another content type also survives with its decision.
+        var cue = plan().applyingContent([restart()])
+        let cueID = cue.edits[0].id
+        cue.edits[0].kind = .editCue
+        cue.edits[0].decision = .accepted
+        let cueAgain = cue.applyingContent([restart()])
+        XCTAssertEqual(cueAgain.edits.map(\.id), [cueID])
+        XCTAssertEqual(cueAgain.edits.first?.kind, .editCue)
+        XCTAssertEqual(cueAgain.edits.first?.decision, .accepted)
+        XCTAssertEqual(cue.applyingContent([]).edits.map(\.id), [cueID])
+
+        // Deleting an edit after changing its type suppresses the original suggestion.
+        var gone = plan().applyingContent([restart()])
+        gone.edits[0].kind = .cough
+        gone.deletedEdits = [gone.edits.remove(at: 0)]
+        let goneAgain = gone.applyingContent([restart()])
+        XCTAssertTrue(goneAgain.edits.isEmpty)
+        XCTAssertEqual(goneAgain.deletedEdits.count, 1)
     }
 
     func testARunLeavesTheSectionsOfADetectorThatIsOffAlone() {
@@ -212,6 +385,31 @@ final class ContentEditTests: XCTestCase {
 
     // MARK: Join check (real audio: tone bursts as speech)
 
+    func testClearingJoinWarningsKeepsOtherFlagsAndTheReason() {
+        var e = ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 5, score: 1,
+                                                    reason: "restart · 3 s", flags: ["meta"]), rate: 1000)
+        e.proposal?.flags += ["join:gapStays", "join:clipsWord"]
+        e.note += ", " + JoinCheck.Warning.gapStays.text + ", " + JoinCheck.Warning.clipsWord.text
+        XCTAssertEqual(e.joinWarnings, [.gapStays, .clipsWord])
+        e.clearJoinWarnings()
+        XCTAssertTrue(e.joinWarnings.isEmpty)
+        XCTAssertEqual(e.proposal?.flags, ["meta", "track0"])
+        XCTAssertEqual(e.note, "restart · 3 s")
+        var plain = ReviewEdit(kind: .filler, scope: .track(0), startFrame: 0, endFrame: 100, fadeFrames: 10,
+                               isEnabled: true, note: "a, , b")
+        plain.clearJoinWarnings()
+        XCTAssertEqual(plain.note, "a, , b", "edits without warnings are left alone")
+    }
+
+    func testClearingJoinWarningsFromAnEditWithoutAProposal() {
+        let warning = JoinCheck.Warning.gapStays.text
+        var edit = ReviewEdit(kind: .restart, scope: .muteBoth, startFrame: 0, endFrame: 100, fadeFrames: 10,
+                              isEnabled: true, note: "added manually, \(warning), may clip a word here")
+        edit.clearJoinWarnings()
+        XCTAssertNil(edit.proposal)
+        XCTAssertEqual(edit.note, "added manually, may clip a word here")
+    }
+
     let rate = 16_000.0
     lazy var dir: URL = {
         let d = FileManager.default.temporaryDirectory.appendingPathComponent("content-\(UUID().uuidString)")
@@ -219,11 +417,15 @@ final class ContentEditTests: XCTestCase {
         return d
     }()
 
-    func track(_ name: String, seconds: Double, bursts: [(Double, Double)], level: Float = 0.2) throws -> URL {
+    func track(_ name: String, seconds: Double, bursts: [(Double, Double)], level: Float = 0.2,
+               pulse: (start: Double, end: Double, level: Float)? = nil) throws -> URL {
         var x = [Float](repeating: 0, count: Int(seconds * rate))
         for i in x.indices { x[i] = Float.random(in: -0.0003...0.0003) }   // room tone
         for (a, b) in bursts {
             for i in Int(a * rate)..<Int(b * rate) { x[i] = level * Float(sin(2 * Double.pi * 220 * Double(i) / rate)) }
+        }
+        if let pulse {
+            for i in Int(pulse.start * rate)..<Int(pulse.end * rate) { x[i] = pulse.level }
         }
         let url = dir.appendingPathComponent(name)
         try AutoEditSession.writeWAV(x, rate: rate, to: url)
@@ -301,6 +503,110 @@ final class ContentEditTests: XCTestCase {
         _ = session.joinCheck(plan, start: f(30), end: f(31), speaker: 0)
     }
 
+    func testJoinCheckSeesThatTightenLeavesTheLeadInAndTail() throws {
+        func f(_ s: Double) -> Int64 { Int64(s * rate) }
+        let quiet = try track("edge-b.wav", seconds: 12, bursts: [])
+        // The quiet across each edit reaches the start or end of the recording.
+        let cases: [([(Double, Double)], Double, Double)] = [
+            ([(0.5, 2.0), (3.0, 9.0)], 0, 2.3),      // lead-in inside the window (a cue whose start fell back to 0)
+            ([(4.5, 6.0), (7.0, 9.0)], 4.2, 6.3),    // lead-in longer than the 3 s window
+            ([(0, 9.0), (9.5, 11.0)], 9.2, 11.2),    // tail inside the window
+            ([(0, 5.0), (5.5, 7.0)], 5.2, 7.2),      // tail longer than the 3 s window
+        ]
+        for (i, (bursts, s, e)) in cases.enumerated() {
+            let a = try track("edge-a\(i).wav", seconds: 12, bursts: bursts)
+            let session = try AutoEditSession(tracks: [a, quiet])
+            let plan = try session.load()
+            let check = session.joinCheck(plan, start: f(s), end: f(e), speaker: 0)
+            XCTAssertEqual(check.warnings, [.gapStays], "case \(i)")
+            XCTAssertNil(check.tightenStart, "case \(i)")
+            XCTAssertNil(check.tightenEnd, "case \(i)")
+            // Tighten itself leaves the gap once the edit is on.
+            var on = plan
+            var edit = ReviewEdit(content: ContentProposal(kind: .editCue, track: 0, start: s, end: e, score: 1, reason: "edit cue"), rate: rate)
+            edit.isEnabled = true
+            on.edits = [edit]
+            XCTAssertEqual(session.tighten(on).tightenCuts, [], "case \(i)")
+        }
+    }
+
+    func testJoinCheckMeasuresTheLeadInOnTightensRMSGrid() throws {
+        let settings = AutoEditSettings()
+        let pulseLevel = 1.2 * Float(pow(10, settings.tightenThresholdDB / 20))
+        // The pulse straddles two bins, so neither bin exceeds the Tighten threshold.
+        let a = try track("grid-a.wav", seconds: 10, bursts: [(4.5, 5.5), (7, 10)], pulse: (0.995, 1.005, pulseLevel))
+        let b = try track("grid-b.wav", seconds: 10, bursts: [])
+        let session = try AutoEditSession(tracks: [a, b])
+        let plan = try session.load(settings: settings)
+        assertJoinTighten(session, plan, edit: 4.005..<6.005, cut: nil)
+    }
+
+    func testJoinCheckUsesTheFirstLoudBinAtTheEndOfTheRecording() throws {
+        let cases = [(seconds: 9.010, loudStart: 9.005, cutEnd: 8.8),
+                     (seconds: 9.009, loudStart: 9.005, cutEnd: 8.8),
+                     (seconds: 10.205, loudStart: 10.200, cutEnd: 10.0)]
+        for (seconds, loudStart, cutEnd) in cases {
+            let a = try track("last-bin-a.wav", seconds: seconds, bursts: [(0, 2), (4.5, 5.5), (loudStart, seconds)])
+            let b = try track("last-bin-b.wav", seconds: seconds, bursts: [])
+            let session = try AutoEditSession(tracks: [a, b])
+            let plan = try session.load()
+            assertJoinTighten(session, plan, edit: 4..<6.005, cut: 2.2..<cutEnd)
+        }
+    }
+
+    func testKeptPauseLongerThanTheQuietRunMakesNoCut() throws {
+        // The first and last 10 ms are loud. The 0.99 s quiet run exceeds the minimum pause.
+        var settings = AutoEditSettings()
+        settings.minimumPauseSeconds = 0.8
+        settings.keptPauseSeconds = 2.4
+        let a = try track("kept-a.wav", seconds: 1.01, bursts: [(0, 0.01), (1.0, 1.01)])
+        let b = try track("kept-b.wav", seconds: 1.01, bursts: [])
+        let session = try AutoEditSession(tracks: [a, b])
+        let plan = try session.load(settings: settings)
+        assertJoinTighten(session, plan, edit: 0.2..<0.9, cut: nil)
+
+        // A run exactly as long as the kept pause stays intact. One extra frame can be removed.
+        var p = plan
+        p.settings.minimumPauseSeconds = 0.5
+        p.settings.keptPauseSeconds = 0.99        // 15840 frames, the run 160..<16000
+        XCTAssertNil(AutoEditSession.pauseCut(160, 16_000, plan: p))
+        XCTAssertEqual(AutoEditSession.pauseCut(160, 16_001, plan: p), Cut(startFrame: 8_080, endFrame: 8_081))
+    }
+
+    func testJoinCheckCountsMovedAudioInTheLeadIn() throws {
+        let a = try track("move-a.wav", seconds: 12, bursts: [(6.4, 7.6), (9, 12)])
+        let b = try track("move-b.wav", seconds: 12, bursts: [(11, 12)])
+        let session = try AutoEditSession(tracks: [a, b])
+        var plan = try session.load()
+        plan.moves = [Move(track: 1, startFrame: 176_000, endFrame: 192_000, anchorFrame: 16_000,
+                           offsetFrames: 0, fadeFrames: 0)]
+        assertJoinTighten(session, plan, edit: 6..<8, cut: 2.2..<8.8)
+
+        // A clip moved into inserted silence does not interrupt the source-frame quiet run.
+        plan.gaps = [Gap(atFrame: 16_000, lengthFrames: 16_000)]
+        plan.moves[0].offsetFrames = -16_000
+        plan.updateSegments()
+        assertJoinTighten(session, plan, edit: 6..<8, cut: nil)
+    }
+
+    private func assertJoinTighten(_ session: AutoEditSession, _ plan: EditPlan, edit: Range<Double>, cut: Range<Double>?,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        func frame(_ seconds: Double) -> Int64 { Int64((seconds * rate).rounded()) }
+        let expected = cut.map { Cut(startFrame: frame($0.lowerBound), endFrame: frame($0.upperBound)) }
+        let check = session.joinCheck(plan, start: frame(edit.lowerBound), end: frame(edit.upperBound), speaker: 0)
+        XCTAssertEqual(check.warnings, expected == nil ? [.gapStays] : [], file: file, line: line)
+        XCTAssertEqual(check.tightenStart, expected?.startFrame, file: file, line: line)
+        XCTAssertEqual(check.tightenEnd, expected?.endFrame, file: file, line: line)
+
+        var on = plan
+        let proposal = ContentProposal(kind: .editCue, track: 0, start: edit.lowerBound, end: edit.upperBound,
+                                       score: 1, reason: "edit cue")
+        var enabled = ReviewEdit(content: proposal, rate: rate)
+        enabled.isEnabled = true
+        on.edits.append(enabled)
+        XCTAssertEqual(session.tighten(on).tightenCuts, expected.map { [$0] } ?? [], file: file, line: line)
+    }
+
     func testProposalClampedToTheRecording() {
         let p = ContentProposal(kind: .contentTrim, track: 0, start: 10.7, end: 12.15, score: 1, reason: "meta talk · 1 s")
         XCTAssertEqual(p.clamped(to: 12)?.end, 12)
@@ -321,5 +627,40 @@ final class ContentEditTests: XCTestCase {
         options.sections = false
         XCTAssertEqual(ContentPass.proposals(transcript: Transcript(engine: "test", locale: "en_US", tracks: [restartPair]),
                                              peaks: [level], options: options), [])
+    }
+
+    func testSectionsTakeThePlacesRestartsLeave() {
+        // Five separate meta talk sentences on the second track, 2 s apart (each section ends 0.2 s after its last word).
+        let meta = words([(" Hang", 10.0, 10.2), (" on.", 10.2, 10.5),
+                          (" Hold", 12.0, 12.2), (" on.", 12.2, 12.5),
+                          (" Can", 14.0, 14.2), (" you", 14.2, 14.3), (" hear", 14.3, 14.5), (" me?", 14.5, 14.8),
+                          (" My", 16.0, 16.2), (" dog.", 16.2, 16.6),
+                          (" One", 18.0, 18.2), (" second.", 18.2, 18.7)])
+        let transcript = Transcript(engine: "test", locale: "en_US", tracks: [restartPair, meta])
+        let level = [peaks(restartPair), peaks(meta)]
+        XCTAssertEqual(ContentSections.meta(tracks: [restartPair, meta]).count, 5, "the fixture must have five sections")
+        XCTAssertFalse(ContentDetector().detect(tracks: [restartPair, meta], peaks: level).isEmpty, "the fixture must have restarts")
+
+        // long restarts off: sections take every place, not just two
+        var off = ContentPassOptions()
+        off.longRestarts = false
+        let all = ContentPass.proposals(transcript: transcript, peaks: level, options: off)
+        XCTAssertEqual(off.maxPerEpisode, 10)
+        XCTAssertEqual(all.map(\.kind), Array(repeating: .contentTrim, count: 5))
+        XCTAssertEqual(all.map(\.start), [10, 12, 14, 16, 18])
+        XCTAssertTrue(all.allSatisfy { $0.flags == ["meta"] })
+
+        // long restarts on: restarts leave two places for sections and take the rest
+        var on = ContentPassOptions()
+        on.maxPerEpisode = 3
+        let mixed = ContentPass.proposals(transcript: transcript, peaks: level, options: on)
+        XCTAssertEqual(mixed.filter { $0.kind == .restart }.count, 1)
+        XCTAssertEqual(mixed.filter { $0.kind == .contentTrim }.count, 2)
+
+        // a budget of two goes to sections entirely
+        on.maxPerEpisode = 2
+        let tight = ContentPass.proposals(transcript: transcript, peaks: level, options: on)
+        XCTAssertEqual(tight.filter { $0.kind == .restart }.count, 0)
+        XCTAssertEqual(tight.filter { $0.kind == .contentTrim }.count, 2)
     }
 }

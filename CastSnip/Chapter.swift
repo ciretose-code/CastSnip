@@ -6,7 +6,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 enum ChapterValidationError {
     case invalidTimeRange
@@ -27,7 +31,7 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
     var startTime: UInt32 = 0
     var endTime: UInt32 = 0
     var podcastDuration: UInt32 = 0
-    var image: NSImage? = nil
+    var image: PlatformImage? = nil
     var imageDescription: String = ""
     var elementID: String = ""
     var isHidden: Bool = false
@@ -95,12 +99,12 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
                 }
                 let remaining = UInt32(max(data.count - offset, 0))
                 let apicImageData = ID3Parser.getData(data, &offset, remaining)
-                image = NSImage(data: apicImageData)
+                image = PlatformImage(data: apicImageData)
             }
         }
     }
 
-    func updateImage(_ newImage: NSImage?) {
+    func updateImage(_ newImage: PlatformImage?) {
         if newImage != nil {
             self.image = newImage
         }

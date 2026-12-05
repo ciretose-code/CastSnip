@@ -77,9 +77,10 @@ public enum EditCueDetector {
             let toks = words.map { FlaggedWordDetector.normalize($0.text) }
             var i = 0
             while i < toks.count {
-                guard let pat = patterns.first(where: { pat in
+                // the longest phrase that matches here, so "cut that out" wins over "cut that"
+                guard let pat = patterns.filter({ pat in
                     i + pat.count <= toks.count && zip(pat, toks[i..<(i + pat.count)]).allSatisfy { $0 == $1 }
-                }) else { i += 1; continue }
+                }).max(by: { $0.count < $1.count }) else { i += 1; continue }
                 let last = i + pat.count - 1
                 let cueStart = words[i].start
                 // the latest long pause before the cue (the botched part starts after it)

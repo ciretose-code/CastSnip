@@ -4,23 +4,27 @@
 //
 
 import Foundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct ShowAutofillSuggestion {
     var title: String?
     var episode: String?
-    var artwork: NSImage?
+    var artwork: PlatformImage?
 }
 
 struct ChapterAutofillSuggestion {
     var url: String?
-    var image: NSImage?
+    var image: PlatformImage?
 }
 
 struct StoredShowAutofill: Identifiable {
     var prefix: String
     var title: String
-    var artwork: NSImage?
+    var artwork: PlatformImage?
 
     var id: String { prefix }
 }
@@ -28,7 +32,7 @@ struct StoredShowAutofill: Identifiable {
 struct StoredChapterAutofill: Identifiable {
     var title: String
     var url: String?
-    var image: NSImage?
+    var image: PlatformImage?
 
     var id: String { title }
 }
@@ -44,7 +48,7 @@ final class ShowAutofillStore {
         self.defaults = defaults
     }
 
-    func rememberShow(prefix: String, title: String, artwork: NSImage?) {
+    func rememberShow(prefix: String, title: String, artwork: PlatformImage?) {
         let key = prefix.lowercased()
         guard !key.isEmpty, !title.isEmpty else { return }
 
@@ -66,7 +70,7 @@ final class ShowAutofillStore {
         )
     }
 
-    func rememberChapter(title: String, url: String, image: NSImage?) {
+    func rememberChapter(title: String, url: String, image: PlatformImage?) {
         let key = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty else { return }
         guard !url.isEmpty || image != nil else { return }
@@ -201,13 +205,13 @@ final class ShowAutofillStore {
         }
     }
 
-    private func imageData(from image: NSImage?) -> Data? {
-        image?.tiffRepresentation
+    private func imageData(from image: PlatformImage?) -> Data? {
+        image?.archivalRepresentation()
     }
 
-    private func image(from data: Data?) -> NSImage? {
+    private func image(from data: Data?) -> PlatformImage? {
         guard let data else { return nil }
-        return NSImage(data: data)
+        return PlatformImage(data: data)
     }
 }
 
