@@ -272,6 +272,9 @@ final class MultitrackEditorModel {
 
     var alreadySilentCount: Int { alreadySilentIDs.count }
 
+    /// True when Remove Silence already mutes at least 90% of this detected edit (it's hidden by default).
+    func isAlreadySilent(_ e: ReviewEdit) -> Bool { alreadySilentIDs.contains(e.id) }
+
     var visibleEdits: [ReviewEdit] {
         // Read the inputs before using the cache so observers still track changes to them.
         let plan = plan
