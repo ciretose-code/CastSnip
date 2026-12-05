@@ -593,6 +593,19 @@ final class MultitrackEditorModel {
         }
     }
 
+    /// Applied edits in the Clean Up menu (silence, fillers, tighten), for its toolbar label.
+    var cleanUpCount: Int {
+        guard let plan else { return 0 }
+        return plan.silenceMutes.count + plan.edits.filter { $0.kind == .filler }.count + plan.tightenCuts.count
+    }
+
+    /// Detected edits in the Find menu (false starts, repeats, flagged words, content), for its toolbar label.
+    var findCount: Int {
+        guard let plan else { return 0 }
+        let transcriptKinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase, .flaggedWord]
+        return plan.edits.filter { transcriptKinds.contains($0.kind) && $0.proposal != nil }.count + contentCount
+    }
+
     // MARK: False starts and repeats
 
     /// Suggest false starts or repeats (`kind`) from an on-device transcript of both

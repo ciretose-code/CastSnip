@@ -587,6 +587,56 @@ struct ContentPassEditorTests {
         #expect(!model.summary.contains(tightenLine))
     }
 
+    // MARK: Toolbar groups (Clean Up, Find)
+
+    @Test func groupCountsAreZeroWithoutAPlan() {
+        let model = MultitrackEditorModel()
+        #expect(model.plan == nil)
+        #expect(model.cleanUpCount == 0)
+        #expect(model.findCount == 0)
+    }
+
+    @Test func cleanUpCountSumsSilenceFillersAndTighten() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0)
+        try #require(model.cleanUpCount == 0)
+        model.removeSilence()
+        try await waitReady(model)
+        model.tighten()
+        try await waitReady(model)
+        let plan = try #require(model.plan)
+        let fillers = plan.edits.filter { $0.kind == .filler }.count
+        #expect(model.cleanUpCount == plan.silenceMutes.count + fillers + plan.tightenCuts.count)
+        #expect(model.cleanUpCount > 0)
+    }
+
+    @Test func cleanUpCountWithOnlyTightenIsTheTightenCuts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0)
+        model.tighten()
+        try await waitReady(model)
+        #expect(model.cleanUpCount == model.plan?.tightenCuts.count)
+        #expect(model.cleanUpCount > 0)
+    }
+
+    @Test func findCountSumsTranscriptPasses() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        try #require(model.findCount == 0)
+        model.detectContent()
+        try await waitReady(model)
+        model.detectRestarts(.falseStart)
+        try await waitReady(model)
+        let detected = model.plan?.edits.filter {
+            [.falseStart, .repeatPhrase, .flaggedWord].contains($0.kind) && $0.proposal != nil
+        }.count ?? 0
+        #expect(model.findCount == detected + model.contentCount)
+        #expect(model.contentCount > 0)
+    }
+
     @Test(arguments: ["Remove Silence", "False Starts", "Repeats", "Content"])
     func otherPassesLeaveTightenCutsAlone(pass: String) async throws {
         let dir = try tempDir()
