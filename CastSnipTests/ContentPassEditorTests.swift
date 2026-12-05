@@ -10,8 +10,9 @@
 //
 
 import Foundation
+import os
 import Testing
-import AutoEditKit
+@_spi(Testing) import AutoEditKit
 @testable import CastSnip
 
 @MainActor
@@ -710,6 +711,7 @@ struct ContentPassEditorTests {
         try #require(!model.tightenActive)
         let edit = try #require(content(model).first)
         try #require(!edit.isEnabled && !edit.auditioned)
+        try #require(edit.scope == .muteBoth)
         let session = try #require(model.session)
         let player = try #require(model.player)
         let plan = try #require(model.plan)
@@ -719,6 +721,8 @@ struct ContentPassEditorTests {
         try #require(preview.outputFrames != plan.outputFrames)
         model.previewingPlan = true
         player.update(preview)
+        let installedPlan = OSAllocatedUnfairLock(initialState: nil as EditPlan?)
+        player.setPlanUpdateObserver { plan in installedPlan.withLock { $0 = plan } }
 
         model.select(edit.id, audition: true)
 
@@ -726,35 +730,47 @@ struct ContentPassEditorTests {
         #expect(!model.previewingPlan)
         let after = try #require(model.plan)
         player.seek(to: after.totalFrames)
-        #expect(player.outputPosition == after.outputFrames, "the player has the committed plan")
+        #expect(player.outputPosition == after.outputFrames, "the player has the committed timeline")
+        let loaded = try #require(installedPlan.withLock { $0 })
+        #expect(loaded.mutes.allSatisfy { $0.endFrame <= edit.startFrame || $0.startFrame >= edit.endFrame },
+                "the player has no mutes in the unchecked span")
         let played = try #require(after.edits.first { $0.id == edit.id })
         #expect(!played.isEnabled, "the unchecked edit stays unchecked")
         #expect(played.auditioned, "jumping marks the edit as played")
     }
 
-    @Test func playAndAcrossTheCutStillPreviewAContentEditApplied() async throws {
+    @Test(arguments: [true, false])
+    func playAndAcrossTheCutStillPreviewAContentEditApplied(usesKeyboardShortcut: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let model = try await loadedModel(dir, cues: ["let me start over"])
         model.settings = AutoEditSettingsStore(defaults: freshDefaults())
         model.detectContent()
         try await waitReady(model)
+        try #require(!model.tightenActive)
         let edit = try #require(content(model).first)
-        let session = try #require(model.session)
-        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
-                                                         session: session, tighten: model.tightenActive)
-        #expect(preview.edits.first { $0.id == edit.id }?.isEnabled == true, "the preview has the edit applied")
+        try #require(!edit.isEnabled && edit.scope == .muteBoth)
+        let player = try #require(model.player)
+        let installedPlans = OSAllocatedUnfairLock(initialState: [EditPlan]())
+        player.setPlanUpdateObserver { plan in installedPlans.withLock { $0.append(plan) } }
 
-        // P on a selected content edit
-        model.select(edit.id, audition: false)
-        model.auditionSelected(original: false)
-        #expect(model.acrossCutTask != nil, "P previews across the cut")
-        model.stop()
+        if usesKeyboardShortcut {
+            model.select(edit.id, audition: false)
+            model.auditionSelected(original: false)
+        } else {
+            model.auditionAcrossCut(edit.id)
+        }
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
 
-        // ▶ Across the Cut
-        model.auditionAcrossCut(edit.id)
-        #expect(model.acrossCutTask != nil)
-        model.stop()
+        // With playback disabled, the player installs the preview before restoring the edit.
+        let preview = try #require(installedPlans.withLock { $0.first })
+        #expect(preview.edits.first { $0.id == edit.id }?.isEnabled == true, "the player has the edit applied")
+        for track in 0..<2 {
+            let mute = Mute(track: track, startFrame: edit.startFrame, endFrame: edit.endFrame,
+                            fadeFrames: edit.fadeFrames, kind: edit.kind.rawValue)
+            #expect(preview.mutes.contains(mute))
+        }
         #expect(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == false, "previewing does not apply the edit")
     }
 
