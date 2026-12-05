@@ -11,8 +11,9 @@
 //  Keys: Space play/pause · ↓/↑ (or J/K) next/previous edit · Y filler / N not a
 //  filler (labels, then next) · Return apply/skip ·
 //  ⌫ delete edit · P play edit · O play original · F mute selection as a
-//  missed filler · M mute selection (other) · X cut selection from both
-//  tracks · drag a selection (or a moved clip) to move it · U untangle crosstalk
+//  missed filler · M mute selection (other) · ⌥F/⌥N/⌥C/⌥P/⌥M mute the selection as
+//  (or retype the selected edit to) Filler/Noise/Cough/Pop/Other · X cut selection
+//  from both tracks · drag a selection (or a moved clip) to move it · U untangle crosstalk
 //  · G insert room · T show/hide tightened pauses · 1/2 mute A/B · ⇧1/⇧2 solo A/B · Z zoom to edit · ⌘0 fit · ⌘+/⌘− zoom
 //  Chapters: ⌥⌘] / ⌥⌘[ next / previous chapter (plays around it) · ⌘↩ accept · ⌥⌘⌫ reject
 //  · ⌥⌘← / ⌥⌘→ nudge 0.5 s · ⌘N add a chapter at the playhead · drag a marker (or its flag
@@ -79,8 +80,7 @@ struct MultitrackEditorView: View {
         .toolbar { toolbar }
         // Editor keys are caught at the window level so they work wherever focus is
         // (the edit list used to swallow Space and Return).
-        .onAppear { installKeyMonitor() }
-        .onDisappear { removeKeyMonitor() }
+        .background { KeyMonitor(handleKey: handleKey) }
         .onAppear {
             model.undoManager = undoManager
         }
@@ -300,29 +300,68 @@ struct MultitrackEditorView: View {
 
     // MARK: Keyboard
 
-    @State private var keyMonitor: Any?
+    struct KeyMonitor: NSViewRepresentable {
+        let handleKey: (NSEvent) -> Bool
 
-    private func installKeyMonitor() {
-        guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated { handleKey(event) } ? nil : event
+        func makeNSView(context: Context) -> MonitorView {
+            let view = MonitorView()
+            view.handleKey = handleKey
+            return view
         }
-    }
 
-    private func removeKeyMonitor() {
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        keyMonitor = nil
+        func updateNSView(_ view: MonitorView, context: Context) {
+            view.handleKey = handleKey
+        }
+
+        static func dismantleNSView(_ view: MonitorView, coordinator: ()) {
+            view.stopMonitoring()
+        }
+
+        final class MonitorView: NSView {
+            var handleKey: ((NSEvent) -> Bool)?
+            private var monitor: Any?
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                if window == nil {
+                    stopMonitoring()
+                } else if monitor == nil {
+                    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        let consumed = MainActor.assumeIsolated {
+                            self?.dispatch(event, from: event.window) ?? false
+                        }
+                        return consumed ? nil : event
+                    }
+                }
+            }
+
+            func stopMonitoring() {
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                monitor = nil
+            }
+
+            func dispatch(_ event: NSEvent, from sourceWindow: NSWindow?) -> Bool {
+                guard let window, sourceWindow === window else { return false }
+                return handleKey?(event) ?? false
+            }
+        }
     }
 
     /// True when the event was an editor shortcut (consumed).
     private func handleKey(_ event: NSEvent) -> Bool {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
-        // typing in a text field (Settings, notes, a chapter title) is left alone
+        // Leave typing in editor text fields to AppKit.
         if window.firstResponder is NSText { return false }
         if handleChapterKey(event) { return true }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
         let cmd = mods == [.command]
+        if mods == [.option] {
+            let key = event.charactersIgnoringModifiers ?? ""
+            guard let kind = MultitrackEditorModel.muteAsKind(forKey: key) else { return false }
+            model.typeSelection(as: kind)
+            return true
+        }
         if !mods.isEmpty && !cmd { return false }
         if !cmd {
             switch event.keyCode {
@@ -617,10 +656,13 @@ struct EditListView: View {
                 Button("Missed Filler (F)") { model.addManual(cut: false, kind: .filler) }
                 Menu("Mute as…") {
                     ForEach(MultitrackEditorModel.muteAsKinds, id: \.self) { kind in
-                        Button(kind == .manual ? "Other (M)" : kind.title) { model.addManual(cut: false, kind: kind) }
+                        let key = MultitrackEditorModel.muteAsKeys[kind, default: ""].uppercased()
+                        Button(kind == .manual ? "Other (M)" : "\(kind.title) (⌥\(key))") {
+                            model.addManual(cut: false, kind: kind)
+                        }
                     }
                 } primaryAction: { model.addManual(cut: false) }
-                .help("Mute this range and say what it is (click: Other; arrow: choose Noise, Cough/sneeze, Pop, …). A both-track selection mutes A and B.")
+                .help("Mute this range and say what it is (click: Other; arrow: choose Noise, Cough/sneeze, Pop, …). A both-track selection mutes A and B. Keys: ⌥F Filler, ⌥N Noise, ⌥C Cough/sneeze, ⌥P Pop, ⌥M Other.")
                 Button("Cut (X)") { model.addManual(cut: true) }
             }
             Text("Saved as a label: a missed filler teaches the model what it should have found. Cuts can be typed as False start or Repeat after adding.")
@@ -690,7 +732,7 @@ struct EditListView: View {
                 ForEach(ReviewEdit.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
-            .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler.")
+            .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler. Keys: ⌥F Filler, ⌥N Noise, ⌥C Cough/sneeze, ⌥P Pop, ⌥M Other.")
             .disabled(model.isBusy)
             HStack {
                 Text("\(e.kind.title) · \(scope(e))").font(.headline)

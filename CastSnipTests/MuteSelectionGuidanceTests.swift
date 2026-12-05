@@ -5,8 +5,12 @@
 //  A drag that crosses from one lane onto the other becomes a both-track selection.
 //  Filler and Mute on that selection add the same filter to A and B as one undo step.
 //  A cut is still one shared edit. Nothing is written to the review folder and no audio plays.
+//  Option + a type letter mutes the selection as that type, or retypes the selected edit.
 //
 
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit
@@ -101,6 +105,110 @@ struct MuteSelectionGuidanceTests {
         step(undo) { model.addManual(cut: true) }
         let cut = (model.plan?.edits ?? []).filter { $0.note == "added by you" && $0.kind == .manual && $0.startFrame != one[0].startFrame }
         #expect(cut.map(\.scope) == [.both])
+    }
+
+    @Test func typeKeysCoverTheMuteAsKindsOnce() {
+        let keys = MultitrackEditorModel.muteAsKeys
+        #expect(Set(keys.keys) == Set(MultitrackEditorModel.muteAsKinds))
+        #expect(Set(keys.values).count == keys.count)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "f") == .filler)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "n") == .noise)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "c") == .cough)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "p") == .pop)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "P") == .pop)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "m") == .manual)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "x") == nil)
+        #expect(MultitrackEditorModel.muteAsKind(forKey: "") == nil)
+    }
+
+    @Test func typeKeysAreDocumented() {
+        let text = KeyboardShortcutsHelp.text
+        for (kind, key) in MultitrackEditorModel.muteAsKeys {
+            #expect(text.contains("⌥\(key.uppercased())     \(kind.title)"))
+        }
+    }
+
+    #if os(macOS)
+    @Test func optionPOnlyDispatchesFromTheEditorWindow() throws {
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let editor = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let settings = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let monitor = MultitrackEditorView.KeyMonitor.MonitorView()
+        editor.contentView = monitor
+        defer { editor.contentView = nil }
+
+        var dispatchCount = 0
+        monitor.handleKey = { _ in
+            dispatchCount += 1
+            return true
+        }
+
+        let optionP = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 0,
+            windowNumber: 0, context: nil, characters: "π",
+            charactersIgnoringModifiers: "p", isARepeat: false, keyCode: 35))
+
+        #expect(!monitor.dispatch(optionP, from: settings))
+        #expect(!monitor.dispatch(optionP, from: nil))
+        #expect(dispatchCount == 0)
+
+        #expect(monitor.dispatch(optionP, from: editor))
+        #expect(dispatchCount == 1)
+    }
+    #endif
+
+    @Test(.timeLimit(.minutes(1))) func typeKeyMutesTheSelectionOrRetypesTheSelectedEdit() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil   // these actions are not wrapped in undo groups
+        let before = model.plan?.edits.count ?? 0
+
+        // ⌥P on a dragged range creates and selects a pop mute on that track.
+        model.rangeSelection = .init(track: 1, start: 2, end: 2.3)
+        model.typeSelection(as: .pop)
+        let pop = try #require(model.selectedEdit)
+        #expect(pop.kind == .pop)
+        #expect(pop.scope == .track(1))
+        #expect(pop.isEnabled)
+        #expect(model.rangeSelection == nil)
+        #expect(model.plan?.edits.count == before + 1)
+
+        // F then ⌥C changes the filler to a cough while keeping its identity and bounds.
+        model.rangeSelection = .init(track: 0, start: 5, end: 5.4)
+        model.addManual(cut: false, kind: .filler)
+        let filler = try #require(model.selectedEdit)
+        model.typeSelection(as: .cough)
+        let cough = try #require(model.selectedEdit)
+        #expect(cough.id == filler.id)
+        #expect(cough.kind == .cough)
+        #expect(cough.scope == filler.scope)
+        #expect(cough.startFrame == filler.startFrame && cough.endFrame == filler.endFrame)
+        #expect(cough.isEnabled == filler.isEnabled)
+        #expect(model.kindFilter.contains(.cough))
+        #expect(model.plan?.edits.count == before + 2)
+
+        // A range takes priority over the selected edit, as in the side panel.
+        model.rangeSelection = .init(track: 0, start: 8, end: 8.5)
+        model.typeSelection(as: .noise)
+        #expect(model.plan?.edits.first { $0.id == filler.id }?.kind == .cough)
+        #expect(model.selectedEdit?.kind == .noise)
+        #expect(model.plan?.edits.count == before + 3)
+
+        // A range across both tracks mutes A and B as that type, like F or M.
+        model.rangeSelection = .init(track: nil, start: 10, end: 11)
+        model.typeSelection(as: .pop)
+        let pops = (model.plan?.edits ?? []).filter { $0.kind == .pop && $0.startFrame == model.frame(10) }
+        #expect(Set(pops.map(\.scope)) == [.track(0), .track(1)])
+        #expect(model.plan?.edits.count == before + 5)
+
+        // With nothing selected, the edits stay the same.
+        model.rangeSelection = nil
+        model.selectedEditID = nil
+        let unchanged = model.plan?.edits
+        model.typeSelection(as: .pop)
+        #expect(model.plan?.edits == unchanged)
     }
 }
 
