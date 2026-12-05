@@ -147,9 +147,14 @@ struct AudioPlayerManagerTests {
         await waitForMainQueuePublishedUpdates()
         #expect(player.isPlaying == true)
 
-        try await Task.sleep(for: .milliseconds(400))
-        player.tick()
-        await waitForMainQueuePublishedUpdates()
+        // Under full-suite load AVAudioPlayer startup can exceed a fixed sleep
+        // past the clip length; poll tick() until end-of-track handling fires.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while player.isPlaying, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            player.tick()
+            await waitForMainQueuePublishedUpdates()
+        }
 
         #expect(player.isPlaying == false)
         #expect(abs(player.currentTime - player.duration) < 0.05)
