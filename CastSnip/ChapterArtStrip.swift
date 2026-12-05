@@ -282,7 +282,7 @@ struct ChapterArtSection: View {
     static func setArt(_ state: ArtState, for chapter: Chapter, in audioFile: AudioFile, model: ChapterArtModel,
                        undoManager: UndoManager?) {
         let before = ArtState(image: chapter.image, pick: model.pickedImages[chapter.id])
-        MetadataUndo.perform(state, old: before, target: audioFile, undoManager: undoManager, actionName: "Chapter Art") { s in
+        MetadataUndo.perform(state, old: before, target: audioFile, undoManager: undoManager, actionName: "Chapter Art") { audioFile, s in
             model.pickedImages[chapter.id] = s.pick
             if let i = s.image { audioFile.setImage(i, for: chapter) } else { chapter.image = nil; audioFile.markAsModified() }
         }

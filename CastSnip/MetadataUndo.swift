@@ -15,15 +15,18 @@ import UIKit
 #endif
 
 enum MetadataUndo {
-    /// Apply `value` (whose previous value is `old`) and register undo/redo for it.
+    /// Apply a change and register undo/redo for the episode that received it.
     @MainActor
-    static func perform<T>(_ value: T, old: T, target: AnyObject, undoManager: UndoManager?, actionName: String,
-                           apply: @escaping @MainActor (T) -> Void) {
-        apply(value)
+    static func perform<T>(_ value: T, old: T, target: AudioFile, undoManager: UndoManager?, actionName: String,
+                           apply: @escaping @MainActor (AudioFile, T) -> Void) {
+        guard target.readOnlyReason == nil, !target.isLoading else { return }
+        let podcast = target.podcast
+        apply(target, value)
         guard let undoManager else { return }
         nonisolated(unsafe) let box = Box(value: value, old: old, apply: apply)
-        undoManager.registerUndo(withTarget: target) { target in
+        undoManager.registerUndo(withTarget: target) { [weak podcast] target in
             MainActor.assumeIsolated {
+                guard target.podcast === podcast else { return }
                 perform(box.old, old: box.value, target: target, undoManager: undoManager, actionName: actionName, apply: box.apply)
             }
         }
@@ -32,8 +35,12 @@ enum MetadataUndo {
 
     private final class Box<T> {
         let value: T, old: T
-        let apply: @MainActor (T) -> Void
-        init(value: T, old: T, apply: @escaping @MainActor (T) -> Void) { self.value = value; self.old = old; self.apply = apply }
+        let apply: @MainActor (AudioFile, T) -> Void
+        init(value: T, old: T, apply: @escaping @MainActor (AudioFile, T) -> Void) {
+            self.value = value
+            self.old = old
+            self.apply = apply
+        }
     }
 }
 
@@ -43,8 +50,8 @@ extension AudioFile {
     func setChapterTitle(_ title: String, for chapter: Chapter, undoManager: UndoManager?) {
         let before = chapter.title
         guard before != title else { return }
-        MetadataUndo.perform(title, old: before, target: self, undoManager: undoManager, actionName: "Chapter Title") { [weak self] t in
-            self?.titleBinding(for: chapter).wrappedValue = t
+        MetadataUndo.perform(title, old: before, target: self, undoManager: undoManager, actionName: "Chapter Title") { file, t in
+            file.titleBinding(for: chapter).wrappedValue = t
         }
     }
 
@@ -53,8 +60,8 @@ extension AudioFile {
     func setEpisodeTitle(_ title: String, undoManager: UndoManager?) {
         let before = podcast.episode
         guard before != title else { return }
-        MetadataUndo.perform(title, old: before, target: self, undoManager: undoManager, actionName: "Episode Title") { [weak self] t in
-            self?.getEpisode().wrappedValue = t
+        MetadataUndo.perform(title, old: before, target: self, undoManager: undoManager, actionName: "Episode Title") { file, t in
+            file.getEpisode().wrappedValue = t
         }
     }
 
@@ -63,8 +70,8 @@ extension AudioFile {
     func setSummary(_ summary: String, undoManager: UndoManager?) {
         let before = podcast.summary
         guard before != summary else { return }
-        MetadataUndo.perform(summary, old: before, target: self, undoManager: undoManager, actionName: "Summary") { [weak self] s in
-            self?.getSummary().wrappedValue = s
+        MetadataUndo.perform(summary, old: before, target: self, undoManager: undoManager, actionName: "Summary") { file, s in
+            file.getSummary().wrappedValue = s
         }
     }
 }

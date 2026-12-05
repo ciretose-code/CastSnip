@@ -126,7 +126,7 @@ struct ContentView: View {
         .focusedSceneValue(\.editorCommands, editorCommands)
         .onAppear {
             openChapterTitles()
-            player.load(url: podcastAudioFile.podcast.url)
+            loadPlayer(url: podcastAudioFile.podcast.url)
             viewportStart = 0
             shouldSnapViewport = true
             refreshViewportOptions()
@@ -137,7 +137,7 @@ struct ContentView: View {
         .onChange(of: ObjectIdentifier(podcastAudioFile.podcast)) { openChapterTitles() }
         .onChange(of: podcastAudioFile.podcast.url) { _, newValue in
             openChapterTitles()
-            player.load(url: newValue)
+            loadPlayer(url: newValue)
             viewportStart = 0
             shouldSnapViewport = true
             refreshViewportOptions()
@@ -150,13 +150,6 @@ struct ContentView: View {
             clampViewportDuration()
             shouldSnapViewport = true
             updateViewport()
-            #if os(iOS)
-            // reopened after iPadOS ended the app: back to where the playhead was
-            if let t = SessionRestore.pendingPlayhead, player.duration > 0 {
-                SessionRestore.pendingPlayhead = nil
-                player.seek(to: min(t, player.duration))
-            }
-            #endif
         }
         .onChange(of: player.currentTime) { _, newTime in
             updateViewport()
@@ -625,6 +618,15 @@ struct ContentView: View {
         }
     }
 
+    private func loadPlayer(url: URL?) {
+        player.load(url: url)
+        #if os(iOS)
+        if let url, let position = podcastAudioFile.sessionPlayhead.consume(for: url, duration: player.duration) {
+            player.seek(to: position)
+        }
+        #endif
+    }
+
     private func publishTransportIfNeeded(time: TimeInterval) {
         let now = CACurrentMediaTime()
         guard ViewportMath.shouldPublishTransport(
@@ -637,7 +639,9 @@ struct ContentView: View {
         lastTransportPublishAt = now
         transportPlayheadMillis = UInt32(max(time, 0) * 1000)
         #if os(iOS)
-        SessionRestore.currentPlayhead = max(time, 0)
+        if let url = player.url, url == podcastAudioFile.podcast.url {
+            podcastAudioFile.sessionPlayhead.update(for: url, seconds: time)
+        }
         #endif
     }
 }

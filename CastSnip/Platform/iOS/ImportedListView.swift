@@ -84,10 +84,7 @@ struct ImportedListView: View {
 
     private func row(_ f: ImportedFile) -> some View {
         Button {
-            if let url = PadNavigation.tap(f.url, selecting: selecting, selection: &selection) {
-                store.highlighted = nil
-                openPodcast(url)
-            }
+            store.tapEpisode(f, selecting: selecting, selection: &selection, open: openPodcast)
         } label: {
             HStack(spacing: 10) {
                 if selecting {

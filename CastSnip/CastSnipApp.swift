@@ -508,6 +508,9 @@ struct CastSnipApp: App {
     }
 
     func applyOpen(_ url: URL) {
+        #if os(iOS)
+        podcastAudioFile.sessionPlayhead.keepOnly(for: url)
+        #endif
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
         var state = DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID)
@@ -525,6 +528,9 @@ struct CastSnipApp: App {
     }
 
     func applyClose() {
+        #if os(iOS)
+        podcastAudioFile.sessionPlayhead = SessionRestore.Playhead()
+        #endif
         fileURL = nil
         podcastAudioFile.closeDocument()
         #if os(macOS)

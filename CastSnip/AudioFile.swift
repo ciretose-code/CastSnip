@@ -29,6 +29,7 @@ class AudioFile: Identifiable {
     var hasUnsavedChanges = false
     /// While set, the window shows this reason in place of the editor.
     var readOnlyReason: String?
+    @ObservationIgnored var sessionPlayhead = SessionRestore.Playhead()
     @ObservationIgnored private(set) var editRevision: UInt64 = 0
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {

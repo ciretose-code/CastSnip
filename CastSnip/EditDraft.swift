@@ -127,7 +127,15 @@ final class EditDrafts {
     /// Atomic writes leave the previous draft intact if a write fails.
     var writeData: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
     var archiveImage: (PlatformImage) -> Data? = { $0.archivalRepresentation() }
-    var decodeImage: (Data) -> PlatformImage? = { PlatformImage(data: $0) }
+    var decodeImage: (Data) -> PlatformImage? = {
+        #if os(iOS)
+        // Reading the pixel data forces the lazy decoder to finish.
+        guard let image = PlatformImage(data: $0), image.cgImage?.dataProvider?.data != nil else { return nil }
+        return image
+        #else
+        PlatformImage(data: $0)
+        #endif
+    }
     var readAttributes: (URL) throws -> [FileAttributeKey: Any] = {
         try FileManager.default.attributesOfItem(atPath: $0.path)
     }
@@ -329,6 +337,7 @@ final class EditDrafts {
         case .draft(let draft):
             guard let images = draft.images(decode: decodeImage) else {
                 session?.unreadDraft = true
+                audioFile.readOnlyReason = Self.unreadableDraftMessage(for: url, why: Self.undecodableArtwork)
                 return .unreadable(Self.undecodableArtwork)
             }
             guard draft.file == loadedIdentity else {
@@ -348,8 +357,7 @@ final class EditDrafts {
         case .none, .applied:
             return
         case .unreadable(let why):
-            message = "Unsaved edits kept for \(url.lastPathComponent) couldn’t be read (\(why)). "
-                + "The draft was kept. Reopen the file to try again."
+            message = Self.unreadableDraftMessage(for: url, why: why)
         case .identityUnavailable:
             message = audioFile.readOnlyReason ?? ""
         case .draftNotChecked:
@@ -392,14 +400,20 @@ final class EditDrafts {
             return
         }
         self.session?.awaitingAnswer = nil
-        audioFile.readOnlyReason = nil
         guard let images = draft.images(decode: decodeImage) else {
             self.session?.unreadDraft = true
-            audioFile.errorMessage = "Unsaved edits kept for \(session.url.lastPathComponent) couldn’t be read "
-                + "(\(Self.undecodableArtwork)). The draft was kept. Reopen the file to try again."
+            let message = Self.unreadableDraftMessage(for: session.url, why: Self.undecodableArtwork)
+            audioFile.readOnlyReason = message
+            audioFile.errorMessage = message
             return
         }
         put(draft, images: images, on: audioFile)
+        audioFile.readOnlyReason = nil
+    }
+
+    private static func unreadableDraftMessage(for url: URL, why: String) -> String {
+        "Unsaved edits kept for \(url.lastPathComponent) couldn’t be read (\(why)). "
+            + "The draft was kept. Reopen the file to try again."
     }
 
     /// Keeps the loaded episode's unsaved edits when the app goes to the background.
