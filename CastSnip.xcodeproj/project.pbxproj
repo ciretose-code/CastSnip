@@ -441,6 +441,7 @@
 		9B2D3794B07416356A376B10 /* AudioMarkerImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMarkerImporter.swift; sourceTree = "<group>"; };
 		9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitrackChapterTests.swift; sourceTree = "<group>"; };
 		A0AF5B8DFCC57C8EBFBC1F21 /* StartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartView.swift; sourceTree = "<group>"; };
+		A12B82D2D715B5B7972DA5A9 /* CastSnip.xctestplan */ = {isa = PBXFileReference; path = CastSnip.xctestplan; sourceTree = "<group>"; };
 		A1892D6A65620E2DF0063EE8 /* WaveformMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformMarkerTests.swift; sourceTree = "<group>"; };
 		A37EF31B67CA21F488B2698C /* ID3Writer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3Writer.swift; sourceTree = "<group>"; };
 		A4C55BABE1DCA74A10BCA769 /* WaveformPeakStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformPeakStore.swift; sourceTree = "<group>"; };
@@ -598,6 +599,7 @@
 				D40CC561BF92BF2F254F417C /* Configs */,
 				4D40D9479200489C0AC31EC2 /* Models */,
 				59ECA50311EAA630D4A6AD30 /* Packages */,
+				A12B82D2D715B5B7972DA5A9 /* CastSnip.xctestplan */,
 				AD83AF6F1D2254FB443ADEB3 /* LICENSE */,
 				D386FD39CE8FE18DF989D10D /* README.md */,
 				DE245B9B167933F79331C237 /* THIRD_PARTY_NOTICES.md */,
@@ -1563,6 +1565,8 @@
 				DEVELOPMENT_TEAM = "$(CASTSNIP_IPAD_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = CastSnip/Platform/iOS/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Editor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
@@ -1612,6 +1616,8 @@
 				DEVELOPMENT_TEAM = "$(CASTSNIP_IPAD_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = CastSnip/Platform/iOS/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Editor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
@@ -1644,10 +1650,12 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CastSnip/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = CastSnip;
+				INFOPLIST_KEY_CFBundleDisplayName = "CastSnip Editor";
 				INFOPLIST_KEY_CFBundleName = CastSnip;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ciretose.podcast.CastSnip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1698,10 +1706,12 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CastSnip/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = CastSnip;
+				INFOPLIST_KEY_CFBundleDisplayName = "CastSnip Editor";
 				INFOPLIST_KEY_CFBundleName = CastSnip;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ciretose.podcast.CastSnip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
