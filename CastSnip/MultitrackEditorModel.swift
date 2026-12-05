@@ -188,7 +188,8 @@ final class MultitrackEditorModel {
     private var timer: Timer?
     private var retightenTask: Task<Void, Never>?
 
-    let settings = AutoEditSettingsStore.shared
+    /// Auto Edit settings (`.shared`; tests set a store on isolated defaults).
+    @ObservationIgnored var settings = AutoEditSettingsStore.shared
 
     // MARK: Derived
 
@@ -1412,7 +1413,8 @@ final class MultitrackEditorModel {
         selectedEditID = id
         guard let e = selectedEdit else { return }
         reveal(e)
-        if audition && settings.autoPlayOnJump { auditionSelected(original: false) }
+        // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
+        if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false) }
     }
 
     func step(_ offset: Int) {
@@ -1446,11 +1448,16 @@ final class MultitrackEditorModel {
             if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
             return
         }
-        if var p = plan, let i = p.edits.firstIndex(where: { $0.id == e.id }), !p.edits[i].auditioned {
-            p.edits[i].auditioned = true
-            plan = p
-            scheduleReviewSave()
-        }
+        playSelectedInPlan(original: original)
+    }
+
+    /// Play the selected edit with context before and after, as the current plan has it
+    /// (unchecked edits audible, checked ones applied). A loaded preview is stopped first,
+    /// so the committed plan plays.
+    private func playSelectedInPlan(original: Bool) {
+        guard let e = selectedEdit else { return }
+        markAuditioned(e.id)
+        stop()
         let ctx = settings.auditionSeconds
         play(from: max(0, seconds(e.startFrame) - ctx), until: seconds(e.endFrame) + ctx, original: original)
     }

@@ -36,6 +36,7 @@ public final class EditPlayer: @unchecked Sendable {
     private var playing = false
     private var bypass = false
     private var gains: [Float] = [1, 1]
+    private var planUpdateObserver: (@Sendable (EditPlan) -> Void)?
     #if os(iOS)
     private var observers: [NSObjectProtocol] = []
     private var resumeAfterInterruption = false
@@ -162,11 +163,18 @@ public final class EditPlayer: @unchecked Sendable {
         s.mixScale = plan.settings.levelTracks ? 1 : 0.5
         s.plan = plan
         let installed = s
-        lock.withLock {
+        let observer = lock.withLock {
             let source = sourcePosition()
             snapshot = installed
             if !bypass { cursor = installed.plan?.outputFrame(ofSource: source) ?? 0; segIndex = 0 }
+            return planUpdateObserver
         }
+        observer?(plan)
+    }
+
+    /// Observe plans after they are installed, without starting playback.
+    @_spi(Testing) public func setPlanUpdateObserver(_ observer: (@Sendable (EditPlan) -> Void)?) {
+        lock.withLock { planUpdateObserver = observer }
     }
 
     /// Source-frame position (for the editor's playhead).
