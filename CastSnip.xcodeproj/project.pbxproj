@@ -420,6 +420,7 @@
 		77C9B354875476EE3B5EC99F /* AudioMarkerImporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMarkerImporterTests.swift; sourceTree = "<group>"; };
 		78EB65D1D4938F3E4B1C8D0A /* EpisodeNotesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EpisodeNotesView.swift; sourceTree = "<group>"; };
 		7A65B27EC3534D7A3AA317D1 /* ID3MetadataMapping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3MetadataMapping.swift; sourceTree = "<group>"; };
+		7BD6189930C4ADE00074902A /* CastSnip.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = CastSnip.xctestplan; sourceTree = "<group>"; };
 		7CD0458475B64FB9E5CA33E5 /* intro.mp3 */ = {isa = PBXFileReference; lastKnownFileType = audio.mp3; path = intro.mp3; sourceTree = "<group>"; };
 		7CFB5F98C7918C08DF1DDA12 /* ID3WriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3WriterTests.swift; sourceTree = "<group>"; };
 		7EE29A3F12A33F005BB1B89A /* SpokenSpellingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpokenSpellingTests.swift; sourceTree = "<group>"; };
@@ -598,6 +599,7 @@
 				D40CC561BF92BF2F254F417C /* Configs */,
 				4D40D9479200489C0AC31EC2 /* Models */,
 				59ECA50311EAA630D4A6AD30 /* Packages */,
+				7BD6189930C4ADE00074902A /* CastSnip.xctestplan */,
 				AD83AF6F1D2254FB443ADEB3 /* LICENSE */,
 				D386FD39CE8FE18DF989D10D /* README.md */,
 				DE245B9B167933F79331C237 /* THIRD_PARTY_NOTICES.md */,
@@ -1563,6 +1565,8 @@
 				DEVELOPMENT_TEAM = "$(CASTSNIP_IPAD_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = CastSnip/Platform/iOS/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Editor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
@@ -1612,6 +1616,8 @@
 				DEVELOPMENT_TEAM = "$(CASTSNIP_IPAD_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = CastSnip/Platform/iOS/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Editor;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
@@ -1644,10 +1650,12 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CastSnip/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = CastSnip;
+				INFOPLIST_KEY_CFBundleDisplayName = "CastSnip Editor";
 				INFOPLIST_KEY_CFBundleName = CastSnip;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ciretose.podcast.CastSnip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
@@ -1698,10 +1706,12 @@
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = CastSnip/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = CastSnip;
+				INFOPLIST_KEY_CFBundleDisplayName = "CastSnip Editor";
 				INFOPLIST_KEY_CFBundleName = CastSnip;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac.";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 26.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ciretose.podcast.CastSnip;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

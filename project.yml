@@ -83,8 +83,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         # Merged into the generated Info.plist: the show values from Configs/Local.xcconfig (Debug only).
         INFOPLIST_FILE: CastSnip/Info.plist
-        INFOPLIST_KEY_CFBundleDisplayName: CastSnip
+        INFOPLIST_KEY_CFBundleDisplayName: "CastSnip Editor"
         INFOPLIST_KEY_CFBundleName: CastSnip
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         # On-device transcription (Apple Speech, no network) for chapter, title and false-start/repeat suggestions.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "CastSnip transcribes audio on this Mac to suggest chapters, titles, false starts and repeats. Audio never leaves your Mac."
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -96,6 +97,7 @@ targets:
         ENABLE_PREVIEWS: YES
         ENABLE_USER_SELECTED_FILES: readwrite
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+        MACOSX_DEPLOYMENT_TARGET: "26.6"
         SDKROOT: macosx
         SUPPORTED_PLATFORMS: macosx
         SUPPORTS_MACCATALYST: NO
@@ -200,7 +202,7 @@ targets:
     info:
       path: CastSnip/Platform/iOS/Info.plist
       properties:
-        CFBundleDisplayName: CastSnip
+        CFBundleDisplayName: Editor
         CFBundleName: CastSnip
         # HTTPS and Apple frameworks only, so TestFlight does not stop on export compliance.
         ITSAppUsesNonExemptEncryption: false
@@ -240,6 +242,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(CASTSNIP_IPAD_BUNDLE_ID)"
         DEVELOPMENT_TEAM: "$(CASTSNIP_IPAD_TEAM)"
+        INFOPLIST_KEY_CFBundleDisplayName: Editor
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         PRODUCT_NAME: CastSnipEditor
         PRODUCT_MODULE_NAME: CastSnip
         CODE_SIGN_STYLE: Automatic
