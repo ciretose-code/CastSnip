@@ -39,5 +39,12 @@ enum KeyboardShortcutsHelp {
     ⌥⌘←/→  Nudge chapter 0.5 s
     ⌘N     Add chapter at playhead
     ⌥⌘A    Attach (or replace) the episode notes
+
+    Multitrack editor: edit type (mutes a dragged selection, or retypes the selected edit)
+    ⌥F     Filler
+    ⌥N     Noise
+    ⌥C     Cough/sneeze
+    ⌥P     Pop
+    ⌥M     Other
     """
 }

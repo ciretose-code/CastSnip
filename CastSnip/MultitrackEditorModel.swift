@@ -1465,6 +1465,26 @@ final class MultitrackEditorModel {
         ![.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim].contains($0)
     }
 
+    /// Letters that, with Option, choose a "Mute as…" kind (⌥F, ⌥N, ⌥C, ⌥P, ⌥M). Option keeps
+    /// them clear of the plain single-key shortcuts (P plays, N is "not a filler", …).
+    static let muteAsKeys: [ReviewEdit.Kind: String] = [.filler: "f", .noise: "n", .cough: "c", .pop: "p", .manual: "m"]
+
+    /// The "Mute as…" kind for a key (case-insensitive), or nil.
+    static func muteAsKind(forKey key: String) -> ReviewEdit.Kind? {
+        let key = key.lowercased()
+        return muteAsKinds.first { muteAsKeys[$0] == key }
+    }
+
+    /// Mute the dragged range as `kind` (on both tracks for a both-track selection). With no range, retype the selected edit
+    /// (so F then ⌥P turns the new filler into a pop). If neither is selected, do nothing.
+    func typeSelection(as kind: ReviewEdit.Kind) {
+        if rangeSelection != nil {
+            addManual(cut: false, kind: kind)
+        } else if let id = selectedEditID {
+            setKind(id, kind)
+        }
+    }
+
     /// Mute the dragged range (as `kind`) on its track, or on both tracks when the
     /// selection spans both lanes. A cut removes the range from both tracks as one edit.
     /// User-added edits become training labels: a filler mute is a filler the model missed.
