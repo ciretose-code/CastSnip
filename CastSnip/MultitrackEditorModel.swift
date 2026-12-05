@@ -89,6 +89,11 @@ final class MultitrackEditorModel {
         return displayTime(playhead)
     }
     private(set) var isPlaying = false
+    /// The listed edit at or nearest the playhead during playback. Changes only when
+    /// that edit changes and clears when playback stops.
+    private(set) var playheadEditID: UUID?
+    /// Playback ticks until `playheadEditID` is checked again.
+    @ObservationIgnored private var playheadEditCountdown = 0
     var selectedEditID: UUID? { didSet { if selectedEditID != nil { selectedMoveID = nil; selectedGapID = nil; selectedChapterID = nil } } }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? { didSet { if selectedMoveID != nil { selectedChapterID = nil } } }
@@ -1409,6 +1414,24 @@ final class MultitrackEditorModel {
         return list[min(max(0, i + offset), list.count - 1)].id
     }
 
+    /// The listed edit to keep in view at source frame `frame`. Prefer the selected edit
+    /// within its audition context, then the nearest edit, favoring the earlier start on a tie.
+    static func editToFollow(in edits: [ReviewEdit], at frame: Int64, selected: UUID?, context: Int64) -> UUID? {
+        if let selected, let edit = edits.first(where: { $0.id == selected }),
+           edit.startFrame - context <= frame, frame <= edit.endFrame + context {
+            return selected
+        }
+        func distance(_ edit: ReviewEdit) -> Int64 { max(0, edit.startFrame - frame, frame - edit.endFrame) }
+        return edits.min { (distance($0), $0.startFrame) < (distance($1), $1.startFrame) }?.id
+    }
+
+    /// Assign only when the followed edit changes so the list scrolls once per edit.
+    func updatePlayheadEdit() {
+        let id = Self.editToFollow(in: visibleEdits, at: frame(playhead), selected: selectedEditID,
+                                   context: frame(settings.auditionSeconds))
+        if id != playheadEditID { playheadEditID = id }
+    }
+
     func select(_ id: UUID?, audition: Bool) {
         selectedEditID = id
         guard let e = selectedEdit else { return }
@@ -1508,6 +1531,8 @@ final class MultitrackEditorModel {
         isPlaying = false
         timer?.invalidate()
         timer = nil
+        playheadEditCountdown = 0
+        if playheadEditID != nil { playheadEditID = nil }
     }
 
     /// Solo wins over mute (as in a DAW): solo A plays only A, even if A is muted.
@@ -1544,6 +1569,13 @@ final class MultitrackEditorModel {
         let d = displayPlayhead
         if d > viewStart + viewDuration * 0.95 || d < viewStart {
             viewStart = max(0, d - viewDuration * 0.1)
+        }
+        // Check which edit to keep in view about four times per second.
+        if playheadEditCountdown > 0 {
+            playheadEditCountdown -= 1
+        } else {
+            playheadEditCountdown = 7
+            updatePlayheadEdit()
         }
     }
 
