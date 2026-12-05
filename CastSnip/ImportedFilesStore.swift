@@ -47,12 +47,22 @@ final class ImportedFilesStore {
         case stagingFailure(name: String, message: String)
     }
 
+    /// A file still being read in (a Drive or iCloud file downloads first), shown in the
+    /// Imported list with a spinner and Cancel.
+    struct Importing: Identifiable, Equatable {
+        let id = UUID()
+        let name: String
+    }
+
     /// Audio types CastSnip opens.
     static let audioTypes: [UTType] = [.mp3, .wav, .aiff, .mpeg4Audio]
     nonisolated static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
 
     let directory: URL
     private(set) var files: [ImportedFile] = []
+    /// Imports whose file is still being read.
+    private(set) var importing: [Importing] = []
+    @ObservationIgnored private var cancellers: [UUID: () -> Void] = [:]
     /// The last import's errors (one line per failed file in a batch), for the Imported list to show.
     var lastError: String?
     /// A file just received from another app, shown highlighted in the Imported list.
@@ -84,59 +94,70 @@ final class ImportedFilesStore {
         let keys: [URLResourceKey] = [.fileSizeKey, .creationDateKey]
         let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys,
                                                                    options: [.skipsHiddenFiles])) ?? []
-        files = items.filter(Self.isAudio).map { u in
+        files = items.filter(Self.isAudio).map { item in
+            // Match `importFile`'s URL spelling because the listing can expand /var to /private/var.
+            let u = directory.appendingPathComponent(item.lastPathComponent)
             let v = try? u.resourceValues(forKeys: Set(keys))
             return ImportedFile(url: u, size: Int64(v?.fileSize ?? 0), added: v?.creationDate ?? .distantPast)
         }
         .sorted { $0.added != $1.added ? $0.added > $1.added : $0.name < $1.name }
     }
 
-    /// Copies `source` in (reading it through file coordination, so a Drive or iCloud file is
-    /// downloaded first). An identical file (same name and size) that's already imported is reused.
+    /// Adds `source` to Imported under a free name (`name`, `name copy`, `name copy 2` …), never
+    /// replacing a file that is already there. The coordinated read (a Drive or iCloud file is
+    /// downloaded first) and the copy run off the main actor. Open in…'s own copy in
+    /// Documents/Inbox is moved in instead. Throws `CancellationError` when cancelled.
     @discardableResult
-    func importFile(_ source: URL) throws -> URL {
-        try importFile(source, clearingErrorOnSuccess: true)
+    func importFile(_ source: URL) async throws -> URL {
+        try await importFile(source, clearingErrorOnSuccess: true)
     }
 
     @discardableResult
-    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool) throws -> URL {
-        if contains(source) { return source }
+    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool) async throws -> URL {
+        if contains(source) { return directory.appendingPathComponent(source.lastPathComponent) }
         guard Self.isAudio(source) else { throw ImportError.notAudio(source.lastPathComponent) }
-        let access = source.startAccessingSecurityScopedResource()
-        defer { if access { source.stopAccessingSecurityScopedResource() } }
-
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var result: Result<URL, Error> = .failure(ImportError.copyFailed("no access"))
-        var coordinationError: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinationError) { readable in
-            result = Result { try self.copyIn(readable, name: source.lastPathComponent) }
-        }
-        if let coordinationError { throw ImportError.copyFailed(coordinationError.localizedDescription) }
-        let url = try result.get()
-        // Open in… hands over a copy in the app's own Documents/Inbox: that one is ours to remove
-        // once imported. A folder that only happens to be called Inbox is left alone.
-        let inbox = directory.deletingLastPathComponent().appendingPathComponent("Inbox", isDirectory: true)
-        if source.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path {
-            try? FileManager.default.removeItem(at: source)
+        let url: URL
+        if isInboxCopy(source) {
+            // Open in… hands over a copy in the app's own Documents/Inbox: a rename makes its
+            // bytes the import. If the move fails, the Inbox file stays where it was.
+            try Self.checkSpace(for: Self.fileSize(source) ?? 0, free: freeSpace())
+            url = try place(source, as: source.lastPathComponent)
+        } else {
+            url = try await copyIn(source)
         }
         if clearingErrorOnSuccess { lastError = nil }
         reload()
         return url
     }
 
+    /// Stops a running import and removes its hidden staging file after any in-progress copy ends.
+    func cancelImport(_ id: Importing.ID) {
+        cancellers[id]?()
+        importing.removeAll { $0.id == id }
+    }
+
+    /// Identifies Open in…'s copy by checking for this app's Documents/Inbox.
+    private func isInboxCopy(_ source: URL) -> Bool {
+        let inbox = directory.deletingLastPathComponent().appendingPathComponent("Inbox", isDirectory: true)
+        return source.standardizedFileURL.deletingLastPathComponent().path == inbox.standardizedFileURL.path
+    }
+
     /// Imports each of `urls` and reports failed files one per line in `lastError`.
-    func importAll(_ urls: [URL]) {
-        importBatch(urls.map { .file($0) })
+    func importAll(_ urls: [URL]) async {
+        await importBatch(urls.map { .file($0) })
     }
 
     /// Imports the staged files and publishes one report for all failures in this batch.
-    func importBatch(_ items: [BatchItem]) {
+    func importBatch(_ items: [BatchItem]) async {
         var failures: [String] = []
         for item in items {
             switch item {
             case .file(let url):
                 do {
-                    try importFile(url, clearingErrorOnSuccess: false)
+                    try await importFile(url, clearingErrorOnSuccess: false)
+                } catch is CancellationError {
+                    // A cancelled import is omitted from the batch report.
                 } catch {
                     failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }
@@ -147,35 +168,82 @@ final class ImportedFilesStore {
         lastError = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
-    private func copyIn(_ readable: URL, name: String) throws -> URL {
-        // file attributes, not URL resource values (URLs cache those per instance)
-        func fileSize(_ u: URL) -> Int64? { (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value }
-        let size = fileSize(readable) ?? 0
-        // The same file again is reused, under whichever name an earlier import gave it. Same name
-        // and size is not enough to call it the same: a new export of an episode at a constant
-        // bitrate has both, so the bytes are compared.
-        var n = 1
-        while size > 0 {
-            let earlier = Self.numbered(name, n, in: directory)
-            guard FileManager.default.fileExists(atPath: earlier.path) else { break }
-            if fileSize(earlier) == size, FileManager.default.contentsEqual(atPath: earlier.path, andPath: readable.path) {
-                return earlier
+    /// Reads `source` off the main actor into a hidden file in Imported, then moves it to a free name.
+    private func copyIn(_ source: URL) async throws -> URL {
+        let access = source.startAccessingSecurityScopedResource()
+        defer { if access { source.stopAccessingSecurityScopedResource() } }
+        let name = source.lastPathComponent
+        let staging = directory.appendingPathComponent(".\(UUID().uuidString).partial")
+        let coordinator = NSFileCoordinator()   // cancel() may be called from any thread
+        let free = freeSpace()
+        let work = Task.detached(priority: .userInitiated) {
+            try Self.copy(source, to: staging, free: free, coordinator: coordinator)
+        }
+        let item = Importing(name: name)
+        importing.append(item)
+        cancellers[item.id] = {
+            work.cancel()
+            coordinator.cancel()
+        }
+        defer {
+            importing.removeAll { $0.id == item.id }
+            cancellers[item.id] = nil
+        }
+        do {
+            try await work.value
+            guard !work.isCancelled else { throw CancellationError() }
+            return try place(staging, as: name)
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw work.isCancelled ? CancellationError() : error
+        }
+    }
+
+    /// The part that can wait on a download: the coordinated read and the copy to `staging`.
+    nonisolated private static func copy(_ source: URL, to staging: URL, free: Int64?,
+                                         coordinator: NSFileCoordinator) throws {
+        try Task.checkCancellation()
+        var result: Result<Void, Error> = .failure(ImportError.copyFailed("no access"))
+        var coordinationError: NSError?
+        coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinationError) { readable in
+            result = Result {
+                try Task.checkCancellation()
+                try checkSpace(for: fileSize(readable) ?? 0, free: free)
+                do {
+                    try FileManager.default.copyItem(at: readable, to: staging)
+                } catch {
+                    throw ImportError.copyFailed(error.localizedDescription)
+                }
+            }
+        }
+        if let coordinationError { throw ImportError.copyFailed(coordinationError.localizedDescription) }
+        try result.get()
+    }
+
+    /// Room for the copy plus the decoded track cache and an export (about 3x a compressed file).
+    nonisolated private static func checkSpace(for size: Int64, free: Int64?) throws {
+        let needed = size + max(size * 2, 200 * 1_048_576)
+        if let free, free < needed { throw ImportError.notEnoughSpace(needed: needed, free: free) }
+    }
+
+    /// File attributes, not URL resource values (URLs cache those per instance).
+    nonisolated private static func fileSize(_ u: URL) -> Int64? {
+        (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.int64Value
+    }
+
+    /// Moves `file` into Imported as `name`, or `name copy`, `name copy 2` … when taken. The move
+    /// fails instead of replacing a file that is already there, and the next name is tried.
+    private func place(_ file: URL, as name: String) throws -> URL {
+        var n = 0
+        while true {
+            let target = directory.appendingPathComponent(Self.keepBothName(name, n))
+            if renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+            let code = errno
+            guard code == EEXIST else {
+                throw ImportError.copyFailed(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)
             }
             n += 1
         }
-        // the copy plus room for the decoded track cache and an export (about 3x a compressed file)
-        let needed = size + max(size * 2, 200 * 1_048_576)
-        if let free = freeSpace(), free < needed { throw ImportError.notEnoughSpace(needed: needed, free: free) }
-        let target = Self.freeName(name, in: directory)
-        let partial = directory.appendingPathComponent(".\(UUID().uuidString).partial")
-        do {
-            try FileManager.default.copyItem(at: readable, to: partial)
-            try FileManager.default.moveItem(at: partial, to: target)   // never a half-copied file in the list
-        } catch {
-            try? FileManager.default.removeItem(at: partial)
-            throw ImportError.copyFailed(error.localizedDescription)
-        }
-        return target
     }
 
     /// Deletes an imported file.
@@ -196,6 +264,14 @@ final class ImportedFilesStore {
         guard n > 1 else { return dir.appendingPathComponent(name) }
         let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
         return dir.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+    }
+
+    /// The `n`th name for `name` when keeping both: `name` itself, then `name copy`, `name copy 2` ….
+    nonisolated static func keepBothName(_ name: String, _ n: Int) -> String {
+        guard n > 0 else { return name }
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        let stem = n == 1 ? "\(base) copy" : "\(base) copy \(n)"
+        return ext.isEmpty ? stem : "\(stem).\(ext)"
     }
 }
 

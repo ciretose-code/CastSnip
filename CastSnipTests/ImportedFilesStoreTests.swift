@@ -7,6 +7,38 @@ import Foundation
 import Testing
 @testable import CastSnip
 
+/// Holds a coordinated write until `release()` or five seconds pass. A coordinated read
+/// waits as it would for a provider that is still downloading the file.
+private final class CoordinatedWriteHold: @unchecked Sendable {
+    private let held = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var coordinationError: (any Error)?
+    private var expired = false
+    var timedOut: Bool { lock.withLock { expired } }
+
+    init(_ url: URL) throws {
+        Thread.detachNewThread { [self] in
+            var started = false
+            var error: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &error) { _ in
+                started = true
+                held.signal()
+                let result = released.wait(timeout: .now() + 5)
+                lock.withLock { expired = result == .timedOut }
+            }
+            if !started {
+                lock.withLock { coordinationError = error ?? CocoaError(.fileWriteUnknown) }
+                held.signal()
+            }
+        }
+        try #require(held.wait(timeout: .now() + 5) == .success, "the coordinated write starts")
+        if let error = lock.withLock({ coordinationError }) { throw error }
+    }
+
+    func release() { released.signal() }
+}
+
 @MainActor
 struct ImportedFilesStoreTests {
     private func temp() throws -> URL {
@@ -15,101 +47,158 @@ struct ImportedFilesStoreTests {
         return d
     }
 
-    @Test func importsCopiesListsAndReusesTheSameFile() throws {
-        let root = try temp()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
-        let source = root.appendingPathComponent("jon_episode_1.mp3")
-        try Data(repeating: 1, count: 1000).write(to: source)
-
-        let copy = try store.importFile(source)
-        #expect(copy.deletingLastPathComponent().lastPathComponent == "Imported")
-        #expect(FileManager.default.fileExists(atPath: source.path), "the source stays")
-        #expect(store.files.map(\.name) == ["jon_episode_1.mp3"])
-        #expect(try store.importFile(source) == copy, "the same file again is not copied twice")
-        #expect(try store.importFile(copy) == copy)
-
-        // same name, different contents: a second copy
-        try Data(repeating: 2, count: 2000).write(to: source)
-        let second = try store.importFile(source)
-        #expect(second.lastPathComponent == "jon_episode_1 2.mp3")
-        #expect(store.files.count == 2)
-
-        store.remove(store.files[0])
-        #expect(store.files.count == 1)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == store.files.map(\.name),
-                "the folder holds only the listed file, nothing hidden beside it")
+    private func inode(_ u: URL) throws -> Int? {
+        try FileManager.default.attributesOfItem(atPath: u.path)[.systemFileNumber] as? Int
     }
 
-    @Test func sameNameAndSizeWithOtherBytesIsADifferentFile() throws {
-        // A new export of the same episode at a constant bitrate: same name, same size, new audio.
+    private func waitForImport(_ store: ImportedFilesStore) async {
+        for _ in 0..<1000 where store.importing.isEmpty { await Task.yield() }
+    }
+
+    @Test func importingTheSameFileAgainKeepsBoth() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let source = root.appendingPathComponent("episode_1.mp3")
+        let bytes = Data(repeating: 1, count: 1000)
+        try bytes.write(to: source)
+
+        let first = try await store.importFile(source)
+        #expect(first == store.directory.appendingPathComponent("episode_1.mp3"))
+        #expect(FileManager.default.fileExists(atPath: source.path), "the source stays")
+        #expect(store.files.map(\.url) == [first])
+
+        let second = try await store.importFile(source)
+        let third = try await store.importFile(source)
+        #expect(second.lastPathComponent == "episode_1 copy.mp3")
+        #expect(third.lastPathComponent == "episode_1 copy 2.mp3")
+        for url in [first, second, third] {
+            #expect(try Data(contentsOf: url) == bytes)
+        }
+        #expect(Set(store.files.map(\.url)) == [first, second, third])
+        #expect(try await store.importFile(first) == first)
+
+        store.remove(try #require(store.files.first { $0.url == third }))
+        #expect(Set(store.files.map(\.url)) == [first, second])
+        let names = try FileManager.default.contentsOfDirectory(atPath: store.directory.path)
+        #expect(Set(names) == Set(store.files.map(\.name)), "hidden files included")
+    }
+
+    @Test func importingNeverReplacesTheOpenEpisode() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let imported = root.appendingPathComponent("Imported")
+        try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
+        let open = imported.appendingPathComponent("episode.mp3")
         let source = root.appendingPathComponent("episode.mp3")
         let old = Data(repeating: 1, count: 1000), new = Data(repeating: 2, count: 1000)
+        try old.write(to: open)
+        let openInode = try #require(try inode(open))
+        let modified = try #require(FileManager.default.attributesOfItem(atPath: open.path)[.modificationDate] as? Date)
+        let store = ImportedFilesStore(directory: imported)
+        store.freeSpace = { nil }
+
         try old.write(to: source)
-        let first = try store.importFile(source)
+        let first = try await store.importFile(source)
+        #expect(first.lastPathComponent == "episode copy.mp3")
+        #expect(try Data(contentsOf: first) == old)
         try new.write(to: source)
-        let second = try store.importFile(source)
-        #expect(second.lastPathComponent == "episode 2.mp3")
-        #expect(try Data(contentsOf: first) == old, "the earlier import is untouched")
-        #expect(try Data(contentsOf: second) == new, "the new audio is what was imported")
-        #expect(try store.importFile(source) == second, "the same new file again is reused, not copied a third time")
-        #expect(store.files.count == 2)
+        let second = try await store.importFile(source)
+        #expect(second.lastPathComponent == "episode copy 2.mp3")
+        #expect(try Data(contentsOf: second) == new)
+        #expect(try Data(contentsOf: open) == old)
+        #expect(try inode(open) == openInode)
+        #expect(try FileManager.default.attributesOfItem(atPath: open.path)[.modificationDate] as? Date == modified)
+        #expect(store.files.count == 3)
     }
 
-    @Test func onlyTheAppsOwnInboxCopyIsRemovedAfterImport() throws {
+    @Test func anExternalSourceIsOnlyRead() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let source = root.appendingPathComponent("episode.mp3")
+        let bytes = Data(repeating: 1, count: 1000)
+        try bytes.write(to: source)
+        let sourceInode = try #require(try inode(source))
+        let modified = try #require(FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date)
+
+        let copy = try await store.importFile(source)
+
+        #expect(FileManager.default.fileExists(atPath: source.path))
+        #expect(try Data(contentsOf: source) == bytes)
+        #expect(try inode(source) == sourceInode)
+        #expect(try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date == modified)
+        let copyInode = try #require(try inode(copy))
+        #expect(copyInode != sourceInode)
+    }
+
+    @Test func theAppsOwnInboxCopyIsMovedIn() async throws {
         let root = try temp()   // stands for Documents: Imported and Inbox sit side by side in it
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
         let inbox = root.appendingPathComponent("Inbox"), elsewhere = root.appendingPathComponent("Shared/Inbox")
         try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
 
         let handedOver = inbox.appendingPathComponent("a.mp3")
         try Data(repeating: 1, count: 500).write(to: handedOver)
-        let a = try store.importFile(handedOver)
-        #expect(!FileManager.default.fileExists(atPath: handedOver.path), "Open in's copy is removed")
+        let inboxInode = try #require(try inode(handedOver))
+        let a = try await store.importFile(handedOver)
+        #expect(!FileManager.default.fileExists(atPath: handedOver.path), "Open in's copy moves to Imported")
+        #expect(try inode(a) == inboxInode)
         #expect(try Data(contentsOf: a) == Data(repeating: 1, count: 500))
+        #expect(store.importing.isEmpty)
 
         let users = elsewhere.appendingPathComponent("b.mp3")
         try Data(repeating: 3, count: 500).write(to: users)
-        _ = try store.importFile(users)
+        try await store.importFile(users)
         #expect(FileManager.default.fileExists(atPath: users.path), "a folder that is only named Inbox keeps its file")
+        #expect(try Data(contentsOf: users) == Data(repeating: 3, count: 500))
 
-        // Open in of a new export with the same name and size as an imported file: the Inbox copy
-        // goes, and its bytes are in Imported under a new name, not thrown away.
+        // An Inbox copy with the same name and size moves into Imported under a new name.
         try Data(repeating: 9, count: 500).write(to: handedOver)
-        let again = try store.importFile(handedOver)
-        #expect(again.lastPathComponent == "a 2.mp3")
+        let again = try await store.importFile(handedOver)
+        #expect(again.lastPathComponent == "a copy.mp3")
         #expect(try Data(contentsOf: again) == Data(repeating: 9, count: 500))
         #expect(!FileManager.default.fileExists(atPath: handedOver.path))
+
+        store.freeSpace = { 1024 }
+        let lowSpace = inbox.appendingPathComponent("c.mp3")
+        let bytes = Data(repeating: 5, count: 500)
+        try bytes.write(to: lowSpace)
+        await #expect(throws: ImportError.self) { try await store.importFile(lowSpace) }
+        #expect(FileManager.default.fileExists(atPath: lowSpace.path))
+        #expect(try Data(contentsOf: lowSpace) == bytes)
     }
 
-    @Test func refusesNonAudioAndLowSpace() throws {
+    @Test func refusesNonAudioAndLowSpace() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
         let text = root.appendingPathComponent("notes.txt")
         try Data("x".utf8).write(to: text)
-        #expect(throws: ImportError.notAudio("notes.txt")) { try store.importFile(text) }
+        await #expect(throws: ImportError.notAudio("notes.txt")) { try await store.importFile(text) }
 
         let audio = root.appendingPathComponent("a.wav")
         try Data(repeating: 0, count: 10).write(to: audio)
         store.freeSpace = { 1024 }
-        #expect(throws: ImportError.self) { try store.importFile(audio) }
+        await #expect(throws: ImportError.self) { try await store.importFile(audio) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path).isEmpty,
+                "no staging file after a failed import, hidden files included")
         #expect(store.files.isEmpty)
         let message = ImportError.notEnoughSpace(needed: 300 * 1_048_576, free: 1024).errorDescription ?? ""
         #expect(message.contains("Not enough free space"))
     }
 
-    @Test func aFailedFinalMoveLeavesOnlyTheOriginalImport() throws {
+    @Test func aFailedFinalMoveLeavesOnlyTheOriginalImport() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let imported = root.appendingPathComponent("Imported")
         try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-        // The 255-byte name fits, but adding " 2" makes the final destination too long.
+        // The 255-byte name fits, but adding " copy" makes the final destination too long.
         let name = String(repeating: "a", count: 251) + ".mp3"
         let original = imported.appendingPathComponent(name)
         let originalData = Data(repeating: 1, count: 1000)
@@ -120,13 +209,13 @@ struct ImportedFilesStoreTests {
         let store = ImportedFilesStore(directory: imported)
         store.freeSpace = { nil }
 
-        #expect(throws: ImportError.self) { try store.importFile(source) }
+        await #expect(throws: ImportError.self) { try await store.importFile(source) }
         let left = try FileManager.default.contentsOfDirectory(atPath: imported.path)
         #expect(left == [name], "only the original import remains, with no hidden staging file")
         #expect(try Data(contentsOf: original) == originalData)
     }
 
-    @Test func aLaterSuccessInABatchKeepsTheEarlierFailure() throws {
+    @Test func aLaterSuccessInABatchKeepsTheEarlierFailure() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
@@ -135,18 +224,19 @@ struct ImportedFilesStoreTests {
         try Data(repeating: 1, count: 2000).write(to: big)
         try Data(repeating: 2, count: 1000).write(to: small)
 
-        store.importAll([big, small])
+        await store.importAll([big, small])
         #expect(store.files.map(\.name) == ["small.mp3"])
         let error = try #require(store.lastError, "the failed file is still reported after the next one succeeds")
         #expect(error.contains("big.mp3"))
         #expect(error.contains("Not enough free space"))
         #expect(!error.contains("small.mp3"))
 
-        store.importAll([small])
+        await store.importAll([small])
+        #expect(Set(store.files.map(\.name)) == ["small.mp3", "small copy.mp3"])
         #expect(store.lastError == nil, "a batch with no failures clears the error")
     }
 
-    @Test func aBatchReportsStagingAndImportFailuresTogether() throws {
+    @Test func aBatchReportsStagingAndImportFailuresTogether() async throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
@@ -156,7 +246,7 @@ struct ImportedFilesStoreTests {
         try Data(repeating: 2, count: 1000).write(to: small)
         store.lastError = "Earlier import failed"
 
-        store.importBatch([.stagingFailure(name: "offline.mp3", message: "File unavailable"), .file(big), .file(small)])
+        await store.importBatch([.stagingFailure(name: "offline.mp3", message: "File unavailable"), .file(big), .file(small)])
 
         let error = try #require(store.lastError)
         let lines = error.components(separatedBy: "\n")
@@ -164,6 +254,99 @@ struct ImportedFilesStoreTests {
         #expect(lines.first == "offline.mp3: File unavailable")
         #expect(lines.last?.hasPrefix("big.mp3: Not enough free space") == true)
         #expect(store.files.map(\.name) == ["small.mp3"])
+    }
+
+    @Test func aSlowCoordinatedReadLeavesTheMainActorFree() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let source = root.appendingPathComponent("slow.mp3")
+        try Data(repeating: 4, count: 1000).write(to: source)
+        let hold = try CoordinatedWriteHold(source)
+        defer { hold.release() }
+        let task = Task { try await store.importFile(source) }
+
+        await waitForImport(store)
+        #expect(store.importing.map(\.name) == ["slow.mp3"], "the import shows as running while its read waits")
+        #expect(store.files.isEmpty)
+        // A file takes the first name while the import is waiting, so the import uses the next name.
+        let taken = store.directory.appendingPathComponent("slow.mp3")
+        try Data(repeating: 5, count: 10).write(to: taken)
+        hold.release()
+        let url = try await task.value
+
+        #expect(!hold.timedOut, "released from the main actor while the read waited")
+        #expect(url == store.directory.appendingPathComponent("slow copy.mp3"))
+        #expect(Set(store.files.map(\.url)) == [url, taken], "listed URLs equal the returned one")
+        #expect(try Data(contentsOf: url) == Data(repeating: 4, count: 1000))
+        #expect(try Data(contentsOf: taken) == Data(repeating: 5, count: 10))
+        #expect(store.importing.isEmpty)
+    }
+
+    @Test func cancellingAnImportLeavesNoStagingFile() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let source = root.appendingPathComponent("cancel.mp3")
+        let bytes = Data(repeating: 4, count: 1000)
+        try bytes.write(to: source)
+        let hold = try CoordinatedWriteHold(source)
+        defer { hold.release() }
+        let task = Task { try await store.importFile(source) }
+
+        await waitForImport(store)
+        store.cancelImport(try #require(store.importing.first).id)
+        #expect(store.importing.isEmpty)
+        hold.release()
+        await #expect(throws: CancellationError.self) { try await task.value }
+
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path).isEmpty, "hidden files included")
+        #expect(store.files.isEmpty)
+        #expect(store.lastError == nil)
+        #expect(try Data(contentsOf: source) == bytes)
+    }
+
+    @Test func aCancelledImportInABatchIsNotReportedAsAFailure() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let held = root.appendingPathComponent("held.mp3"), small = root.appendingPathComponent("small.mp3")
+        try Data(repeating: 4, count: 1000).write(to: held)
+        try Data(repeating: 5, count: 10).write(to: small)
+        let hold = try CoordinatedWriteHold(held)
+        defer { hold.release() }
+        let batch = Task { await store.importAll([held, small]) }
+
+        await waitForImport(store)
+        store.cancelImport(try #require(store.importing.first).id)
+        hold.release()
+        await batch.value
+
+        #expect(store.files.map(\.name) == ["small.mp3"])
+        #expect(store.lastError == nil)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == ["small.mp3"])
+    }
+
+    @Test func aSymlinkedImportedFolderListsTheURLsImportReturns() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = root.appendingPathComponent("Real Imported", isDirectory: true)
+        let imported = root.appendingPathComponent("Imported", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: imported, withDestinationURL: real)
+        let store = ImportedFilesStore(directory: imported)
+        store.freeSpace = { nil }
+        let source = root.appendingPathComponent("a.mp3")
+        try Data(repeating: 4, count: 1000).write(to: source)
+
+        let url = try await store.importFile(source)
+        #expect(url == store.directory.appendingPathComponent("a.mp3"))
+        #expect(store.files.map(\.url) == [url])
+        store.reload()
+        #expect(store.files.map(\.url) == [url])
     }
 
     #if os(iOS)
@@ -185,11 +368,11 @@ struct ImportedFilesStoreTests {
         defer { timeout.cancel() }
 
         PadDrop.receiveAudioBatch([audioProvider(named: "offline"), audioProvider(named: "big", url: big)]) { items in
-            store.importBatch(items)
+            await store.importBatch(items)
             completion.yield(1)
         }
         PadDrop.receiveAudioBatch([audioProvider(named: "small", url: small, ready: ready)]) { items in
-            store.importBatch(items)
+            await store.importBatch(items)
             completion.yield(2)
         }
 
@@ -262,7 +445,7 @@ struct ImportedFilesStoreTests {
         defer { timeout.cancel() }
 
         let accepted = PadDrop.receiveAudioBatch([wavProvider, fileURLProvider(notes), fileURLProvider(folder)]) { items in
-            store.importBatch(items)
+            await store.importBatch(items)
             finish.yield()
         }
 
@@ -302,7 +485,7 @@ struct ImportedFilesStoreTests {
         defer { timeout.cancel() }
 
         let accepted = PadDrop.receiveAudioBatch([provider]) { items in
-            store.importBatch(items)
+            await store.importBatch(items)
             finish.yield(items.count)
         }
 
@@ -313,6 +496,36 @@ struct ImportedFilesStoreTests {
         let imported = try #require(store.files.first)
         #expect(try Data(contentsOf: imported.url) == contents)
         #expect(store.lastError == nil)
+    }
+
+    @Test func aDropOnTheEditorOpensTheImportedCopy() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let mp3 = root.appendingPathComponent("source.mp3")
+        let bytes = Data(repeating: 3, count: 1000)
+        try bytes.write(to: mp3)
+        let (urls, opened) = AsyncStream<URL>.makeStream()
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(5))
+            opened.finish()
+        }
+        defer { timeout.cancel() }
+
+        PadDrop.receiveAudio([audioProvider(named: "drop", url: mp3)], into: store) {
+            opened.yield($0)
+        } failed: {
+            Issue.record("import failed: \($0)")
+            opened.finish()
+        }
+
+        var iterator = urls.makeAsyncIterator()
+        let url = try #require(await iterator.next(), "the drop opens an imported file")
+        #expect(url == store.directory.appendingPathComponent("drop.mp3"))
+        #expect(store.files.map(\.url) == [url])
+        #expect(try Data(contentsOf: url) == bytes)
+        #expect(FileManager.default.fileExists(atPath: mp3.path))
     }
 
     @Test func aDropWithNeitherAudioNorAFileURLIsRefused() {
