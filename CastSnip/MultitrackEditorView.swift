@@ -108,26 +108,8 @@ struct MultitrackEditorView: View {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
                 .disabled(model.plan == nil || model.isBusy)
                 .help("Auto Edit: Remove Silence, Remove Fillers, then Tighten, in one step (your Ferrite order)")
-            passMenu("Remove Silence", "speaker.slash", count: model.plan?.silenceMutes.count, run: model.removeSilence, clear: model.clearSilence,
-                     about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
-            passMenu("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
-                     run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
-                     about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
-            passMenu("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
-                     run: model.tighten, clear: model.clearTighten,
-                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
-                     canClear: model.tightenActive)
-            passMenu("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
-                     run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
-                     about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
-            passMenu("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
-                     run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
-                     about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
-            passMenu("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
-                     run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
-                     about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
-                     doneWord: "found")
-            contentMenu
+            cleanUpMenu
+            findMenu
             chaptersMenu
             notesMenu
         }
@@ -159,28 +141,61 @@ struct MultitrackEditorView: View {
         }
     }
 
-    private func passMenu(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
-                          about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
+    /// One pass inside Clean Up or Find: a submenu with Run (Run Again once done) and Clear.
+    private func passItems(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
+                           about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
         let done = (count ?? 0) > 0
         return Menu {
             Button(done ? "Run Again" : "Run") { run() }
             Button("Clear") { clear() }.disabled(!(canClear ?? done))
-            Divider()
-            SettingsLink { Text("Settings…") }
         } label: {
             Label(done ? "\(title) (\(count!))" : title, systemImage: icon)
-        } primaryAction: { run() }
-        .disabled(model.plan == nil || model.isBusy)
-        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); click to run again, or use the arrow to clear." : ""))
+        }
+        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); use Run Again, or Clear." : ""))
     }
 
-    /// Content: long restarts, edit cues and content sections (toggles here and in Settings).
-    private var contentMenu: some View {
-        let count = model.contentCount
+    /// Clean Up: the passes that work from the audio itself (silence, fillers, tighten).
+    private var cleanUpMenu: some View {
+        let total = model.cleanUpCount
+        return Menu {
+            passItems("Remove Silence", "speaker.slash", count: model.plan?.silenceMutes.count, run: model.removeSilence, clear: model.clearSilence,
+                      about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
+            passItems("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
+                      run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
+                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
+            passItems("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
+                      run: model.tighten, clear: model.clearTighten,
+                      about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
+                      canClear: model.tightenActive)
+            Divider()
+            Button("Run All Three") { model.autoEditAll() }
+            SettingsLink { Text("Settings…") }
+        } label: {
+            Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "wand.and.sparkles")
+        }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Clean Up: Remove Silence, Remove Fillers and Tighten, each with Run and Clear."
+              + (total > 0 ? " \(total) applied." : ""))
+    }
+
+    /// Find: the passes that work from the on-device transcript (false starts, repeats, flagged words, content).
+    private var findMenu: some View {
+        let total = model.findCount
         let store = model.contentPass
         return Menu {
-            Button(count > 0 ? "Run Again" : "Run") { model.detectContent() }
-            Button("Clear") { model.clearContent() }.disabled(count == 0)
+            passItems("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
+                      run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
+                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
+            passItems("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
+                      run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
+                      about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
+            passItems("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
+                      run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
+                      about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
+                      doneWord: "found")
+            passItems("Content", "text.badge.minus", count: model.contentCount, run: model.detectContent, clear: model.clearContent,
+                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first.",
+                      doneWord: "found")
             Divider()
             Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
             Toggle("Edit Cues" + (store.options.cuePhrases.isEmpty ? " (list empty)" : ""),
@@ -188,13 +203,14 @@ struct MultitrackEditorView: View {
             Toggle("Content Sections (meta talk)", isOn: Binding(get: { store.sections }, set: { store.sections = $0 }))
             Toggle("Crosstalk", isOn: Binding(get: { store.crosstalk }, set: { store.crosstalk = $0 }))
             Divider()
-            SettingsLink { Text("Edit Cues…") }
+            Button("Run All") { model.detectAllFindPasses() }
+            SettingsLink { Text("Settings…") }
         } label: {
-            Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
-        } primaryAction: { model.detectContent() }
+            Label(total > 0 ? "Find (\(total))" : "Find", systemImage: "magnifyingglass")
+        }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first."
-              + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
+        .help("Find: False Starts, Repeats, Flagged Words and Content from the on-device transcript, each with Run and Clear. Run All makes the transcript once and runs them all."
+              + (total > 0 ? " \(total) found." : ""))
     }
 
     /// Chapters: suggest chapter starts on the edited timeline, add one at the playhead, clear suggestions.
@@ -289,7 +305,7 @@ struct MultitrackEditorView: View {
         VStack(spacing: 12) {
             Image(systemName: "waveform").font(.system(size: 44)).foregroundStyle(.secondary)
             Text("Import both hosts' raw tracks").font(.title3)
-            Text("They open unedited. Then run Remove Silence, Remove Fillers and Tighten from the toolbar, in any order, and review each edit.")
+            Text("They open unedited. Then use Auto Edit, or the Clean Up and Find menus in the toolbar, in any order, and review each edit.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             Button("Import Tracks…") { importTracks() }.keyboardShortcut(.defaultAction)
                 .disabled(model.isBusy)
@@ -801,7 +817,7 @@ struct EditListView: View {
             Text("Time cut").tag(true)
         }
         .pickerStyle(.segmented)
-        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the toolbar) is what closes the gap. Time cut: removes the span from both tracks exactly.")
+        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the Clean Up menu) is what closes the gap. Time cut: removes the span from both tracks exactly.")
         .disabled(model.isBusy)
         if let note = model.gapStaysNote(e) {
             Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
