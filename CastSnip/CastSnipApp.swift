@@ -161,6 +161,9 @@ struct CastSnipApp: App {
                         #endif
                     }
                     Button("Don't Save", role: .destructive) {
+                        #if os(iOS)
+                        EditDrafts.shared.resolve(for: podcastAudioFile.podcast.url)
+                        #endif
                         if let pendingAction {
                             perform(pendingAction)
                         }
@@ -361,6 +364,9 @@ struct CastSnipApp: App {
         await DocumentLoad.settle(url, wanted: { fileURL }, loaded: { podcastAudioFile.podcast.url }) { target in
             await podcastAudioFile.loadPodcast(from: target)
         }
+        #if os(iOS)
+        padDidLoad()
+        #endif
     }
 
     /// The window's content: the editor, plus on iPad the navigation bar (Settings, Undo,
@@ -577,7 +583,11 @@ struct CastSnipApp: App {
     @discardableResult
     func write(to url: URL, includeTags: Bool? = nil, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
         do {
+            #if os(iOS)
+            let tag = try EditDrafts.shared.save(podcastAudioFile, to: url, includeTags: includeTags ?? tagging.includeTags)
+            #else
             let tag = try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
+            #endif
             didSaveTags(tag)
             #if os(macOS)
             NSApp.keyWindow?.isDocumentEdited = false

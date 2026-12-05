@@ -59,6 +59,7 @@ final class ImportedFilesStore {
     nonisolated static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
 
     let directory: URL
+    let drafts: EditDrafts
     private(set) var files: [ImportedFile] = []
     /// Imports whose file is still being read.
     private(set) var importing: [Importing] = []
@@ -75,9 +76,10 @@ final class ImportedFilesStore {
         return values?.volumeAvailableCapacityForImportantUsage
     }
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, drafts: EditDrafts? = nil) {
         self.directory = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Imported", isDirectory: true)
+        self.drafts = drafts ?? .shared
         reload()
     }
 
@@ -249,9 +251,11 @@ final class ImportedFilesStore {
         }
     }
 
-    /// Deletes an imported file.
+    /// Deletes an imported file and its draft.
     func remove(_ file: ImportedFile) {
-        try? FileManager.default.removeItem(at: file.url)
+        if (try? FileManager.default.removeItem(at: file.url)) != nil {
+            drafts.resolve(for: file.url)
+        }
         reload()
     }
 
