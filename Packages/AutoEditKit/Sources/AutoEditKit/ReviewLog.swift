@@ -57,6 +57,8 @@ public struct ReviewLog: Codable, Sendable {
     public var tightenApplied: Bool?
     /// Saved Tighten cuts, empty when none were made and nil in older files.
     public var tightenCuts: [Cut]?
+    /// Pauses the user restored. Nil in older files.
+    public var tightenOverrides: [TightenOverride]?
     /// Security-scoped bookmarks to the two tracks (set by the app), so a saved
     /// edit can be reopened without choosing the files again.
     public var trackBookmarks: [Data]?
@@ -149,6 +151,7 @@ public struct ReviewLog: Codable, Sendable {
         silenceApplied = !plan.silenceMutes.isEmpty
         tightenApplied = !plan.tightenCuts.isEmpty
         tightenCuts = plan.tightenCuts
+        tightenOverrides = plan.tightenOverrides.isEmpty ? nil : plan.tightenOverrides
         gaps = plan.gaps
         moves = plan.moves
         trackOffsetDB = plan.trackOffsetDB

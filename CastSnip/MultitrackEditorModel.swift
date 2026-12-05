@@ -107,6 +107,7 @@ final class MultitrackEditorModel {
         let gaps: [Gap]
         let cuts: [Cut]
         let tightenCuts: [Cut]
+        let tightenOverrides: [TightenOverride]
         let thresholdDB: Double
         let minimumPauseSeconds: Double
         let keptPauseSeconds: Double
@@ -121,6 +122,7 @@ final class MultitrackEditorModel {
                 return Cut(startFrame: edit.startFrame, endFrame: edit.endFrame)
             }
             tightenCuts = plan.tightenCuts
+            tightenOverrides = plan.tightenOverrides
             thresholdDB = settings.tightenThresholdDB
             minimumPauseSeconds = settings.minimumPauseSeconds
             keptPauseSeconds = settings.keptPauseSeconds
@@ -167,14 +169,50 @@ final class MultitrackEditorModel {
             selectedMoveID = nil
             selectedGapID = nil
             selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
         }
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
-    var selectedMoveID: UUID? { didSet { if selectedMoveID != nil { selectedChapterID = nil } } }
-    var selectedGapID: UUID? { didSet { if selectedGapID != nil { selectedChapterID = nil } } }
+    var selectedMoveID: UUID? {
+        didSet { if selectedMoveID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+    }
+    var selectedGapID: UUID? {
+        didSet { if selectedGapID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+    }
+    /// A tightened pause (source range) selected on the lanes while Tightened is on.
+    var selectedTightenCut: Cut? {
+        didSet {
+            guard selectedTightenCut != nil else { return }
+            selectedTightenOverrideID = nil
+            selectedEditID = nil
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedChapterID = nil
+        }
+    }
+    /// A pause the user restored, selected so it can be released.
+    var selectedTightenOverrideID: UUID? {
+        didSet {
+            guard selectedTightenOverrideID != nil else { return }
+            selectedTightenCut = nil
+            selectedEditID = nil
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedChapterID = nil
+        }
+    }
     /// Selected chapter mark (mutually exclusive with an edit, a moved clip or room).
     var selectedChapterID: UUID? {
-        didSet { if selectedChapterID != nil { selectedEditID = nil; selectedMoveID = nil; selectedGapID = nil } }
+        didSet {
+            if selectedChapterID != nil {
+                selectedEditID = nil
+                selectedMoveID = nil
+                selectedGapID = nil
+                selectedTightenCut = nil
+                selectedTightenOverrideID = nil
+            }
+        }
     }
     /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
     var showChapters = true
@@ -332,6 +370,10 @@ final class MultitrackEditorModel {
         }
         if !plan.silenceMutes.isEmpty { parts.append("\(plan.silenceMutes.count) silences") }
         if !plan.tightenCuts.isEmpty { parts.append("\(plan.tightenCuts.count) pauses tightened") }
+        if !plan.tightenOverrides.isEmpty {
+            let kept = plan.tightenOverrides.count
+            parts.append("\(kept) pause\(kept == 1 ? "" : "s") kept")
+        }
         if exportTightensPauses { parts.append("Pauses will be tightened on export (Settings → Auto Edit)") }
         let fillers = plan.edits.filter { $0.kind == .filler }
         if !fillers.isEmpty { parts.append("\(fillers.filter(\.isEnabled).count)/\(fillers.count) fillers removed") }
@@ -384,6 +426,8 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        selectedTightenCut = nil
+        selectedTightenOverrideID = nil
         tightenActive = false
         lastTighten = nil
         exported = false
@@ -411,6 +455,7 @@ final class MultitrackEditorModel {
                     guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
                             || !(saved.log.moves ?? []).isEmpty || !(saved.log.gaps ?? []).isEmpty
                             || saved.log.silenceApplied == true || saved.log.tightenApplied == true
+                            || !(saved.log.tightenOverrides ?? []).isEmpty
                             || saved.log.notes != nil
                             || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 }) else { return false }
                     return restore ?? Self.askToContinue(saved.log)
@@ -464,8 +509,10 @@ final class MultitrackEditorModel {
     private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil) {
         if undoable, let old = plan {
             let oldTighten = tightenActive
+            // Restoring a pause refreshes this after the snapshot is taken.
+            let oldSnapshot = lastTighten
             undoManager?.registerUndo(withTarget: self) { target in
-                target.restore(old, tightenActive: oldTighten)
+                target.restore(old, tightenActive: oldTighten, lastTighten: oldSnapshot)
             }
             if let actionName { undoManager?.setActionName(actionName) }
         }
@@ -475,16 +522,20 @@ final class MultitrackEditorModel {
         scheduleTopicMatch()
     }
 
-    private func restore(_ old: EditPlan, tightenActive: Bool) {
+    private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
         let current = plan
         let currentTighten = self.tightenActive
+        let currentSnapshot = self.lastTighten
         self.tightenActive = tightenActive
+        self.lastTighten = lastTighten
         plan = old
         player?.update(old)
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
-            undoManager?.registerUndo(withTarget: self) { $0.restore(current, tightenActive: currentTighten) }
+            undoManager?.registerUndo(withTarget: self) {
+                $0.restore(current, tightenActive: currentTighten, lastTighten: currentSnapshot)
+            }
         }
     }
 
@@ -554,8 +605,54 @@ final class MultitrackEditorModel {
         guard var p = plan else { return }
         p.tightenCuts = []
         p.updateSegments()
+        selectedTightenCut = nil
         setPlan(p, actionName: "Clear Tighten")
         tightenActive = false
+    }
+
+    /// Put one tightened pause back and remember it, so a later Tighten leaves it alone.
+    /// Other tighten cuts stay. One undo step.
+    func restoreTightenCut(_ cut: Cut) {
+        guard !isBusy, var p = plan, let i = p.tightenCuts.firstIndex(of: cut) else { return }
+        p.tightenCuts.remove(at: i)
+        let kept = TightenOverride(startFrame: cut.startFrame, endFrame: cut.endFrame)
+        p.tightenOverrides.append(kept)
+        p.updateSegments()
+        setPlan(p, actionName: "Restore Pause")
+        selectedTightenOverrideID = kept.id
+        refreshTightenSnapshot()
+    }
+
+    func restoreSelectedTightenCut() {
+        guard let cut = selectedTightenCut else { return }
+        restoreTightenCut(cut)
+    }
+
+    /// Forget one kept pause. The audio stays until the next Tighten, which may cut it again.
+    func removeTightenOverride(_ id: UUID) {
+        guard !isBusy, var p = plan, p.tightenOverrides.contains(where: { $0.id == id }) else { return }
+        p.tightenOverrides.removeAll { $0.id == id }
+        p.updateSegments()
+        setPlan(p, actionName: "Remove Kept Pause")
+        if selectedTightenOverrideID == id { selectedTightenOverrideID = nil }
+        refreshTightenSnapshot()
+    }
+
+    /// Forget every kept pause. Active cuts stay until the next Tighten.
+    func clearTightenOverrides() {
+        guard !isBusy, var p = plan, !p.tightenOverrides.isEmpty else { return }
+        p.tightenOverrides = []
+        p.updateSegments()
+        setPlan(p, actionName: "Clear Kept Pauses")
+        selectedTightenOverrideID = nil
+        refreshTightenSnapshot()
+    }
+
+    /// The export banner compares the plan to the last Tighten. Restoring or releasing
+    /// a pause does not change what a new pass would detect, so the snapshot moves with it.
+    private func refreshTightenSnapshot() {
+        guard tightenActive, let plan else { return }
+        lastTighten = TightenInputs(plan, settings: plan.settings)
     }
 
     /// Record the inputs and cuts after Tighten runs or a tightened review opens.
@@ -1931,7 +2028,8 @@ final class MultitrackEditorModel {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
-                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || tightenActive else { return }
+                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || tightenActive
+                || !plan.tightenOverrides.isEmpty else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         do {

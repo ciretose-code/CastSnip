@@ -74,6 +74,23 @@ public struct Cut: Codable, Sendable, Equatable {
     public init(startFrame: Int64, endFrame: Int64) { self.startFrame = startFrame; self.endFrame = endFrame }
 }
 
+/// A pause the user put back. Tighten will not cut a range that overlaps it.
+public struct TightenOverride: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var startFrame: Int64
+    public var endFrame: Int64
+    public init(id: UUID = UUID(), startFrame: Int64, endFrame: Int64) {
+        self.id = id
+        self.startFrame = startFrame
+        self.endFrame = endFrame
+    }
+
+    /// Half-open ranges overlap. Touching at one frame does not.
+    public func overlaps(_ cut: Cut) -> Bool {
+        startFrame < cut.endFrame && cut.startFrame < endFrame
+    }
+}
+
 /// One piece of the output timeline: a span of the sources, or inserted silence
 /// (`gapFrames > 0`, with `sourceStart == sourceEnd` = where it was inserted).
 public struct Segment: Codable, Sendable, Equatable {
@@ -246,6 +263,8 @@ public struct EditPlan: Codable, Sendable {
     public var modelID: String?
     public var silenceMutes: [Mute] = []
     public var tightenCuts: [Cut] = []
+    /// Pauses the user restored. A later Tighten drops any cut that overlaps one.
+    public var tightenOverrides: [TightenOverride] = []
     public var edits: [ReviewEdit] = []
     /// Inserted silence (both tracks) and moved pieces of one track.
     public var gaps: [Gap] = []
@@ -286,7 +305,7 @@ public struct EditPlan: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case sources, settings, modelID, silenceMutes, tightenCuts, edits, gaps, moves, deletedEdits, chapters,
+        case sources, settings, modelID, silenceMutes, tightenCuts, tightenOverrides, edits, gaps, moves, deletedEdits, chapters,
              segments, totalFrames, trackGainDB, trackOffsetDB
     }
 
@@ -298,6 +317,7 @@ public struct EditPlan: Codable, Sendable {
         modelID = try c.decodeIfPresent(String.self, forKey: .modelID)
         silenceMutes = try c.decode([Mute].self, forKey: .silenceMutes)
         tightenCuts = try c.decode([Cut].self, forKey: .tightenCuts)
+        tightenOverrides = try c.decodeIfPresent([TightenOverride].self, forKey: .tightenOverrides) ?? []
         edits = try c.decode([ReviewEdit].self, forKey: .edits)
         gaps = try c.decode([Gap].self, forKey: .gaps)
         moves = try c.decode([Move].self, forKey: .moves)
@@ -351,6 +371,13 @@ public struct EditPlan: Codable, Sendable {
             covered += min(e.endFrame, m.endFrame) - max(e.startFrame, m.startFrame)
         }
         return Double(covered) / Double(e.endFrame - e.startFrame)
+    }
+
+    /// Cuts that do not overlap a pause the user asked to keep.
+    /// Touching at one frame is not an overlap: ranges are half-open.
+    func applyingTightenOverrides(to cuts: [Cut]) -> [Cut] {
+        guard !tightenOverrides.isEmpty else { return cuts }
+        return cuts.filter { cut in !tightenOverrides.contains { $0.overlaps(cut) } }
     }
 
     /// Every active shared cut, sorted and merged.
@@ -505,6 +532,7 @@ public final class AutoEditSession: @unchecked Sendable {
         p.moves = log.moves ?? []
         p.chapters = log.restoredChapters()
         p.tightenCuts = log.tightenCuts ?? []
+        p.tightenOverrides = log.tightenOverrides ?? []
         p.updateSegments()
         if log.tightenCuts == nil, log.tightenApplied ?? true { p = tighten(p) }
         return p
@@ -604,9 +632,10 @@ public final class AutoEditSession: @unchecked Sendable {
     }
 
     /// Tighten: replaces the tighten layer from the plan's current mutes.
+    /// A pause the user restored stays restored.
     public func tighten(_ plan: EditPlan) -> EditPlan {
         var p = plan
-        p.tightenCuts = tightenCuts(plan)
+        p.tightenCuts = p.applyingTightenOverrides(to: tightenCuts(plan))
         p.updateSegments()
         return p
     }

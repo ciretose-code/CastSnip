@@ -188,16 +188,40 @@ struct TrackLanesView: View {
             }
         }
 
-        // Tightened pauses (time removed from both tracks): striped bands
-        for c in plan.tightenCuts where model.showTightened && visible(c.startFrame, c.endFrame) {
-            let r = CGRect(x: xs(c.startFrame), y: lanesTop, width: max(1, xs(c.endFrame) - xs(c.startFrame)), height: lanesBottom - lanesTop)
-            ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(0.12)))
-            var stripes = Path()
-            var sx = r.minX - r.height
-            while sx < r.maxX { stripes.move(to: CGPoint(x: sx, y: r.maxY)); stripes.addLine(to: CGPoint(x: sx + r.height, y: r.minY)); sx += 8 }
-            ctx.drawLayer { layer in
-                layer.clip(to: Path(r))
-                layer.stroke(stripes, with: .color(EditPalette.cut.opacity(0.25)), lineWidth: 1)
+        // Tightened pauses (time removed from both tracks): striped bands.
+        // A pause the user restored is a dashed band over the audio that is back.
+        if model.showTightened {
+            func band(_ start: Int64, _ end: Int64) -> CGRect? {
+                guard visible(start, end) else { return nil }
+                return CGRect(x: xs(start), y: lanesTop, width: max(1, xs(end) - xs(start)), height: lanesBottom - lanesTop)
+            }
+            func stripes(in r: CGRect, opacity: Double) {
+                var path = Path()
+                var sx = r.minX - r.height
+                while sx < r.maxX {
+                    path.move(to: CGPoint(x: sx, y: r.maxY))
+                    path.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                    sx += 8
+                }
+                ctx.drawLayer { layer in
+                    layer.clip(to: Path(r))
+                    layer.stroke(path, with: .color(EditPalette.cut.opacity(opacity)), lineWidth: 1)
+                }
+            }
+            for c in plan.tightenCuts {
+                guard let r = band(c.startFrame, c.endFrame) else { continue }
+                let selected = model.selectedTightenCut == c
+                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.22 : 0.12)))
+                stripes(in: r, opacity: selected ? 0.45 : 0.25)
+                if selected { ctx.stroke(Path(r), with: .color(EditPalette.cut), lineWidth: 1.5) }
+            }
+            for o in plan.tightenOverrides {
+                guard let r = band(o.startFrame, o.endFrame) else { continue }
+                let selected = model.selectedTightenOverrideID == o.id
+                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.10 : 0.05)))
+                stripes(in: r, opacity: 0.12)
+                ctx.stroke(Path(r), with: .color(EditPalette.cut.opacity(selected ? 1 : 0.55)),
+                           style: StrokeStyle(lineWidth: selected ? 1.5 : 1, dash: [4, 3]))
             }
         }
 
@@ -548,10 +572,20 @@ private struct LaneInteraction: NSViewRepresentable {
                           .enumerated().first(where: { i, _ in plan.segments.filter(\.isGap).firstIndex(of: seg) == i })?.element {
                 model.selectedEditID = nil
                 model.selectedGapID = g.id
+            } else if model.showTightened, let plan = model.plan,
+                      let cut = plan.tightenCuts.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+                model.selectedTightenCut = cut
+                model.seek(to: t)
+            } else if model.showTightened, let plan = model.plan,
+                      let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+                model.selectedTightenOverrideID = kept.id
+                model.seek(to: t)
             } else {
                 model.selectedEditID = nil
                 model.selectedMoveID = nil
                 model.selectedGapID = nil
+                model.selectedTightenCut = nil
+                model.selectedTightenOverrideID = nil
                 model.seek(to: t)
                 if event.clickCount >= 2 { model.play(from: t) }
             }
