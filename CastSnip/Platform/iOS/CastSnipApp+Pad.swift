@@ -59,20 +59,24 @@ extension CastSnipApp {
     func receive(_ url: URL) {
         guard url.isFileURL else { return }
         pad.restoreGate.noteIncoming()
-        do {
-            let copy = try ImportedFilesStore.shared.importFile(url)
-            switch PadNavigation.incoming(copy) {
-            case .openInEditor(let file):
-                ImportedFilesStore.shared.highlighted = nil
-                leaveEpisode(then: .open(file))
-            case .showInImported(let file):
-                ImportedFilesStore.shared.highlighted = file
-                pad.show("Imported \(file.lastPathComponent)")
-                leaveEpisode(then: .close)
+        Task {
+            do {
+                let copy = try await ImportedFilesStore.shared.importFile(url)
+                switch PadNavigation.incoming(copy) {
+                case .openInEditor(let file):
+                    ImportedFilesStore.shared.highlighted = nil
+                    leaveEpisode(then: .open(file))
+                case .showInImported(let file):
+                    ImportedFilesStore.shared.highlighted = file
+                    pad.show("Imported \(file.lastPathComponent)")
+                    leaveEpisode(then: .close)
+                }
+            } catch is CancellationError {
+                // The import was cancelled from the Imported list.
+            } catch {
+                ImportedFilesStore.shared.lastError = error.localizedDescription
+                pad.show(error.localizedDescription)
             }
-        } catch {
-            ImportedFilesStore.shared.lastError = error.localizedDescription
-            pad.show(error.localizedDescription)
         }
     }
 
@@ -95,13 +99,17 @@ extension CastSnipApp {
         }
     }
 
-    /// A file picked or dropped: copy it in (unless it's already ours), then open the copy.
+    /// A file picked or dropped: copy it in the background (unless it's already ours), then open it.
     func importAndOpen(_ url: URL) {
         if Self.isOwnFile(url) { request(.open(url)); return }
-        do {
-            request(.open(try ImportedFilesStore.shared.importFile(url)))
-        } catch {
-            podcastAudioFile.errorMessage = error.localizedDescription
+        Task {
+            do {
+                request(.open(try await ImportedFilesStore.shared.importFile(url)))
+            } catch is CancellationError {
+                // The import was cancelled from the Imported list.
+            } catch {
+                podcastAudioFile.errorMessage = error.localizedDescription
+            }
         }
     }
 

@@ -40,7 +40,7 @@ struct ImportedListView: View {
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
 
-            if store.files.isEmpty {
+            if store.files.isEmpty && store.importing.isEmpty {
                 ContentUnavailableView {
                     Label("Nothing imported yet", systemImage: "tray")
                 } description: {
@@ -49,10 +49,13 @@ struct ImportedListView: View {
                 .frame(maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
-                    List(store.files) { f in
-                        row(f)
-                            .id(f.url)
-                            .listRowBackground(store.highlighted == f.url ? Color.accentColor.opacity(0.15) : nil)
+                    List {
+                        ForEach(store.importing) { item in importingRow(item) }
+                        ForEach(store.files) { f in
+                            row(f)
+                                .id(f.url)
+                                .listRowBackground(store.highlighted == f.url ? Color.accentColor.opacity(0.15) : nil)
+                        }
                     }
                     .onChange(of: store.highlighted, initial: true) { _, url in
                         if let url { withAnimation { proxy.scrollTo(url, anchor: .center) } }
@@ -67,7 +70,7 @@ struct ImportedListView: View {
         }
         .onAppear { store.reload() }
         .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
-            PadDrop.receiveAudioBatch(providers) { store.importBatch($0) }
+            PadDrop.receiveAudioBatch(providers) { await store.importBatch($0) }
         }
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3).padding(8)
             .opacity(isTargeted ? 0.7 : 0).allowsHitTesting(false))
@@ -111,6 +114,18 @@ struct ImportedListView: View {
         }
     }
 
+    /// A file still being read in, with Cancel.
+    private func importingRow(_ item: ImportedFilesStore.Importing) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(item.name).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Button("Cancel") { store.cancelImport(item.id) }
+                .buttonStyle(.borderless)
+        }
+        .accessibilityIdentifier("importing-\(item.name)")
+    }
+
     private var actions: some View {
         HStack(spacing: 12) {
             if selecting {
@@ -140,7 +155,7 @@ struct ImportedListView: View {
     }
 
     private func importAll(_ urls: [URL]) {
-        store.importAll(urls)
+        Task { await store.importAll(urls) }
     }
 }
 
@@ -186,18 +201,30 @@ struct ImportedFilesSettingsView: View {
 /// only during the callback, so it is copied to a holding folder first, then imported.
 /// An item that carries only a file URL is copied from that URL when it names an audio file.
 enum PadDrop {
+    /// A drop on the editor: the file is imported while its holding copy still exists, then the
+    /// app's copy opens. An import error goes to `failed`.
     @MainActor
-    static func receiveAudio(_ providers: [NSItemProvider], then open: @escaping @MainActor (URL) -> Void) {
+    static func receiveAudio(_ providers: [NSItemProvider], into store: ImportedFilesStore,
+                             then open: @escaping @MainActor (URL) -> Void,
+                             failed: @escaping @MainActor (String) -> Void) {
         receiveAudioBatch(providers) { items in
-            for case .file(let url) in items { open(url) }
+            for case .file(let url) in items {
+                do {
+                    open(try await store.importFile(url))
+                } catch is CancellationError {
+                    // The import was cancelled from the Imported list.
+                } catch {
+                    failed(error.localizedDescription)
+                }
+            }
         }
     }
 
-    /// Starts loading during the drop. Staged files are available until `finish` returns.
+    /// Starts loading during the drop. Staged files are available until `finish` (and any import it awaits) returns.
     @MainActor
     @discardableResult
     static func receiveAudioBatch(_ providers: [NSItemProvider],
-                                  then finish: @escaping @MainActor ([ImportedFilesStore.BatchItem]) -> Void) -> Bool {
+                                  then finish: @escaping @MainActor ([ImportedFilesStore.BatchItem]) async -> Void) -> Bool {
         // A nil type means the provider offers a file URL without an audio type.
         let accepted = providers.compactMap { provider -> (NSItemProvider, String?)? in
             if let type = PadNavigation.dropAudioTypeIdentifiers.first(where: provider.hasItemConformingToTypeIdentifier) {
@@ -217,7 +244,7 @@ enum PadDrop {
                     remaining -= 1
                     guard remaining == 0 else { return }
                     let batch = items.compactMap { $0 }
-                    finish(batch)
+                    await finish(batch)
                     for case .file(let url) in batch {
                         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                     }

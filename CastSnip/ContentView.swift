@@ -495,7 +495,11 @@ struct ContentView: View {
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
         #if os(iOS)
-        PadDrop.receiveAudio(Array(providers.prefix(1))) { url in openPodcast(url) }
+        PadDrop.receiveAudio(Array(providers.prefix(1)), into: .shared) { url in
+            openPodcast(url)
+        } failed: {
+            podcastAudioFile.errorMessage = $0
+        }
         return !providers.isEmpty
         #else
         guard let provider = providers.first else { return false }
