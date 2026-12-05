@@ -32,6 +32,20 @@ struct HouseStyleTests {
         #expect(ArtPrompt(chapterTitle: "Same", topicHeading: "same").playgroundConcepts.count == 2)
     }
 
+    @Test func playgroundPromptReplacesOnlyThePlaygroundStyleConcept() {
+        #expect(ArtPrompt.housePlaygroundPrompt == "Flat geometric vector poster art in deep purple, green, amber and red on charcoal")
+        let base = ArtPrompt(chapterTitle: "Truck Brakes", topicHeading: "Trailer brakes", style: "Pencil sketch on cream paper. Loose lines.")
+        #expect(base.playgroundConcepts == ["Truck Brakes", "Trailer brakes", ArtPrompt.housePlaygroundPrompt])
+        var p = base
+        p.playgroundPrompt = "  Bold flat sticker art  "
+        #expect(p.playgroundConcepts == ["Truck Brakes", "Trailer brakes", "Bold flat sticker art"])
+        #expect(p.text == base.text && p.chatText() == base.chatText() && !p.text.contains("sticker"))
+        p.playgroundPrompt = String(repeating: "x", count: 300)
+        #expect(p.playgroundConcepts.last?.count == 160)
+        p.playgroundPrompt = "   "
+        #expect(p.playgroundConcepts == base.playgroundConcepts)
+    }
+
     @Test func playgroundImageBecomesAGeneratedCandidate() throws {
         let png = TestImages.png(TestImages.make(width: 1024, height: 1024, seed: 5))
         let c = try ArtCandidate.generated(png, rank: 4, generator: "imageplayground:illustration", prompt: "Truck Brakes")
