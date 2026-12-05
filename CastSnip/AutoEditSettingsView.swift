@@ -63,7 +63,7 @@ struct AutoEditSettingsView: View {
                 number("Target level", $store.settings.levelTargetDB, "dB", 0)
                 number("Maximum boost", $store.settings.levelMaxBoostDB, "dB", 0)
             } header: { Text("Levels") } footer: {
-                Text("Brings each host's speech to the target loudness for playback and export, never pushing peaks above −1 dB. Silences are ignored when measuring.")
+                Text("Brings each host's speech to the target loudness for playback and export. Silences are ignored when measuring. Click the dB under a track's mic in the editor to add gain after leveling and its −1 dB peak ceiling. With Level tracks off, only your gain applies.")
             }
             FlaggedWordsSection()
             EditCuesSection()

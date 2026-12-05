@@ -212,6 +212,13 @@ public final class EditPlayer: @unchecked Sendable {
     /// Per-track solo/mute: gains[0] for A, gains[1] for B.
     public func setTrackGains(_ g: [Float]) { lock.withLock { gains = g } }
 
+    /// Change the per-track linear levels (leveling plus the user's offset) at the current
+    /// position in the loaded plan or preview.
+    public func setLevels(_ level: [Float]) {
+        guard level.count == 2 else { return }
+        lock.withLock { snapshot.level = level }
+    }
+
     /// Play from a source frame; optionally stop at source frame `until`. `original` ignores all edits.
     public func play(from frame: Int64, until: Int64? = nil, original: Bool = false) throws {
         try startPlayback {
@@ -253,9 +260,9 @@ public final class EditPlayer: @unchecked Sendable {
         lock.withLock { cursor = bypass ? max(0, frame) : (snapshot.plan?.outputFrame(ofSource: max(0, frame)) ?? 0); segIndex = 0 }
     }
 
-    /// Test hook: pull `frames` output frames from the start, without an audio device.
-    func renderForTesting(frames: Int) -> [Float] {
-        lock.withLock { cursor = 0; stopAt = nil; bypass = false; segIndex = 0; playing = true }
+    /// Pull `frames` from the start without an audio device. `original` renders as Play Original.
+    func renderForTesting(frames: Int, original: Bool = false) -> [Float] {
+        lock.withLock { cursor = 0; stopAt = nil; bypass = original; segIndex = 0; playing = true }
         var out = [Float](repeating: 0, count: frames)
         var l = [Float](repeating: 0, count: 512), r = [Float](repeating: 0, count: 512)
         var done = 0

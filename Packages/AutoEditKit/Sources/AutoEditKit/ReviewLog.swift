@@ -69,6 +69,8 @@ public struct ReviewLog: Codable, Sendable {
     public var chapters: [ChapterRecord]?
     /// The attached episode notes (topics and links; file name and SHA-256), nil if none.
     public var notes: EpisodeNotes?
+    /// The user's per-track gain offsets in dB, applied after leveling. Older files default to 0 dB on both tracks.
+    public var trackOffsetDB: [Double]?
 
     /// One chapter mark as a label. `label`:
     /// - `accepted`: a real chapter start (where the user left it; `moved` = timing corrected)
@@ -146,6 +148,7 @@ public struct ReviewLog: Codable, Sendable {
         tightenApplied = !plan.tightenCuts.isEmpty
         gaps = plan.gaps
         moves = plan.moves
+        trackOffsetDB = plan.trackOffsetDB
         chapters = plan.sortedChapters.map { m in
             let out = Double(plan.outputFrame(of: m)) / plan.sampleRate
             let proposed = plan.proposedOutputFrame(of: m).map { Double($0) / plan.sampleRate }

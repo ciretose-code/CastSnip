@@ -260,6 +260,180 @@ final class LevelingTests: XCTestCase {
     }
 }
 
+final class TrackGainTests: XCTestCase {
+    private let rate = 16000.0
+
+    private func tone(_ n: Int, _ amp: Double) -> [Float] {
+        (0..<n).map { Float(amp * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+    }
+
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func session(_ a: [Float], _ b: [Float], in dir: URL) throws -> AutoEditSession {
+        let ua = dir.appendingPathComponent("a.wav"), ub = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(a, rate: rate, to: ua)
+        try AutoEditSession.writeWAV(b, rate: rate, to: ub)
+        return try AutoEditSession.forTesting(tracks: [ua, ub])
+    }
+
+    func testOffsetIsAddedAfterLevelingInTheRenderedMix() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = tone(32000, 0.02), b = tone(32000, 0.2)
+        let session = try session(a, b, in: dir)
+        var settings = AutoEditSettings()
+        settings.levelTracks = true
+        var plan = session.rawPlan(settings)
+        let auto = plan.trackGainDB
+        plan.setOffsetDB(0, 6)
+        plan.setOffsetDB(1, -6)
+
+        XCTAssertEqual(plan.trackGainDB, auto)
+        XCTAssertEqual(plan.effectiveGainDB(0), auto[0] + 6, accuracy: 1e-12)
+        let gainA = Float(pow(10, (auto[0] + 6) / 20))
+        let gainB = Float(pow(10, (auto[1] - 6) / 20))
+        let leveledURL = dir.appendingPathComponent("leveled.wav")
+        try session.render(plan, to: .mix(url: leveledURL))
+        let leveledMix = try AudioIO.decodeMono(leveledURL).samples
+        for i in [401, 1203, 20017] {
+            XCTAssertEqual(leveledMix[i], a[i] * gainA + b[i] * gainB, accuracy: 1e-6)
+        }
+        XCTAssertEqual(session.renderTrack(0, plan: plan)[401], a[401] * gainA, accuracy: 1e-7)
+
+        var unleveled = session.rawPlan(AutoEditSettings())
+        unleveled.setOffsetDB(0, 6)
+        XCTAssertEqual(unleveled.trackGainDB, [0, 0])
+        let unleveledURL = dir.appendingPathComponent("unleveled.wav")
+        try session.render(unleveled, to: .mix(url: unleveledURL))
+        let unleveledMix = try AudioIO.decodeMono(unleveledURL).samples
+        let offsetGain = Float(pow(10, 6.0 / 20))
+        for i in [401, 1203, 20017] {
+            XCTAssertEqual(unleveledMix[i], 0.5 * (a[i] * offsetGain + b[i]), accuracy: 1e-6)
+        }
+        XCTAssertEqual(session.relevel(plan).trackOffsetDB, [6, -6])
+
+        plan.trackGainDB = [3]
+        plan.trackOffsetDB = []
+        XCTAssertEqual(session.renderTrack(1, plan: plan).count, Int(plan.outputFrames))
+    }
+
+    func testPlayerMatchesRenderWithOffsets() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = tone(32000, 0.02), b = tone(32000, 0.2)
+        let session = try session(a, b, in: dir)
+        let player = try EditPlayer(session: session)
+        for level in [false, true] {
+            var settings = AutoEditSettings()
+            settings.levelTracks = level
+            var plan = session.rawPlan(settings)
+            plan.setOffsetDB(0, 6)
+            plan.setOffsetDB(1, -6)
+            let scale: Float = level ? 1 : 0.5
+            let offline = zip(session.renderTrack(0, plan: plan), session.renderTrack(1, plan: plan))
+                .map { scale * ($0 + $1) }
+            player.update(plan)
+            let live = player.renderForTesting(frames: offline.count)
+            XCTAssertLessThan(try XCTUnwrap(zip(live, offline).map { abs($0 - $1) }.max()), 1e-5)
+
+            let gains = plan.trackGains
+            let rawMix = zip(a, b).map { scale * ($0 * gains[0] + $1 * gains[1]) }
+            let original = player.renderForTesting(frames: rawMix.count, original: true)
+            XCTAssertLessThan(try XCTUnwrap(zip(original, rawMix).map { abs($0 - $1) }.max()), 1e-5)
+        }
+    }
+
+    func testSetLevelsKeepsPositionAndLoadedPlan() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try session(tone(16000, 0.02), tone(16000, 0.2), in: dir)
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.gaps = [Gap(atFrame: 4000, lengthFrames: 2000)]
+        plan.updateSegments()
+        let player = try EditPlayer(session: session)
+        player.update(plan)
+        _ = player.renderForTesting(frames: 4512)
+
+        var louder = plan
+        louder.setOffsetDB(0, 6)
+        player.setLevels(louder.trackGains)
+        XCTAssertEqual(player.position, 4000)
+        XCTAssertEqual(player.outputPosition, 4512)
+
+        let offline = zip(session.renderTrack(0, plan: louder), session.renderTrack(1, plan: louder))
+            .map { 0.5 * ($0 + $1) }
+        let live = player.renderForTesting(frames: Int(louder.outputFrames))
+        XCTAssertLessThan(try XCTUnwrap(zip(live, offline).map { abs($0 - $1) }.max()), 1e-5)
+        player.setLevels([1])
+        XCTAssertEqual(player.renderForTesting(frames: live.count), live)
+    }
+
+    func testPlanWithoutOffsetDecodesAtZeroAndShortArraysAreSafe() throws {
+        var plan = EditPlan(sources: [SourceInfo(path: "a", sha256: "", sampleRate: 1000, frames: 10_000),
+                                      SourceInfo(path: "b", sha256: "", sampleRate: 1000, frames: 10_000)],
+                            settings: AutoEditSettings(), totalFrames: 10_000)
+        plan.setOffsetDB(0, 6)
+        plan.setOffsetDB(1, -3)
+        let data = try JSONEncoder().encode(plan)
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(EditPlan.self, from: data).trackOffsetDB, [6, -3])
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "trackOffsetDB")
+        let older = try decoder.decode(EditPlan.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(older.trackOffsetDB, [0, 0])
+        XCTAssertEqual(older.trackGains, [1, 1])
+        XCTAssertEqual(older.segments, plan.segments)
+        XCTAssertEqual(older.outputFrames, plan.outputFrames)
+        json["trackOffsetDB"] = [4.0]
+        let short = try decoder.decode(EditPlan.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(short.trackOffsetDB, [4, 0])
+
+        plan.trackGainDB = [3]
+        plan.trackOffsetDB = []
+        XCTAssertEqual(plan.trackGains.count, 2)
+        XCTAssertEqual(plan.effectiveGainDB(0), 3)
+        XCTAssertEqual(plan.effectiveGainDB(1), 0)
+        plan.setOffsetDB(1, 40)
+        XCTAssertEqual(plan.trackOffsetDB, [0, 24])
+        plan.setOffsetDB(2, 5)
+        XCTAssertEqual(plan.trackOffsetDB, [0, 24])
+    }
+
+    func testReviewKeepsOffsetsAndOlderReviewsRestoreAtZero() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try session(tone(32000, 0.02), tone(32000, 0.2), in: dir)
+        var settings = AutoEditSettings()
+        settings.levelTracks = true
+        var plan = session.rawPlan(settings)
+        plan.setOffsetDB(0, 6)
+        plan.setOffsetDB(1, -3)
+        let log = ReviewLog(plan: plan, app: "test", exported: false)
+        let url = dir.appendingPathComponent("review.json")
+        try log.write(to: url)
+        let restored = try session.restore(ReviewLog.read(url))
+        XCTAssertEqual(restored.trackOffsetDB, [6, -3])
+        XCTAssertEqual(restored.trackGainDB, plan.trackGainDB)
+        XCTAssertEqual(session.renderTrack(0, plan: restored), session.renderTrack(0, plan: plan))
+
+        let data = try JSONEncoder().encode(log)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "trackOffsetDB")
+        var older = try JSONDecoder().decode(ReviewLog.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(older.trackOffsetDB)
+        XCTAssertEqual(try session.restore(older).trackOffsetDB, [0, 0])
+        older.trackOffsetDB = [4.0]
+        XCTAssertEqual(try session.restore(older).trackOffsetDB, [4, 0])
+        older.trackOffsetDB = [100.0, -100.0]
+        XCTAssertEqual(try session.restore(older).trackOffsetDB, [24, -24])
+    }
+}
+
 final class RestoreTests: XCTestCase {
     func testSavedEditRestoresExactly() throws {
         let rate = 16000.0

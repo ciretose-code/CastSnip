@@ -258,11 +258,56 @@ public struct EditPlan: Codable, Sendable {
     public var totalFrames: Int64
     /// Per-track gain in dB from leveling (0 when off). Applied to playback and export.
     public var trackGainDB: [Double] = [0, 0]
-    public var trackGains: [Float] { trackGainDB.map { Float(pow(10, $0 / 20)) } }
+    /// The user's whole-track gain in dB, added after leveling (0 = none). Applied to playback and export.
+    public var trackOffsetDB: [Double] = [0, 0]
+    /// The offsets the editor offers (whole dB).
+    public static let trackOffsetRangeDB: ClosedRange<Double> = -24...24
+
+    /// Leveling gain of track `t` (a missing entry is 0 dB).
+    public func levelGainDB(_ t: Int) -> Double { trackGainDB.indices.contains(t) ? trackGainDB[t] : 0 }
+    /// The user's offset for track `t` (a missing entry is 0 dB).
+    public func offsetDB(_ t: Int) -> Double { trackOffsetDB.indices.contains(t) ? trackOffsetDB[t] : 0 }
+    /// The sum of the leveling gain and the user's offset for track `t`.
+    public func effectiveGainDB(_ t: Int) -> Double { levelGainDB(t) + offsetDB(t) }
+    /// Linear gain per track (always two entries), as playback and export apply it.
+    public var trackGains: [Float] { (0..<2).map { Float(pow(10, effectiveGainDB($0) / 20)) } }
+
+    /// Set track `t`'s offset, clamped to `trackOffsetRangeDB`. Missing entries become 0.
+    public mutating func setOffsetDB(_ t: Int, _ dB: Double) {
+        guard (0..<2).contains(t) else { return }
+        var offsets = (0..<2).map { offsetDB($0) }
+        offsets[t] = min(max(dB, Self.trackOffsetRangeDB.lowerBound), Self.trackOffsetRangeDB.upperBound)
+        trackOffsetDB = offsets
+    }
 
     public init(sources: [SourceInfo], settings: AutoEditSettings, totalFrames: Int64) {
         self.sources = sources; self.settings = settings; self.totalFrames = totalFrames
         updateSegments()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sources, settings, modelID, silenceMutes, tightenCuts, edits, gaps, moves, deletedEdits, chapters,
+             segments, totalFrames, trackGainDB, trackOffsetDB
+    }
+
+    /// Plans saved before track offsets decode with 0 dB on both tracks. Short offset arrays are padded with 0.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sources = try c.decode([SourceInfo].self, forKey: .sources)
+        settings = try c.decode(AutoEditSettings.self, forKey: .settings)
+        modelID = try c.decodeIfPresent(String.self, forKey: .modelID)
+        silenceMutes = try c.decode([Mute].self, forKey: .silenceMutes)
+        tightenCuts = try c.decode([Cut].self, forKey: .tightenCuts)
+        edits = try c.decode([ReviewEdit].self, forKey: .edits)
+        gaps = try c.decode([Gap].self, forKey: .gaps)
+        moves = try c.decode([Move].self, forKey: .moves)
+        deletedEdits = try c.decode([ReviewEdit].self, forKey: .deletedEdits)
+        chapters = try c.decode([ChapterMark].self, forKey: .chapters)
+        segments = try c.decode([Segment].self, forKey: .segments)
+        totalFrames = try c.decode(Int64.self, forKey: .totalFrames)
+        trackGainDB = try c.decode([Double].self, forKey: .trackGainDB)
+        let offsets = try c.decodeIfPresent([Double].self, forKey: .trackOffsetDB) ?? []
+        trackOffsetDB = (0..<2).map { offsets.indices.contains($0) ? offsets[$0] : 0 }
     }
 
     public var sampleRate: Double { sources[0].sampleRate }
@@ -449,6 +494,8 @@ public final class AutoEditSession: @unchecked Sendable {
         var settings = log.settings
         if let levelTracks { settings.levelTracks = levelTracks }
         var p = rawPlan(settings)
+        let offsets = log.trackOffsetDB ?? []
+        for t in 0..<2 { p.setOffsetDB(t, offsets.indices.contains(t) ? offsets[t] : 0) }
         p.modelID = log.modelID
         if log.silenceApplied ?? true { p = removeSilence(p) }
         let restored = log.restoredEdits(sampleRate: p.sampleRate)
