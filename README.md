@@ -1,4 +1,4 @@
-CastSnip - reimagined as a fancy replacement for Forecast
+CastSnip - reimagined as a replacement for Ferrite and Forecast
 
 ## Editing host tracks
 
