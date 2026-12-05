@@ -52,6 +52,7 @@ enum PodcastEncoder {
         using tool: Tool? = nil,
         tagging podcast: Podcast? = nil,
         includeTags: Bool = true,
+        preparedTag: Data? = nil,
         bitrateKbps: Int = 192,
         channels: EncodeChannels = .stereo,
         sampleRate: EncodeSampleRate = .source,
@@ -74,8 +75,12 @@ enum PodcastEncoder {
                         progress: progress
                     )
                 }
-                if includeTags, let podcast {
-                    try ID3Writer.write(podcast: podcast, from: output, to: output, includeTags: true)
+                if includeTags {
+                    if let preparedTag {
+                        try ID3Writer.write(from: output, to: output, tag: preparedTag)
+                    } else if let podcast {
+                        try ID3Writer.write(podcast: podcast, from: output, to: output)
+                    }
                 }
                 return output
             } catch is CancellationError {

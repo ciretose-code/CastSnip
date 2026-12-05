@@ -42,6 +42,15 @@ enum DocumentLoad {
             target = now
         }
     }
+
+    @MainActor
+    static func loadEpisode(_ url: URL, wanted: () -> URL?, in audioFile: AudioFile,
+                            drafts: EditDrafts, dialogs: DialogCenter) async {
+        await settle(url, wanted: wanted, loaded: { audioFile.podcast.url }) { target in
+            await audioFile.loadPodcast(from: target)
+        }
+        drafts.finishLoad(audioFile, window: wanted(), dialogs: dialogs)
+    }
 }
 
 @main
@@ -162,11 +171,12 @@ struct CastSnipApp: App {
                     }
                     Button("Don't Save", role: .destructive) {
                         #if os(iOS)
-                        EditDrafts.shared.resolve(for: podcastAudioFile.podcast.url)
-                        #endif
+                        Self.leaveWithoutSaving(pendingAction, audioFile: podcastAudioFile, drafts: .shared, perform: perform)
+                        #else
                         if let pendingAction {
                             perform(pendingAction)
                         }
+                        #endif
                         pendingAction = nil
                     }
                     Button("Cancel", role: .cancel) {
@@ -361,11 +371,12 @@ struct CastSnipApp: App {
     /// Loads `url`; if another file was opened meanwhile, loads that one, and keeps going until
     /// what is loaded is what the window is on (see `DocumentLoad`).
     func loadDocument(_ url: URL) async {
+        #if os(iOS)
+        await DocumentLoad.loadEpisode(url, wanted: { fileURL }, in: podcastAudioFile, drafts: .shared, dialogs: .shared)
+        #else
         await DocumentLoad.settle(url, wanted: { fileURL }, loaded: { podcastAudioFile.podcast.url }) { target in
             await podcastAudioFile.loadPodcast(from: target)
         }
-        #if os(iOS)
-        padDidLoad()
         #endif
     }
 
@@ -485,6 +496,17 @@ struct CastSnipApp: App {
         }
     }
 
+    @MainActor
+    static func leaveWithoutSaving(_ action: PendingDocumentAction?, audioFile: AudioFile, drafts: EditDrafts,
+                                   perform: (PendingDocumentAction) -> Void) {
+        guard let action else { return }
+        if let error = drafts.discardEdits(in: audioFile) {
+            audioFile.errorMessage = error.localizedDescription + " Try leaving the episode again to retry."
+            return
+        }
+        perform(action)
+    }
+
     func applyOpen(_ url: URL) {
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
@@ -581,10 +603,14 @@ struct CastSnipApp: App {
     /// metadata edits into an MP3 and show no such choice, so the one left over from the last
     /// Encode must not strip the tags.
     @discardableResult
-    func write(to url: URL, includeTags: Bool? = nil, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
+    func write(to url: URL, includeTags: Bool? = nil, autosaving: Bool = false, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
         do {
             #if os(iOS)
-            let tag = try EditDrafts.shared.save(podcastAudioFile, to: url, includeTags: includeTags ?? tagging.includeTags)
+            let drafts = EditDrafts.shared
+            guard let result = try autosaving ? drafts.autosave(podcastAudioFile, at: url)
+                : drafts.save(podcastAudioFile, to: url, includeTags: includeTags ?? tagging.includeTags) else { return false }
+            if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: .shared) }
+            let tag = result.tag
             #else
             let tag = try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
             #endif

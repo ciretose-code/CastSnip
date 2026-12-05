@@ -71,6 +71,7 @@ struct ImportedListView: View {
             if let error = store.lastError {
                 Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal, 20).padding(.bottom, 6)
             }
+            DraftDeletionErrors(store: store).padding(.horizontal, 20)
             actions
         }
         .onAppear { store.reload() }
@@ -178,6 +179,7 @@ struct ImportedFilesSettingsView: View {
                 // collect first: each removal reloads the list, which would shift the remaining indexes
                 .onDelete { idx in for f in idx.map({ store.files[$0] }) { store.remove(f) } }
                 if store.files.isEmpty { Text("None").foregroundStyle(.secondary) }
+                DraftDeletionErrors(store: store)
             } header: { Text("Imported") } footer: {
                 Text("Copies of the audio you opened. Delete an episode's files once you've exported it; swipe to delete.")
             }
@@ -199,6 +201,21 @@ struct ImportedFilesSettingsView: View {
         exports = ((try? FileManager.default.contentsOfDirectory(at: ExportsFolder.url, includingPropertiesForKeys: nil,
                                                                   options: [.skipsHiddenFiles])) ?? [])
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+}
+
+private struct DraftDeletionErrors: View {
+    let store: ImportedFilesStore
+
+    var body: some View {
+        ForEach(store.draftDeletionErrors.keys.sorted { $0.path < $1.path }, id: \.self) { url in
+            if let error = store.draftDeletionErrors[url] {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(error.localizedDescription).font(.caption).foregroundStyle(.red)
+                    Button("Retry Draft Deletion") { store.retryDraftDeletion(for: url) }
+                }
+            }
+        }
     }
 }
 

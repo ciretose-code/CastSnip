@@ -141,8 +141,7 @@ extension CastSnipApp {
     @discardableResult
     func autosave() -> Bool {
         guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = autosaveURL else { return true }
-        guard EditDrafts.shared.canAutosave(podcastAudioFile, at: url) else { return false }
-        return write(to: url, includeTags: true) { tag in
+        return write(to: url, includeTags: true, autosaving: true) { tag in
             pad.aircheckExport?.didSaveTags(tag, to: url)
         }
     }
@@ -174,28 +173,6 @@ extension CastSnipApp {
             logger.error("Unsaved edits not kept: \(why)")
             podcastAudioFile.errorMessage = "Your unsaved edits couldn't be kept in case CastSnip is closed: \(why) "
                 + "Save them before switching away from CastSnip."
-        }
-    }
-
-    /// Restores the current file's draft once the file has loaded.
-    func padDidLoad() {
-        guard let url = PadNavigation.autosaveTarget(window: fileURL, loaded: podcastAudioFile.podcast.url) else { return }
-        let audioFile = podcastAudioFile
-        switch EditDrafts.shared.didLoad(audioFile, from: url) {
-        case .none, .applied:
-            break
-        case .unreadable(let why):
-            let message = "Unsaved edits kept for \(url.lastPathComponent) couldn't be read (\(why)). "
-                + "They are kept, and will be tried again the next time the file opens."
-            audioFile.errorMessage = audioFile.errorMessage.map { $0 + "\n\n" + message } ?? message
-        case .confirm:
-            // A dismissed alert answers with the last choice. Apply keeps the draft.
-            PlatformDialog.ask("This file changed after your unsaved edits were saved. Apply them anyway?",
-                               message: "\(url.lastPathComponent): Apply puts back the title, details and chapters you typed. Discard deletes them.",
-                               style: .warning,
-                               choices: [.init(title: "Discard", role: .destructive), .init(title: "Apply", role: nil)]) { choice in
-                EditDrafts.shared.answer(apply: choice == 1, draftFor: url, in: audioFile)
-            }
         }
     }
 
@@ -286,11 +263,25 @@ extension CastSnipApp {
                 self.pad.saveByEncoding.finish(saveID, saved: false)
                 return
             }
-            self.runEncode(from: source, format: format, podcast: podcast, includeTags: includeTags, saveID: saveID)
+            let audioFile = self.podcastAudioFile
+            guard audioFile.podcast === podcast, podcast.file != nil, !audioFile.isLoading,
+                  PadNavigation.autosaveTarget(window: self.fileURL, loaded: podcast.url)?.standardizedFileURL
+                    == source.standardizedFileURL else {
+                self.pad.saveByEncoding.finish(saveID, saved: false)
+                return
+            }
+            let snapshot = includeTags ? EditDrafts.shared.encodeSnapshot(for: audioFile, source: source) : nil
+            if includeTags, snapshot == nil {
+                audioFile.errorMessage = EditDrafts.SaveError.draftUnresolved.localizedDescription
+                self.pad.saveByEncoding.finish(saveID, saved: false)
+                return
+            }
+            self.runEncode(from: source, format: format, podcast: podcast, snapshot: snapshot, saveID: saveID)
         }
     }
 
-    private func runEncode(from source: URL, format: EncodeFormat, podcast: Podcast, includeTags: Bool, saveID: UUID?) {
+    private func runEncode(from source: URL, format: EncodeFormat, podcast: Podcast,
+                           snapshot: EditDrafts.EncodeSnapshot?, saveID: UUID?) {
         let name = source.deletingPathExtension().lastPathComponent + ".mp3"
         guard let dest = try? ExportsFolder.destination(for: name) else {
             pad.saveByEncoding.finish(saveID, saved: false)
@@ -308,7 +299,7 @@ extension CastSnipApp {
             }
             do {
                 let written = try await ExportsFolder.writeAtomically(to: dest) { temp in
-                    try await PodcastEncoder.encode(from: source, to: temp, tagging: podcast, includeTags: includeTags,
+                    try await PodcastEncoder.encode(from: source, to: temp, includeTags: snapshot != nil, preparedTag: snapshot?.tag,
                                                     bitrateKbps: format.bitrate.rawValue, channels: format.channels,
                                                     sampleRate: format.sampleRate,
                                                     progress: { value in
@@ -322,9 +313,12 @@ extension CastSnipApp {
                 try await workspace.chapterTitles.carryOver(from: source, to: written)
                 MixOrigin.carry(from: source, to: written)
                 success = true
-                EditDrafts.shared.encodeFinished(source: source, written: written, includeTags: includeTags)
+                let drafts = EditDrafts.shared
+                let resolutionError = drafts.encodeFinished(snapshot, written: written)
+                if let resolutionError { drafts.offerResolutionRetry(resolutionError, in: .shared) }
                 guard podcastAudioFile.podcast === podcast,
                       (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL,
+                      snapshot.map({ drafts.isCurrent($0, in: podcastAudioFile) }) ?? true,
                       !showDiscardAlert, pad.saveByEncoding.canOpenOutput(for: saveID) else {
                     RecentFilesStore.shared.remember(written)
                     PlatformWorkspace.revealOrShare([written])
@@ -336,15 +330,15 @@ extension CastSnipApp {
                     applyOpen(written)
                 } else {
                     fileURL = written
-                    await podcastAudioFile.loadPodcast(from: written)
+                    await loadDocument(written)
                     RecentFilesStore.shared.remember(written)
                     if let message = EncodeCopy.aacFallbackMessage(for: written) {
-                        podcastAudioFile.errorMessage = message
+                        let prior = podcastAudioFile.errorMessage
+                        podcastAudioFile.errorMessage = prior.map { $0 + "\n\n" + message } ?? message
                     }
-                    padDidLoad()
                 }
                 PlatformWorkspace.revealOrShare([written])
-                pad.saveByEncoding.finish(saveID, written: written, includeTags: includeTags)
+                pad.saveByEncoding.finish(saveID, written: written, includeTags: snapshot != nil)
             } catch is CancellationError {
                 // The resumed encode resolves any waiting Save after a background interruption.
             } catch {
@@ -359,7 +353,7 @@ extension CastSnipApp {
                                           resume: {
                                               guard !outputWritten else { return }
                                               self.runEncode(from: source, format: format, podcast: podcast,
-                                                             includeTags: includeTags, saveID: saveID)
+                                                             snapshot: snapshot, saveID: saveID)
                                           })
     }
 

@@ -61,6 +61,7 @@ final class ImportedFilesStore {
     let directory: URL
     let drafts: EditDrafts
     private(set) var files: [ImportedFile] = []
+    private(set) var draftDeletionErrors: [URL: EditDrafts.ResolutionError] = [:]
     /// Imports whose file is still being read.
     private(set) var importing: [Importing] = []
     @ObservationIgnored private var cancellers: [UUID: () -> Void] = [:]
@@ -254,9 +255,14 @@ final class ImportedFilesStore {
     /// Deletes an imported file and its draft.
     func remove(_ file: ImportedFile) {
         if (try? FileManager.default.removeItem(at: file.url)) != nil {
-            drafts.resolve(for: file.url)
+            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url)
         }
         reload()
+    }
+
+    func retryDraftDeletion(for url: URL) {
+        guard let error = draftDeletionErrors[url] else { return }
+        draftDeletionErrors[url] = drafts.retryResolution(error)
     }
 
     /// `name`, or `name 2`, `name 3` … when taken.

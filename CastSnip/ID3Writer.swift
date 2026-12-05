@@ -107,6 +107,12 @@ enum ID3Writer {
         to destinationURL: URL,
         includeTags: Bool = true
     ) throws -> Data {
+        try write(from: sourceURL, to: destinationURL, tag: includeTags ? tagData(for: podcast) : Data())
+    }
+
+    /// Writes a tag captured before an asynchronous encode started.
+    @discardableResult
+    static func write(from sourceURL: URL, to destinationURL: URL, tag preparedTag: @autoclosure () -> Data) throws -> Data {
         let source: Data
         do {
             source = try Data(contentsOf: sourceURL)
@@ -119,8 +125,8 @@ enum ID3Writer {
             throw ID3WriterError.noAudioPayload
         }
 
-        let tag = includeTags ? tagData(for: podcast) : Data()
-        let output = includeTags ? tag + audio : audio
+        let tag = preparedTag()
+        let output = tag.isEmpty ? audio : tag + audio
         do {
             try output.write(to: destinationURL, options: .atomic)
         } catch {

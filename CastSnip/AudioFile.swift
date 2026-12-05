@@ -27,6 +27,7 @@ class AudioFile: Identifiable {
     /// After a re-mix: chapters typed on the previous mix that found no place in this one.
     var carryOverNote: String?
     var hasUnsavedChanges = false
+    @ObservationIgnored private(set) var editRevision: UInt64 = 0
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {
         get { selectedChapters.min() }
@@ -98,7 +99,7 @@ class AudioFile: Identifiable {
     }
 
     @discardableResult
-    func save(to destination: URL, includeTags: Bool = true) throws -> Data {
+    func save(to destination: URL, includeTags: Bool = true, coordinatedURL: URL? = nil) throws -> Data {
         guard let source = podcast.url else {
             throw ID3WriterError.unreadableSource
         }
@@ -106,7 +107,8 @@ class AudioFile: Identifiable {
         if Self.isMP3(destination), !Self.isMP3(source) {
             throw AudioFileSaveError.needsEncoding
         }
-        let tag = try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
+        let tag = try ID3Writer.write(podcast: podcast, from: coordinatedURL ?? source,
+                                      to: coordinatedURL ?? destination, includeTags: includeTags)
         podcast.url = destination
         if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let size = attributes[.size] as? UInt64 {
@@ -141,6 +143,7 @@ class AudioFile: Identifiable {
     }
     
     func markAsModified() {
+        editRevision += 1
         hasUnsavedChanges = true
     }
     
