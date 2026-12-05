@@ -9,7 +9,8 @@ DEVELOPMENT_TEAM = YOUR_TEAM_ID
 // CASTSNIP_SHOW_AUTHORS = First Host and Second Host
 // CASTSNIP_SHOW_FILE_PREFIX = mypodcast
 
-// The iPad app (CastSnip-iPad) signs with its own team and bundle ID, so a personal
-// device build doesn't change the Mac target's signing.
+// The iPad app signs with its own team and bundle ID, so a personal device build
+// doesn't change the Mac target's signing. The committed default team is the
+// ciretose team Xcode Cloud uses. Set these only to override that.
 // CASTSNIP_IPAD_TEAM = YOUR_TEAM_ID
 // CASTSNIP_IPAD_BUNDLE_ID = com.example.castsnip

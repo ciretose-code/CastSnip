@@ -1,7 +1,8 @@
 // Shared release settings.
-// iPad target defaults (override in Local.xcconfig with your own team and bundle ID prefix).
-CASTSNIP_IPAD_TEAM =
-CASTSNIP_IPAD_BUNDLE_ID = com.ciretose.podcast.CastSnip-iPad
+// iPad target defaults. Xcode Cloud archives with this team (Local.xcconfig is not on CI).
+// Override CASTSNIP_IPAD_TEAM in Local.xcconfig to sign with another team.
+CASTSNIP_IPAD_TEAM = 6D39SX3E6V
+CASTSNIP_IPAD_BUNDLE_ID = com.ciretose.podcast.CastSnipEditor
 // Optional local team override:
 #include? "Local.xcconfig"
 

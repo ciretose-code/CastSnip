@@ -29,7 +29,7 @@ if (( build )); then
   fi
   grep -E "BUILD" "$LOG" || true
 fi
-APP="$DERIVED/Build/Products/$CONFIG-iphoneos/CastSnip.app"
+APP="$DERIVED/Build/Products/$CONFIG-iphoneos/CastSnipEditor.app"
 [[ -d "$APP" ]] || { echo "No built app at $APP. Run again without --no-build."; exit 1; }
 BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print CFBundleIdentifier" "$APP/Info.plist")
 xcrun devicectl device install app --device "$DEVICE" "$APP"
