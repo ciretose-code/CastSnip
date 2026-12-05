@@ -333,22 +333,23 @@ struct ID3WriterTests {
         #expect(texts["TLEN"] == "12000")
     }
 
-    @Test func showIsWrittenToAlbumAlbumArtistAndContentGroup() throws {
+    @Test(arguments: ["Café Radio", "東京ラジオ 📻"])
+    func showIsWrittenToAlbumAlbumArtistAndContentGroup(title: String) throws {
         let podcast = Podcast()
-        podcast.title = "Mostly Security"
+        podcast.title = title
         podcast.episode = "329: Cool"
 
         let mp3 = ID3Writer.taggedMP3(from: Data([0xFF, 0xFB, 0x90, 0x00]), podcast: podcast)
         let frames = try ID3Parser.readFrames(from: mp3)
-        let texts = Dictionary(uniqueKeysWithValues: frames.compactMap { frame -> (String, String)? in
-            guard ["TALB", "TPE2", "TIT1", "TIT2"].contains(frame.name) else { return nil }
-            return (frame.name, ID3Parser.decodeTextFrameBody(frame.body))
-        })
+        let showFrames = frames.filter { ["TALB", "TPE2", "TIT1"].contains($0.name) }
 
-        #expect(texts["TALB"] == "Mostly Security")
-        #expect(texts["TPE2"] == "Mostly Security")
-        #expect(texts["TIT1"] == "Mostly Security")
-        #expect(texts["TIT2"] == "329: Cool")
+        #expect(showFrames.map(\.name).sorted() == ["TALB", "TIT1", "TPE2"])
+        for frame in showFrames {
+            #expect(frame.body.first == 0x01)
+            #expect(frame.body.dropFirst().starts(with: [0xFE, 0xFF]))
+            #expect(ID3Parser.decodeTextFrameBody(frame.body) == title)
+        }
+        #expect(frames.contains { $0.name == "TIT2" && ID3Parser.decodeTextFrameBody($0.body) == "329: Cool" })
     }
 
     @Test func showWithoutEpisodeWritesAlbumButNoTitleFrame() throws {
@@ -607,6 +608,21 @@ struct AudioFileLoadSaveTests {
         #expect(audioFile.podcast.title == "Group Show")
     }
 
+    @Test func loadPodcastUsesFirstNonEmptyAlbumArtist() async throws {
+        let (url, cleanup) = try writeTempMP3(textFrames: [
+            ("TPE2", ""),
+            ("TPE2", "Radio Show"),
+            ("TPE2", "Another Show"),
+            ("TIT1", "Network"),
+        ])
+        defer { cleanup() }
+
+        let audioFile = AudioFile()
+        await audioFile.loadPodcast(from: url)
+
+        #expect(audioFile.podcast.title == "Radio Show")
+    }
+
     @Test func loadPodcastPrefersAlbumOverAlbumArtistInAnyOrder() async throws {
         let (url, cleanup) = try writeTempMP3(textFrames: [
             ("TPE2", "Other Show"),
@@ -799,7 +815,8 @@ private func writeTempMP3(textFrames: [(String, String)]) throws -> (URL, () -> 
     }
     var frames = Data()
     for (name, text) in textFrames {
-        frames.append(id3Subframe(name, Data([0x03]) + Data(text.utf8) + Data([0x00])))
+        let latin1 = try #require(text.data(using: .isoLatin1))
+        frames.append(id3Subframe(name, Data([0x00]) + latin1 + Data([0x00])))
     }
     var tag = Data("ID3".utf8)
     tag.append(contentsOf: [0x03, 0x00, 0x00])

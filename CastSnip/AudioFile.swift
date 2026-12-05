@@ -285,7 +285,9 @@ class AudioFile: Identifiable {
                         logger.debug("\(key) = \(value ?? "nil")")
                         if let value {
                             if ID3MetadataMapping.showTitleFallbackKeys.contains(key) {
-                                showTitleFallbacks[key] = showTitleFallbacks[key] ?? value
+                                if !value.isEmpty {
+                                    showTitleFallbacks[key] = showTitleFallbacks[key] ?? value
+                                }
                             } else {
                                 ID3MetadataMapping.applyString(key: key, value: value, to: pa)
                             }

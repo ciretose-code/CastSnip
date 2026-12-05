@@ -46,9 +46,9 @@ enum ID3Writer {
             // CastSnip reads TALB (album) for Show. Desktop libraries group podcasts by
             // TPE2 (album artist), and some older tools group them by TIT1 (content group).
             // TIT2 carries the episode title.
-            frames.append(textFrame("TALB", podcast.title))
-            frames.append(textFrame("TPE2", podcast.title))
-            frames.append(textFrame("TIT1", podcast.title))
+            frames.append(utf16TextFrame("TALB", podcast.title))
+            frames.append(utf16TextFrame("TPE2", podcast.title))
+            frames.append(utf16TextFrame("TIT1", podcast.title))
         }
         if !podcast.episode.isEmpty {
             frames.append(textFrame("TIT2", podcast.episode))
@@ -145,6 +145,16 @@ enum ID3Writer {
         var body = Data([0x03])
         body.append(contentsOf: text.utf8)
         body.append(0x00)
+        return frame(identifier, body: body)
+    }
+
+    private static func utf16TextFrame(_ identifier: String, _ text: String) -> Data {
+        var body = Data([0x01, 0xFE, 0xFF]) // UTF-16 with a big-endian BOM.
+        for codeUnit in text.utf16 {
+            body.append(UInt8(codeUnit >> 8))
+            body.append(UInt8(truncatingIfNeeded: codeUnit))
+        }
+        body.append(contentsOf: [0x00, 0x00])
         return frame(identifier, body: body)
     }
 
