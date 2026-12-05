@@ -475,6 +475,53 @@ struct AircheckExporterTests {
         #expect(files.fileExists(atPath: lookalikeClip.path))
         #expect(files.fileExists(atPath: partialEncode.path))
     }
+
+    @Test func restartStopsWhenTheSourceNowHoldsOtherAudio() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-replaced-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: source, duration: 3)
+
+        let started = try await AircheckExporter.checkSource(source, expected: nil)
+        #expect(try await AircheckExporter.checkSource(source, expected: started) == started)
+
+        // The replacement has the same name and duration but different audio.
+        try files.removeItem(at: source)
+        try ProductionAudioFixtures.writeWAV(to: source, duration: 3) { index, rate in
+            Float(sin(2 * Double.pi * 220 * Double(index) / rate))
+        }
+
+        await #expect(throws: AircheckExporter.ExportError.sourceChanged) {
+            _ = try await AircheckExporter.checkSource(source, expected: started)
+        }
+    }
+
+    @Test func restartGoesAheadAfterTagsAreWrittenIntoTheSource() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory
+            .appendingPathComponent("castsnip-aircheck-retagged-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("show.mp3")
+        let audio = Data([0xFF, 0xFB, 0x90, 0x00]) + Data((0..<4_096).map { UInt8(truncatingIfNeeded: $0) })
+        let before = Podcast()
+        before.title = "Before"
+        try ID3Writer.taggedMP3(from: audio, podcast: before).write(to: source)
+        let started = try await AircheckExporter.checkSource(source, expected: nil)
+        let original = try Data(contentsOf: source)
+
+        // Background autosave rewrites the tags in the source file.
+        let after = Podcast()
+        after.title = "After"
+        after.summary = "Edited chapters"
+        try ID3Writer.write(podcast: after, from: source, to: source)
+
+        #expect(try Data(contentsOf: source) != original)
+        #expect(try await AircheckExporter.checkSource(source, expected: started) == started)
+    }
 }
 
 private func encodeTestImage(_ color: PlatformColor) -> PlatformImage {

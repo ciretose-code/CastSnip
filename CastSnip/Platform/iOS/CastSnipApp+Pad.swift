@@ -323,8 +323,8 @@ extension CastSnipApp {
     }
 
     /// Writes the clips into a folder in Exports and offers the share sheet. If the system stops
-    /// the export in the background, it starts again on return.
-    private func runAircheckExport(from source: URL, chapters: [Chapter]) {
+    /// the export in the background, it starts again on return if the source still holds the same audio.
+    private func runAircheckExport(from source: URL, chapters: [Chapter], startedFrom expected: String? = nil) {
         let folder: URL
         do {
             folder = try ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips")
@@ -338,9 +338,12 @@ extension CastSnipApp {
         pad.progressTitle = "Exporting chapter clips…"
         let backgroundWork = BackgroundWork.shared
         var job: BackgroundWork.Job?
+        // A restart compares the current source with the audio the export first read.
+        var audio = expected
         let work = Task { @MainActor in
             guard let job else { return }
             do {
+                audio = try await AircheckExporter.checkSource(source, expected: expected)
                 let staged = try await AircheckExporter.stageFolder(from: source, chapters: chapters)
                 defer { staged.discard() }
                 let clips = try staged.publish(to: folder)
@@ -357,7 +360,15 @@ extension CastSnipApp {
             }
         }
         job = backgroundWork.begin("Exporting chapter clips", cancel: { work.cancel() },
-                                   resume: { self.runAircheckExport(from: source, chapters: chapters) })
+                                   resume: {
+                                       guard let audio else {
+                                           // The first attempt stopped before it recorded a fingerprint.
+                                           self.pad.progressTitle = nil
+                                           self.podcastAudioFile.errorMessage = AircheckExporter.ExportError.sourceChanged.localizedDescription
+                                           return
+                                       }
+                                       self.runAircheckExport(from: source, chapters: chapters, startedFrom: audio)
+                                   })
     }
 }
 

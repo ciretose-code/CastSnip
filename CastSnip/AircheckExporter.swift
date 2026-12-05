@@ -6,12 +6,14 @@
 //
 
 import AVFoundation
+import CryptoKit
 import Foundation
 
 enum AircheckExporter {
     enum ExportError: LocalizedError {
         case emptyRange
         case unreadableSource
+        case sourceChanged
 
         var errorDescription: String? {
             switch self {
@@ -19,6 +21,8 @@ enum AircheckExporter {
                 return "Chapter has no exportable time range."
             case .unreadableSource:
                 return "Could not read the source audio file."
+            case .sourceChanged:
+                return "The file changed after the export started, so the chapter clips were not exported. Export them again."
             }
         }
     }
@@ -100,6 +104,24 @@ enum AircheckExporter {
     /// Cleanup is limited to private staging because published clips folders in Exports can have any name.
     static func removeAbandonedAttempts(in stagingRoot: URL = stagingDirectory) {
         try? FileManager.default.removeItem(at: stagingRoot)
+    }
+
+    /// Hashes the bytes after any leading ID3 tag, using the same offset as `ID3Writer.mpegAudioPayload`.
+    /// Mapping the file and slicing the payload avoids copying large sources into memory.
+    static func audioFingerprint(of source: URL) throws -> String {
+        let data = try Data(contentsOf: source, options: .alwaysMapped)
+        var start = 0
+        if data.count >= 10, data.prefix(3).elementsEqual("ID3".utf8) {
+            start = min(10 + ID3Parser.unsynchsafe(data.subdata(in: 6..<10)), data.count)
+        }
+        return SHA256.hash(data: data[start..<data.count]).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Fingerprints the source off the main actor and checks it against the original attempt on restart.
+    static func checkSource(_ source: URL, expected: String?) async throws -> String {
+        let found = try await Task.detached(priority: .userInitiated) { try audioFingerprint(of: source) }.value
+        if let expected, found != expected { throw ExportError.sourceChanged }
+        return found
     }
 
     private static func exportChapter(from source: URL, chapter: Chapter, to directory: URL) throws -> URL {
