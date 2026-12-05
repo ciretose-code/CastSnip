@@ -360,11 +360,12 @@ private struct LaneInteraction: NSViewRepresentable {
             MainActor.assumeIsolated {
                 let p = convert(event.locationInWindow, from: nil)
                 downPoint = p
+                drag = .none
                 // grab a handle of the selected edit?
                 if !model.isBusy, let e = model.selectedEdit {
                     for (isStart, f) in [(true, e.startFrame), (false, e.endFrame)] {
                         if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
-                            model.beginDrag()
+                            guard model.beginDrag() else { return }
                             drag = .handle(id: e.id, isStart: isStart)
                             return
                         }
@@ -372,7 +373,11 @@ private struct LaneInteraction: NSViewRepresentable {
                 }
                 // grab a chapter mark (its flag in the ruler, or the line itself)?
                 if let c = chapterHit(p) {
-                    model.beginDrag()
+                    guard model.beginDrag() else {
+                        model.rangeSelection = nil
+                        model.selectChapter(c.id, audition: event.clickCount >= 2)
+                        return
+                    }
                     drag = .chapter(id: c.id, moved: false)
                     return
                 }
@@ -383,7 +388,7 @@ private struct LaneInteraction: NSViewRepresentable {
                     if let m = plan.moves.last(where: { $0.track == l && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }) {
                         model.selectedEditID = nil
                         model.selectedMoveID = m.id
-                        model.beginDrag()
+                        guard model.beginDrag() else { return }
                         drag = .clip(id: m.id, grab: o - plan.destination(m))
                         return
                     }

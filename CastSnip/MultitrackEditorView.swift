@@ -69,7 +69,7 @@ struct MultitrackEditorView: View {
             toggleInspector: { showsEditList.toggle() }))
         .onDrop(of: [.fileURL], isTargeted: $notesDropTargeted) { providers in dropNotes(providers) }
         .overlay {
-            if notesDropTargeted {
+            if notesDropTargeted, !model.isBusy {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(Color.accentColor, lineWidth: 3).padding(6)
                     .overlay(Text(model.notes == nil ? "Drop to attach the episode notes" : "Drop to replace the episode notes")
                         .font(.headline).padding(8).background(.regularMaterial, in: .rect(cornerRadius: 8)))
@@ -97,6 +97,7 @@ struct MultitrackEditorView: View {
                 .help("Close this edit and return to the start screen (asks first if not exported)")
             Button { importTracks() } label: { Label("Import Tracks", systemImage: "square.and.arrow.down.on.square") }
                 .help("Import Tracks: open both hosts' raw tracks (A, then B). They open unedited.")
+                .disabled(model.isBusy)
             Button { model.togglePlay() } label: {
                 Label(model.isPlaying ? "Pause" : "Play", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }
@@ -265,6 +266,9 @@ struct MultitrackEditorView: View {
             default:
                 Text(model.summary).foregroundStyle(.secondary)
             }
+            ForEach([model.playbackError, model.reviewSaveError].compactMap { $0 }, id: \.self) { message in
+                Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(2)
+            }
             if model.backgroundTranscribing, !model.isBusy {
                 Text("· Transcribing in the background…").foregroundStyle(.tertiary)
                     .help("Both tracks are being transcribed on this Mac for False Starts, Repeats and Chapters. Keep editing; those passes wait only if it isn't done yet.")
@@ -287,6 +291,7 @@ struct MultitrackEditorView: View {
             Text("They open unedited. Then run Remove Silence, Remove Fillers and Tighten from the toolbar, in any order, and review each edit.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             Button("Import Tracks…") { importTracks() }.keyboardShortcut(.defaultAction)
+                .disabled(model.isBusy)
             if case .busy(let label) = model.status { ProgressView(label) }
             if case .failed(let message) = model.status { Text(message).foregroundStyle(.red) }
         }
@@ -425,7 +430,7 @@ struct MultitrackEditorView: View {
 
     /// A notes file dropped on the editor (audio files are left to the start screen).
     private func dropNotes(_ providers: [NSItemProvider]) -> Bool {
-        guard model.plan != nil, let p = providers.first else { return false }
+        guard !model.isBusy, model.plan != nil, let p = providers.first else { return false }
         _ = p.loadObject(ofClass: URL.self) { url, _ in
             guard let url, MultitrackEditorModel.isNotesFile(url) else { return }
             DispatchQueue.main.async { model.attachNotes(from: url) }
@@ -436,6 +441,7 @@ struct MultitrackEditorView: View {
     // MARK: Files
 
     private func importTracks() {
+        guard !model.isBusy else { return }
         var urls: [URL] = []
         for title in ["Choose Track A (first host)", "Choose Track B (second host)"] {
             let panel = NSOpenPanel()

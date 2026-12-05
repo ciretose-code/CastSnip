@@ -116,6 +116,69 @@ struct MultitrackChapterTests {
         #expect(model.chapters.count == 1, "The chapter added after the first pass is kept")
     }
 
+    @Test(.timeLimit(.minutes(1))) func importingTracksDuringAPassKeepsTheSession() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        let tracks = model.trackURLs
+        let replacement = Array(tracks.reversed())
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let before = try encoded(model)
+
+        model.removeSilence()
+        let passStatus = model.status
+        try #require(model.isBusy)
+        model.importTracks(replacement, restore: false)
+        try #require(model.status == passStatus)
+        #expect(model.trackURLs == tracks)
+        #expect(try encoded(model) == before)
+
+        try await waitReady(model)
+        #expect(model.trackURLs == tracks)
+        #expect(model.session === session)
+        #expect(model.player === player)
+
+        model.importTracks(replacement, restore: false)
+        try await waitReady(model)
+        #expect(model.trackURLs == replacement)
+        #expect(model.session !== session)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aReviewSaveFailureKeepsThePassLocked() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        model.playhead = 6
+        model.addChapterAtPlayhead()
+        let chapters = model.chapters
+        let blockedFolder = dir.appendingPathComponent("NotADirectory")
+        try Data().write(to: blockedFolder)
+        model.reviewsFolder = blockedFolder
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+
+        model.tighten()
+        let passStatus = model.status
+        try #require(model.isBusy)
+        model.saveReviewNow()
+        #expect(model.status == passStatus)
+        let failure = try #require(model.reviewSaveError)
+        #expect(failure.hasPrefix("Could not save review labels:"))
+        model.playhead = 12
+        model.addChapterAtPlayhead()
+        #expect(model.chapters == chapters)
+
+        try await waitReady(model)
+        #expect(model.reviewSaveError == failure)
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.saveReviewNow()
+        #expect(model.reviewLogURL != nil)
+        #expect(model.reviewSaveError == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func everyPlanEditIsRefusedWhileBusyAndWorksAfterwards() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -185,7 +248,7 @@ struct MultitrackChapterTests {
             }),
             ("nudge clip", { model.setMoveDestination(move, toOutput: destination() + model.frame(0.1), commit: true) }),
             ("drag clip", {
-                model.beginDrag()
+                #expect(model.beginDrag() == !model.isBusy)
                 model.setMoveDestination(move, toOutput: destination() + model.frame(0.1), commit: false)
                 model.endMoveDrag()
             }),
@@ -204,7 +267,7 @@ struct MultitrackChapterTests {
             ("hear chapter", { model.hearChapter(added) }),
             ("nudge chapter", { model.nudgeChapter(added, by: 0.5) }),
             ("drag chapter", {
-                model.beginDrag()
+                #expect(model.beginDrag() == !model.isBusy)
                 model.moveChapter(added, toOutput: chapterFrame() + model.frame(1), commit: false)
                 model.endChapterDrag(added)
             }),

@@ -119,6 +119,31 @@ struct MultitrackNotesTests {
         #expect(model.notes == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func topicMatchingWaitsForThePassResult() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        let url = try writeNotes(dir)
+        try #require(model.attachNotes(from: url))
+        model.matchesTopicsAutomatically = true
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        let chapters = model.chapters
+        try #require(chapters.allSatisfy { $0.url == nil })
+
+        model.run("Finding repeats…", actionName: "Find Repeats") { _, plan in plan }
+        try #require(model.isBusy)
+        model.matchTopicsNow()
+        #expect(model.chapters == chapters)
+
+        for _ in 0..<100 where model.chapters.first?.url == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(model.status == .ready)
+        #expect(model.chapters.first?.topicID == model.notes?.topics.first?.id)
+        #expect(model.chapters.first?.url == "https://news.example.org/lamps")
+        #expect(model.chapters.last?.url == "https://ovens.example.net/a")
+    }
+
     @Test(.timeLimit(.minutes(1))) func attachParsesWithoutChangingTheFile() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

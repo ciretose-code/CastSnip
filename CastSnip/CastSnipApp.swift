@@ -248,7 +248,7 @@ struct CastSnipApp: App {
                     }
                 }
                 .keyboardShortcut("a", modifiers: [.command, .option])
-                .disabled(workspace.multitrack.map { $0.plan == nil } ?? (podcastAudioFile.podcast.url == nil))
+                .disabled(workspace.multitrack.map { $0.plan == nil || $0.isBusy } ?? (podcastAudioFile.podcast.url == nil))
                 Menu("Open Recent") {
                     if recentFiles.paths().isEmpty {
                         Button("No Recent Files") {}

@@ -62,7 +62,14 @@ final class MultitrackEditorModel {
             cachedAlreadySilentIDs = nil
         }
     }
-    var status: Status = .empty
+    var status: Status = .empty {
+        didSet {
+            // A scheduled match may have fired while the plan was locked.
+            if case .busy = oldValue, !isBusy { scheduleTopicMatch() }
+        }
+    }
+    private(set) var playbackError: String?
+    private(set) var reviewSaveError: String?
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
     var lastAction: String?
     /// Set once the user exports; untouched confident edits then count as weak accepts.
@@ -326,10 +333,12 @@ final class MultitrackEditorModel {
 
     /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
     func importTracks(_ urls: [URL], restore: Bool? = nil) {
-        guard urls.count == 2 else { return }
+        guard !isBusy, urls.count == 2 else { return }
         stop()
         trackURLs = urls
         status = .busy("Importing tracks…")
+        playbackError = nil
+        reviewSaveError = nil
         plan = nil
         selectedEditID = nil
         tightenActive = false
@@ -397,7 +406,6 @@ final class MultitrackEditorModel {
                     self.status = .ready
                     self.undoManager?.removeAllActions()
                     self.startBackgroundTranscript()
-                    self.scheduleTopicMatch()
                 }
             } catch {
                 await MainActor.run { self.status = .failed("\(error)") }
@@ -1031,6 +1039,7 @@ final class MultitrackEditorModel {
 
     /// NSOpenPanel for a notes file (Attach Notes… / Replace Notes…).
     func chooseNotesFile() {
+        guard !isBusy else { return }
         #if os(iOS)
         PlatformFilePicker.open(types: Self.notesContentTypes) { [weak self] urls in
             if let url = urls.first { self?.attachNotes(from: url) }
@@ -1092,7 +1101,7 @@ final class MultitrackEditorModel {
     }
 
     func scheduleTopicMatch() {
-        guard matchesTopicsAutomatically, notes != nil, plan != nil else { return }
+        guard !isBusy, matchesTopicsAutomatically, notes != nil, plan != nil else { return }
         matchTask?.cancel()
         matchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -1104,7 +1113,7 @@ final class MultitrackEditorModel {
     /// is said in each chapter. Fills each chapter's suggested topic and confidence; a
     /// topic the user chose stays. Links follow the topic unless typed. Not an undo step.
     func matchTopicsNow(force: Bool = false) {
-        guard let notes, var p = plan, let edited = editedTranscript() else { return }
+        guard !isBusy, let notes, var p = plan, let edited = editedTranscript() else { return }
         let ranges = liveChapterRanges
         let key = editKey + "|" + notes.sha256 + "|" + ranges.map { "\($0.mark.id)@\(Int($0.start * 10))" }.joined(separator: ",")
         guard force || key != lastMatchKey else { return }
@@ -1425,11 +1434,14 @@ final class MultitrackEditorModel {
         }
     }
 
-    /// Begin a handle drag: remember the plan so the whole drag is one undo step.
     private var dragOrigin: EditPlan?
-    func beginDrag() {
-        guard !isBusy else { return }
+
+    /// Capture the undo snapshot for a drag that starts while editing is available.
+    @discardableResult
+    func beginDrag() -> Bool {
+        guard !isBusy, let plan else { return false }
         dragOrigin = plan
+        return true
     }
     /// A drag that didn't move anything (a click).
     func cancelDrag() { dragOrigin = nil }
@@ -1607,13 +1619,14 @@ final class MultitrackEditorModel {
         do {
             try player.play(from: frame(start), until: end.map { frame($0) }, original: original)
         } catch {
-            status = .failed("Playback failed: \(error.localizedDescription)")
+            playbackError = "Playback failed: \(error.localizedDescription)"
             return
         }
         playbackDidStart(audition: audition)
     }
 
     func playbackDidStart(audition: PlaybackAudition?) {
+        playbackError = nil
         playbackAudition = audition
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
@@ -1817,15 +1830,16 @@ final class MultitrackEditorModel {
             log.trackBookmarks = marks.count == 2 ? marks : nil
             try log.write(to: url)
             reviewLogURL = url
+            reviewSaveError = nil
         } catch {
-            status = .failed("Could not save review labels: \(error.localizedDescription)")
+            reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
         }
     }
 
     /// ⌘S: save now (edits autosave anyway) and confirm in the footer.
     func saveNow() {
         saveReviewNow()
-        if reviewLogURL != nil {
+        if reviewLogURL != nil, reviewSaveError == nil {
             lastAction = "Saved " + Date().formatted(date: .omitted, time: .shortened) + ". Reopen these tracks to continue."
         }
     }
