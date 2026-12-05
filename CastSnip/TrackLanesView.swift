@@ -441,8 +441,10 @@ private struct LaneInteraction: NSViewRepresentable {
                     model.moveChapter(id, toOutput: model.outputFrame(ofDisplay: max(0, time(p.x))), commit: false)
                 case .select(let start, let track):
                     guard abs(p.x - downPoint.x) > 3 else { return }
+                    let promoted = MultitrackEditorModel.RangeSelection.draggingTrack(from: track, pointerLane: lane(p.y))
+                    if promoted != track { drag = .select(start: start, track: promoted) }
                     let t = model.sourceTime(time(p.x))
-                    model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
+                    model.rangeSelection = .init(track: promoted, start: min(start, t), end: max(start, t))
                 case .none: break
                 }
                 autoscroll(with: event)
