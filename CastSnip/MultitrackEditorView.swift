@@ -14,7 +14,7 @@
 //  missed filler · M mute selection (other) · ⌥F/⌥N/⌥C/⌥P/⌥M mute the selection as
 //  (or retype the selected edit to) Filler/Noise/Cough/Pop/Other · X cut selection
 //  from both tracks · drag a selection (or a moved clip) to move it · U untangle crosstalk
-//  · G insert room · T show/hide tightened pauses · 1/2 mute A/B · ⇧1/⇧2 solo A/B · Z zoom to edit · ⌘0 fit · ⌘+/⌘− zoom
+//  · G insert room · T show/hide tightened pauses · R restore the selected pause · 1/2 mute A/B · ⇧1/⇧2 solo A/B · Z zoom to edit · ⌘0 fit · ⌘+/⌘− zoom
 //  Chapters: ⌥⌘] / ⌥⌘[ next / previous chapter (plays around it) · ⌘↩ accept · ⌥⌘⌫ reject
 //  · ⌥⌘← / ⌥⌘→ nudge 0.5 s · ⌘N add a chapter at the playhead · drag a marker (or its flag
 //  in the ruler) to move it
@@ -113,10 +113,7 @@ struct MultitrackEditorView: View {
             passMenu("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
                      run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
-            passMenu("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
-                     run: model.tighten, clear: model.clearTighten,
-                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
-                     canClear: model.tightenActive)
+            tightenMenu
             passMenu("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
                      run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
@@ -172,6 +169,29 @@ struct MultitrackEditorView: View {
         } primaryAction: { run() }
         .disabled(model.plan == nil || model.isBusy)
         .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); click to run again, or use the arrow to clear." : ""))
+    }
+
+    /// Tighten, plus restoring one pause or releasing every pause the user kept.
+    private var tightenMenu: some View {
+        let cuts = model.plan?.tightenCuts.count ?? 0
+        let kept = model.plan?.tightenOverrides.count ?? 0
+        let about = "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks."
+        return Menu {
+            Button(cuts > 0 ? "Run Again" : "Run") { model.tighten() }
+            Button("Clear") { model.clearTighten() }.disabled(!model.tightenActive)
+            Divider()
+            Button("Restore Selected Pause") { model.restoreSelectedTightenCut() }
+                .disabled(model.selectedTightenCut == nil)
+            Button(kept > 0 ? "Clear Kept Pauses (\(kept))" : "Clear Kept Pauses") { model.clearTightenOverrides() }
+                .disabled(kept == 0)
+            Divider()
+            SettingsLink { Text("Settings…") }
+        } label: {
+            Label(cuts > 0 ? "Tighten (\(cuts))" : "Tighten", systemImage: "arrow.right.and.line.vertical.and.arrow.left")
+        } primaryAction: { model.tighten() }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Tighten: \(about)" + (cuts > 0 ? " \(cuts) applied; click to run again, or use the arrow to clear." : "")
+              + (kept > 0 ? " \(kept) pause\(kept == 1 ? "" : "s") kept." : ""))
     }
 
     /// Content: long restarts, edit cues and content sections (toggles here and in Settings).
@@ -371,7 +391,9 @@ struct MultitrackEditorView: View {
             case 126: model.step(-1); return true                                        // up
             case 36, 76: if let id = model.selectedEditID { model.toggle(id) }; return true   // return / enter
             case 51, 117:                                                                   // delete
-                if let id = model.selectedMoveID { model.deleteMove(id) }
+                if let id = model.selectedTightenOverrideID { model.removeTightenOverride(id) }
+                else if model.selectedTightenCut != nil { model.restoreSelectedTightenCut() }
+                else if let id = model.selectedMoveID { model.deleteMove(id) }
                 else if let id = model.selectedGapID { model.deleteGap(id) }
                 else if let id = model.selectedEditID { model.delete(id) }
                 else if let id = model.selectedChapterID { model.deleteChapter(id) }
@@ -402,6 +424,7 @@ struct MultitrackEditorView: View {
         case "m": model.addManual(cut: false)
         case "x": model.addManual(cut: true)
         case "z": if let e = model.selectedEdit { model.reveal(e) } else if let c = model.selectedChapter { model.revealChapter(c) }
+        case "r": model.restoreSelectedTightenCut()
         case "t": model.showTightened.toggle()
         case "1": model.muteA.toggle(); model.updateSolo()
         case "2": model.muteB.toggle(); model.updateSolo()
@@ -617,6 +640,11 @@ struct EditListView: View {
                 movePanel(m)
             } else if let g = model.selectedGap {
                 gapPanel(g)
+            } else if let cut = model.selectedTightenCut {
+                tightenCutPanel(cut)
+            } else if let id = model.selectedTightenOverrideID,
+                      let kept = model.plan?.tightenOverrides.first(where: { $0.id == id }) {
+                tightenOverridePanel(kept)
             } else if let e = model.selectedEdit {
                 selectedPanel(e)
             } else if let c = model.selectedChapter {
@@ -703,6 +731,46 @@ struct EditListView: View {
                     .disabled(model.isBusy)
             }
             Text("Drag the clip to reposition it. Delete puts it back.").font(.caption).foregroundStyle(.secondary)
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    private func tightenCutPanel(_ c: Cut) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Tightened pause").font(.headline)
+            HStack {
+                Text("\(MultitrackEditorModel.clock(model.displayTime(model.seconds(c.startFrame)), tenths: true)) – \(MultitrackEditorModel.clock(model.displayTime(model.seconds(c.endFrame)), tenths: true))")
+                    .monospacedDigit()
+                Text(String(format: "%.2f s", model.seconds(c.endFrame - c.startFrame))).foregroundStyle(.secondary)
+            }
+            Button("Restore Pause (R)") { model.restoreTightenCut(c) }
+                .disabled(model.isBusy)
+            Text("Puts this quiet stretch back, including anything Tighten clipped. The other tightened pauses stay. A later Tighten leaves this one alone until you allow it again.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .controlSize(.small)
+        .padding(8)
+    }
+
+    private func tightenOverridePanel(_ o: TightenOverride) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Kept pause").font(.headline)
+                Spacer()
+                Button(role: .destructive) { model.removeTightenOverride(o.id) } label: { Image(systemName: "trash") }
+                    .help("Allow Tighten to cut this pause again")
+                    .disabled(model.isBusy)
+            }
+            HStack {
+                Text("\(MultitrackEditorModel.clock(model.displayTime(model.seconds(o.startFrame)), tenths: true)) – \(MultitrackEditorModel.clock(model.displayTime(model.seconds(o.endFrame)), tenths: true))")
+                    .monospacedDigit()
+                Text(String(format: "%.2f s", model.seconds(o.endFrame - o.startFrame))).foregroundStyle(.secondary)
+            }
+            Button("Allow Tighten Again") { model.removeTightenOverride(o.id) }
+                .disabled(model.isBusy)
+            Text("The pause stays in the edit. The next Tighten can cut it again if it still qualifies. Delete does the same.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .controlSize(.small)
         .padding(8)
