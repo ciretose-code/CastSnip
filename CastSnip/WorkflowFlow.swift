@@ -42,13 +42,16 @@ enum WorkflowCopy {
     static let finishTitle = "Get it ready to share"
     static let finishDetail = "One finished episode in, a tagged MP3 out."
     static let finishRows: [(title: String, detail: String)] = [
-        ("Chapters", "Starts and titles, suggested for you"),
         ("Episode title & summary", "From an on-device transcript"),
-        ("Chapter art", "From the linked articles"),
+        ("Chapters & chapter art", "Suggested starts and titles, art from the linked articles"),
     ]
     static let encodeChip = "Encode MP3"
     static let skipHeading = "Already have a finished mix?"
     static let skipDetail = "Drop one audio file to jump straight to Finish."
+    static let chooseHeading = "Choose the host tracks"
+    static let chooseDetail = "Or drop both files on the Edit card."
+    static let continueHeading = "Continue where you left off"
+    static func pendingHint(_ name: String) -> String { "\(name) added. Now drop the other host's track." }
     static let padFinishHint = "Tap a file below to open it in Finish."
     static let padSelectHint = "Tap Select to pick two host tracks for Edit."
 }
@@ -59,5 +62,18 @@ enum PadFunnelLayout {
 
     static func isCompact(fileCount: Int, narrow: Bool) -> Bool {
         narrow || fileCount > compactAfterFiles
+    }
+}
+
+/// Sizes for the Mac flow canvas: two equal columns with a gap for the merge connector,
+/// centered in the window.
+enum FlowLayoutMetrics {
+    static let gap: CGFloat = 80
+    static let outerPadding: CGFloat = 32
+    static let minColumn: CGFloat = 300
+    static let maxColumn: CGFloat = 440
+
+    static func columnWidth(available: CGFloat) -> CGFloat {
+        min(maxColumn, max(minColumn, (available - gap - outerPadding * 2) / 2))
     }
 }

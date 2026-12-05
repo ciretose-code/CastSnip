@@ -77,7 +77,7 @@ struct EmptyPodcastView: View {
             .keyboardShortcut("o")
         }
         .padding(14)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
