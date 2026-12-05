@@ -1,0 +1,15 @@
+# App Store listing -- en-US
+#
+# The source of truth for what App Store Connect shows. Push it with:
+#     python3 <asc-toolkit>/listing.py            (dry run: read the diff first)
+#     python3 <asc-toolkit>/listing.py --apply
+#
+# Written from the live listing by `listing.py --pull`, so a first push changes
+# only what is edited here. Always run listing.py without --apply first and read
+# the diff. Only keys present here are pushed. whatsNew is per-release: rewrite it
+# for each version rather than appending.
+#
+# Limits, checked before anything is sent: name 30, subtitle 30, keywords 100,
+# promotionalText 170, description 4000, whatsNew 4000.
+
+name: CastSnip Editor

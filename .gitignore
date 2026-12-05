@@ -20,6 +20,12 @@ Scripts/ExportOptions.plist
 *.p8
 *.key
 
+# App Store Connect — credentials stay in ~/.config/asc/; asc.json is committed
+.env
+.env.*
+!.env.example
+image_upload_failures.json
+
 # Claude Code worktrees (used for isolated feature work; not project content)
 .worktrees/
 /.claude/worktrees/
