@@ -833,17 +833,6 @@ struct EditorMenuCommands: Commands {
             Divider()
         }
 
-        #if os(macOS)
-        // Off by default; Settings → Debug turns it on.
-        if showsDebugMenu {
-            CommandMenu("Debug") {
-                Button("Show Review Labels in Finder") { editorCommands?.showReviewLabels?() }
-                    .disabled(editorCommands?.showReviewLabels == nil)
-                Button("Show Auto Edit Folder in Finder") { DebugSettings.showAutoEditFolder() }
-            }
-        }
-        #endif
-
         CommandMenu("Chapter") {
             Button("Add Chapter at Playhead") {
                 editorCommands?.addChapter()
@@ -867,5 +856,16 @@ struct EditorMenuCommands: Commands {
             .keyboardShortcut("]", modifiers: .command)
             .disabled(audioFile.podcast.chapters.isEmpty)
         }
+
+        #if os(macOS)
+        // After Chapter. Off by default; Settings → Debug turns it on.
+        if showsDebugMenu {
+            CommandMenu("Debug") {
+                Button("Show Review Labels in Finder") { editorCommands?.showReviewLabels?() }
+                    .disabled(editorCommands?.showReviewLabels == nil)
+                Button("Show Auto Edit Folder in Finder") { DebugSettings.showAutoEditFolder() }
+            }
+        }
+        #endif
     }
 }
