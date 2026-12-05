@@ -1,0 +1,9 @@
+{
+  "id" : "ead39b8c-6d6b-4472-aa25-96ebe820c42f",
+  "targets" : [
+    {
+      "id" : "cba68123-7309-4047-8ab7-6de34ad869f6",
+      "name" : "CastSnipEditor"
+    }
+  ]
+}

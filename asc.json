@@ -1,0 +1,7 @@
+{
+  "bundleId": "com.ciretose.podcast.CastSnipEditor",
+  "platforms": ["IOS"],
+  "devices": ["ipad"],
+  "locales": ["en-US"],
+  "xcodeproj": "CastSnip.xcodeproj"
+}
