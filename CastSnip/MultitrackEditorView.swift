@@ -65,6 +65,7 @@ struct MultitrackEditorView: View {
         }
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
+            showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
             isInspectorShown: showsEditList,
             toggleInspector: { showsEditList.toggle() }))
         .onDrop(of: [.fileURL], isTargeted: $notesDropTargeted) { providers in dropNotes(providers) }
@@ -116,9 +117,6 @@ struct MultitrackEditorView: View {
             Menu {
                 Button(EditorExportAction.mixAndOpen.title) { perform(.mixAndOpen) }
                 Button(EditorExportAction.exportTracks.title) { perform(.exportTracks) }
-                Divider()
-                Button(EditorExportAction.showReviewLabels.title) { perform(.showReviewLabels) }
-                    .disabled(model.plan?.edits.isEmpty ?? true)
             } label: { Label("Mix & Open", systemImage: "square.and.arrow.up") }
             primaryAction: { perform(EditorExportAction.primary) }
             .help("Mix & Open: mixes the edit and opens it in CastSnip for titles, chapters and art. "
@@ -133,10 +131,13 @@ struct MultitrackEditorView: View {
         switch action {
         case .mixAndOpen: mixAndOpen()
         case .exportTracks: exportTracks()
-        case .showReviewLabels:
-            model.saveReviewNow()
-            if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         }
+    }
+
+    /// Debug menu ▸ Show Review Labels in Finder: save the labels now, then reveal the file.
+    private func revealReviewLabels() {
+        model.saveReviewNow()
+        if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
     /// One pass inside Clean Up or Find: a submenu with Run (Run Again once done) and Clear.
@@ -1090,7 +1091,7 @@ private struct ChapterPanel: View {
 
 /// The editor's Export split button: clicking runs `primary`; the arrow lists every action.
 enum EditorExportAction: CaseIterable {
-    case mixAndOpen, exportTracks, showReviewLabels
+    case mixAndOpen, exportTracks
 
     static let primary = EditorExportAction.mixAndOpen
 
@@ -1098,7 +1099,6 @@ enum EditorExportAction: CaseIterable {
         switch self {
         case .mixAndOpen: return "Mix & Open in CastSnip"
         case .exportTracks: return "Export Edited Tracks…"
-        case .showReviewLabels: return "Show Review Labels in Finder"
         }
     }
 }

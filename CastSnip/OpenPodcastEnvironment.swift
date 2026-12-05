@@ -49,6 +49,8 @@ struct EditorCommands {
     var zoomIn: (() -> Void)?
     var zoomOut: (() -> Void)?
     var zoomToFit: (() -> Void)?
+    /// Debug menu: save and reveal the multitrack editor's review labels (nil elsewhere).
+    var showReviewLabels: (() -> Void)?
     var isInspectorShown: Bool
     var toggleInspector: () -> Void
 }
