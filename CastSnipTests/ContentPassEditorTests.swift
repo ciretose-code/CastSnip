@@ -86,6 +86,29 @@ struct ContentPassEditorTests {
         model.plan?.edits.filter(\.isDetectedContent) ?? []
     }
 
+    /// Record playback requests in place of starting the audio engine, and let the model play.
+    private func recordPlayback(_ model: MultitrackEditorModel) throws -> OSAllocatedUnfairLock<[EditPlayer.PlaybackRequest]> {
+        let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        try #require(model.player).setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+        model.playsAudio = true
+        return requests
+    }
+
+    /// Check the playback window and confirm the unchecked edit stays audible in the committed plan.
+    private func expectPlaysUncheckedInPlan(_ request: EditPlayer.PlaybackRequest, _ edit: ReviewEdit,
+                                            context: Int64, committed: EditPlan) throws {
+        #expect(!request.original, "replaying plays the edited timeline")
+        let plan = try #require(request.plan)
+        #expect(plan.segments == committed.segments, "the player has the committed timeline")
+        #expect(plan.edits.first { $0.id == edit.id }?.isEnabled == false, "the unchecked edit stays unchecked")
+        #expect(plan.mutes.allSatisfy { $0.endFrame <= edit.startFrame || $0.startFrame >= edit.endFrame },
+                "the unchecked edit stays audible")
+        #expect(request.startFrame == plan.outputFrame(ofSource: edit.startFrame - context),
+                "playback starts the audition length before the edit")
+        #expect(request.endFrame == plan.outputFrame(ofSource: edit.endFrame + context),
+                "playback stops the audition length after the edit")
+    }
+
     /// Give two detected edits a gap warning regardless of the Tighten result.
     private func warnedEdits(_ model: MultitrackEditorModel) throws -> (ReviewEdit, ReviewEdit) {
         var p = try #require(model.plan)
@@ -746,27 +769,44 @@ struct ContentPassEditorTests {
         let model = try await loadedModel(dir, cues: ["let me start over"])
         let settings = AutoEditSettingsStore(defaults: freshDefaults())
         settings.autoPlayOnJump = autoPlayOnJump
+        settings.auditionSeconds = 0.5
         model.settings = settings
         model.detectContent()
         try await waitReady(model)
         try #require(!model.tightenActive)
         let edit = try #require(content(model).first)
         try #require(!edit.isEnabled && !edit.auditioned)
+        let context = model.frame(settings.auditionSeconds)
+        try #require(edit.startFrame > context, "the audition window has room for the full lead-in")
         let session = try #require(model.session)
         let player = try #require(model.player)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
 
-        // The first click always selects the edit. Auto-play controls playback.
+        // The first click selects the edit. Auto-play controls playback.
         model.select(edit.id, audition: true)
         try #require(model.selectedEditID == edit.id)
-        try #require(model.plan?.edits.first { $0.id == edit.id }?.auditioned == autoPlayOnJump)
+        #expect(requests.withLock { $0.count } == (autoPlayOnJump ? 1 : 0))
+        #expect(model.plan?.edits.first { $0.id == edit.id }?.auditioned == autoPlayOnJump)
 
-        // Move the playhead away and load a preview with a shorter timeline.
+        // Double-clicking an unselected row selects it and plays it once.
+        model.select(nil, audition: false)
+        requests.withLock { $0.removeAll() }
+        model.replay(edit.id)
+        #expect(model.selectedEditID == edit.id)
+        #expect(model.isPlaying)
+        let first = requests.withLock { $0 }
+        try #require(first.count == 1, "one double-click, one playback")
+        try expectPlaysUncheckedInPlan(first[0], edit, context: context, committed: try #require(model.plan))
+
+        // Double-clicking the selected row plays it again with a preview still loaded.
         let plan = try #require(model.plan)
         let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
         try #require(preview.outputFrames != plan.outputFrames)
         model.previewingPlan = true
         player.update(preview)
         model.playhead = 0
+        requests.withLock { $0.removeAll() }
 
         model.replay(edit.id)
 
@@ -775,28 +815,35 @@ struct ContentPassEditorTests {
                 "the playhead is back at the start of the audition window")
         #expect(model.acrossCutTask == nil, "replaying does not build an Across the Cut preview")
         #expect(!model.previewingPlan, "replaying stops the preview and plays the committed plan")
+        let again = requests.withLock { $0 }
+        try #require(again.count == 1, "the selected edit plays again")
         let after = try #require(model.plan)
-        player.seek(to: after.totalFrames)
-        #expect(player.outputPosition == after.outputFrames, "the player has the committed timeline")
+        try expectPlaysUncheckedInPlan(again[0], edit, context: context, committed: after)
+        #expect(again[0].plan?.outputFrames != preview.outputFrames, "playback uses the committed timeline length")
         let played = try #require(after.edits.first { $0.id == edit.id })
         #expect(played.auditioned, "replaying marks the edit as played")
         #expect(!played.isEnabled, "the unchecked edit stays unchecked")
     }
 
-    @Test func doubleClickingAChapterRowLeavesTheChapterSelected() async throws {
+    @Test(arguments: [false, true])
+    func doubleClickingAChapterRowOrAMissingEditPlaysNothing(missing: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let model = try await loadedModel(dir)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
         model.playhead = 3.0
         model.addChapterAtPlayhead()
         let chapter = try #require(model.selectedChapterID)
         model.playhead = 5.0
 
-        model.replay(chapter)
+        model.replay(missing ? UUID() : chapter)
 
         #expect(model.selectedChapterID == chapter)
         #expect(model.selectedEditID == nil)
         #expect(model.playhead == 5.0)
+        #expect(requests.withLock { $0.isEmpty }, "nothing plays")
+        #expect(!model.isPlaying)
     }
 
     @Test(arguments: [true, false])

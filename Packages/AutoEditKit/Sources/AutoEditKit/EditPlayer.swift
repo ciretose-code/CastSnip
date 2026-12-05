@@ -37,6 +37,7 @@ public final class EditPlayer: @unchecked Sendable {
     private var bypass = false
     private var gains: [Float] = [1, 1]
     private var planUpdateObserver: (@Sendable (EditPlan) -> Void)?
+    private var playbackRequestObserver: (@Sendable (PlaybackRequest) -> Void)?
     #if os(iOS)
     private var observers: [NSObjectProtocol] = []
     private var resumeAfterInterruption = false
@@ -177,6 +178,19 @@ public final class EditPlayer: @unchecked Sendable {
         lock.withLock { planUpdateObserver = observer }
     }
 
+    @_spi(Testing) public struct PlaybackRequest: Sendable {
+        /// Output frames for edited playback, source frames for original playback.
+        public let startFrame: Int64
+        public let endFrame: Int64?
+        public let original: Bool
+        public let plan: EditPlan?
+    }
+
+    /// Observe the scheduled playback window and plan in place of starting the audio engine.
+    @_spi(Testing) public func setPlaybackRequestObserver(_ observer: (@Sendable (PlaybackRequest) -> Void)?) {
+        lock.withLock { playbackRequestObserver = observer }
+    }
+
     /// Source-frame position (for the editor's playhead).
     public var position: Int64 { lock.withLock { sourcePosition() } }
     /// Output (edited-timeline) position, nil when playing the original. Unlike `position`
@@ -200,21 +214,37 @@ public final class EditPlayer: @unchecked Sendable {
 
     /// Play from a source frame; optionally stop at source frame `until`. `original` ignores all edits.
     public func play(from frame: Int64, until: Int64? = nil, original: Bool = false) throws {
-        lock.withLock {
+        try startPlayback {
             bypass = original
             let plan = snapshot.plan
             cursor = original ? max(0, frame) : (plan?.outputFrame(ofSource: max(0, frame)) ?? 0)
             stopAt = until.map { original ? $0 : (plan?.outputFrame(ofSource: $0) ?? $0) }
-            segIndex = 0
-            playing = true
         }
-        try startEngine()
     }
 
     /// Play from an output (edited-timeline) frame, e.g. inside an inserted gap.
     public func play(fromOutput o: Int64, untilOutput: Int64? = nil) throws {
-        lock.withLock { bypass = false; cursor = max(0, o); stopAt = untilOutput; segIndex = 0; playing = true }
-        try startEngine()
+        try startPlayback {
+            bypass = false
+            cursor = max(0, o)
+            stopAt = untilOutput
+        }
+    }
+
+    private func startPlayback(configure: @Sendable () -> Void) throws {
+        let observed = lock.withLock {
+            configure()
+            segIndex = 0
+            playing = true
+            return playbackRequestObserver.map { observer in
+                (observer, PlaybackRequest(startFrame: cursor, endFrame: stopAt, original: bypass, plan: snapshot.plan))
+            }
+        }
+        if let observed {
+            observed.0(observed.1)
+        } else {
+            try startEngine()
+        }
     }
 
     public func pause() { lock.withLock { playing = false } }
