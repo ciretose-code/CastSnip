@@ -60,7 +60,7 @@ Edit `project.yml` if you need a different bundle identifier or other project se
 
 `project.yml` also defines the iPad app, `CastSnip-iPad` (iPadOS 26, iPad only). It shares the `CastSnip/` sources with the Mac app: Mac-only code lives in `CastSnip/Platform/macOS/`, iPad-only code in `CastSnip/Platform/iOS/`, and the rest is shared.
 
-- Signing: set `CASTSNIP_IPAD_TEAM` and `CASTSNIP_IPAD_BUNDLE_ID` in `Configs/Local.xcconfig` (see the example). The Mac target's signing doesn't change.
+- Signing: the committed default is team `6D39SX3E6V` and bundle ID `com.ciretose.podcast.CastSnipEditor`, which is what Xcode Cloud archives. Override `CASTSNIP_IPAD_TEAM` and `CASTSNIP_IPAD_BUNDLE_ID` in `Configs/Local.xcconfig` (see the example). The Mac target's signing doesn't change.
 - Check both apps: `scripts/check-ipad.sh` runs the Mac tests, builds the iPad app and runs the shared tests on an iPad simulator.
 - Install on an iPad (paired, unlocked, Developer Mode on): `DEVICE=<UDID> scripts/install-ipad.sh [--launch]`.
 

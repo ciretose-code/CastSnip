@@ -15,6 +15,8 @@ options:
   createIntermediateGroups: true
   groupSortPosition: top
   developmentLanguage: en
+  # Matches the Xcode 27.2 upgrade (LastUpgradeCheck 2720).
+  xcodeVersion: "27.2"
 
 packages:
   LAME:
@@ -39,9 +41,16 @@ settings:
     CFBundleVersion: "154"
     CURRENT_PROJECT_VERSION: "$(CFBundleVersion)"
     MARKETING_VERSION: "2.0"
-    # LAME SPM binary is arm64-only; Intel is already outside the deployment target.
+    # LAME's macOS XCFramework is arm64-only; keep the build architecture restricted.
     ARCHS: arm64
+    DEAD_CODE_STRIPPING: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    STRING_CATALOG_GENERATE_SYMBOLS: YES
     ONLY_ACTIVE_ARCH: NO
+  configs:
+    Debug:
+      # Xcode's recommended setting: Debug builds the active architecture only.
+      ONLY_ACTIVE_ARCH: YES
 
 targets:
   CastSnip:
@@ -160,6 +169,9 @@ targets:
   CastSnip-iPad:
     type: application
     platform: iOS
+    # The built product is CastSnipEditor.app. The module stays CastSnip so the
+    # shared tests can `@testable import CastSnip`.
+    productName: CastSnipEditor
     sources:
       - path: CastSnip
         excludes:
@@ -190,6 +202,8 @@ targets:
       properties:
         CFBundleDisplayName: CastSnip
         CFBundleName: CastSnip
+        # HTTPS and Apple frameworks only, so TestFlight does not stop on export compliance.
+        ITSAppUsesNonExemptEncryption: false
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
@@ -226,8 +240,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(CASTSNIP_IPAD_BUNDLE_ID)"
         DEVELOPMENT_TEAM: "$(CASTSNIP_IPAD_TEAM)"
-        # Module and app name stay CastSnip, so the shared tests `@testable import CastSnip`.
-        PRODUCT_NAME: CastSnip
+        PRODUCT_NAME: CastSnipEditor
+        PRODUCT_MODULE_NAME: CastSnip
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "2"
         SDKROOT: iphoneos
@@ -236,7 +250,6 @@ targets:
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
-        ARCHS: arm64
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         DEVELOPMENT_ASSET_PATHS: '"CastSnip/Preview Content"'
@@ -286,7 +299,7 @@ targets:
         DEVELOPMENT_TEAM: "$(CASTSNIP_IPAD_TEAM)"
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: "$(TEST_HOST)"
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CastSnip.app/CastSnip"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CastSnipEditor.app/CastSnipEditor"
         SDKROOT: iphoneos
         TARGETED_DEVICE_FAMILY: "2"
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"

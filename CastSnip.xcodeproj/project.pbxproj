@@ -113,6 +113,7 @@
 		5F4310807CD81AD8E7000C9C /* AudioFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04F72A5510A9FBAF76AA21A4 /* AudioFile.swift */; };
 		5F758D67A2EC21ACF0C78642 /* RestartSuggestionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A61F14071A9D018C40D99EEC /* RestartSuggestionTests.swift */; };
 		609A7C04E707100BEA816C14 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 86D6F2580770888738A75002 /* AppIcon.icon */; };
+		619FFEA4D6A76CE43C1A8FAB /* MuteSelectionGuidanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E8A46CF1D1A6FED0C22C7A0 /* MuteSelectionGuidanceTests.swift */; };
 		61A060E0E580B09CBBF0AF4F /* ID3Writer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A37EF31B67CA21F488B2698C /* ID3Writer.swift */; };
 		62C556509847652486ACABE6 /* AudioPlayerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04475C64BA76AB40E31E2E18 /* AudioPlayerManager.swift */; };
 		6353DD72747799194FEE86CD /* ChapterTitlesModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 762B7E2A1F3E09D083B6F871 /* ChapterTitlesModelTests.swift */; };
@@ -125,6 +126,7 @@
 		695F44C5AD52EA2CDCB98629 /* PlatformImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2276D2ACA0830634B1261B84 /* PlatformImage.swift */; };
 		698B4C459DFA8AE4F00F90B9 /* TitleSuggestionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AF2B6391D23650F564CE36D /* TitleSuggestionsTests.swift */; };
 		69978B07513AA19F5883769D /* StartView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0AF5B8DFCC57C8EBFBC1F21 /* StartView.swift */; };
+		69CE649E48FE2F02195598D7 /* MuteSelectionGuidanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E8A46CF1D1A6FED0C22C7A0 /* MuteSelectionGuidanceTests.swift */; };
 		69EC6A506D89B5E14A45FFB9 /* WaveformPeakStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4C55BABE1DCA74A10BCA769 /* WaveformPeakStore.swift */; };
 		6B3C55398116BD995B71A7B2 /* CastSnipApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A8FCFA48DE6181BB0EBF6DD /* CastSnipApp.swift */; };
 		6BB2085C6C1B63E11761194F /* ChapterArtModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37844F6E9FFB5AC304A080CB /* ChapterArtModel.swift */; };
@@ -216,7 +218,6 @@
 		AC3C6309183071B58608A8B7 /* ContentPassEditorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E15E24DB63880AD1922924C7 /* ContentPassEditorTests.swift */; };
 		AD573D15FBA210F2FBBDA9D2 /* MultitrackChapterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */; };
 		ADFD3D3437ACC4CD6B178C7E /* AutofillMemoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B281C537A3253543FEC409D8 /* AutofillMemoryView.swift */; };
-		C7A1E4B92D6F48A0B3E15C88 /* MuteSelectionGuidanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4B7C91A2F6D48E0B5A3C178 /* MuteSelectionGuidanceTests.swift */; };
 		B03EF5B285410816ACE2E022 /* ChapterTitlesModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 762B7E2A1F3E09D083B6F871 /* ChapterTitlesModelTests.swift */; };
 		B125ABA26B4E7849EED172E3 /* PlatformColor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2807723C9DB92887991231B /* PlatformColor.swift */; };
 		B12DFF0F229B58E910AC8A6E /* PlatformWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6B21A68E58F710975B81FA9 /* PlatformWorkspace.swift */; };
@@ -361,6 +362,7 @@
 		198B508384A6C838B947D523 /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		1BA684B14CEB3302C7D19A5F /* ID3TaggingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3TaggingStore.swift; sourceTree = "<group>"; };
 		1BAB1FA6827099B886038C4D /* InspectorWidthStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorWidthStoreTests.swift; sourceTree = "<group>"; };
+		1E8A46CF1D1A6FED0C22C7A0 /* MuteSelectionGuidanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuteSelectionGuidanceTests.swift; sourceTree = "<group>"; };
 		1ED8527AB96926B4F13C9A77 /* ReleaseCheckManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseCheckManagerTests.swift; sourceTree = "<group>"; };
 		1EEB997C78AFD61057FA6CD7 /* ID3MetadataMappingEdgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3MetadataMappingEdgeTests.swift; sourceTree = "<group>"; };
 		1F054D05639DF6D4F1962F34 /* ShowDefaultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShowDefaultsView.swift; sourceTree = "<group>"; };
@@ -395,7 +397,6 @@
 		3F4270A891EFA4735D66A16F /* InspectorWidthStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorWidthStore.swift; sourceTree = "<group>"; };
 		43656D087A77518CB80E192A /* KeyboardShortcutsHelp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShortcutsHelp.swift; sourceTree = "<group>"; };
 		45094EEC7EC8D80D6CD559DF /* MultitrackEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitrackEditorView.swift; sourceTree = "<group>"; };
-		45DE4BA44BCD8918BCA17C64 /* CastSnip-iPad.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "CastSnip-iPad.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		48D69B6D0DB4D5C120A02D2A /* ChapterArtStyleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterArtStyleTests.swift; sourceTree = "<group>"; };
 		4D87646930FB0DA69EB9285C /* ChapterArtStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterArtStrip.swift; sourceTree = "<group>"; };
 		57C2CE234ADE1B653443F7E9 /* ChapterArtSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterArtSettingsView.swift; sourceTree = "<group>"; };
@@ -436,7 +437,6 @@
 		995C766412BCC3A5B25E92CE /* CastSnipApp+Pad.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CastSnipApp+Pad.swift"; sourceTree = "<group>"; };
 		9B2D3794B07416356A376B10 /* AudioMarkerImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMarkerImporter.swift; sourceTree = "<group>"; };
 		9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitrackChapterTests.swift; sourceTree = "<group>"; };
-		E4B7C91A2F6D48E0B5A3C178 /* MuteSelectionGuidanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MuteSelectionGuidanceTests.swift; sourceTree = "<group>"; };
 		A0AF5B8DFCC57C8EBFBC1F21 /* StartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartView.swift; sourceTree = "<group>"; };
 		A1892D6A65620E2DF0063EE8 /* WaveformMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformMarkerTests.swift; sourceTree = "<group>"; };
 		A37EF31B67CA21F488B2698C /* ID3Writer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3Writer.swift; sourceTree = "<group>"; };
@@ -452,6 +452,7 @@
 		AD83AF6F1D2254FB443ADEB3 /* LICENSE */ = {isa = PBXFileReference; path = LICENSE; sourceTree = "<group>"; };
 		AE4687312CE68F7C43683C47 /* ChapterArtTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterArtTests.swift; sourceTree = "<group>"; };
 		B03CA19CFD1BA03B1DA26A1A /* AircheckEdgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AircheckEdgeTests.swift; sourceTree = "<group>"; };
+		B1EADE7EF67270C360935DEC /* CastSnipEditor.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = CastSnipEditor.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B1F0784932AC23AA9D5FACC5 /* ChapterArtOwnImageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterArtOwnImageTests.swift; sourceTree = "<group>"; };
 		B281C537A3253543FEC409D8 /* AutofillMemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutofillMemoryView.swift; sourceTree = "<group>"; };
 		B2BAEB40751B5F83EE6C50EA /* Chapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Chapter.swift; sourceTree = "<group>"; };
@@ -694,8 +695,8 @@
 		D19E847162AD2B194342A33D /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				45DE4BA44BCD8918BCA17C64 /* CastSnip-iPad.app */,
 				753539BA4F88DE15D51CA03D /* CastSnip.app */,
+				B1EADE7EF67270C360935DEC /* CastSnipEditor.app */,
 				D4CD505FDACBCDB40A0C72C0 /* CastSnipTests-iPad.xctest */,
 				06197480993298AD6132571E /* CastSnipTests.xctest */,
 				A5FFACFE0E9AFD05272E36F6 /* CastSnipUITests.xctest */,
@@ -774,8 +775,8 @@
 				57EC2E26184AA4AB2F7E5383 /* MetadataUndoTests.swift */,
 				EA715D9835AD34331AC8B073 /* MixOriginTests.swift */,
 				9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */,
-				E4B7C91A2F6D48E0B5A3C178 /* MuteSelectionGuidanceTests.swift */,
 				8530154932CE7D7E99955E6D /* MultitrackNotesTests.swift */,
+				1E8A46CF1D1A6FED0C22C7A0 /* MuteSelectionGuidanceTests.swift */,
 				3D2A390B557D64ABBF3531C9 /* PadNavigationTests.swift */,
 				22E44CBE6F675783F0434700 /* PlatformLayerTests.swift */,
 				BF96368700070B3AE1661864 /* ProductionToolsTests.swift */,
@@ -874,7 +875,7 @@
 				1F1CC1D969CFDF7026A915F4 /* AutoEditChapterArt */,
 			);
 			productName = "CastSnip-iPad";
-			productReference = 45DE4BA44BCD8918BCA17C64 /* CastSnip-iPad.app */;
+			productReference = B1EADE7EF67270C360935DEC /* CastSnipEditor.app */;
 			productType = "com.apple.product-type.application";
 		};
 		C4AC511F5AE35A0049D3C92F /* CastSnip */ = {
@@ -932,7 +933,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1600;
+				LastUpgradeCheck = 2720;
 				TargetAttributes = {
 					1974D19C2AAFC19C2A7FB2F7 = {
 						ProvisioningStyle = Automatic;
@@ -1140,8 +1141,8 @@
 				987E47AE08F1A16B5D880BDB /* MetadataUndoTests.swift in Sources */,
 				4CAC43052C8748EF94C72433 /* MixOriginTests.swift in Sources */,
 				AD573D15FBA210F2FBBDA9D2 /* MultitrackChapterTests.swift in Sources */,
-				C7A1E4B92D6F48A0B3E15C88 /* MuteSelectionGuidanceTests.swift in Sources */,
 				D09007FEEA5C2AC4E3510D93 /* MultitrackNotesTests.swift in Sources */,
+				69CE649E48FE2F02195598D7 /* MuteSelectionGuidanceTests.swift in Sources */,
 				3E3CE1D8E73FBC6E977A96E1 /* PadNavigationTests.swift in Sources */,
 				00BB47FC979A8E225562242A /* PlatformLayerTests.swift in Sources */,
 				4DA162F75A22863AB25500A1 /* ProductionToolsTests.swift in Sources */,
@@ -1286,6 +1287,7 @@
 				DA95F7D6794F5807EF9821DA /* MixOriginTests.swift in Sources */,
 				B6052BCB4C8DDFD5BD8BC8A1 /* MultitrackChapterTests.swift in Sources */,
 				01E00060C729A26B1C5F9333 /* MultitrackNotesTests.swift in Sources */,
+				619FFEA4D6A76CE43C1A8FAB /* MuteSelectionGuidanceTests.swift in Sources */,
 				1A4696B68963006AEF0D75BE /* PadNavigationTests.swift in Sources */,
 				F93ECA8D4F453F26F54641B0 /* PlatformLayerTests.swift in Sources */,
 				635B660A01E6DE3FCAB18542 /* ProductionToolsTests.swift in Sources */,
@@ -1364,7 +1366,6 @@
 			baseConfigurationReference = 6F6EA9A5AE9ED70D31A1558E /* Release.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHS = arm64;
 				CFBundleVersion = 154;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -1398,9 +1399,11 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = "$(CFBundleVersion)";
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
@@ -1416,6 +1419,7 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
@@ -1442,7 +1446,7 @@
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				TARGETED_DEVICE_FAMILY = 2;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CastSnip.app/CastSnip";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CastSnipEditor.app/CastSnipEditor";
 			};
 			name = Debug;
 		};
@@ -1473,7 +1477,6 @@
 			baseConfigurationReference = E8140774181F929BB2102905 /* Debug.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				ARCHS = arm64;
 				CFBundleVersion = 154;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -1507,9 +1510,11 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = "$(CFBundleVersion)";
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
 				GCC_DYNAMIC_NO_PIC = NO;
 				GCC_NO_COMMON_BLOCKS = YES;
@@ -1529,8 +1534,9 @@
 				MARKETING_VERSION = 2.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
-				ONLY_ACTIVE_ARCH = NO;
+				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -1540,7 +1546,6 @@
 		6428624591E88AD85B7DDAD6 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
@@ -1553,7 +1558,8 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
-				PRODUCT_NAME = CastSnip;
+				PRODUCT_MODULE_NAME = CastSnip;
+				PRODUCT_NAME = CastSnipEditor;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -1589,7 +1595,6 @@
 		B8387680AF77F951380364E4 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ARCHS = arm64;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
@@ -1602,7 +1607,8 @@
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(CASTSNIP_IPAD_BUNDLE_ID)";
-				PRODUCT_NAME = CastSnip;
+				PRODUCT_MODULE_NAME = CastSnip;
+				PRODUCT_NAME = CastSnipEditor;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -1663,7 +1669,7 @@
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
 				TARGETED_DEVICE_FAMILY = 2;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CastSnip.app/CastSnip";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/CastSnipEditor.app/CastSnipEditor";
 			};
 			name = Release;
 		};

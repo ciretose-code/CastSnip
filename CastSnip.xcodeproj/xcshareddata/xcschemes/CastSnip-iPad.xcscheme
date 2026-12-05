@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Scheme
-   LastUpgradeVersion = "1430"
+   LastUpgradeVersion = "2720"
    version = "1.7">
    <BuildAction
       parallelizeBuildables = "YES"
       buildImplicitDependencies = "YES"
+      buildArchitectures = "Automatic"
       runPostActionsOnFailure = "NO">
       <BuildActionEntries>
          <BuildActionEntry
@@ -16,7 +17,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "B611535F3B839D1B20CC8EEA"
-               BuildableName = "CastSnip-iPad.app"
+               BuildableName = "CastSnipEditor.app"
                BlueprintName = "CastSnip-iPad"
                ReferencedContainer = "container:CastSnip.xcodeproj">
             </BuildableReference>
@@ -33,7 +34,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "B611535F3B839D1B20CC8EEA"
-            BuildableName = "CastSnip-iPad.app"
+            BuildableName = "CastSnipEditor.app"
             BlueprintName = "CastSnip-iPad"
             ReferencedContainer = "container:CastSnip.xcodeproj">
          </BuildableReference>
@@ -69,7 +70,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "B611535F3B839D1B20CC8EEA"
-            BuildableName = "CastSnip-iPad.app"
+            BuildableName = "CastSnipEditor.app"
             BlueprintName = "CastSnip-iPad"
             ReferencedContainer = "container:CastSnip.xcodeproj">
          </BuildableReference>
@@ -88,7 +89,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "B611535F3B839D1B20CC8EEA"
-            BuildableName = "CastSnip-iPad.app"
+            BuildableName = "CastSnipEditor.app"
             BlueprintName = "CastSnip-iPad"
             ReferencedContainer = "container:CastSnip.xcodeproj">
          </BuildableReference>
