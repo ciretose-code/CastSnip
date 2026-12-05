@@ -639,6 +639,7 @@ final class MultitrackEditorModel {
             var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
             if let content { p = session.detectContent(p, transcript: t, options: content) }
             if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+            p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
             return p
         } after: { model in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))

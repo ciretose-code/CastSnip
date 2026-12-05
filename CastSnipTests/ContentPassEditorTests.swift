@@ -670,6 +670,22 @@ struct ContentPassEditorTests {
         #expect(model.plan?.edits.contains { $0.kind == .flaggedWord } == false)
     }
 
+    @Test func runAllFindNotesAFlagInsideAContentEdit() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.flaggedWordsStore?.terms = [FlaggedTerm(term: "start")]
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        let plan = try #require(model.plan)
+        let flags = plan.edits.filter { $0.kind == .flaggedWord }
+        let nested = flags.filter { plan.contentParent(of: $0) != nil }
+        try #require(!nested.isEmpty, "the flag sits inside the edit-cue content edit")
+        for flag in nested {
+            #expect(flag.note.contains("inside a suggested content edit"), "Run All relinks nesting after flagging")
+        }
+    }
+
     @Test(arguments: ["Remove Silence", "False Starts", "Repeats", "Content"])
     func otherPassesLeaveTightenCutsAlone(pass: String) async throws {
         let dir = try tempDir()
