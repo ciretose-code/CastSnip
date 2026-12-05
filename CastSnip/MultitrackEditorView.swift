@@ -18,7 +18,7 @@
 //  Chapters: ⌥⌘] / ⌥⌘[ next / previous chapter (plays around it) · ⌘↩ accept · ⌥⌘⌫ reject
 //  · ⌥⌘← / ⌥⌘→ nudge 0.5 s · ⌘N add a chapter at the playhead · drag a marker (or its flag
 //  in the ruler) to move it
-//  Notes: Attach Notes… (toolbar, or File ▸ Attach Episode Notes… ⌥⌘A) or drop a .md, .docx,
+//  Notes: Attach Notes… (Chapters menu, or File ▸ Attach Episode Notes… ⌥⌘A) or drop a .md, .docx,
 //  .html, .rtf or .txt file on the editor; topics are matched to chapters and offered as titles
 //
 
@@ -40,32 +40,32 @@ struct MultitrackEditorView: View {
     @AppStorage("multitrackShowsEditList") private var showsEditList = true
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 0) {
-                header
-                Divider()
-                if model.plan == nil {
-                    emptyState
-                } else {
-                    TrackLanesView(model: model)
-                        .frame(minHeight: 220)
-                    OverviewStrip(model: model)
-                        .frame(height: 40)
-                        .padding(.horizontal, 4)
-                        .background(Color(nsColor: .windowBackgroundColor))
-                }
-                Divider()
-                footer
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if model.plan == nil {
+                emptyState
+            } else {
+                TrackLanesView(model: model)
+                    .frame(minHeight: 220)
+                OverviewStrip(model: model)
+                    .frame(height: 40)
+                    .padding(.horizontal, 4)
+                    .background(Color(nsColor: .windowBackgroundColor))
             }
-            .frame(minWidth: 640)
-            if showsEditList {
-                EditListView(model: model)
-                    .frame(minWidth: 260, idealWidth: 300, maxWidth: 420)
-            }
+            Divider()
+            footer
         }
-        .frame(minWidth: showsEditList ? 960 : 660, minHeight: 520)
+        .frame(minWidth: 640, minHeight: 520)
+        // A real inspector column: it starts below the toolbar (an HSplitView's divider ran up
+        // through it), and it keeps the drag-to-resize divider.
+        .inspector(isPresented: $showsEditList) {
+            EditListView(model: model)
+                .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+        }
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
+            showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
             isInspectorShown: showsEditList,
             toggleInspector: { showsEditList.toggle() }))
         .onDrop(of: [.fileURL], isTargeted: $notesDropTargeted) { providers in dropNotes(providers) }
@@ -108,37 +108,15 @@ struct MultitrackEditorView: View {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
                 .disabled(model.plan == nil || model.isBusy)
                 .help("Auto Edit: Remove Silence, Remove Fillers, then Tighten, in one step (your Ferrite order)")
-            passMenu("Remove Silence", "speaker.slash", count: model.plan?.silenceMutes.count, run: model.removeSilence, clear: model.clearSilence,
-                     about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
-            passMenu("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
-                     run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
-                     about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
-            passMenu("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
-                     run: model.tighten, clear: model.clearTighten,
-                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
-                     canClear: model.tightenActive)
-            passMenu("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
-                     run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
-                     about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
-            passMenu("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
-                     run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
-                     about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
-            passMenu("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
-                     run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
-                     about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
-                     doneWord: "found")
-            contentMenu
+            cleanUpMenu
+            findMenu
             chaptersMenu
-            notesMenu
         }
         ToolbarItemGroup(placement: .primaryAction) {
             // Split button: a click is the usual next step (Mix & Open); the arrow has the rest.
             Menu {
                 Button(EditorExportAction.mixAndOpen.title) { perform(.mixAndOpen) }
                 Button(EditorExportAction.exportTracks.title) { perform(.exportTracks) }
-                Divider()
-                Button(EditorExportAction.showReviewLabels.title) { perform(.showReviewLabels) }
-                    .disabled(model.plan?.edits.isEmpty ?? true)
             } label: { Label("Mix & Open", systemImage: "square.and.arrow.up") }
             primaryAction: { perform(EditorExportAction.primary) }
             .help("Mix & Open: mixes the edit and opens it in CastSnip for titles, chapters and art. "
@@ -153,34 +131,70 @@ struct MultitrackEditorView: View {
         switch action {
         case .mixAndOpen: mixAndOpen()
         case .exportTracks: exportTracks()
-        case .showReviewLabels:
-            model.saveReviewNow()
-            if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         }
     }
 
-    private func passMenu(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
-                          about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
+    /// Debug menu ▸ Show Review Labels in Finder: save the labels now, then reveal the file.
+    private func revealReviewLabels() {
+        model.saveReviewNow()
+        if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    /// One pass inside Clean Up or Find: a submenu with Run (Run Again once done) and Clear.
+    private func passItems(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
+                           about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
         let done = (count ?? 0) > 0
         return Menu {
             Button(done ? "Run Again" : "Run") { run() }
             Button("Clear") { clear() }.disabled(!(canClear ?? done))
-            Divider()
-            SettingsLink { Text("Settings…") }
         } label: {
             Label(done ? "\(title) (\(count!))" : title, systemImage: icon)
-        } primaryAction: { run() }
-        .disabled(model.plan == nil || model.isBusy)
-        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); click to run again, or use the arrow to clear." : ""))
+        }
+        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); use Run Again, or Clear." : ""))
     }
 
-    /// Content: long restarts, edit cues and content sections (toggles here and in Settings).
-    private var contentMenu: some View {
-        let count = model.contentCount
+    /// Clean Up: the passes that work from the audio itself (silence, fillers, tighten).
+    private var cleanUpMenu: some View {
+        let total = model.cleanUpCount
+        return Menu {
+            passItems("Remove Silence", "speaker.slash", count: model.plan?.silenceMutes.count, run: model.removeSilence, clear: model.clearSilence,
+                      about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
+            passItems("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
+                      run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
+                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
+            passItems("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
+                      run: model.tighten, clear: model.clearTighten,
+                      about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
+                      canClear: model.tightenActive)
+            Divider()
+            Button("Run All Three") { model.autoEditAll() }
+            SettingsLink { Text("Settings…") }
+        } label: {
+            Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "scissors")
+        }
+        .disabled(model.plan == nil || model.isBusy)
+        .help("Clean Up: Remove Silence, Remove Fillers and Tighten, each with Run and Clear."
+              + (total > 0 ? " \(total) applied." : ""))
+    }
+
+    /// Find: the passes that work from the on-device transcript (false starts, repeats, flagged words, content).
+    private var findMenu: some View {
+        let total = model.findCount
         let store = model.contentPass
         return Menu {
-            Button(count > 0 ? "Run Again" : "Run") { model.detectContent() }
-            Button("Clear") { model.clearContent() }.disabled(count == 0)
+            passItems("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
+                      run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
+                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
+            passItems("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
+                      run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
+                      about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
+            passItems("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
+                      run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
+                      about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
+                      doneWord: "found")
+            passItems("Content", "text.badge.minus", count: model.contentCount, run: model.detectContent, clear: model.clearContent,
+                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first.",
+                      doneWord: "found")
             Divider()
             Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
             Toggle("Edit Cues" + (store.options.cuePhrases.isEmpty ? " (list empty)" : ""),
@@ -188,13 +202,14 @@ struct MultitrackEditorView: View {
             Toggle("Content Sections (meta talk)", isOn: Binding(get: { store.sections }, set: { store.sections = $0 }))
             Toggle("Crosstalk", isOn: Binding(get: { store.crosstalk }, set: { store.crosstalk = $0 }))
             Divider()
-            SettingsLink { Text("Edit Cues…") }
+            Button("Run All") { model.detectAllFindPasses() }
+            SettingsLink { Text("Settings…") }
         } label: {
-            Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
-        } primaryAction: { model.detectContent() }
+            Label(total > 0 ? "Find (\(total))" : "Find", systemImage: "magnifyingglass")
+        }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first."
-              + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
+        .help("Find: False Starts, Repeats, Flagged Words and Content from the on-device transcript, each with Run and Clear. Run All makes the transcript once and runs them all."
+              + (total > 0 ? " \(total) found." : ""))
     }
 
     /// Chapters: suggest chapter starts on the edited timeline, add one at the playhead, clear suggestions.
@@ -206,11 +221,13 @@ struct MultitrackEditorView: View {
             Button("Add Chapter at Playhead") { model.addChapterAtPlayhead() }
             Button("Clear Suggestions") { model.clearChapters() }
                 .disabled(!model.chapters.contains { $0.isDetected && $0.status != .accepted })
+            Divider()
+            notesItems
         } label: {
             Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
         } primaryAction: { model.detectChapters() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list."
+        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
 
@@ -289,7 +306,7 @@ struct MultitrackEditorView: View {
         VStack(spacing: 12) {
             Image(systemName: "waveform").font(.system(size: 44)).foregroundStyle(.secondary)
             Text("Import both hosts' raw tracks").font(.title3)
-            Text("They open unedited. Then run Remove Silence, Remove Fillers and Tighten from the toolbar, in any order, and review each edit.")
+            Text("They open unedited. Then use Auto Edit, or the Clean Up and Find menus in the toolbar, in any order, and review each edit.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             Button("Import Tracks…") { importTracks() }.keyboardShortcut(.defaultAction)
                 .disabled(model.isBusy)
@@ -446,26 +463,18 @@ struct MultitrackEditorView: View {
         }
     }
 
-    /// Episode notes: attach (or replace) a notes document, show its topics, fetch article titles.
-    private var notesMenu: some View {
-        Menu {
-            Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
-            if model.notes != nil {
-                Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes") { model.showsNotesPanel.toggle() }
-                Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
-                    .disabled(model.chapters.isEmpty)
-                Button(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
-                    .disabled(model.fetchingArticleTitles)
-                Divider()
-                Button("Remove Notes") { model.removeNotes() }
-            }
-        } label: {
-            Label(model.notes.map { "Notes (\($0.topics.count))" } ?? "Attach Notes…", systemImage: "doc.text")
-        } primaryAction: {
-            if model.notes == nil { model.chooseNotesFile() } else { model.showsNotesPanel.toggle() }
+    /// Episode notes, in the Chapters menu: attach (or replace) a notes document, show its topics, fetch article titles.
+    @ViewBuilder private var notesItems: some View {
+        Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
+            .help("Attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
+        if let notes = model.notes {
+            Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes (\(notes.topics.count))") { model.showsNotesPanel.toggle() }
+            Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
+                .disabled(model.chapters.isEmpty)
+            Button(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
+                .disabled(model.fetchingArticleTitles)
+            Button("Remove Notes") { model.removeNotes() }
         }
-        .disabled(model.plan == nil || model.isBusy)
-        .help("Episode notes: attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
     }
 
     /// A notes file dropped on the editor (audio files are left to the start screen).
@@ -801,7 +810,7 @@ struct EditListView: View {
             Text("Time cut").tag(true)
         }
         .pickerStyle(.segmented)
-        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the toolbar) is what closes the gap. Time cut: removes the span from both tracks exactly.")
+        .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the Clean Up menu) is what closes the gap. Time cut: removes the span from both tracks exactly.")
         .disabled(model.isBusy)
         if let note = model.gapStaysNote(e) {
             Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1082,7 +1091,7 @@ private struct ChapterPanel: View {
 
 /// The editor's Export split button: clicking runs `primary`; the arrow lists every action.
 enum EditorExportAction: CaseIterable {
-    case mixAndOpen, exportTracks, showReviewLabels
+    case mixAndOpen, exportTracks
 
     static let primary = EditorExportAction.mixAndOpen
 
@@ -1090,7 +1099,6 @@ enum EditorExportAction: CaseIterable {
         switch self {
         case .mixAndOpen: return "Mix & Open in CastSnip"
         case .exportTracks: return "Export Edited Tracks…"
-        case .showReviewLabels: return "Show Review Labels in Finder"
         }
     }
 }

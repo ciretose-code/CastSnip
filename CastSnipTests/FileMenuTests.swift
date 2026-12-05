@@ -211,6 +211,6 @@ struct EncodeBitrateTests {
     @Test func editorExportClickIsMixAndOpen() {
         #expect(EditorExportAction.primary == .mixAndOpen)
         #expect(EditorExportAction.allCases.map(\.title)
-                == ["Mix & Open in CastSnip", "Export Edited Tracks…", "Show Review Labels in Finder"])
+                == ["Mix & Open in CastSnip", "Export Edited Tracks…"])
     }
 }

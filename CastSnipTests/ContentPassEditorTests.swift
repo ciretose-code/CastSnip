@@ -587,6 +587,89 @@ struct ContentPassEditorTests {
         #expect(!model.summary.contains(tightenLine))
     }
 
+    // MARK: Toolbar groups (Clean Up, Find)
+
+    @Test func groupCountsAreZeroWithoutAPlan() {
+        let model = MultitrackEditorModel()
+        #expect(model.plan == nil)
+        #expect(model.cleanUpCount == 0)
+        #expect(model.findCount == 0)
+    }
+
+    @Test func cleanUpCountSumsSilenceFillersAndTighten() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0)
+        try #require(model.cleanUpCount == 0)
+        model.removeSilence()
+        try await waitReady(model)
+        model.tighten()
+        try await waitReady(model)
+        let plan = try #require(model.plan)
+        let fillers = plan.edits.filter { $0.kind == .filler }.count
+        #expect(model.cleanUpCount == plan.silenceMutes.count + fillers + plan.tightenCuts.count)
+        #expect(model.cleanUpCount > 0)
+    }
+
+    @Test func cleanUpCountWithOnlyTightenIsTheTightenCuts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0)
+        model.tighten()
+        try await waitReady(model)
+        #expect(model.cleanUpCount == model.plan?.tightenCuts.count)
+        #expect(model.cleanUpCount > 0)
+    }
+
+    @Test func findCountSumsTranscriptPasses() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        try #require(model.findCount == 0)
+        model.detectContent()
+        try await waitReady(model)
+        model.detectRestarts(.falseStart)
+        try await waitReady(model)
+        let detected = model.plan?.edits.filter {
+            [.falseStart, .repeatPhrase, .flaggedWord].contains($0.kind) && $0.proposal != nil
+        }.count ?? 0
+        #expect(model.findCount == detected + model.contentCount)
+        #expect(model.contentCount > 0)
+    }
+
+    @Test func runAllFindMatchesRunningEachTranscriptPass() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let single = try await loadedModel(dir, cues: ["let me start over"])
+        single.flaggedWordsStore?.terms = [FlaggedTerm(term: "release")]
+        single.detectRestarts(.falseStart); try await waitReady(single)
+        single.detectRestarts(.repeatPhrase); try await waitReady(single)
+        single.detectFlaggedWords(); try await waitReady(single)
+        single.detectContent(); try await waitReady(single)
+        try #require(single.findCount > 0)
+
+        let dir2 = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        let all = try await loadedModel(dir2, cues: ["let me start over"])
+        all.flaggedWordsStore?.terms = [FlaggedTerm(term: "release")]
+        all.detectAllFindPasses()
+        try await waitReady(all)
+        #expect(all.findCount == single.findCount)
+        #expect(all.contentCount == single.contentCount)
+        #expect(all.plan?.edits.contains { $0.kind == .flaggedWord } == true)
+    }
+
+    @Test func runAllFindWithAnEmptyFlaggedListStillRunsTheOthers() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        try #require(model.flaggedWords.hasAnything == false)
+        model.detectAllFindPasses()
+        try await waitReady(model)   // fails the test if the empty list sets a .failed status
+        #expect(model.contentCount > 0)
+        #expect(model.plan?.edits.contains { $0.kind == .flaggedWord } == false)
+    }
+
     @Test(arguments: ["Remove Silence", "False Starts", "Repeats", "Content"])
     func otherPassesLeaveTightenCutsAlone(pass: String) async throws {
         let dir = try tempDir()

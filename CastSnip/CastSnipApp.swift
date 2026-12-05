@@ -345,6 +345,10 @@ struct CastSnipApp: App {
                     .tabItem {
                         Label("Updates", systemImage: "arrow.triangle.2.circlepath")
                     }
+                DebugSettingsView()
+                    .tabItem {
+                        Label("Debug", systemImage: "ladybug")
+                    }
             }
             .frame(minWidth: 420, minHeight: 240)
         }
@@ -805,6 +809,9 @@ final class CastSnipAppDelegate: NSObject, NSApplicationDelegate {
 struct EditorMenuCommands: Commands {
     let audioFile: AudioFile
     @FocusedValue(\.editorCommands) private var editorCommands
+    #if os(macOS)
+    @AppStorage(DebugSettings.showsMenuKey) private var showsDebugMenu = false
+    #endif
 
     var body: some Commands {
         CommandGroup(before: .toolbar) {
@@ -849,5 +856,16 @@ struct EditorMenuCommands: Commands {
             .keyboardShortcut("]", modifiers: .command)
             .disabled(audioFile.podcast.chapters.isEmpty)
         }
+
+        #if os(macOS)
+        // After Chapter. Off by default; Settings → Debug turns it on.
+        if showsDebugMenu {
+            CommandMenu("Debug") {
+                Button("Show Review Labels in Finder") { editorCommands?.showReviewLabels?() }
+                    .disabled(editorCommands?.showReviewLabels == nil)
+                Button("Show Auto Edit Folder in Finder") { DebugSettings.showAutoEditFolder() }
+            }
+        }
+        #endif
     }
 }
