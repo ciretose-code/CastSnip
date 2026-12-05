@@ -23,13 +23,6 @@
         "identifier" : "214BEA663C088992D2BA15EE",
         "name" : "CastSnipTests"
       }
-    },
-    {
-      "target" : {
-        "containerPath" : "container:CastSnip.xcodeproj",
-        "identifier" : "1974D19C2AAFC19C2A7FB2F7",
-        "name" : "CastSnipUITests"
-      }
     }
   ],
   "version" : 1

@@ -420,7 +420,6 @@
 		77C9B354875476EE3B5EC99F /* AudioMarkerImporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMarkerImporterTests.swift; sourceTree = "<group>"; };
 		78EB65D1D4938F3E4B1C8D0A /* EpisodeNotesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EpisodeNotesView.swift; sourceTree = "<group>"; };
 		7A65B27EC3534D7A3AA317D1 /* ID3MetadataMapping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3MetadataMapping.swift; sourceTree = "<group>"; };
-		7BD6189930C4ADE00074902A /* CastSnip.xctestplan */ = {isa = PBXFileReference; lastKnownFileType = text; path = CastSnip.xctestplan; sourceTree = "<group>"; };
 		7CD0458475B64FB9E5CA33E5 /* intro.mp3 */ = {isa = PBXFileReference; lastKnownFileType = audio.mp3; path = intro.mp3; sourceTree = "<group>"; };
 		7CFB5F98C7918C08DF1DDA12 /* ID3WriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3WriterTests.swift; sourceTree = "<group>"; };
 		7EE29A3F12A33F005BB1B89A /* SpokenSpellingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpokenSpellingTests.swift; sourceTree = "<group>"; };
@@ -442,6 +441,7 @@
 		9B2D3794B07416356A376B10 /* AudioMarkerImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMarkerImporter.swift; sourceTree = "<group>"; };
 		9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultitrackChapterTests.swift; sourceTree = "<group>"; };
 		A0AF5B8DFCC57C8EBFBC1F21 /* StartView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StartView.swift; sourceTree = "<group>"; };
+		A12B82D2D715B5B7972DA5A9 /* CastSnip.xctestplan */ = {isa = PBXFileReference; path = CastSnip.xctestplan; sourceTree = "<group>"; };
 		A1892D6A65620E2DF0063EE8 /* WaveformMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformMarkerTests.swift; sourceTree = "<group>"; };
 		A37EF31B67CA21F488B2698C /* ID3Writer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ID3Writer.swift; sourceTree = "<group>"; };
 		A4C55BABE1DCA74A10BCA769 /* WaveformPeakStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformPeakStore.swift; sourceTree = "<group>"; };
@@ -599,7 +599,7 @@
 				D40CC561BF92BF2F254F417C /* Configs */,
 				4D40D9479200489C0AC31EC2 /* Models */,
 				59ECA50311EAA630D4A6AD30 /* Packages */,
-				7BD6189930C4ADE00074902A /* CastSnip.xctestplan */,
+				A12B82D2D715B5B7972DA5A9 /* CastSnip.xctestplan */,
 				AD83AF6F1D2254FB443ADEB3 /* LICENSE */,
 				D386FD39CE8FE18DF989D10D /* README.md */,
 				DE245B9B167933F79331C237 /* THIRD_PARTY_NOTICES.md */,

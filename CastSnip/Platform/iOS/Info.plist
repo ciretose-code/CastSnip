@@ -9,9 +9,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>CastSnip</string>
-	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<string>Editor</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -52,6 +50,8 @@
 	<string>$(CASTSNIP_SHOW_FILE_PREFIX)</string>
 	<key>CastSnipShowName</key>
 	<string>$(CASTSNIP_SHOW_NAME)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSSpeechRecognitionUsageDescription</key>

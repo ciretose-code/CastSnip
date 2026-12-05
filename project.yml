@@ -30,6 +30,10 @@ configFiles:
   Debug: Configs/Debug.xcconfig
   Release: Configs/Release.xcconfig
 
+# Referenced by the CastSnip scheme. Not a member of either app target.
+fileGroups:
+  - CastSnip.xctestplan
+
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -114,10 +118,15 @@ targets:
       - package: AutoEditKit
         product: AutoEditChapterArt
     scheme:
-      # CastSnipUITests stay in the project but are not on the scheme — run them
-      # only when explicitly requested (-only-testing:CastSnipUITests).
+      # CastSnipUITests stay in the project but are not on this scheme or its
+      # test plan — run them only when explicitly requested
+      # (-only-testing:CastSnipUITests).
       testTargets:
         - CastSnipTests
+      gatherCoverageData: true
+      testPlans:
+        - path: CastSnip.xctestplan
+          defaultPlan: true
 
   CastSnipTests:
     type: bundle.unit-test
