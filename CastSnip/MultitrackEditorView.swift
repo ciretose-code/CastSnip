@@ -171,7 +171,7 @@ struct MultitrackEditorView: View {
             Button("Run All Three") { model.autoEditAll() }
             SettingsLink { Text("Settings…") }
         } label: {
-            Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "wand.and.sparkles")
+            Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "scissors")
         }
         .disabled(model.plan == nil || model.isBusy)
         .help("Clean Up: Remove Silence, Remove Fillers and Tighten, each with Run and Clear."
