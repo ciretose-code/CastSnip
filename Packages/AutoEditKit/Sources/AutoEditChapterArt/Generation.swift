@@ -12,7 +12,7 @@ public struct ArtPrompt: Sendable, Equatable {
     public var extra: String?
     /// The visual style (Settings → Chapter Art; `houseStyle` by default). Empty falls back to the house style.
     public var style: String
-    /// The short style phrase for Image Playground. Nil or blank uses `styleSummary`.
+    /// The short style phrase for Image Playground. Nil or blank uses `housePlaygroundPrompt`.
     public var playgroundPrompt: String?
 
     public init(chapterTitle: String, topicHeading: String? = nil, articleDescription: String? = nil, allowText: Bool = false,
@@ -59,8 +59,7 @@ extension ArtPrompt {
 }
 
 extension ArtPrompt {
-    /// The style's first sentence, at most 160 characters: the short form for generators that take
-    /// brief concepts rather than a full prompt (Image Playground).
+    /// The effective style's first sentence, at most 160 characters.
     public var styleSummary: String {
         let s = effectiveStyle
         let first = s.components(separatedBy: ". ").first ?? s
@@ -75,14 +74,14 @@ extension ArtPrompt {
     static let playgroundPromptLimit = 160
 
     /// Short text concepts for Image Playground include the chapter title, a distinct short topic heading,
-    /// and up to 160 characters from `playgroundPrompt` or `styleSummary`.
+    /// and up to 160 characters from `playgroundPrompt`, with `housePlaygroundPrompt` as the default.
     public var playgroundConcepts: [String] {
         var out = [chapterTitle.trimmed]
         if let h = topicHeading?.trimmed, !h.isEmpty, h.lowercased() != chapterTitle.trimmed.lowercased(), h.count <= 80 { out.append(h) }
         if let prompt = playgroundPrompt?.trimmed, !prompt.isEmpty {
             out.append(String(prompt.prefix(Self.playgroundPromptLimit)).trimmed)
         } else {
-            out.append(styleSummary)
+            out.append(Self.housePlaygroundPrompt)
         }
         return out.filter { !$0.isEmpty }
     }

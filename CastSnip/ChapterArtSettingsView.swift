@@ -18,6 +18,8 @@ import SwiftUI
 
 struct ChapterArtSettingsView: View {
     var model: ChapterArtModel = .shared
+    @State private var playgroundPromptDraft = PlaygroundPromptDraft()
+    @FocusState private var playgroundPromptFocused: Bool
     @State private var keys: [ArtProvider: String] = [:]
     @State private var saved: [ArtProvider: String] = [:]
     @State private var pasteNote: String?
@@ -33,13 +35,26 @@ struct ChapterArtSettingsView: View {
                     Picker("Image Playground style", selection: Binding(get: { model.playgroundStyleID }, set: { model.playgroundStyleID = $0 })) {
                         ForEach(ChapterArtModel.playgroundStyles, id: \.id) { Text($0.name).tag($0.id) }
                     }
-                    TextField("Image Playground prompt", text: Binding(get: { model.playgroundPromptText }, set: { model.playgroundPromptText = $0 }))
+                    let prompt = Binding(get: { playgroundPromptDraft.displayedText(in: model) },
+                                         set: { playgroundPromptDraft.text = $0 })
+                    let isDefault = prompt.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) == ArtPrompt.housePlaygroundPrompt
+                    TextField("Image Playground prompt", text: prompt)
+                        .focused($playgroundPromptFocused)
+                        .onSubmit(commitPlaygroundPrompt)
+                        .onChange(of: playgroundPromptFocused) { _, focused in
+                            if !focused { commitPlaygroundPrompt() }
+                        }
+                        .onDisappear(perform: commitPlaygroundPrompt)
                     HStack {
-                        Text((model.isHousePlaygroundPrompt ? "The house style's short form." : "Custom prompt.")
+                        Text((isDefault ? "The house style's short form." : "Custom prompt.")
                              + " Added after the chapter's title and topic; up to 160 characters.")
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("Reset to Default") { model.resetPlaygroundPrompt() }.disabled(model.isHousePlaygroundPrompt)
+                        Button("Reset to Default") {
+                            model.resetPlaygroundPrompt()
+                            playgroundPromptDraft.text = nil
+                        }
+                        .disabled(isDefault && model.isHousePlaygroundPrompt)
                     }
                     if !model.playgroundAvailable() {
                         Label("Image Playground isn't available on this Mac: it needs Apple Intelligence turned on (System Settings → Apple Intelligence & Siri).",
@@ -122,6 +137,26 @@ struct ChapterArtSettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
+    }
+
+    private func commitPlaygroundPrompt() {
+        playgroundPromptDraft.commit(to: model)
+    }
+
+    @MainActor
+    struct PlaygroundPromptDraft {
+        /// Nil displays the saved prompt. An empty string is an edit until committed.
+        var text: String?
+
+        func displayedText(in model: ChapterArtModel) -> String {
+            text ?? model.playgroundPromptText
+        }
+
+        mutating func commit(to model: ChapterArtModel) {
+            guard let text else { return }
+            model.playgroundPromptText = text
+            self.text = nil
+        }
     }
 
     private func paste() {

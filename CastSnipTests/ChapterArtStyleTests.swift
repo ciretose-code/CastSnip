@@ -81,6 +81,28 @@ struct ChapterArtStyleTests {
         #expect(m.isHousePlaygroundPrompt)
     }
 
+    @Test(.timeLimit(.minutes(1))) func playgroundPromptDraftStaysEmptyUntilCommitted() throws {
+        let (dir, m, _) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.playgroundPromptText = "Bold flat sticker art"
+        var draft = ChapterArtSettingsView.PlaygroundPromptDraft()
+        #expect(draft.displayedText(in: m) == "Bold flat sticker art")
+
+        draft.text = ""
+        #expect(draft.displayedText(in: m).isEmpty)
+        #expect(m.playgroundPromptText == "Bold flat sticker art")
+
+        draft.text = "Watercolor"
+        draft.commit(to: m)
+        #expect(m.playgroundPromptText == "Watercolor")
+        #expect(draft.text == nil)
+
+        draft.text = ""
+        draft.commit(to: m)
+        #expect(m.defaults.string(forKey: "chapterArt.playgroundPrompt") == nil)
+        #expect(draft.displayedText(in: m) == ArtPrompt.housePlaygroundPrompt)
+    }
+
     @Test(.timeLimit(.minutes(1))) func imageFromThePlaygroundSheetJoinsTheStripAndIsPicked() throws {
         let (dir, m, r) = try model()
         defer { try? FileManager.default.removeItem(at: dir) }
