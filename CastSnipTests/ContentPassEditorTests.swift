@@ -793,10 +793,10 @@ struct ContentPassEditorTests {
         let mix = out.appendingPathComponent("mix.wav")
         var report: AutoEditSession.RenderReport?
         model.export(tracks ? .twoTracks(directory: out) : .mix(url: mix)) { report = $0 }
-        model.removeNotes()   // the editor changes while the export renders
+        model.removeNotes()   // refused: editing is locked while the export renders (#114)
         try await waitReady(model)
         try #require(report != nil)
-        #expect(model.notes == nil)
+        #expect(model.notes?.sha256 == attached.sha256)
         if tracks {
             let log = try ReviewLog.read(out.appendingPathComponent(ReviewLog.fileName(for: plan.sources)))
             #expect(log.notes?.sha256 == attached.sha256, "the track review has the notes the export started with")
@@ -823,8 +823,7 @@ struct ContentPassEditorTests {
 
         var report: AutoEditSession.RenderReport?
         model.export(.mix(url: mix)) { report = $0 }
-        model.importTracks(nextTracks, restore: false)
-        #expect(model.transcript == nil)
+        model.importTracks(nextTracks, restore: false)   // refused while the export renders (#114)
 
         for _ in 0..<400 where report == nil || model.plan == nil {
             if case .failed(let message) = model.status {
@@ -835,8 +834,7 @@ struct ContentPassEditorTests {
         }
         try #require(report != nil)
         let next = try #require(model.plan)
-        #expect(next.sources != original.sources)
-        #expect(model.transcript == nil, "the export leaves the new edit's transcript cache empty")
+        #expect(next.sources == original.sources, "Import Tracks is locked during an export")
         let side = try ChapterTranscript.read(ChapterSidecar.transcriptURL(forMix: mix))
         #expect(side == ChapterTranscript(edited: sourceTranscript, plan: original))
     }
