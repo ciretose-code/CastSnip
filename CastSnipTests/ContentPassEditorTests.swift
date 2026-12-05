@@ -698,6 +698,66 @@ struct ContentPassEditorTests {
         #expect(player.outputPosition == marker.outputFrames, "the current player's plan stayed loaded")
     }
 
+    @Test func jumpingToAnUncheckedContentEditPlaysTheCurrentPlan() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        try #require(settings.autoPlayOnJump, "Play the edit when jumping to it is on by default")
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        try #require(!model.tightenActive)
+        let edit = try #require(content(model).first)
+        try #require(!edit.isEnabled && !edit.auditioned)
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let plan = try #require(model.plan)
+        // A preview of this edit still loaded from an earlier Across the Cut (Tighten closes
+        // the muted span, so the player can tell it apart). No audio device in tests.
+        let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        try #require(preview.outputFrames != plan.outputFrames)
+        model.previewingPlan = true
+        player.update(preview)
+
+        model.select(edit.id, audition: true)
+
+        #expect(model.acrossCutTask == nil, "jumping does not build an Across the Cut preview")
+        #expect(!model.previewingPlan)
+        let after = try #require(model.plan)
+        player.seek(to: after.totalFrames)
+        #expect(player.outputPosition == after.outputFrames, "the player has the committed plan")
+        let played = try #require(after.edits.first { $0.id == edit.id })
+        #expect(!played.isEnabled, "the unchecked edit stays unchecked")
+        #expect(played.auditioned, "jumping marks the edit as played")
+    }
+
+    @Test func playAndAcrossTheCutStillPreviewAContentEditApplied() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let session = try #require(model.session)
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
+                                                         session: session, tighten: model.tightenActive)
+        #expect(preview.edits.first { $0.id == edit.id }?.isEnabled == true, "the preview has the edit applied")
+
+        // P on a selected content edit
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        #expect(model.acrossCutTask != nil, "P previews across the cut")
+        model.stop()
+
+        // ▶ Across the Cut
+        model.auditionAcrossCut(edit.id)
+        #expect(model.acrossCutTask != nil)
+        model.stop()
+        #expect(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == false, "previewing does not apply the edit")
+    }
+
     @Test func nothingOnAsksForSettings() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
