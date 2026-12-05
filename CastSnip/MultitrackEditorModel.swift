@@ -502,6 +502,9 @@ final class MultitrackEditorModel {
             do {
                 let result = try await work(session, plan)
                 await MainActor.run {
+                    // Gain undo and redo can change the offsets while the pass runs.
+                    var result = result
+                    result.trackOffsetDB = self.plan?.trackOffsetDB ?? result.trackOffsetDB
                     self.setPlan(result, actionName: actionName)
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))

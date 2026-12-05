@@ -404,6 +404,21 @@ final class TrackGainTests: XCTestCase {
         XCTAssertEqual(plan.trackOffsetDB, [0, 24])
     }
 
+    func testDecodingClampsTrackOffsetsBeforeRendering() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = tone(16000, 0.02), b = tone(16000, 0.2)
+        let session = try session(a, b, in: dir)
+        var encoded = session.rawPlan(AutoEditSettings())
+        encoded.trackOffsetDB = [800, -800]
+        let plan = try JSONDecoder().decode(EditPlan.self, from: JSONEncoder().encode(encoded))
+
+        XCTAssertEqual(plan.trackOffsetDB, [24, -24])
+        let rendered = session.renderTrack(0, plan: plan)
+        XCTAssertTrue(rendered.allSatisfy(\.isFinite))
+        XCTAssertEqual(rendered[401], a[401] * Float(pow(10, 24.0 / 20)), accuracy: 1e-6)
+    }
+
     func testReviewKeepsOffsetsAndOlderReviewsRestoreAtZero() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

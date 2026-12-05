@@ -290,7 +290,7 @@ public struct EditPlan: Codable, Sendable {
              segments, totalFrames, trackGainDB, trackOffsetDB
     }
 
-    /// Plans saved before track offsets decode with 0 dB on both tracks. Short offset arrays are padded with 0.
+    /// Missing offsets default to 0 dB. Decoded offsets are clamped to the track offset range.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sources = try c.decode([SourceInfo].self, forKey: .sources)
@@ -307,7 +307,7 @@ public struct EditPlan: Codable, Sendable {
         totalFrames = try c.decode(Int64.self, forKey: .totalFrames)
         trackGainDB = try c.decode([Double].self, forKey: .trackGainDB)
         let offsets = try c.decodeIfPresent([Double].self, forKey: .trackOffsetDB) ?? []
-        trackOffsetDB = (0..<2).map { offsets.indices.contains($0) ? offsets[$0] : 0 }
+        for t in offsets.indices.prefix(2) { setOffsetDB(t, offsets[t]) }
     }
 
     public var sampleRate: Double { sources[0].sampleRate }
