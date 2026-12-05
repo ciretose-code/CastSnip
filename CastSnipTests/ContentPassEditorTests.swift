@@ -1023,8 +1023,10 @@ struct ContentPassEditorTests {
         let plan = try #require(model.plan)
         let session = try #require(model.session)
         let player = try #require(model.player)
-        let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
-        try #require(expected.tightenCuts != plan.tightenCuts)
+        // Across the Cut enables the suggestion and keeps the plan's own Tighten cuts (it never runs Tighten).
+        let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id)
+        try #require(expected.edits.first { $0.id == edit.id }?.isEnabled == true)
+        try #require(plan.edits.first { $0.id == edit.id }?.isEnabled == false)
         let installedPlans = OSAllocatedUnfairLock(initialState: [EditPlan]())
         player.setPlanUpdateObserver { plan in installedPlans.withLock { $0.append(plan) } }
 
@@ -1035,7 +1037,8 @@ struct ContentPassEditorTests {
         await pending.value
 
         let preview = try #require(installedPlans.withLock { $0.first })
-        #expect(preview.tightenCuts == expected.tightenCuts)
+        #expect(preview.edits.first { $0.id == edit.id }?.isEnabled == true)
+        #expect(preview.tightenCuts == plan.tightenCuts)
         #expect(preview.segments == expected.segments)
         #expect(preview.trackOffsetDB == [6, 0])
         #expect(preview.trackGains == model.plan?.trackGains)
