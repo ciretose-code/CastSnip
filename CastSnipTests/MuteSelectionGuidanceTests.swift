@@ -8,6 +8,9 @@
 //  Option + a type letter mutes the selection as that type, or retypes the selected edit.
 //
 
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit
@@ -124,6 +127,36 @@ struct MuteSelectionGuidanceTests {
             #expect(text.contains("⌥\(key.uppercased())     \(kind.title)"))
         }
     }
+
+    #if os(macOS)
+    @Test func optionPOnlyDispatchesFromTheEditorWindow() throws {
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 100, height: 100)
+        let editor = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let settings = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        let monitor = MultitrackEditorView.KeyMonitor.MonitorView()
+        editor.contentView = monitor
+        defer { editor.contentView = nil }
+
+        var dispatchCount = 0
+        monitor.handleKey = { _ in
+            dispatchCount += 1
+            return true
+        }
+
+        let optionP = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .option, timestamp: 0,
+            windowNumber: 0, context: nil, characters: "π",
+            charactersIgnoringModifiers: "p", isARepeat: false, keyCode: 35))
+
+        #expect(!monitor.dispatch(optionP, from: settings))
+        #expect(!monitor.dispatch(optionP, from: nil))
+        #expect(dispatchCount == 0)
+
+        #expect(monitor.dispatch(optionP, from: editor))
+        #expect(dispatchCount == 1)
+    }
+    #endif
 
     @Test(.timeLimit(.minutes(1))) func typeKeyMutesTheSelectionOrRetypesTheSelectedEdit() async throws {
         let dir = try tempDir()

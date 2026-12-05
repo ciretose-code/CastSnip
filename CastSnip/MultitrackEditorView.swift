@@ -80,8 +80,7 @@ struct MultitrackEditorView: View {
         .toolbar { toolbar }
         // Editor keys are caught at the window level so they work wherever focus is
         // (the edit list used to swallow Space and Return).
-        .onAppear { installKeyMonitor() }
-        .onDisappear { removeKeyMonitor() }
+        .background { KeyMonitor(handleKey: handleKey) }
         .onAppear {
             model.undoManager = undoManager
         }
@@ -301,25 +300,58 @@ struct MultitrackEditorView: View {
 
     // MARK: Keyboard
 
-    @State private var keyMonitor: Any?
+    struct KeyMonitor: NSViewRepresentable {
+        let handleKey: (NSEvent) -> Bool
 
-    private func installKeyMonitor() {
-        guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated { handleKey(event) } ? nil : event
+        func makeNSView(context: Context) -> MonitorView {
+            let view = MonitorView()
+            view.handleKey = handleKey
+            return view
         }
-    }
 
-    private func removeKeyMonitor() {
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        keyMonitor = nil
+        func updateNSView(_ view: MonitorView, context: Context) {
+            view.handleKey = handleKey
+        }
+
+        static func dismantleNSView(_ view: MonitorView, coordinator: ()) {
+            view.stopMonitoring()
+        }
+
+        final class MonitorView: NSView {
+            var handleKey: ((NSEvent) -> Bool)?
+            private var monitor: Any?
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                if window == nil {
+                    stopMonitoring()
+                } else if monitor == nil {
+                    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        let consumed = MainActor.assumeIsolated {
+                            self?.dispatch(event, from: event.window) ?? false
+                        }
+                        return consumed ? nil : event
+                    }
+                }
+            }
+
+            func stopMonitoring() {
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                monitor = nil
+            }
+
+            func dispatch(_ event: NSEvent, from sourceWindow: NSWindow?) -> Bool {
+                guard let window, sourceWindow === window else { return false }
+                return handleKey?(event) ?? false
+            }
+        }
     }
 
     /// True when the event was an editor shortcut (consumed).
     private func handleKey(_ event: NSEvent) -> Bool {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
-        // typing in a text field (Settings, notes, a chapter title) is left alone
+        // Leave typing in editor text fields to AppKit.
         if window.firstResponder is NSText { return false }
         if handleChapterKey(event) { return true }
         let mods = event.modifierFlags.intersection([.command, .control, .option])
