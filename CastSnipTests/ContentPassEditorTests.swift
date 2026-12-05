@@ -103,10 +103,14 @@ struct ContentPassEditorTests {
         #expect(plan.edits.first { $0.id == edit.id }?.isEnabled == false, "the unchecked edit stays unchecked")
         #expect(plan.mutes.allSatisfy { $0.endFrame <= edit.startFrame || $0.startFrame >= edit.endFrame },
                 "the unchecked edit stays audible")
-        #expect(request.startFrame == plan.outputFrame(ofSource: edit.startFrame - context),
+        let sourceStart = edit.startFrame - context
+        let sourceEnd = edit.endFrame + context
+        #expect(request.startFrame == committed.outputFrame(ofSource: sourceStart),
                 "playback starts the audition length before the edit")
-        #expect(request.endFrame == plan.outputFrame(ofSource: edit.endFrame + context),
+        #expect(request.endFrame == committed.outputFrame(ofSource: sourceEnd),
                 "playback stops the audition length after the edit")
+        #expect(request.startFrame != sourceStart, "the start includes the preceding gap")
+        #expect(request.endFrame != sourceEnd, "the end includes the preceding gap")
     }
 
     /// Give two detected edits a gap warning regardless of the Tighten result.
@@ -778,6 +782,9 @@ struct ContentPassEditorTests {
         try #require(!edit.isEnabled && !edit.auditioned)
         let context = model.frame(settings.auditionSeconds)
         try #require(edit.startFrame > context, "the audition window has room for the full lead-in")
+        // Shift both audition boundaries on the committed timeline.
+        model.playhead = 0
+        model.insertGap()
         let session = try #require(model.session)
         let player = try #require(model.player)
         let requests = try recordPlayback(model)
