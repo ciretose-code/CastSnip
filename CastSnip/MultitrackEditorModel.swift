@@ -626,6 +626,28 @@ final class MultitrackEditorModel {
         }
     }
 
+    /// Find menu ▸ Run All: False Starts, Repeats, Content and (when the list has words) Flagged
+    /// Words in one run, from a single transcript, as one undo step. Content and Flagged Words
+    /// are skipped quietly when nothing is switched on for them, so the rest still run.
+    func detectAllFindPasses() {
+        guard let plan else { return }
+        let content = contentPass.anythingOn ? contentPass.options : nil
+        let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
+        let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
+        run(label, actionName: "Find All") { session, plan in
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
+            if let content { p = session.detectContent(p, transcript: t, options: content) }
+            if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+            return p
+        } after: { model in
+            model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
+            if flagging != nil { model.afterFlagging(announceNone: false) }
+            model.lastAction = model.findCount == 0 ? "Nothing found" : "\(model.findCount) found to review"
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
     /// Clear the detector's false starts or repeats (edits of that kind you added stay).
     func clearDetected(_ kind: ReviewEdit.Kind) {
         guard var p = plan else { return }
