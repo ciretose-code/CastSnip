@@ -1625,7 +1625,7 @@ final class MultitrackEditorModel {
 
     func auditionSelected(original: Bool) {
         guard let e = selectedEdit else { return }
-        // long content edits: across the cut as it will export (P), or what's removed (O)
+        // long content edits: across the cut as if applied (P), or what's removed (O)
         if Self.contentKinds.contains(e.kind) {
             if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
             return
@@ -1895,12 +1895,13 @@ final class MultitrackEditorModel {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
-                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) else { return }
+                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || tightenActive else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
+            log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
@@ -1990,6 +1991,9 @@ final class MultitrackEditorModel {
                               then: @escaping (AutoEditSession.RenderReport) -> Void) {
         let plan = exportPlan(editorPlan)
         let sourceTranscript = transcript
+        // The finished export writes the notes and Tighten state the export started with.
+        let sourceNotes = notes
+        let editorTightened = tightenActive
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
@@ -2004,15 +2008,15 @@ final class MultitrackEditorModel {
                         reviewed.tightenCuts = rendered.tightenCuts
                         reviewed.updateSegments()
                         var log = ReviewLog(plan: reviewed, app: "CastSnip", exported: true)
-                        if tighten != nil { log.tightenApplied = true }
-                        log.attach(self.notes)
+                        log.tightenApplied = tighten != nil || editorTightened
+                        log.attach(sourceNotes)
                         try? log.write(to: dir.appendingPathComponent(ReviewLog.fileName(for: reviewed.sources)))
                     }
                     if case .mix(let url) = output {
                         // WAV markers carry only titles: links go in a sidecar the main editor reads on open
                         // with the notes and each chapter's topic, and the transcript on the mix's timeline,
                         // so the main window offers the same title options without notes or transcribing again
-                        try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: self.notes).write(to: ChapterSidecar.url(forMix: url))
+                        try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes).write(to: ChapterSidecar.url(forMix: url))
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
                         if let source = sourceTranscript ?? Self.savedTranscript(for: rendered.sources) {

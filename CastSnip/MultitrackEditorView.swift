@@ -192,7 +192,7 @@ struct MultitrackEditorView: View {
             Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
         } primaryAction: { model.detectContent() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays what will export. Join warnings are listed first."
+        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first."
               + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
     }
 
@@ -791,7 +791,7 @@ struct EditListView: View {
     @ViewBuilder private func contentControls(_ e: ReviewEdit) -> some View {
         HStack {
             Button("▶ Across the Cut (P)") { model.auditionAcrossCut(e.id) }
-                .help("Play 3 s before, skip the edit, then 3 s after, as it will export once applied (even before you apply it). Muted time stays unless Tighten is on.")
+                .help("Play 3 s before, skip the edit, then 3 s after, as the editor plays it once applied (even before you apply it). Muted time stays unless a Tighten cut already shortens it.")
             Button("▶ What's Removed (O)") { model.auditionRemoved(e.id) }
                 .help("Play the audio this edit removes")
         }

@@ -8,7 +8,7 @@
 //  review and starts off. Accepting mutes both tracks over the span and the time stays.
 //  Tighten (the separate toolbar pass) is what closes the gap. A time cut is the per-edit
 //  alternative. Each edit carries a join check. "▶ Across the cut" previews the
-//  enabled edit using the export settings.
+//  edit enabled in the current plan, with the plan's Tighten cuts unchanged.
 //
 //  The settings and the edit-cue list are saved in UserDefaults and
 //  Application Support/AutoEdit/EditCues.json (the list starts empty).
@@ -113,7 +113,8 @@ extension MultitrackEditorModel {
         editsChanged(p, actionName: cut ? "Use Time Cut" : "Use Mute Both", changedEditID: id)
     }
 
-    /// "▶ Across the cut" plays the edit as it will export with 3 s of context on each side.
+    /// "▶ Across the cut" plays the current plan with this edit enabled (Tighten cuts unchanged,
+    /// no Tighten pass), with 3 s of context on each side.
     /// A newer play, stop, or change of session drops a pending preview.
     func auditionAcrossCut(_ id: UUID) {
         guard let session, let p = plan, let e = p.edits.first(where: { $0.id == id }) else { return }
@@ -121,9 +122,8 @@ extension MultitrackEditorModel {
         // Stop now, so this request replaces what is playing (and an earlier pending preview)
         // and the end of older playback can't cancel it.
         stop()
-        let tighten = exportTightenSettings
         acrossCutTask = Task.detached(priority: .userInitiated) { [p] in
-            let preview = Self.acrossCutPlan(p, enabling: id, session: session, tighten: tighten)
+            let preview = Self.acrossCutPlan(p, enabling: id)
             await self.finishAcrossCutPreview(preview, for: e, session: session)
         }
     }
@@ -152,20 +152,20 @@ extension MultitrackEditorModel {
         }
     }
 
-    /// Enable the edit and apply the export Tighten policy to the preview.
-    nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID, session: AutoEditSession,
-                                        tighten: AutoEditSettings?) -> EditPlan {
+    /// The plan with the edit enabled. Its Tighten cuts stay exactly as they are (no Tighten pass).
+    nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID) -> EditPlan {
         var p = plan
         if let i = p.edits.firstIndex(where: { $0.id == id }) { p.edits[i].isEnabled = true }
-        if let tighten { return tightenedForExport(p, session: session, settings: tighten) }
         p.updateSegments()
         return p
     }
 
-    /// Explain why the time stays after a mute-both edit is played or applied with Tighten off.
+    /// Explain why the time stays after a mute-both edit is played or applied and no
+    /// current Tighten cut shortens its span.
     func gapStaysNote(_ e: ReviewEdit) -> String? {
-        guard e.scope == .muteBoth, !tightenActive, e.isEnabled || e.auditioned else { return nil }
-        return "The gap stays until you run Tighten."
+        guard e.scope == .muteBoth, e.isEnabled || e.auditioned, let plan else { return nil }
+        let shortened = plan.tightenCuts.contains { $0.startFrame < e.endFrame && $0.endFrame > e.startFrame }
+        return shortened ? nil : "The gap stays until you run Tighten."
     }
 
     /// "▶ What's removed": the original audio of the span.
