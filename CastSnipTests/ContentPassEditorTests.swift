@@ -295,7 +295,8 @@ struct ContentPassEditorTests {
         // Clear Content can leave a review with zero records and one pass applied.
         try FileManager.default.createDirectory(at: model.reviewsFolder, withIntermediateDirectories: true)
         let url = model.reviewsFolder.appendingPathComponent(ReviewLog.fileName(for: applied.sources))
-        let log = ReviewLog(plan: applied, app: "CastSnip", exported: false)
+        var log = ReviewLog(plan: applied, app: "CastSnip", exported: false)
+        log.tightenCuts = nil   // older reviews recorded only whether the pass ran
         try #require(log.records.isEmpty && log.userWork == 0)
         try #require(log.silenceApplied == silence && log.tightenApplied == !silence)
         try log.write(to: url)
@@ -688,33 +689,92 @@ struct ContentPassEditorTests {
         #expect(reopened.plan?.tightenCuts.isEmpty == true)
         #expect(!reopened.summary.contains(tightenLine), "the reopened edit counts as freshly tightened")
 
-        model.clearTighten()
-        model.saveReviewNow()
+        model.savesReviews = false
+        reopened.savesReviews = true
+        defer { reopened.savesReviews = false }
+        reopened.clearTighten()
+        #expect(!reopened.tightenActive)
+        reopened.saveReviewNow()
         #expect(try ReviewLog.read(url).tightenApplied == false)
     }
 
+    @Test func undoingClearTightenSavesTheRestoredCuts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0, settings: settings)
+        model.tighten()
+        try await waitReady(model)
+        let tightened = try #require(model.plan)
+        try #require(model.tightenActive && !tightened.tightenCuts.isEmpty)
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        undo.beginUndoGrouping()
+        model.clearTighten()
+        undo.endUndoGrouping()
+        #expect(!model.tightenActive && model.plan?.tightenCuts.isEmpty == true)
+        undo.undo()
+        #expect(model.tightenActive)
+        #expect(model.plan?.tightenCuts == tightened.tightenCuts)
+
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.saveReviewNow()
+        let log = try ReviewLog.read(try #require(model.reviewLogURL))
+        #expect(log.tightenApplied == true)
+        let session = try #require(model.session)
+        let restored = try session.restore(log)
+        #expect(restored.tightenCuts == tightened.tightenCuts)
+        #expect(restored.outputFrames == tightened.outputFrames)
+
+        undo.redo()
+        #expect(!model.tightenActive && model.plan?.tightenCuts.isEmpty == true)
+    }
+
     @Test(arguments: [false, true])
-    func theTrackReviewRecordsWhetherTheEditorRanTighten(tightened: Bool) async throws {
+    func workingAndTrackReviewsPreserveAnEmptyTightenCutList(tightened: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let settings = AutoEditSettingsStore(defaults: freshDefaults())
         settings.tightenOnExport = false
-        let model = try await loadedModel(dir, settings: settings)
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: settings)
         if tightened {
             model.tighten()
             try await waitReady(model)
         }
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        try #require(edit.scope == .muteBoth && !edit.isEnabled)
+        model.judge(edit.id, isFiller: true)
         let plan = try #require(model.plan)
         try #require(plan.tightenCuts.isEmpty && model.tightenActive == tightened)
+        let session = try #require(model.session)
+        try #require(session.tighten(plan).outputFrames < plan.outputFrames, "the newly accepted mute could be shortened")
+
+        model.savesReviews = true
+        model.saveReviewNow()
+        model.savesReviews = false
+        let workingReview = try #require(model.reviewLogURL)
         let out = dir.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         var report: AutoEditSession.RenderReport?
         model.export(.twoTracks(directory: out)) { report = $0 }
         try await waitReady(model)
-        try #require(report != nil)
-        let log = try ReviewLog.read(out.appendingPathComponent(ReviewLog.fileName(for: plan.sources)))
-        #expect(log.tightenApplied == tightened)
-        #expect(log.settings == plan.settings)
+        let rendered = try #require(report)
+        #expect(rendered.outputSeconds == Double(plan.outputFrames) / plan.sampleRate)
+        let trackReview = out.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        for review in [workingReview, trackReview] {
+            let log = try ReviewLog.read(review)
+            #expect(log.tightenApplied == tightened)
+            #expect(log.tightenCuts == [])
+            #expect(log.settings == plan.settings)
+            let restored = try session.restore(log)
+            #expect(restored.tightenCuts.isEmpty)
+            #expect(restored.segments == plan.segments)
+        }
     }
 
     @Test(arguments: [false, true])
@@ -779,6 +839,55 @@ struct ContentPassEditorTests {
         #expect(model.transcript == nil, "the export leaves the new edit's transcript cache empty")
         let side = try ChapterTranscript.read(ChapterSidecar.transcriptURL(forMix: mix))
         #expect(side == ChapterTranscript(edited: sourceTranscript, plan: original))
+    }
+
+    @Test(arguments: [false, true])
+    func aMixUsesTheDiskTranscriptAvailableAtExportStart(alreadyCached: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = MultitrackEditorModel()
+        model.settings = settings
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+
+        // Give these tracks their own transcript cache key.
+        let prefix = withUnsafeBytes(of: UUID().uuid) { bytes in bytes.map { Float($0) / 512 } }
+        let samples = prefix + [Float](repeating: 0.2, count: 128_000 - prefix.count)
+        let tracks = try ["a.wav", "b.wav"].map { name in
+            let url = dir.appendingPathComponent(name)
+            try AutoEditSession.writeWAV(samples, rate: 8000, to: url)
+            return url
+        }
+        model.importTracks(tracks, restore: false)
+        try await waitReady(model)
+        let plan = try #require(model.plan)
+        let cacheURL = MultitrackEditorModel.transcriptURL(for: plan.sources)
+        try #require(model.transcript == nil && !FileManager.default.fileExists(atPath: cacheURL.path))
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+        let cached = transcript()
+        if alreadyCached { MultitrackEditorModel.saveTranscript(cached, for: plan.sources) }
+
+        let mix = dir.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(.mix(url: mix)) { report = $0 }
+        if alreadyCached {
+            try FileManager.default.removeItem(at: cacheURL)
+        } else {
+            MultitrackEditorModel.saveTranscript(cached, for: plan.sources)
+            try #require(MultitrackEditorModel.savedTranscript(for: plan.sources) == cached)
+        }
+        try await waitReady(model)
+        try #require(report != nil)
+        let sidecar = ChapterSidecar.transcriptURL(forMix: mix)
+        if alreadyCached {
+            #expect(try ChapterTranscript.read(sidecar) == ChapterTranscript(edited: cached, plan: plan))
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: sidecar.path))
+        }
     }
 
     @Test(arguments: [false, true])

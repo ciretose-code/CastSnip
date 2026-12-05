@@ -554,8 +554,8 @@ final class MultitrackEditorModel {
         guard var p = plan else { return }
         p.tightenCuts = []
         p.updateSegments()
-        tightenActive = false
         setPlan(p, actionName: "Clear Tighten")
+        tightenActive = false
     }
 
     /// Record the inputs and cuts after Tighten runs or a tightened review opens.
@@ -1990,7 +1990,12 @@ final class MultitrackEditorModel {
     private func renderExport(_ editorPlan: EditPlan, session: AutoEditSession, tighten: AutoEditSettings?, to output: AutoEditSession.Output,
                               then: @escaping (AutoEditSession.RenderReport) -> Void) {
         let plan = exportPlan(editorPlan)
-        let sourceTranscript = transcript
+        let sourceTranscript: Transcript?
+        if case .mix = output {
+            sourceTranscript = transcript ?? Self.savedTranscript(for: plan.sources)
+        } else {
+            sourceTranscript = nil
+        }
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
@@ -2019,7 +2024,7 @@ final class MultitrackEditorModel {
                         try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes).write(to: ChapterSidecar.url(forMix: url))
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
-                        if let source = sourceTranscript ?? Self.savedTranscript(for: rendered.sources) {
+                        if let source = sourceTranscript {
                             try? ChapterTranscript(edited: source, plan: rendered).write(to: transcriptURL)
                         }
                     }

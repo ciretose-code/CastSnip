@@ -55,6 +55,8 @@ public struct ReviewLog: Codable, Sendable {
     /// Which bulk passes were applied (nil in early files: assume both, as Auto Edit does).
     public var silenceApplied: Bool?
     public var tightenApplied: Bool?
+    /// Saved Tighten cuts, empty when none were made and nil in older files.
+    public var tightenCuts: [Cut]?
     /// Security-scoped bookmarks to the two tracks (set by the app), so a saved
     /// edit can be reopened without choosing the files again.
     public var trackBookmarks: [Data]?
@@ -146,6 +148,7 @@ public struct ReviewLog: Codable, Sendable {
         records = plan.edits.map { record($0, deleted: false) } + plan.deletedEdits.map { record($0, deleted: true) }
         silenceApplied = !plan.silenceMutes.isEmpty
         tightenApplied = !plan.tightenCuts.isEmpty
+        tightenCuts = plan.tightenCuts
         gaps = plan.gaps
         moves = plan.moves
         trackOffsetDB = plan.trackOffsetDB
