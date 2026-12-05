@@ -9,7 +9,11 @@
 //  stub); nothing is saved to the review folder and no audio plays.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit

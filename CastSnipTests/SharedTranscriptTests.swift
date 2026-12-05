@@ -53,7 +53,7 @@ struct SharedTranscriptTests {
         try await wait { !m.isWorking }
     }
 
-    @Test(.timeLimit(.minutes(1))) func suggestTitlesUsesTheMixSidecarAndFollowsTheEncodedMP3() async throws {
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func suggestTitlesUsesTheMixSidecarAndFollowsTheEncodedMP3() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let calls = Counter()
@@ -71,9 +71,9 @@ struct SharedTranscriptTests {
         #expect(model.suggestions.allSatisfy { $0.time >= 1 && $0.end <= 20 }, "word times kept")
 
         // ⌘S encodes the mix to an MP3 (new bytes, same audio): the transcript goes with it
-        titles.carryOver()
         let mp3 = dir.appendingPathComponent("mostlysecurity468.mp3")
         try Data("encoded mp3".utf8).write(to: mp3)
+        try await titles.carryOver(from: mix, to: mp3)
         titles.open(url: mp3, duration: 20.03)
         try await suggest(model, mp3)
         #expect(calls.value == 0)

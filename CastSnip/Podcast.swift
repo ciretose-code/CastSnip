@@ -7,13 +7,17 @@
 
 import SwiftUI
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 
 @Observable
 class Podcast {
     var url:URL?
-    var logo:NSImage?
+    var logo:PlatformImage?
     var durationInSeconds:CGFloat?
     var durationInMillis:UInt32?
     var fileSizeInBytes:UInt64?

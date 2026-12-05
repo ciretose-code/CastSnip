@@ -18,7 +18,11 @@
 //    the key from the Keychain (or the environment).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import ImagePlayground
 import CryptoKit
@@ -84,7 +88,7 @@ final class ChapterArtModel {
 
     private(set) var entries: [String: Entry] = [:]
     /// Metadata window: the image each chapter got from a strip (current while the chapter still shows it).
-    @ObservationIgnored var pickedImages: [UUID: (url: URL, image: NSImage)] = [:]
+    @ObservationIgnored var pickedImages: [UUID: (url: URL, image: PlatformImage)] = [:]
     /// Settings → Chapter Art.
     var provider: ArtProvider {
         get { access(keyPath: \.provider); return ArtProvider(rawValue: defaults.string(forKey: "chapterArt.provider") ?? "") ?? .gemini }
@@ -129,7 +133,7 @@ final class ChapterArtModel {
             if rawValue == "imageplayground" { self = .imagePlayground } else if let p = ArtProvider(rawValue: rawValue) { self = .api(p) } else { return nil }
         }
         var displayName: String {
-            switch self { case .imagePlayground: "Image Playground (on this Mac, free)"; case .api(let p): p.displayName }
+            switch self { case .imagePlayground: "Image Playground (on this \(DeviceName.short), free)"; case .api(let p): p.displayName }
         }
         static let all: [Source] = [.imagePlayground] + ArtProvider.allCases.map { .api($0) }
     }
@@ -208,7 +212,9 @@ final class ChapterArtModel {
     /// can ask for permission: that happens only when generating.
     func hasKey(_ p: ArtProvider) -> Bool {
         access(keyPath: \.provider)
+        #if os(macOS)   // the environment route is Mac-only; iPad keys live in its own Keychain
         if let k = ProcessInfo.processInfo.environment[p.environmentKey], !k.isEmpty { return true }
+        #endif
         return defaults.bool(forKey: "chapterArt.keySaved.\(p.rawValue)")
     }
 
@@ -365,10 +371,10 @@ final class ChapterArtModel {
     }
 
     /// Keep the candidate's square (or a fitted square from its original) as the chapter's picture; returns its file and image.
-    func pick(_ c: ArtCandidate, for r: ChapterArtRequest, fit: Bool = false) -> (url: URL, image: NSImage)? {
+    func pick(_ c: ArtCandidate, for r: ChapterArtRequest, fit: Bool = false) -> (url: URL, image: PlatformImage)? {
         var jpeg = c.square
         if fit, !c.original.isEmpty, let made = try? SquareCropper().square(c.original, mode: .fit) { jpeg = made.jpeg }
-        guard let image = NSImage(data: jpeg) else { return nil }
+        guard let image = PlatformImage(data: jpeg) else { return nil }
         let url = chosenURL(r, c, fit: fit)
         do {
             try FileManager.default.createDirectory(at: chosenDirectory, withIntermediateDirectories: true)
@@ -390,7 +396,7 @@ final class ChapterArtModel {
     }
 
     /// Keep a hand-chosen region of the candidate's original (source pixels, top-left origin) as the chapter's picture.
-    func pickCrop(_ c: ArtCandidate, for r: ChapterArtRequest, region: CGRect) -> (url: URL, image: NSImage)? {
+    func pickCrop(_ c: ArtCandidate, for r: ChapterArtRequest, region: CGRect) -> (url: URL, image: PlatformImage)? {
         guard let source = ArtImage.decode(c.original) else {
             entries[r.key, default: Entry()].message = "The original image isn't available to crop."
             return nil
@@ -400,7 +406,7 @@ final class ChapterArtModel {
             entries[r.key, default: Entry()].message = "Couldn't crop: \(error.localizedDescription)"
             return nil
         }
-        guard let image = NSImage(data: made) else { return nil }
+        guard let image = PlatformImage(data: made) else { return nil }
         let url = cropURL(r, c, region: region)
         do {
             try FileManager.default.createDirectory(at: chosenDirectory, withIntermediateDirectories: true)
@@ -506,7 +512,7 @@ final class ChapterArtModel {
 
     /// The image Image Playground's sheet produced: squared, kept with its original, added to the strip
     /// as generated art, and picked (the caller hands it to onPick, so it's undoable).
-    func addPlaygroundImage(_ data: Data, for r: ChapterArtRequest) -> (candidate: ArtCandidate, url: URL, image: NSImage)? {
+    func addPlaygroundImage(_ data: Data, for r: ChapterArtRequest) -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
         let key = r.key
         let rank = (entries[key]?.manifest?.candidates.map(\.rank).max() ?? 0) + 1
         let c: ArtCandidate
@@ -549,16 +555,15 @@ final class ChapterArtModel {
     static let copiedNotice = "Prompt copied — paste into Gemini or ChatGPT, then drop the image here."
 
     /// Copy the chapter's prompt for the Gemini app or ChatGPT (no key needed).
-    func copyPrompt(_ r: ChapterArtRequest, pasteboard: NSPasteboard = .general) {
-        pasteboard.clearContents()
-        pasteboard.setString(chatPrompt(for: r), forType: .string)
+    func copyPrompt(_ r: ChapterArtRequest, pasteboard: PlatformPasteboard = .general) {
+        pasteboard.setString(chatPrompt(for: r))
         entries[r.key, default: Entry()].notice = Self.copiedNotice
         label(.copyPrompt, r, picked: nil)
     }
 
     /// The user's own image (dropped or pasted onto the strip): squared, kept with its original, added to
     /// the strip, and picked (the caller hands the result to the strip's onPick, so it's undoable).
-    func addOwnImage(_ data: Data, for r: ChapterArtRequest) -> (candidate: ArtCandidate, url: URL, image: NSImage)? {
+    func addOwnImage(_ data: Data, for r: ChapterArtRequest) -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
         let key = r.key
         let rank = (entries[key]?.manifest?.candidates.map(\.rank).max() ?? 0) + 1
         let c: ArtCandidate
@@ -591,5 +596,16 @@ final class ChapterArtModel {
                                 chapterURL: r.primary?.absoluteString, topicHeading: r.topicHeading, episode: r.episode,
                                 offered: candidates(r, includeHidden: true), picked: picked, error: error, crop: crop)
         try? l.append(in: labelsDirectory)
+    }
+}
+
+/// "Mac" or "iPad", for labels that name the device.
+enum DeviceName {
+    static var short: String {
+        #if os(macOS)
+        "Mac"
+        #else
+        "iPad"
+        #endif
     }
 }

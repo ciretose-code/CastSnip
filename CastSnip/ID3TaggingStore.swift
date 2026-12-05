@@ -5,7 +5,6 @@
 //  Save and encode write every modeled ID3 frame unless the user turns tags off.
 //
 
-import AppKit
 import Foundation
 import Observation
 
@@ -28,23 +27,5 @@ final class ID3TaggingStore {
         } else {
             includeTags = defaults.bool(forKey: Self.defaultsKey)
         }
-    }
-
-    func makeCheckbox() -> NSButton {
-        let checkbox = NSButton(checkboxWithTitle: Self.checkboxTitle, target: nil, action: nil)
-        checkbox.state = includeTags ? .on : .off
-        checkbox.toolTip = Self.checkboxHelp
-        return checkbox
-    }
-
-    @discardableResult
-    func attachCheckbox(to panel: NSSavePanel) -> NSButton {
-        let checkbox = makeCheckbox()
-        panel.accessoryView = checkbox
-        return checkbox
-    }
-
-    func apply(from checkbox: NSButton) {
-        includeTags = checkbox.state == .on
     }
 }

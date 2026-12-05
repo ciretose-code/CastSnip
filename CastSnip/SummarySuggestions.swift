@@ -18,7 +18,11 @@
 //    and the one saved go in Application Support/AutoEdit/SummaryLabels (per audio SHA-256).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapters
 import AutoEditKit
 import Foundation
@@ -39,6 +43,7 @@ final class SummarySuggestionModel {
     private(set) var phase: Phase = .idle
     private(set) var draft: EpisodeSummaryDraft?
     private(set) var inputs: EpisodeSummaryInputs?
+    private(set) var languageModelAvailability: FeatureAvailability
     /// The draft was used (Use) for the current file.
     private(set) var usedDraft = false
 
@@ -50,6 +55,7 @@ final class SummarySuggestionModel {
 
     @ObservationIgnored let titles: ChapterTitlesModel
     @ObservationIgnored private let directory: URL?
+    @ObservationIgnored private let checkLanguageModelAvailability: () -> FeatureAvailability
     @ObservationIgnored private var labels: EpisodeSummaryLabelLog?
     @ObservationIgnored private var entry: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -58,9 +64,12 @@ final class SummarySuggestionModel {
 
     /// `titles`: the window's chapter title model (its transcript, notes and articles).
     /// `directory`: where labels go (default Application Support/AutoEdit).
-    init(titles: ChapterTitlesModel, directory: URL? = nil) {
+    init(titles: ChapterTitlesModel, directory: URL? = nil,
+         checkLanguageModelAvailability: @escaping () -> FeatureAvailability = Capabilities.languageModel) {
         self.titles = titles
         self.directory = directory
+        self.checkLanguageModelAvailability = checkLanguageModelAvailability
+        self.languageModelAvailability = checkLanguageModelAvailability()
     }
 
     var labelsDirectory: URL {
@@ -110,14 +119,16 @@ final class SummarySuggestionModel {
                                          transcript: titles.transcript, transcriptSource: titles.transcriptSource)
     }
 
-    /// Draft a summary (Regenerate: `regenerate`, a different sample).
+    /// Draft a summary, using a different sample when regenerating.
+    /// If the language model is unavailable, draft the paragraph and chapter list from the chapter titles.
     func suggest(for audioFile: AudioFile, regenerate: Bool = false) {
         guard task == nil else { return }
+        languageModelAvailability = checkLanguageModelAvailability()
         let podcast = audioFile.podcast
         reset(for: podcast.url)
         if regenerate { regenerations += 1 }
         let seed: UInt64? = regenerate ? regenerations : nil
-        let generate = self.generate
+        let generate = languageModelAvailability.isAvailable ? self.generate : nil
         let before = podcast.summary
         phase = .preparing
         task = Task { [weak self] in
@@ -151,7 +162,7 @@ final class SummarySuggestionModel {
     /// The Libsyn description on the pasteboard: the Summary field's paragraph and the current
     /// chapter list, as HTML source text (Libsyn's HTML view) and as HTML and RTF (its visual
     /// editor keeps the links and list). An empty field falls back to the draft's paragraph.
-    func copyHTML(from audioFile: AudioFile, to pasteboard: NSPasteboard = .general) {
+    func copyHTML(from audioFile: AudioFile, to pasteboard: PlatformPasteboard = .general) {
         let p = audioFile.podcast
         let html = Self.libsynHTML(summary: p.summary, chapters: p.chapters, fallbackParagraph: draft?.paragraph)
         Self.copy(html: html, to: pasteboard)
@@ -215,17 +226,18 @@ final class SummarySuggestionModel {
         return EpisodeSummaryHTML.compose(paragraph: escapeHTML(paragraph), chapters: summaryChapters(chapters))
     }
 
-    static func copy(html: String, to pasteboard: NSPasteboard) {
-        pasteboard.clearContents()
-        var types: [NSPasteboard.PasteboardType] = [.string, .html]
+    static func copy(html: String, to pasteboard: PlatformPasteboard) {
+        #if os(macOS)
         let rich = NSAttributedString(html: Data(html.utf8), options: [.characterEncoding: String.Encoding.utf8.rawValue],
                                       documentAttributes: nil)
+        #else
+        let rich = try? NSAttributedString(data: Data(html.utf8),
+                                           options: [.documentType: NSAttributedString.DocumentType.html,
+                                                     .characterEncoding: String.Encoding.utf8.rawValue],
+                                           documentAttributes: nil)
+        #endif
         let rtf = rich.flatMap { try? $0.data(from: NSRange(location: 0, length: $0.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]) }
-        if rtf != nil { types.append(.rtf) }
-        pasteboard.declareTypes(types, owner: nil)
-        pasteboard.setString(html, forType: .string)
-        pasteboard.setString(html, forType: .html)
-        if let rtf { pasteboard.setData(rtf, forType: .rtf) }
+        pasteboard.setHTML(html, rtf: rtf)
     }
 
     /// The summary field changed (recorded with the draft that was used).
@@ -259,6 +271,7 @@ struct SummarySuggestionsView: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(\.undoManager) private var undoManager
     let model: SummarySuggestionModel
+    @State private var features = DeviceFeatures.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -277,6 +290,7 @@ struct SummarySuggestionsView: View {
                 if model.isWorking { ProgressView().controlSize(.small) }
                 Spacer()
             }
+            UnavailableNote(availability: model.languageModelAvailability)
             if SummarySuggestionModel.looksLikeHTML(audioFile.podcast.summary) {
                 HStack(spacing: 6) {
                     Label("This summary holds HTML; the MP3 tag should be plain text.", systemImage: "exclamationmark.triangle")
@@ -320,7 +334,7 @@ struct SummarySuggestionsView: View {
                 Button("Use") { model.use(in: audioFile, undoManager: undoManager) }
                     .help("Replace the episode summary with this paragraph (plain text, as the MP3 tag holds it)")
                 Button("Regenerate") { model.suggest(for: audioFile, regenerate: true) }
-                    .disabled(model.isWorking)
+                .disabled(model.isWorking)
                 Button("Copy HTML") { model.copyHTML(from: audioFile) }
                     .help("Copy the Libsyn description: the summary field's paragraph (or this draft's, if the field is empty) and the current chapter list with links")
             }
@@ -331,8 +345,9 @@ struct SummarySuggestionsView: View {
                 } label: {
                     Label("Transcribe for a Better Summary", systemImage: "quote.bubble")
                 }
-                .disabled(model.isWorking || model.titles.audioURL == nil)
+                .disabled(model.isWorking || model.titles.audioURL == nil || !features.speech.canRun)
                 .help("Transcribe this episode on device (once; Suggest Titles and chapter titles use the same transcript), then Regenerate")
+                UnavailableNote(availability: features.speech)
             }
         }
         .padding(8)

@@ -9,7 +9,11 @@
 //  article's headline down.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import WebKit
 
 /// A snapshot of a web page: `image` is the captured region (the original for re-cropping) and
@@ -88,7 +92,7 @@ final class WebPageSnapshotter: NSObject, PageSnapshotting, WKNavigationDelegate
         shot.snapshotWidth = NSNumber(value: Double(viewportWidth))   // points: 2x pixels on a Retina screen
         shot.afterScreenUpdates = true
         let image = try await web.takeSnapshot(configuration: shot)
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil), cg.width > 0 else { throw PageSnapshotError.empty }
+        guard let cg = image.cgImageValue, cg.width > 0 else { throw PageSnapshotError.empty }
         return PageSnapshot(image: cg, square: CGRect(x: 0, y: 0, width: cg.width, height: min(cg.width, cg.height)))
     }
 

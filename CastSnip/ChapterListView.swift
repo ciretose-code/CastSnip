@@ -7,7 +7,11 @@
 //
 
 import SwiftUI
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 
 struct ChapterListView: View {
     @Environment(AudioFile.self) private var audioFile
@@ -61,7 +65,7 @@ struct ChapterListView: View {
 
                 TableColumn("Title") { chapter in
                     HStack(spacing: 6) {
-                        Image(nsImage: chapter.image ?? audioFile.podcast.logo ?? NSImage())
+                        Image(platformImage: chapter.image ?? audioFile.podcast.logo ?? PlatformImage())
                             .resizable()
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 20, height: 20)
@@ -88,7 +92,7 @@ struct ChapterListView: View {
 
                 TableColumn("Visible") { chapter in
                     Toggle("Show in podcast players", isOn: audioFile.visibleBinding(for: chapter))
-                        .toggleStyle(.checkbox)
+                        .checkboxToggleStyle()
                         .labelsHidden()
                         .tint(.castSnipBlue)
                 }
@@ -103,7 +107,7 @@ struct ChapterListView: View {
             } primaryAction: { ids in
                 if let chapter = chapter(for: ids.first) { onSeek(chapter) }
             }
-            .onDeleteCommand {
+            .platformDeleteCommand {
                 pendingDelete = audioFile.selectedChapter
             }
             .overlay {
@@ -235,7 +239,7 @@ extension AudioFile {
         )
     }
 
-    func setImage(_ image: NSImage, for chapter: Chapter) {
+    func setImage(_ image: PlatformImage, for chapter: Chapter) {
         chapter.updateImage(image)
         markAsModified()
         rememberChapterIfFilled(chapter)

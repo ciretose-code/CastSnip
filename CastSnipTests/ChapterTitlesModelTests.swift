@@ -9,7 +9,11 @@
 //  (all injected); everything is written to temporary folders.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit
@@ -52,7 +56,7 @@ struct ChapterTitlesModelTests {
         return url
     }
 
-    @Test(.timeLimit(.minutes(1))) func mixFromTheEditorShowsTheSameOptions() async throws {
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func mixFromTheEditorShowsTheSameOptions() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         // the multitrack editor: two tracks, a transcript, two accepted chapters on topics, article titles
@@ -122,7 +126,137 @@ struct ChapterTitlesModelTests {
         for (r, expected) in zip(ranges, editorOptions) { #expect(model.options(for: r) == expected) }
     }
 
-    @Test(.timeLimit(.minutes(1))) func standaloneTranscribesAttachesFetchesAndAppliesWithLabels() async throws {
+    @Test func encodedNotesAndTranscriptOnlyFollowTheOutput() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let output = dir.appendingPathComponent("encoded.mp3")
+        let other = dir.appendingPathComponent("other.mp3")
+        for url in [source, output, other] {
+            try Data(url.lastPathComponent.utf8).write(to: url)
+        }
+        let titles = model(dir)
+        titles.open(url: source, duration: 20)
+        let notes = try writeNotes(dir)
+        try #require(await titles.attachNotes(from: notes))
+        let sourceSHA = try #require(titles.audioSHA256)
+        let transcript = TitleTranscript(engine: "test", duration: 20,
+                                         words: [.init(text: "Hello", start: 1, end: 2, segment: 0)])
+        titles.adopt(transcript, url: source, sha: sourceSHA)
+        let adopted = try #require(titles.transcript)
+        try await titles.carryOver(from: source, to: output)
+
+        titles.open(url: output, duration: 20)
+        titles.open(url: other, duration: 20)
+        let otherSHA = try #require(await titles.ensurePrepared())
+        #expect(titles.notes == nil && titles.transcript == nil)
+        #expect(titles.loadState(otherSHA) == nil)
+
+        titles.open(url: output, duration: 20)
+        _ = try #require(await titles.ensurePrepared())
+        #expect(titles.notes?.fileName == notes.lastPathComponent)
+        #expect(titles.transcript == adopted)
+    }
+
+    @Test func encodedNotesAndTranscriptSurviveARelaunchAndARename() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let output = dir.appendingPathComponent("source.mp3")
+        try Data("source audio".utf8).write(to: source)
+        try Data("encoded mp3".utf8).write(to: output)
+        let titles = model(dir)
+        titles.open(url: source, duration: 20)
+        let notes = try writeNotes(dir)
+        try #require(await titles.attachNotes(from: notes))
+        let sourceSHA = try #require(titles.audioSHA256)
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: [.init(text: "Hello", start: 1, end: 2, segment: 0)]),
+                     url: source, sha: sourceSHA)
+        let adopted = try #require(titles.transcript)
+        try await titles.carryOver(from: source, to: output)
+
+        // The output is renamed and opened in a fresh model after saving without opening it here.
+        let renamed = dir.appendingPathComponent("renamed.mp3")
+        try FileManager.default.moveItem(at: output, to: renamed)
+        let relaunched = model(dir)
+        relaunched.open(url: renamed, duration: 20.02)
+        _ = try #require(await relaunched.ensurePrepared())
+        #expect(relaunched.notes?.fileName == notes.lastPathComponent)
+        #expect(relaunched.transcript == adopted)
+    }
+
+    @Test func reencodingSuppliesAMissingTranscriptAndPreservesSavedNotes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let first = dir.appendingPathComponent("first.mp3")
+        let second = dir.appendingPathComponent("second.mp3")
+        try Data("source audio".utf8).write(to: source)
+        for output in [first, second] { try Data("encoded audio".utf8).write(to: output) }
+
+        let titles = model(dir)
+        titles.open(url: source, duration: 20)
+        let notes = try writeNotes(dir)
+        try #require(await titles.attachNotes(from: notes))
+        try await titles.carryOver(from: source, to: first)
+
+        let revisedNotes = dir.appendingPathComponent("revised-notes.md")
+        try Self.notesText.write(to: revisedNotes, atomically: true, encoding: .utf8)
+        try #require(await titles.attachNotes(from: revisedNotes))
+        let sourceSHA = try #require(titles.audioSHA256)
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: [.init(text: "Hello", start: 1, end: 2, segment: 0)]),
+                     url: source, sha: sourceSHA)
+        let adopted = try #require(titles.transcript)
+        try await titles.carryOver(from: source, to: second)
+
+        let relaunched = model(dir)
+        relaunched.open(url: second, duration: 20)
+        _ = try #require(await relaunched.ensurePrepared())
+        #expect(relaunched.notes?.fileName == notes.lastPathComponent)
+        #expect(relaunched.transcript == adopted)
+    }
+
+    @Test(arguments: ["chapter-titles", "transcript"])
+    func carryOverReportsWriteFailureAndCanRetry(_ blockedFile: String) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let output = dir.appendingPathComponent("encoded.mp3")
+        try Data("source audio".utf8).write(to: source)
+        try Data("encoded audio".utf8).write(to: output)
+        let titles = model(dir)
+        titles.open(url: source, duration: 20)
+        let notes = try writeNotes(dir)
+        try #require(await titles.attachNotes(from: notes))
+        let sourceSHA = try #require(titles.audioSHA256)
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: [.init(text: "Hello", start: 1, end: 2, segment: 0)]),
+                     url: source, sha: sourceSHA)
+        let adopted = try #require(titles.transcript)
+
+        let sha = try TitleTranscriptCache.sha256(of: output)
+        let blocked = dir.appendingPathComponent("AppSupport/ChapterTitles/\(blockedFile)-\(sha.prefix(16)).json", isDirectory: true)
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        try Data().write(to: blocked.appendingPathComponent("blocker"))
+        do {
+            try await titles.carryOver(from: source, to: output)
+            Issue.record("Expected a chapter data write failure")
+        } catch {
+            let data = blockedFile == "chapter-titles" ? "chapter notes and titles" : "the transcript"
+            #expect(error.localizedDescription.contains("Could not save \(data)"))
+        }
+        #expect(titles.audioURL == source)
+        #expect(titles.transcript == adopted)
+
+        try FileManager.default.removeItem(at: blocked)
+        try await titles.carryOver(from: source, to: output)
+        let relaunched = model(dir)
+        relaunched.open(url: output, duration: 20)
+        _ = try #require(await relaunched.ensurePrepared())
+        #expect(relaunched.notes?.fileName == notes.lastPathComponent)
+        #expect(relaunched.transcript == adopted)
+    }
+
+    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func standaloneTranscribesAttachesFetchesAndAppliesWithLabels() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let audio = dir.appendingPathComponent("468.mp3")
@@ -219,7 +353,7 @@ struct ChapterTitlesModelTests {
         // encoded to another file: carried over
         let mp3 = dir.appendingPathComponent("468-final.mp3")
         try Data("other bytes".utf8).write(to: mp3)
-        saved.carryOver()
+        try await saved.carryOver(from: audio, to: mp3)
         saved.open(url: mp3, duration: 20.02)
         #expect(saved.notes == nil, "reset until read")
         _ = await saved.ensurePrepared()

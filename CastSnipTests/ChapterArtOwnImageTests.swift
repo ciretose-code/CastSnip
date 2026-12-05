@@ -7,7 +7,11 @@
 //  dropped or pasted onto the strip joins it as "Yours", is cached, and is picked. No network.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import Foundation
 import Testing
@@ -71,10 +75,10 @@ struct ChapterArtOwnImageTests {
         let sent = try #require(recorder.prompt)
         #expect(sent == m.prompt(for: r), "Generate and Copy Prompt build the prompt in one place")
 
-        let board = NSPasteboard(name: NSPasteboard.Name("chapter-art-test-\(UUID().uuidString)"))
-        defer { board.releaseGlobally() }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
         m.copyPrompt(r, pasteboard: board)
-        let copied = try #require(board.string(forType: .string))
+        let copied = try #require(board.string)
         #expect(copied == sent.chatText(articleURL: "https://a.example/story"))
         #expect(copied.hasPrefix(ArtPrompt.chatPrefix) && copied.contains(sent.text) && copied.hasSuffix("Article: https://a.example/story"))
         #expect(m.entry(r)?.notice == ChapterArtModel.copiedNotice)
@@ -87,7 +91,7 @@ struct ChapterArtOwnImageTests {
         m.load(r)
         await m.work()
         let found = m.candidates(r).count
-        m.copyPrompt(r, pasteboard: NSPasteboard(name: NSPasteboard.Name("chapter-art-test-\(UUID().uuidString)")))
+        m.copyPrompt(r, pasteboard: PlatformPasteboard.unique())
 
         let added = try #require(m.addOwnImage(FakeArtWeb.png(width: 900, height: 600, seed: 5), for: r))
         #expect(added.candidate.origin == .dropped && added.candidate.rank == found + 1)
@@ -134,13 +138,11 @@ struct ChapterArtOwnImageTests {
         let text = NSItemProvider(item: "hello" as NSString, typeIdentifier: UTType.plainText.identifier)
         #expect(await ArtDrop.imageData(from: [text]) == nil)
 
-        let board = NSPasteboard(name: NSPasteboard.Name("chapter-art-test-\(UUID().uuidString)"))
-        defer { board.releaseGlobally() }
-        board.clearContents()
-        board.setData(png, forType: .png)
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setImageData(png, type: .png)
         #expect(ArtDrop.imageData(from: board) == png)
-        board.clearContents()
-        board.setString("no image", forType: .string)
+        board.setString("no image")
         #expect(ArtDrop.imageData(from: board) == nil)
     }
 }

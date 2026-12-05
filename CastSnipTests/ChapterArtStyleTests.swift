@@ -7,7 +7,11 @@
 //  the strip as generated art and is picked. No network, no Image Playground.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import Foundation
 import ImagePlayground

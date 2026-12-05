@@ -7,7 +7,11 @@
 
 import SwiftUI
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import OSLog
 import AutoEditKit
 
@@ -85,7 +89,7 @@ class AudioFile: Identifiable {
         for c in chapters {
             let seconds = Double(c.startTime) / 1000
             if c.url.isEmpty, let u = links.url(near: seconds) { c.url = u }
-            if c.image == nil, let path = links.entry(near: seconds)?.image, let image = NSImage(contentsOfFile: path) { c.image = image }
+            if c.image == nil, let path = links.entry(near: seconds)?.image, let image = PlatformImage(contentsOfFile: path) { c.image = image }
         }
     }
 
@@ -93,7 +97,8 @@ class AudioFile: Identifiable {
         url.pathExtension.lowercased() == "mp3"
     }
 
-    func save(to destination: URL, includeTags: Bool = true) throws {
+    @discardableResult
+    func save(to destination: URL, includeTags: Bool = true) throws -> Data {
         guard let source = podcast.url else {
             throw ID3WriterError.unreadableSource
         }
@@ -101,7 +106,7 @@ class AudioFile: Identifiable {
         if Self.isMP3(destination), !Self.isMP3(source) {
             throw AudioFileSaveError.needsEncoding
         }
-        try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
+        let tag = try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
         podcast.url = destination
         if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let size = attributes[.size] as? UInt64 {
@@ -118,6 +123,7 @@ class AudioFile: Identifiable {
             )
         }
         markAsSaved()
+        return tag
     }
 
     func canSaveInPlace(to url: URL?) -> Bool {
@@ -182,7 +188,7 @@ class AudioFile: Identifiable {
     
     func getCoverArt() -> Image? {
         if let logo = podcast.logo {
-            return Image(nsImage: logo)
+            return Image(platformImage: logo)
         }
         return nil
     }
@@ -291,7 +297,7 @@ class AudioFile: Identifiable {
                             } else if key == "CTOC" {
                                 tocChildIDs = ID3Parser.ctocChildIDs(from: value)
                             } else if key == "APIC" {
-                                pa.logo = NSImage(data: value)
+                                pa.logo = PlatformImage(data: value)
                             }
                         }
                     } catch {

@@ -28,7 +28,7 @@ struct ShowDefaultsView: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12))
                             if let image = store.artwork {
-                                Image(nsImage: image).resizable().scaledToFit()
+                                Image(platformImage: image).resizable().scaledToFit()
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                             } else {
                                 Image(systemName: "photo").font(.title).foregroundStyle(.secondary)
@@ -82,11 +82,17 @@ struct ShowDefaultsView: View {
     }
 
     private func choose() {
+        #if os(iOS)
+        PlatformFilePicker.open(types: [.image]) { urls in
+            if let url = urls.first { try? store.setArtwork(from: url) }
+        }
+        #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? store.setArtwork(from: url)
+        #endif
     }
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {
@@ -98,9 +104,9 @@ struct ShowDefaultsView: View {
             }
             return true
         }
-        if provider.canLoadObject(ofClass: NSImage.self) {
-            _ = provider.loadObject(ofClass: NSImage.self) { image, _ in
-                guard let image = image as? NSImage else { return }
+        if provider.canLoadObject(ofClass: PlatformImage.self) {
+            _ = provider.loadObject(ofClass: PlatformImage.self) { image, _ in
+                guard let image = image as? PlatformImage else { return }
                 Task { @MainActor in try? store.setArtwork(image) }
             }
             return true

@@ -7,7 +7,11 @@
 
 import Foundation
 import AVFoundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Combine
 import QuartzCore
 import OSLog
@@ -98,6 +102,7 @@ final class AudioPlayerManager: ObservableObject {
             self?.tick()
         }
 
+        #if os(macOS)
         // NSScreen.displayLink is the macOS 15+ replacement for CVDisplayLink.
         if let screen = NSScreen.main {
             let link = screen.displayLink(
@@ -108,6 +113,12 @@ final class AudioPlayerManager: ObservableObject {
             displayLink = link
             return
         }
+        #else
+        let link = CADisplayLink(target: displayLinkTarget, selector: #selector(DisplayLinkTarget.fire(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        return
+        #endif
 
         // Headless / no active display: stay near 60 Hz on the common run-loop modes.
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in

@@ -7,7 +7,11 @@
 //  is labelled with its region, and the crop sheet's geometry stays square and inside the image.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import AutoEditChapterArt
 import CoreGraphics
 import Foundation

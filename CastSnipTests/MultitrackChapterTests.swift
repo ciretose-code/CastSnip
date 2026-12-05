@@ -7,7 +7,11 @@
 //  to the review folder (savesReviews is off) and no audio plays (playsAudio is off).
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Testing
 import AutoEditKit

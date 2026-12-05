@@ -88,6 +88,7 @@ enum LameEncoder {
         var framesRead: AVAudioFramePosition = 0
 
         while audioFile.framePosition < totalFrames {
+            try Task.checkCancellation()   // iPad: the system can stop an encode in the background
             try audioFile.read(into: buffer)
             let frameLength = Int(buffer.frameLength)
             if frameLength == 0 { break }

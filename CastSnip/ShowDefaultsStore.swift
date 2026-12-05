@@ -12,7 +12,11 @@
 //  Configs/Local.xcconfig.example. Release builds never do.
 //
 
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import Observation
 
@@ -76,7 +80,7 @@ final class ShowDefaultsStore {
     /// Episode artwork (APIC "Cover (front)") for this show's episodes that have none.
     /// A copy of the chosen image lives in Application Support (no bookmark needed).
     let artworkURL: URL
-    private(set) var artwork: NSImage?
+    private(set) var artwork: PlatformImage?
 
     static var defaultArtworkURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -97,25 +101,23 @@ final class ShowDefaultsStore {
             channels: EncodeChannels.resolved(defaults.string(forKey: Self.encodeChannelsKey)) ?? d.channels,
             sampleRate: defaults.object(forKey: Self.encodeSampleRateKey) == nil ? d.sampleRate
                 : EncodeSampleRate.resolved(defaults.integer(forKey: Self.encodeSampleRateKey)))
-        artwork = NSImage(contentsOf: artworkURL)
+        artwork = PlatformImage.contentsOf(artworkURL)
     }
 
     /// Copies the image file in as the show artwork.
     func setArtwork(from url: URL) throws {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let image = NSImage(contentsOf: url) else { throw CocoaError(.fileReadCorruptFile) }
+        guard let image = PlatformImage.contentsOf(url) else { throw CocoaError(.fileReadCorruptFile) }
         try setArtwork(image)
     }
 
     /// Stores `image` as the show artwork (JPEG).
-    func setArtwork(_ image: NSImage) throws {
-        guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-        else { throw CocoaError(.fileWriteUnknown) }
+    func setArtwork(_ image: PlatformImage) throws {
+        guard let jpeg = image.jpegRepresentation(compression: 0.9) else { throw CocoaError(.fileWriteUnknown) }
         try FileManager.default.createDirectory(at: artworkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try jpeg.write(to: artworkURL, options: .atomic)
-        artwork = NSImage(data: jpeg)
+        artwork = PlatformImage(data: jpeg)
     }
 
     func clearArtwork() {

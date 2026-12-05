@@ -1,6 +1,10 @@
 import Testing
 import Foundation
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 @testable import CastSnip
 
 struct ShowAutofillTests {
@@ -59,7 +63,7 @@ struct ShowAutofillTests {
         #expect(suggestion.title == "Accidental Tech Podcast")
         #expect(suggestion.episode == "100")
         #expect(suggestion.artwork != nil)
-        #expect(suggestion.artwork?.tiffRepresentation != nil)
+        #expect(suggestion.artwork?.archivalRepresentation() != nil)
     }
 
     @Test func showMemoryIsLookedUpByLowercasedPrefix() {
@@ -373,13 +377,7 @@ struct ShowAutofillTests {
         return ShowAutofillStore(defaults: defaults)
     }
 
-    private func swatch(_ color: NSColor) -> NSImage {
-        let size = NSSize(width: 4, height: 4)
-        let image = NSImage(size: size)
-        image.lockFocus()
-        color.setFill()
-        NSRect(origin: .zero, size: size).fill()
-        image.unlockFocus()
-        return image
+    private func swatch(_ color: PlatformColor) -> PlatformImage {
+        TestImage.solid(color, side: 4)
     }
 }

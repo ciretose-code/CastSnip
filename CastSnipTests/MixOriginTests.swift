@@ -1,5 +1,9 @@
 import Testing
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Foundation
 import AutoEditKit
 @testable import CastSnip
@@ -59,9 +63,8 @@ struct MixOriginTests {
         Chapter(title: title, url: url, startTime: ms)
     }
 
-    private func image() -> NSImage {
-        let i = NSImage(size: NSSize(width: 4, height: 4))
-        i.lockFocus(); NSColor.red.setFill(); NSRect(x: 0, y: 0, width: 4, height: 4).fill(); i.unlockFocus()
+    private func image() -> PlatformImage {
+        let i = TestImage.solid(.red, side: 4)
         return i
     }
 
