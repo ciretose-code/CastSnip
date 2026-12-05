@@ -244,6 +244,14 @@ enum SessionRestore {
         defaults.set(playhead, forKey: playheadKey)
     }
 
+    /// After leaving the episode: the file opened instead (from the start), or nothing for Episodes.
+    static func save(after action: CastSnipApp.PendingDocumentAction, defaults: UserDefaults = .standard) {
+        switch action {
+        case .open(let url): save(url: url, playhead: 0, defaults: defaults)
+        case .close: save(url: nil, playhead: 0, defaults: defaults)
+        }
+    }
+
     /// The last document, if it still exists.
     static func load(defaults: UserDefaults = .standard) -> (url: URL, playhead: Double)? {
         guard let path = defaults.string(forKey: pathKey), FileManager.default.fileExists(atPath: path) else { return nil }

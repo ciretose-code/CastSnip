@@ -269,10 +269,24 @@ final class ChapterTitlesModel {
     }
 
     /// Encoding writes a new file (new SHA-256) with the same audio: its chapter title state
-    /// (notes, articles, the editor's transcript) goes with it when it opens.
-    func carryOver(from source: URL, to output: URL) {
+    /// (notes, articles, the editor's transcript) goes with it. It is also kept under the new
+    /// file's SHA-256, so it is there after a relaunch or a rename even if the file is never
+    /// opened in this window.
+    func carryOver(from source: URL, to output: URL) async {
         guard let sha = audioSHA256, audioURL?.standardizedFileURL == source.standardizedFileURL else { return }
-        carried[output.standardizedFileURL] = (currentState(sha: sha, name: source.lastPathComponent), transcript)
+        let state = currentState(sha: sha, name: source.lastPathComponent)
+        let transcript = self.transcript
+        carried[output.standardizedFileURL] = (state, transcript)
+        guard let outputSHA = try? await Task.detached(priority: .userInitiated, operation: {
+                  try TitleTranscriptCache.sha256(of: output)
+              }).value,
+              loadState(outputSHA) == nil else { return }
+        var kept = state
+        kept.audioSHA256 = outputSHA
+        kept.audioName = output.lastPathComponent
+        kept.updated = Date()
+        writeState(kept)
+        if let transcript { try? store(transcript: transcript, sha: outputSHA) }
     }
 
     // MARK: Shared transcript (Suggest Titles and Summary use this window's)
@@ -495,11 +509,15 @@ final class ChapterTitlesModel {
         guard let sha = audioSHA256 else { return }
         var s = currentState(sha: sha, name: audioURL?.lastPathComponent ?? "")
         s.updated = Date()
+        writeState(s)
+    }
+
+    private func writeState(_ s: ChapterTitleFileState) {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.dateEncodingStrategy = .iso8601
         try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-        try? e.encode(s).write(to: stateURL(sha), options: .atomic)
+        try? e.encode(s).write(to: stateURL(s.audioSHA256), options: .atomic)
     }
 
     private func loadOwnTranscript(_ sha: String) -> ChapterTranscript? { try? ChapterTranscript.read(ownTranscriptURL(sha)) }

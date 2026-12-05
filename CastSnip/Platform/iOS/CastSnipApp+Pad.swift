@@ -272,7 +272,7 @@ extension CastSnipApp {
                 }
                 if let job { BackgroundWork.shared.end(job) }
                 pad.progressTitle = nil
-                workspace.chapterTitles.carryOver(from: source, to: written)
+                await workspace.chapterTitles.carryOver(from: source, to: written)
                 MixOrigin.carry(from: source, to: written)
                 guard podcastAudioFile.podcast === podcast,
                       (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL,

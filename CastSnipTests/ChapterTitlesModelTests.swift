@@ -144,7 +144,7 @@ struct ChapterTitlesModelTests {
                                          words: [.init(text: "Hello", start: 1, end: 2, segment: 0)])
         titles.adopt(transcript, url: source, sha: sourceSHA)
         let adopted = try #require(titles.transcript)
-        titles.carryOver(from: source, to: output)
+        await titles.carryOver(from: source, to: output)
 
         titles.open(url: output, duration: 20)
         titles.open(url: other, duration: 20)
@@ -156,6 +156,33 @@ struct ChapterTitlesModelTests {
         _ = try #require(await titles.ensurePrepared())
         #expect(titles.notes?.fileName == notes.lastPathComponent)
         #expect(titles.transcript == adopted)
+    }
+
+    @Test func encodedNotesAndTranscriptSurviveARelaunchAndARename() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.wav")
+        let output = dir.appendingPathComponent("source.mp3")
+        try Data("source audio".utf8).write(to: source)
+        try Data("encoded mp3".utf8).write(to: output)
+        let titles = model(dir)
+        titles.open(url: source, duration: 20)
+        let notes = try writeNotes(dir)
+        try #require(await titles.attachNotes(from: notes))
+        let sourceSHA = try #require(titles.audioSHA256)
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: [.init(text: "Hello", start: 1, end: 2, segment: 0)]),
+                     url: source, sha: sourceSHA)
+        let adopted = try #require(titles.transcript)
+        await titles.carryOver(from: source, to: output)
+
+        // The output is renamed and opened in a fresh model after saving without opening it here.
+        let renamed = dir.appendingPathComponent("renamed.mp3")
+        try FileManager.default.moveItem(at: output, to: renamed)
+        let relaunched = model(dir)
+        relaunched.open(url: renamed, duration: 20.02)
+        _ = try #require(await relaunched.ensurePrepared())
+        #expect(relaunched.notes?.fileName == notes.lastPathComponent)
+        #expect(relaunched.transcript == adopted)
     }
 
     @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func standaloneTranscribesAttachesFetchesAndAppliesWithLabels() async throws {
@@ -255,7 +282,7 @@ struct ChapterTitlesModelTests {
         // encoded to another file: carried over
         let mp3 = dir.appendingPathComponent("468-final.mp3")
         try Data("other bytes".utf8).write(to: mp3)
-        saved.carryOver(from: audio, to: mp3)
+        await saved.carryOver(from: audio, to: mp3)
         saved.open(url: mp3, duration: 20.02)
         #expect(saved.notes == nil, "reset until read")
         _ = await saved.ensurePrepared()

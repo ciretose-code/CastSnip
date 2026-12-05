@@ -429,4 +429,25 @@ struct ExportsAndRestoreTests {
         try FileManager.default.removeItem(at: file)
         #expect(SessionRestore.load(defaults: defaults) == nil)
     }
+
+    @Test func leavingTheEpisodeUpdatesWhatARelaunchRestores() throws {
+        let suite = "restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tmp = FileManager.default.temporaryDirectory
+        let wav = tmp.appendingPathComponent("restore-\(UUID().uuidString).wav")
+        let next = tmp.appendingPathComponent("restore-\(UUID().uuidString).mp3")
+        defer { for url in [wav, next] { try? FileManager.default.removeItem(at: url) } }
+        for url in [wav, next] { try Data("x".utf8).write(to: url) }
+
+        // The app recorded the WAV when it went to the background during encoding.
+        SessionRestore.save(url: wav, playhead: 42.5, defaults: defaults)
+        SessionRestore.save(after: .close, defaults: defaults)
+        #expect(SessionRestore.load(defaults: defaults) == nil, "Episodes, not the source WAV")
+
+        SessionRestore.save(url: wav, playhead: 42.5, defaults: defaults)
+        SessionRestore.save(after: .open(next), defaults: defaults)
+        let r = try #require(SessionRestore.load(defaults: defaults))
+        #expect(r.url.path == next.path && r.playhead == 0)
+    }
 }

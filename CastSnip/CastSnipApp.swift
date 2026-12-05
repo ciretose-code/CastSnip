@@ -157,7 +157,12 @@ struct CastSnipApp: App {
                         #else
                         let action = pendingAction
                         pendingAction = nil
-                        padSave { saved in if saved, let action { perform(action) } }
+                        padSave { saved in
+                            guard saved, let action else { return }
+                            perform(action)
+                            // An encoding Save can finish after the session was recorded in the background.
+                            SessionRestore.save(after: action)
+                        }
                         #endif
                     }
                     Button("Don't Save", role: .destructive) {
@@ -677,7 +682,7 @@ struct CastSnipApp: App {
             if let window {
                 window.endSheet(alert.window)
             }
-            workspace.chapterTitles.carryOver(from: source, to: written)
+            await workspace.chapterTitles.carryOver(from: source, to: written)
             MixOrigin.carry(from: source, to: written)   // the MP3 comes from the same multitrack edit
             workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
             fileURL = written
