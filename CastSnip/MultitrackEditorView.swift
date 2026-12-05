@@ -18,7 +18,7 @@
 //  Chapters: ⌥⌘] / ⌥⌘[ next / previous chapter (plays around it) · ⌘↩ accept · ⌥⌘⌫ reject
 //  · ⌥⌘← / ⌥⌘→ nudge 0.5 s · ⌘N add a chapter at the playhead · drag a marker (or its flag
 //  in the ruler) to move it
-//  Notes: Attach Notes… (toolbar, or File ▸ Attach Episode Notes… ⌥⌘A) or drop a .md, .docx,
+//  Notes: Attach Notes… (Chapters menu, or File ▸ Attach Episode Notes… ⌥⌘A) or drop a .md, .docx,
 //  .html, .rtf or .txt file on the editor; topics are matched to chapters and offered as titles
 //
 
@@ -111,7 +111,6 @@ struct MultitrackEditorView: View {
             cleanUpMenu
             findMenu
             chaptersMenu
-            notesMenu
         }
         ToolbarItemGroup(placement: .primaryAction) {
             // Split button: a click is the usual next step (Mix & Open); the arrow has the rest.
@@ -222,11 +221,13 @@ struct MultitrackEditorView: View {
             Button("Add Chapter at Playhead") { model.addChapterAtPlayhead() }
             Button("Clear Suggestions") { model.clearChapters() }
                 .disabled(!model.chapters.contains { $0.isDetected && $0.status != .accepted })
+            Divider()
+            notesItems
         } label: {
             Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
         } primaryAction: { model.detectChapters() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list."
+        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
 
@@ -462,26 +463,18 @@ struct MultitrackEditorView: View {
         }
     }
 
-    /// Episode notes: attach (or replace) a notes document, show its topics, fetch article titles.
-    private var notesMenu: some View {
-        Menu {
-            Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
-            if model.notes != nil {
-                Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes") { model.showsNotesPanel.toggle() }
-                Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
-                    .disabled(model.chapters.isEmpty)
-                Button(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
-                    .disabled(model.fetchingArticleTitles)
-                Divider()
-                Button("Remove Notes") { model.removeNotes() }
-            }
-        } label: {
-            Label(model.notes.map { "Notes (\($0.topics.count))" } ?? "Attach Notes…", systemImage: "doc.text")
-        } primaryAction: {
-            if model.notes == nil { model.chooseNotesFile() } else { model.showsNotesPanel.toggle() }
+    /// Episode notes, in the Chapters menu: attach (or replace) a notes document, show its topics, fetch article titles.
+    @ViewBuilder private var notesItems: some View {
+        Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
+            .help("Attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
+        if let notes = model.notes {
+            Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes (\(notes.topics.count))") { model.showsNotesPanel.toggle() }
+            Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
+                .disabled(model.chapters.isEmpty)
+            Button(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
+                .disabled(model.fetchingArticleTitles)
+            Button("Remove Notes") { model.removeNotes() }
         }
-        .disabled(model.plan == nil || model.isBusy)
-        .help("Episode notes: attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
     }
 
     /// A notes file dropped on the editor (audio files are left to the start screen).
