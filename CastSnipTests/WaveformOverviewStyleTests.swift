@@ -3,7 +3,7 @@
 //  CastSnipTests
 //
 //  The overview look shared by the metadata window and the multitrack editor:
-//  chapter regions, palette colours, suggestion boundaries and bar heights.
+//  chapter regions, palette colours, the edit kinds offered, suggestion boundaries and bar heights.
 //
 
 import Foundation
@@ -121,5 +121,64 @@ struct WaveformOverviewStyleTests {
         let swatches = ReviewEdit.Kind.allCases.map(EditPalette.swatch)
         #expect(Set(swatches.map(\.light)).count == swatches.count)
         #expect(Set(swatches.map(\.dark)).count == swatches.count)
+    }
+
+    @Test func popHasItsOwnSwatch() {
+        let pop = EditPalette.swatch(.pop)
+        #expect(pop == EditPalette.Swatch(light: 0x974B96, dark: 0xD383D1))
+        for kind in ReviewEdit.Kind.allCases where kind != .pop {
+            #expect(EditPalette.swatch(kind).light != pop.light)
+            #expect(EditPalette.swatch(kind).dark != pop.dark)
+        }
+    }
+
+    @Test @MainActor func muteAsOffersPopBesideNoiseAndCough() {
+        #expect(MultitrackEditorModel.muteAsKinds == [.filler, .noise, .cough, .pop, .manual])
+    }
+
+    @Test @MainActor func editListShowsPopsByDefault() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-pop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 2)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
+
+        let model = MultitrackEditorModel()
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<200 where model.status != .ready {
+            if case .failed(let message) = model.status {
+                Issue.record("Import failed: \(message)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(model.status == .ready)
+
+        let defaultKindFilter = model.kindFilter
+        model.rangeSelection = .init(track: 0, start: 0.5, end: 0.7)
+        model.addManual(cut: false, kind: .pop)
+
+        let plan = try #require(model.plan)
+        try #require(plan.edits.count == 1)
+        let pop = plan.edits[0]
+        #expect(pop.kind == .pop)
+        #expect(pop.isEnabled)
+        #expect(pop.scope == .track(0))
+        #expect(!model.isAlreadySilent(pop))
+
+        // Adding an edit enables its kind filter, so restore the original defaults.
+        model.kindFilter = defaultKindFilter
+        #expect(model.visibleEdits.map(\.id).contains(pop.id))
+        model.kindFilter.remove(.pop)
+        #expect(!model.visibleEdits.map(\.id).contains(pop.id))
+        model.kindFilter.insert(.pop)
+        #expect(model.visibleEdits.map(\.id).contains(pop.id))
     }
 }

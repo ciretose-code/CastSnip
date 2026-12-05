@@ -31,6 +31,7 @@ enum EditPalette {
         case .repeatPhrase: repeatPhrase
         case .noise: noise
         case .cough: cough
+        case .pop: pop
         case .manual: manual
         case .flaggedWord: flaggedWord
         case .restart: restart
@@ -44,6 +45,9 @@ enum EditPalette {
     static let repeatPhrase = Swatch(light: 0x994B6C, dark: 0xD784A5)  // plum
     static let noise = Swatch(light: 0x707836, dark: 0xA3AC69)         // olive
     static let cough = Swatch(light: 0x008287, dark: 0x4FB7BC)         // teal
+    /// Orchid sits between violet and plum. Its higher OKLCH chroma of about 0.14
+    /// helps distinguish it from both.
+    static let pop = Swatch(light: 0x974B96, dark: 0xD383D1)           // orchid
     static let manual = Swatch(light: 0x1171A0, dark: 0x5BAEE1)        // cerulean
     /// Flagged words (review only, never applied by the pass): a signal crimson, plus a flag icon.
     static let flaggedWord = Swatch(light: 0xB8304F, dark: 0xF07890)   // crimson

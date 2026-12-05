@@ -17,6 +17,10 @@ import Foundation
 ///   (a user-added `filler` mute is a filler the model missed)
 /// - `retagged`: a detector edit the user retagged to another kind (`kind`): not what
 ///   the detector proposed (`proposal.kind`, nil = filler)
+///
+/// `kind` is a `ReviewEdit.Kind` raw value such as `filler`, `noise`, `cough`, `pop`, or
+/// `manual`. `restoredEdits` reads unknown kinds as Other. Saving the restored edits
+/// writes those kinds as `manual`.
 public struct ReviewLog: Codable, Sendable {
     public struct Record: Codable, Sendable {
         public var id: UUID

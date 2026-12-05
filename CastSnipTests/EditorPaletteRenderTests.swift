@@ -2,7 +2,7 @@
 //  EditorPaletteRenderTests.swift
 //  CastSnipTests
 //
-//  Renders the multitrack editor's lanes and overview strip, with one of every edit kind,
+//  Renders the multitrack editor's lanes and overview strip, with user-added mutes and cuts,
 //  moves, room, chapters and a selection, to PNGs in light and dark appearance, so palette
 //  changes can be looked at. Runs only when CASTSNIP_PALETTE_RENDER_DIR is set (pass it to
 //  xcodebuild as TEST_RUNNER_CASTSNIP_PALETTE_RENDER_DIR=/some/dir).
@@ -97,10 +97,11 @@ struct EditorPaletteRenderTests {
         model.tighten()   // striped tightened pauses
         for _ in 0..<200 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
 
-        // one of every edit kind, enabled, plus a skipped one
+        // enabled mutes and cuts, plus a skipped filler
         mark(model, 0, 1.0, 1.6, .filler, cut: false)
         mark(model, 1, 2.4, 3.2, .noise, cut: false)
         mark(model, 0, 4.0, 4.7, .cough, cut: false)
+        mark(model, 1, 3.5, 3.8, .pop, cut: false)
         mark(model, nil, 5.6, 6.6, .falseStart, cut: true)
         mark(model, nil, 7.4, 8.3, .repeatPhrase, cut: true)
         mark(model, 1, 9.0, 9.8, .manual, cut: false)

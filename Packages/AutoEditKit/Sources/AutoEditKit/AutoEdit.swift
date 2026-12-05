@@ -53,7 +53,7 @@ public struct Mute: Codable, Sendable, Equatable {
     public var startFrame: Int64
     public var endFrame: Int64
     public var fadeFrames: Int64
-    public var kind: String   // silence | filler | falseStart | repeatPhrase | manual
+    public var kind: String   // "silence", "moved", "content", or a ReviewEdit.Kind raw value
     public init(track: Int, startFrame: Int64, endFrame: Int64, fadeFrames: Int64, kind: String) {
         self.track = track; self.startFrame = startFrame; self.endFrame = endFrame; self.fadeFrames = fadeFrames; self.kind = kind
     }
@@ -131,7 +131,7 @@ public struct SourceInfo: Codable, Sendable, Equatable {
 /// Track-scoped edits mute one host; `.both` edits remove time from both tracks.
 public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
     public enum Kind: String, Codable, Sendable, CaseIterable {
-        case filler, falseStart, repeatPhrase, noise, cough, manual
+        case filler, falseStart, repeatPhrase, noise, cough, pop, manual
         /// A word from the private Flagged Words list (review only; never a training label).
         case flaggedWord
         /// Content pass (ContentDetector): a long restart, a spoken edit cue, a content section.
@@ -143,6 +143,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
             case .repeatPhrase: "Repeat"
             case .noise: "Noise"
             case .cough: "Cough/sneeze"
+            case .pop: "Pop"
             case .manual: "Other"
             case .flaggedWord: "Flagged word"
             case .restart: "Long restart"
