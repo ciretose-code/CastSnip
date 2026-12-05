@@ -64,6 +64,14 @@ struct EditorAccessibilityTests {
         #expect(EditorAccessibility.addChapter.localizedCaseInsensitiveContains("chapter"))
     }
 
+    @Test func showAndEpisodeHelpNameTheTagsTheyAreSavedAs() {
+        #expect(EditorAccessibility.podcastTitleHelp.contains("Album"))
+        #expect(EditorAccessibility.podcastTitleHelp.contains("TALB"))
+        #expect(EditorAccessibility.episodeTitleHelp.contains("Title"))
+        #expect(EditorAccessibility.episodeTitleHelp.contains("TIT2"))
+        #expect(!EditorAccessibility.podcastTitleHelp.contains("TIT2"))
+    }
+
     @Test func chapterRowNamesUntitledWhenTitleIsEmpty() {
         let label = EditorAccessibility.chapterRow(title: "", start: "0:00", end: "1:00")
         #expect(label.localizedCaseInsensitiveContains("untitled"))

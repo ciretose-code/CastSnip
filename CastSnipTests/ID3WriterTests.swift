@@ -297,6 +297,16 @@ struct ID3WriterTests {
         #expect(texts["TLEN"] == "12000")
     }
 
+    @Test func showWithoutEpisodeWritesAlbumButNoTitleFrame() throws {
+        let podcast = Podcast()
+        podcast.title = "Mostly Security"
+
+        let mp3 = ID3Writer.taggedMP3(from: Data([0xFF, 0xFB, 0x90, 0x00]), podcast: podcast)
+        let frames = try ID3Parser.readFrames(from: mp3)
+        #expect(frames.contains { $0.name == "TALB" && ID3Parser.decodeTextFrameBody($0.body) == "Mostly Security" })
+        #expect(!frames.contains { $0.name == "TIT2" })
+    }
+
     @Test func taggedMP3WritesYearAndCastSnipEncoder() throws {
         let podcast = Podcast()
         podcast.year = "2024"
