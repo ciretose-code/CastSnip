@@ -16,8 +16,29 @@ struct EmptyPodcastView: View {
     @Environment(\.openPodcastPanel) private var openPodcastPanel
     @Environment(AudioFile.self) private var podcastAudioFile
     @State private var isDraggingAudio = false
+    /// The start screen's "Already have a finished mix?" box: one row, no centered hero.
+    var compact = false
 
     var body: some View {
+        Group {
+            if compact { compactContent } else { fullContent }
+        }
+        .onDrop(of: [.mp3, .wav, .aiff, .mpeg4Audio, .audio], isTargeted: $isDraggingAudio) { providers in
+            handleAudioDrop(providers: providers)
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.accentColor, lineWidth: 3)
+                .padding(16)
+                .opacity(isDraggingAudio ? 0.7 : 0)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(EditorAccessibility.emptyEditor)
+        .accessibilityLabel(EmptyEditorCopy.title)
+        .accessibilityHint(EmptyEditorCopy.detail)
+    }
+
+    private var fullContent: some View {
         VStack(spacing: 16) {
             Image(systemName: "square.and.arrow.down")
                 .font(.system(size: 48))
@@ -37,19 +58,26 @@ struct EmptyPodcastView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
-        .onDrop(of: [.mp3, .wav, .aiff, .mpeg4Audio, .audio], isTargeted: $isDraggingAudio) { providers in
-            handleAudioDrop(providers: providers)
+    }
+
+    private var compactContent: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "square.and.arrow.down")
+                .font(.title2)
+                .foregroundStyle(Color.finishLine)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(WorkflowCopy.skipHeading).font(.headline)
+                Text(WorkflowCopy.skipDetail).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("Open...") {
+                openPodcastPanel()
+            }
+            .keyboardShortcut("o")
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.accentColor, lineWidth: 3)
-                .padding(16)
-                .opacity(isDraggingAudio ? 0.7 : 0)
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier(EditorAccessibility.emptyEditor)
-        .accessibilityLabel(EmptyEditorCopy.title)
-        .accessibilityHint(EmptyEditorCopy.detail)
+        .padding(14)
+        .frame(maxWidth: .infinity)
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {

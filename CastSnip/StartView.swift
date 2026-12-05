@@ -2,8 +2,9 @@
 //  StartView.swift
 //  CastSnip
 //
-//  Main-window start screen and workspace switching. Left: edit the hosts' raw
-//  tracks (drop two files). Right: edit an episode's metadata (drop one file).
+//  Main-window start screen and workspace switching. The start screen draws the
+//  workflow: Edit (drop two host tracks; they merge into one episode) then Finish
+//  (chapters, title, art, MP3). Mac: a flow canvas. iPad: the Imported list.
 //  The multitrack editor opens in the main window, replacing this screen.
 //
 
@@ -110,81 +111,187 @@ final class Workspace {
 }
 
 struct StartView: View {
-    @Environment(Workspace.self) private var workspace
-
     var body: some View {
-        HStack(spacing: 0) {
-            #if os(iOS)
-            ImportedListView()
-            #else
-            HostTracksDropPane()
-            #endif
-            Divider()
-            EmptyPodcastView()   // the existing single-file metadata drop target
-                .overlay(alignment: .top) {
-                    Text("Edit Metadata").font(.headline).foregroundStyle(.secondary).padding(.top, 24)
-                }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        ImportedListView()
+        #else
+        FlowStartView()
+        #endif
     }
 }
 
-private struct HostTracksDropPane: View {
+#if os(macOS)
+/// Edit card → merge and arrow → Finish card, with Continue under Edit and the
+/// one-file "skip to Finish" drop under Finish. Narrow windows stack the same pieces.
+private struct FlowStartView: View {
+    private static let laneBlockHeight: CGFloat = 62 * 2 + 10
+    private static let connectorWidth: CGFloat = 104
+
+    var body: some View {
+        ScrollView {
+            ViewThatFits(in: .horizontal) {
+                wide.frame(minWidth: 860, idealWidth: 860, maxWidth: .infinity)
+                stacked
+            }
+            .padding(32)
+            .frame(maxWidth: 1100)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var wide: some View {
+        HStack(alignment: .top, spacing: Self.connectorWidth - 40) {
+            VStack(spacing: 16) {
+                EditCard(connector: .sideways)
+                ContinueList()
+            }
+            VStack(spacing: 16) {
+                FinishCard()
+                SkipToFinishBox()
+            }
+        }
+    }
+
+    private var stacked: some View {
+        VStack(spacing: 8) {
+            EditCard(connector: .none)
+            MergeGraphic(vertical: true).frame(height: 56).padding(.horizontal, 60)
+            FlowArrow(down: true)
+            FinishCard()
+            SkipToFinishBox().padding(.top, 8)
+            ContinueList().padding(.top, 8)
+        }
+        .frame(maxWidth: 560)
+    }
+}
+
+private struct StageCard<Content: View>: View {
+    let label: String
+    let tint: Color
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label.uppercased()).font(.caption.weight(.semibold)).tracking(0.8).foregroundStyle(tint)
+            content
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(tint.opacity(0.4)))
+    }
+}
+
+private struct FinishCard: View {
+    var body: some View {
+        StageCard(label: WorkflowCopy.finishLabel, tint: .finishLine) {
+            Text(WorkflowCopy.finishTitle).font(.title2.weight(.semibold))
+            Text(WorkflowCopy.finishDetail).foregroundStyle(.secondary).padding(.bottom, 8)
+            ForEach(WorkflowCopy.finishRows, id: \.title) { row in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.title).fontWeight(.medium)
+                    Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 9))
+            }
+            Label(WorkflowCopy.encodeChip, systemImage: "arrow.down.circle.fill")
+                .font(.callout.weight(.bold))
+                .foregroundStyle(.black.opacity(0.8))
+                .padding(.horizontal, 12).padding(.vertical, 6)
+                .background(Color.finishLine, in: RoundedRectangle(cornerRadius: 8))
+                .padding(.top, 8)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// "Already have a finished mix?": the existing single-file drop and Open… (⌘O).
+private struct SkipToFinishBox: View {
+    var body: some View {
+        EmptyPodcastView(compact: true)
+            .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color.finishLine.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
+    }
+}
+
+private struct ContinueList: View {
     @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let saved = MultitrackEditorModel.savedEdits()
+        if !saved.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Continue where you left off").font(.headline)
+                ForEach(saved.prefix(5)) { s in
+                    Button { workspace.continueEdit(s) } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(s.title).lineLimit(1).truncationMode(.middle)
+                            Text("Saved \(s.log.updated.formatted(date: .abbreviated, time: .shortened)) · \(s.log.records.count) edits · \(s.log.records.filter { $0.decision != nil }.count) reviewed")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .linkButtonStyle()
+                    .help(s.canReopen ? "Reopen both tracks and restore this edit" : "Choose these tracks once; the edit will be restored")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+        }
+    }
+}
+
+private struct EditCard: View {
+    enum Connector { case sideways, none }
+
+    @Environment(Workspace.self) private var workspace
+    let connector: Connector
     @State private var isTargeted = false
     /// A single dropped track waiting for its partner.
     @State private var pending: URL?
 
+    private var lanes: HostLanes { HostLanes(pending: pending) }
+
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "waveform.badge.plus")
-                .font(.system(size: 48))
-                .foregroundStyle(.secondary)
-            Text("Edit Host Tracks").font(.title2)
-            Text("Drop both hosts' raw tracks here to remove silence, fillers and long pauses, then review every edit.")
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 380)
-            if let pending {
-                HStack {
-                    Image(systemName: "a.circle").foregroundStyle(.blue)
-                    Text(pending.lastPathComponent).lineLimit(1).truncationMode(.middle)
-                    Button { self.pending = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless)
-                }
-                Text("Now drop the other host's track.").font(.callout).foregroundStyle(.secondary)
+        StageCard(label: WorkflowCopy.editLabel, tint: .blue) {
+            Text(WorkflowCopy.editTitle).font(.title2.weight(.semibold))
+            Text(WorkflowCopy.editDetail).foregroundStyle(.secondary).padding(.bottom, 8)
+            VStack(spacing: 10) {
+                HostLaneView(lane: .a, file: lanes.a, isNext: lanes.nextEmptyLane == .a && pending != nil)
+                HostLaneView(lane: .b, file: lanes.b, isNext: lanes.nextEmptyLane == .b && pending != nil)
             }
-            Button("Choose Tracks…") { workspace.chooseHostTracks() }
-            let saved = MultitrackEditorModel.savedEdits()
-            if !saved.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Continue").font(.headline)
-                    ForEach(saved.prefix(5)) { s in
-                        Button { workspace.continueEdit(s) } label: {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(s.title).lineLimit(1).truncationMode(.middle)
-                                Text("Saved \(s.log.updated.formatted(date: .abbreviated, time: .shortened)) · \(s.log.records.count) edits · \(s.log.records.filter { $0.decision != nil }.count) reviewed")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .linkButtonStyle()
-                        .help(s.canReopen ? "Reopen both tracks and restore this edit" : "Choose these tracks once; the edit will be restored")
+            .overlay(alignment: .trailing) {
+                if connector == .sideways {
+                    HStack(spacing: 0) {
+                        MergeGraphic().frame(width: 52)
+                        FlowArrow()
                     }
+                    .frame(width: 104, alignment: .leading)
+                    .offset(x: 104)
                 }
-                .padding(.top, 12)
-                .frame(maxWidth: 380, alignment: .leading)
             }
+            HStack(spacing: 12) {
+                Button("Choose Tracks…") { workspace.chooseHostTracks() }
+                if let pending {
+                    Text("\(pending.lastPathComponent) added. Now drop the other host's track.")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Button { self.pending = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless)
+                } else {
+                    Text("or drop both files anywhere on this card").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.top, 8)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(40)
         .contentShape(Rectangle())
         .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
             load(providers)
             return true
         }
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
+            RoundedRectangle(cornerRadius: 14)
                 .strokeBorder(Color.accentColor, lineWidth: 3)
-                .padding(16)
                 .opacity(isTargeted ? 0.7 : 0)
         )
     }
@@ -216,3 +323,4 @@ private struct HostTracksDropPane: View {
         }
     }
 }
+#endif
