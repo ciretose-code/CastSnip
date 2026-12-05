@@ -257,6 +257,42 @@ struct ID3MetadataMappingTests {
         ID3MetadataMapping.applyString(key: "USLT", value: "Lyrics", to: podcast)
         #expect(podcast.summary == "Show notes")
     }
+
+    @Test func showFallbackPrefersAlbumArtistOverContentGroup() {
+        let podcast = Podcast()
+        ID3MetadataMapping.applyShowTitleFallback(["TIT1": "Group Show", "TPE2": "Album Artist Show"], to: podcast)
+        #expect(podcast.title == "Album Artist Show")
+    }
+
+    @Test func showFallbackUsesContentGroupWhenAlbumArtistMissingOrEmpty() {
+        let podcast = Podcast()
+        ID3MetadataMapping.applyShowTitleFallback(["TPE2": "", "TIT1": "Group Show"], to: podcast)
+        #expect(podcast.title == "Group Show")
+    }
+
+    @Test func showFallbackNeverReplacesNonEmptyAlbum() {
+        let podcast = Podcast()
+        ID3MetadataMapping.applyString(key: "TALB", value: "Mostly Security", to: podcast)
+        ID3MetadataMapping.applyShowTitleFallback(["TPE2": "Other Show", "TIT1": "Group Show"], to: podcast)
+        #expect(podcast.title == "Mostly Security")
+    }
+
+    @Test func showFallbackFillsWhenAlbumIsEmpty() {
+        let podcast = Podcast()
+        ID3MetadataMapping.applyString(key: "TALB", value: "", to: podcast)
+        ID3MetadataMapping.applyShowTitleFallback(["TPE2": "Album Artist Show"], to: podcast)
+        #expect(podcast.title == "Album Artist Show")
+    }
+
+    @Test func albumArtistDoesNotChangeAuthorsOrEpisode() {
+        let podcast = Podcast()
+        podcast.artist = "Eric"
+        podcast.episode = "329: Cool"
+        ID3MetadataMapping.applyString(key: "TPE2", value: "Mostly Security", to: podcast)
+        ID3MetadataMapping.applyString(key: "TIT1", value: "Mostly Security", to: podcast)
+        #expect(podcast.artist == "Eric")
+        #expect(podcast.episode == "329: Cool")
+    }
 }
 
 struct ID3WriterTests {
@@ -297,6 +333,24 @@ struct ID3WriterTests {
         #expect(texts["TLEN"] == "12000")
     }
 
+    @Test func showIsWrittenToAlbumAlbumArtistAndContentGroup() throws {
+        let podcast = Podcast()
+        podcast.title = "Mostly Security"
+        podcast.episode = "329: Cool"
+
+        let mp3 = ID3Writer.taggedMP3(from: Data([0xFF, 0xFB, 0x90, 0x00]), podcast: podcast)
+        let frames = try ID3Parser.readFrames(from: mp3)
+        let texts = Dictionary(uniqueKeysWithValues: frames.compactMap { frame -> (String, String)? in
+            guard ["TALB", "TPE2", "TIT1", "TIT2"].contains(frame.name) else { return nil }
+            return (frame.name, ID3Parser.decodeTextFrameBody(frame.body))
+        })
+
+        #expect(texts["TALB"] == "Mostly Security")
+        #expect(texts["TPE2"] == "Mostly Security")
+        #expect(texts["TIT1"] == "Mostly Security")
+        #expect(texts["TIT2"] == "329: Cool")
+    }
+
     @Test func showWithoutEpisodeWritesAlbumButNoTitleFrame() throws {
         let podcast = Podcast()
         podcast.title = "Mostly Security"
@@ -304,7 +358,21 @@ struct ID3WriterTests {
         let mp3 = ID3Writer.taggedMP3(from: Data([0xFF, 0xFB, 0x90, 0x00]), podcast: podcast)
         let frames = try ID3Parser.readFrames(from: mp3)
         #expect(frames.contains { $0.name == "TALB" && ID3Parser.decodeTextFrameBody($0.body) == "Mostly Security" })
+        #expect(frames.contains { $0.name == "TPE2" && ID3Parser.decodeTextFrameBody($0.body) == "Mostly Security" })
+        #expect(frames.contains { $0.name == "TIT1" && ID3Parser.decodeTextFrameBody($0.body) == "Mostly Security" })
         #expect(!frames.contains { $0.name == "TIT2" })
+    }
+
+    @Test func emptyShowWritesNoShowFrames() throws {
+        let podcast = Podcast()
+        podcast.episode = "329: Cool"
+
+        let mp3 = ID3Writer.taggedMP3(from: Data([0xFF, 0xFB, 0x90, 0x00]), podcast: podcast)
+        let names = try ID3Parser.readFrames(from: mp3).map(\.name)
+        #expect(!names.contains("TALB"))
+        #expect(!names.contains("TPE2"))
+        #expect(!names.contains("TIT1"))
+        #expect(names.contains("TIT2"))
     }
 
     @Test func taggedMP3WritesYearAndCastSnipEncoder() throws {
@@ -514,6 +582,44 @@ struct AudioFileLoadSaveTests {
         #expect(!audioFile.isLoading)
     }
 
+    @Test func loadPodcastFillsShowFromAlbumArtistWhenAlbumMissing() async throws {
+        let (url, cleanup) = try writeTempMP3(textFrames: [
+            ("TIT1", "Group Show"),
+            ("TPE2", "Album Artist Show"),
+            ("TIT2", "Load Episode"),
+        ])
+        defer { cleanup() }
+
+        let audioFile = AudioFile()
+        await audioFile.loadPodcast(from: url)
+
+        #expect(audioFile.podcast.title == "Album Artist Show")
+        #expect(audioFile.podcast.episode == "Load Episode")
+    }
+
+    @Test func loadPodcastFillsShowFromContentGroupWhenOnlyFrame() async throws {
+        let (url, cleanup) = try writeTempMP3(textFrames: [("TIT1", "Group Show")])
+        defer { cleanup() }
+
+        let audioFile = AudioFile()
+        await audioFile.loadPodcast(from: url)
+
+        #expect(audioFile.podcast.title == "Group Show")
+    }
+
+    @Test func loadPodcastPrefersAlbumOverAlbumArtistInAnyOrder() async throws {
+        let (url, cleanup) = try writeTempMP3(textFrames: [
+            ("TPE2", "Other Show"),
+            ("TALB", "Mostly Security"),
+        ])
+        defer { cleanup() }
+
+        let audioFile = AudioFile()
+        await audioFile.loadPodcast(from: url)
+
+        #expect(audioFile.podcast.title == "Mostly Security")
+    }
+
     @Test func loadPodcastInsertsIntroOnMP3WhenChaptersSkipZero() async throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("castsnip-intro-\(UUID().uuidString).mp3")
@@ -581,6 +687,9 @@ struct AudioFileLoadSaveTests {
         audioFile.podcast.title = "Edited Show"
         audioFile.podcast.episode = "Edited Episode"
         try audioFile.save(to: dest)
+        let savedNames = try ID3Parser.readFrames(from: Data(contentsOf: dest)).map(\.name)
+        #expect(savedNames.contains("TPE2"))
+        #expect(savedNames.contains("TIT1"))
 
         let reopened = AudioFile()
         await reopened.loadPodcast(from: dest)
@@ -675,5 +784,27 @@ private func writeTaggedTempPodcast() throws -> (URL, () -> Void) {
     ]
 
     try ID3Writer.taggedMP3(from: audio, podcast: podcast).write(to: url)
+    return (url, { try? FileManager.default.removeItem(at: url) })
+}
+
+/// A temp MP3 whose ID3v2.3 tag holds only these text frames, in this order.
+private func writeTempMP3(textFrames: [(String, String)]) throws -> (URL, () -> Void) {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("castsnip-frames-\(UUID().uuidString).mp3")
+    let audio: Data
+    if let sample = sampleAudioURL(), let data = try? Data(contentsOf: sample) {
+        audio = ID3Writer.mpegAudioPayload(from: data)
+    } else {
+        audio = Data([0xFF, 0xFB, 0x90, 0x00, 0x11, 0x22, 0x33, 0x44])
+    }
+    var frames = Data()
+    for (name, text) in textFrames {
+        frames.append(id3Subframe(name, Data([0x03]) + Data(text.utf8) + Data([0x00])))
+    }
+    var tag = Data("ID3".utf8)
+    tag.append(contentsOf: [0x03, 0x00, 0x00])
+    tag.append(contentsOf: ID3Parser.synchsafeBytes(UInt32(frames.count)))
+    tag.append(frames)
+    try (tag + audio).write(to: url)
     return (url, { try? FileManager.default.removeItem(at: url) })
 }

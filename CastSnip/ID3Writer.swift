@@ -43,7 +43,12 @@ enum ID3Writer {
         var frames = Data()
 
         if !podcast.title.isEmpty {
+            // CastSnip reads TALB (album) for Show. Desktop libraries group podcasts by
+            // TPE2 (album artist), and some older tools group them by TIT1 (content group).
+            // TIT2 carries the episode title.
             frames.append(textFrame("TALB", podcast.title))
+            frames.append(textFrame("TPE2", podcast.title))
+            frames.append(textFrame("TIT1", podcast.title))
         }
         if !podcast.episode.isEmpty {
             frames.append(textFrame("TIT2", podcast.episode))

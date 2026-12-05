@@ -18,7 +18,7 @@ import AutoEditKit
 @Observable
 class AudioFile: Identifiable {
  
-    let id3String = ["TALB", "TPE1", "TIT2", "COMM", "USLT", "TLEN", "TYER", "TDRC", "TENC"]
+    let id3String = ["TALB", "TPE2", "TIT1", "TPE1", "TIT2", "COMM", "USLT", "TLEN", "TYER", "TDRC", "TENC"]
     let id3Data = ["CTOC", "CHAP", "APIC"]
     
     var podcast = Podcast()
@@ -275,6 +275,7 @@ class AudioFile: Identifiable {
         }
         
         var tocChildIDs: [String]?
+        var showTitleFallbacks: [String: String] = [:]
         do {
             for item in try await asset.loadMetadata(for: .id3Metadata) {
                 let key = item.key?.description ?? "unknown"
@@ -283,7 +284,11 @@ class AudioFile: Identifiable {
                         let value = try await item.load(.stringValue)
                         logger.debug("\(key) = \(value ?? "nil")")
                         if let value {
-                            ID3MetadataMapping.applyString(key: key, value: value, to: pa)
+                            if ID3MetadataMapping.showTitleFallbackKeys.contains(key) {
+                                showTitleFallbacks[key] = showTitleFallbacks[key] ?? value
+                            } else {
+                                ID3MetadataMapping.applyString(key: key, value: value, to: pa)
+                            }
                         }
                     } catch {
                         logger.error("Failed to load string value for key \(key): \(error.localizedDescription)")
@@ -316,6 +321,7 @@ class AudioFile: Identifiable {
             logger.error("Error loading id3 metadata: \(error.localizedDescription)")
         }
 
+        ID3MetadataMapping.applyShowTitleFallback(showTitleFallbacks, to: pa)
         ChapterVisibility.apply(tocChildIDs: tocChildIDs, to: pa.chapters)
 
         if pa.chapters.isEmpty {
