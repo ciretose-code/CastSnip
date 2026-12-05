@@ -2,7 +2,7 @@
 //  MuteSelectionGuidanceTests.swift
 //  CastSnipTests
 //
-//  A drag that crosses from one lane onto the other becomes a both-track selection.
+//  A drag selects both tracks only while it ends on the other lane.
 //  Filler and Mute on that selection add the same filter to A and B as one undo step.
 //  A cut is still one shared edit. Nothing is written to the review folder and no audio plays.
 //  Option + a type letter mutes the selection as that type, or retypes the selected edit.
@@ -51,19 +51,18 @@ struct MuteSelectionGuidanceTests {
         undo.beginUndoGrouping(); action(); undo.endUndoGrouping()
     }
 
-    @Test func draggingOntoTheOtherLanePromotesToBothTracksAndStaysThere() {
+    @Test func bothTracksOnlyWhileThePointerIsOnTheOtherLane() {
         let sel = MultitrackEditorModel.RangeSelection.self
         #expect(sel.draggingTrack(from: 0, pointerLane: 0) == 0)
         #expect(sel.draggingTrack(from: 1, pointerLane: 1) == 1)
         #expect(sel.draggingTrack(from: 0, pointerLane: 1) == nil)
         #expect(sel.draggingTrack(from: 1, pointerLane: 0) == nil)
-        // The ruler and the space outside the lanes do not promote.
+        // Back on the lane the drag started on: that track only.
+        #expect(sel.draggingTrack(from: 0, pointerLane: 0) == 0)
+        // The ruler and the space outside the lanes are not the other track.
         #expect(sel.draggingTrack(from: 0, pointerLane: nil) == 0)
         // Option-drag and ruler-drag already span both, and stay both.
-        #expect(sel.draggingTrack(from: nil, pointerLane: 1) == nil)
-        // The drag stores the promoted lane, so crossing back stays both.
-        let promoted = sel.draggingTrack(from: 0, pointerLane: 1)
-        #expect(sel.draggingTrack(from: promoted, pointerLane: 0) == nil)
+        #expect(sel.draggingTrack(from: nil, pointerLane: 0) == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func bothTrackFilterMatchesOnAAndBAndUndoesAsOneStep() async throws {
