@@ -2,7 +2,7 @@
 //  ChapterArtStyleTests.swift
 //  CastSnipTests
 //
-//  Settings → Chapter Art: the editable style goes into every prompt (Generate and Copy Prompt),
+//  Settings → Chapter Art: Gemini, OpenAI and Copy Prompt use Style. Image Playground has its own short prompt.
 //  Image Playground is the default source when it's available, and an image from its sheet joins
 //  the strip as generated art and is picked. No network, no Image Playground.
 //
@@ -53,11 +53,32 @@ struct ChapterArtStyleTests {
         #expect(!m.isHouseStyle)
         #expect(m.prompt(for: r).text.contains("Pencil sketch on cream paper.") && !m.prompt(for: r).text.contains("#64349B"))
         #expect(m.chatPrompt(for: r).contains("Pencil sketch on cream paper."))
-        #expect(m.playgroundConcepts(for: r) == ["Truck Brakes", "A nearby phone could command vulnerable trailer brakes", "Pencil sketch on cream paper"])
+        #expect(m.playgroundConcepts(for: r) == ["Truck Brakes", "A nearby phone could command vulnerable trailer brakes", ArtPrompt.housePlaygroundPrompt])
         m.resetStyle()
         #expect(m.isHouseStyle && m.defaults.string(forKey: "chapterArt.style") == nil)
         m.styleText = "   "
         #expect(m.isHouseStyle)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func playgroundPromptIsSeparateFromStyleAndResets() throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(m.isHousePlaygroundPrompt && m.playgroundPromptText == ArtPrompt.housePlaygroundPrompt)
+        m.playgroundPromptText = "Bold flat sticker art"
+        #expect(!m.isHousePlaygroundPrompt && m.defaults.string(forKey: "chapterArt.playgroundPrompt") == "Bold flat sticker art")
+        #expect(m.playgroundConcepts(for: r) == ["Truck Brakes", "A nearby phone could command vulnerable trailer brakes", "Bold flat sticker art"])
+        #expect(m.prompt(for: r).text.contains(ArtPrompt.houseStyle) && !m.prompt(for: r).text.contains("sticker"))
+        #expect(!m.chatPrompt(for: r).contains("sticker"))
+        m.styleText = "Pencil sketch on cream paper. Loose lines."
+        #expect(m.playgroundConcepts(for: r).last == "Bold flat sticker art")
+        let added = try #require(m.addPlaygroundImage(FakeArtWeb.png(width: 1024, height: 1024, seed: 3), for: r))
+        #expect(added.candidate.prompt?.hasSuffix("Bold flat sticker art") == true)
+        m.resetPlaygroundPrompt()
+        #expect(m.isHousePlaygroundPrompt && m.defaults.string(forKey: "chapterArt.playgroundPrompt") == nil)
+        #expect(m.playgroundConcepts(for: r).last == ArtPrompt.housePlaygroundPrompt)
+        #expect(m.styleText == "Pencil sketch on cream paper. Loose lines." && m.playgroundStyleID == "illustration")
+        m.playgroundPromptText = "   "
+        #expect(m.isHousePlaygroundPrompt)
     }
 
     @Test(.timeLimit(.minutes(1))) func imageFromThePlaygroundSheetJoinsTheStripAndIsPicked() throws {

@@ -177,7 +177,7 @@ final class ChapterArtModel {
         }
     }
 
-    /// Settings → Chapter Art → Style: used by Generate (any source) and Copy Prompt alike.
+    /// The full style used by Gemini, OpenAI and Copy Prompt.
     var styleText: String {
         get { access(keyPath: \.styleText); return defaults.string(forKey: "chapterArt.style") ?? ArtPrompt.houseStyle }
         set {
@@ -190,6 +190,30 @@ final class ChapterArtModel {
 
     var isHouseStyle: Bool { styleText.trimmingCharacters(in: .whitespacesAndNewlines) == ArtPrompt.houseStyle }
     func resetStyle() { styleText = ArtPrompt.houseStyle }
+
+    /// The short style phrase Image Playground receives after the chapter title and topic.
+    /// Defaults to the house style's first sentence.
+    var playgroundPromptText: String {
+        get {
+            access(keyPath: \.playgroundPromptText)
+            return defaults.string(forKey: "chapterArt.playgroundPrompt") ?? ArtPrompt.housePlaygroundPrompt
+        }
+        set {
+            withMutation(keyPath: \.playgroundPromptText) {
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed == ArtPrompt.housePlaygroundPrompt {
+                    defaults.removeObject(forKey: "chapterArt.playgroundPrompt")
+                } else {
+                    defaults.set(newValue, forKey: "chapterArt.playgroundPrompt")
+                }
+            }
+        }
+    }
+
+    var isHousePlaygroundPrompt: Bool {
+        playgroundPromptText.trimmingCharacters(in: .whitespacesAndNewlines) == ArtPrompt.housePlaygroundPrompt
+    }
+    func resetPlaygroundPrompt() { playgroundPromptText = ArtPrompt.housePlaygroundPrompt }
 
     // MARK: Settings
 
@@ -507,8 +531,12 @@ final class ChapterArtModel {
     // Mac (macOS 27.0.1, Apple Intelligence on) from both a CLI and a signed foreground app, while
     // ImagePlaygroundViewController.isAvailable is true. The sheet also works on iPadOS.
 
-    /// Concepts the Image Playground sheet opens with: short subject, topic and style phrases.
-    func playgroundConcepts(for r: ChapterArtRequest) -> [String] { prompt(for: r).playgroundConcepts }
+    /// The Image Playground sheet opens with the chapter title, topic and the Image Playground prompt.
+    func playgroundConcepts(for r: ChapterArtRequest) -> [String] {
+        var artPrompt = prompt(for: r)
+        artPrompt.playgroundPrompt = playgroundPromptText
+        return artPrompt.playgroundConcepts
+    }
 
     /// The image Image Playground's sheet produced: squared, kept with its original, added to the strip
     /// as generated art, and picked (the caller hands it to onPick, so it's undoable).

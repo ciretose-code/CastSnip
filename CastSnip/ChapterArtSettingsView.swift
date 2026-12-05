@@ -33,6 +33,14 @@ struct ChapterArtSettingsView: View {
                     Picker("Image Playground style", selection: Binding(get: { model.playgroundStyleID }, set: { model.playgroundStyleID = $0 })) {
                         ForEach(ChapterArtModel.playgroundStyles, id: \.id) { Text($0.name).tag($0.id) }
                     }
+                    TextField("Image Playground prompt", text: Binding(get: { model.playgroundPromptText }, set: { model.playgroundPromptText = $0 }))
+                    HStack {
+                        Text((model.isHousePlaygroundPrompt ? "The house style's short form." : "Custom prompt.")
+                             + " Added after the chapter's title and topic; up to 160 characters.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset to Default") { model.resetPlaygroundPrompt() }.disabled(model.isHousePlaygroundPrompt)
+                    }
                     if !model.playgroundAvailable() {
                         Label("Image Playground isn't available on this Mac: it needs Apple Intelligence turned on (System Settings → Apple Intelligence & Siri).",
                               systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
@@ -48,7 +56,7 @@ struct ChapterArtSettingsView: View {
                     if let pasteNote { Text(pasteNote).font(.caption).foregroundStyle(.secondary) }
                 }
             } footer: {
-                Text("Article images are found without a key. Image Playground runs on this Mac for free: Generate (✨) opens it with the chapter's subject and style, and the image you keep joins the strip. Gemini and OpenAI need an API key; each image is one paid request.")
+                Text("Article images are found without a key. Image Playground runs on this Mac for free: Generate (✨) opens it with the chapter's subject and the Image Playground prompt, and the image you keep joins the strip. Gemini and OpenAI need an API key; each image is one paid request.")
             }
             Section {
                 TextEditor(text: Binding(get: { model.styleText }, set: { model.styleText = $0 }))
@@ -63,7 +71,7 @@ struct ChapterArtSettingsView: View {
             } header: {
                 Text("Style")
             } footer: {
-                Text("Used for every chapter so the art looks like one set: Generate (any source) and Copy Prompt both include it. Image Playground gets its first sentence.")
+                Text("Used for every chapter so the art looks like one set: Generate with Gemini or OpenAI and Copy Prompt both include it. Image Playground can't take a long prompt, so it uses the Image Playground prompt above instead.")
             }
             ForEach(ArtProvider.allCases, id: \.self) { p in
                 Section {

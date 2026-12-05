@@ -12,16 +12,19 @@ public struct ArtPrompt: Sendable, Equatable {
     public var extra: String?
     /// The visual style (Settings → Chapter Art; `houseStyle` by default). Empty falls back to the house style.
     public var style: String
+    /// The short style phrase for Image Playground. Nil or blank uses `styleSummary`.
+    public var playgroundPrompt: String?
 
     public init(chapterTitle: String, topicHeading: String? = nil, articleDescription: String? = nil, allowText: Bool = false,
-                extra: String? = nil, style: String = Self.houseStyle) {
+                extra: String? = nil, style: String = Self.houseStyle, playgroundPrompt: String? = nil) {
         self.chapterTitle = chapterTitle; self.topicHeading = topicHeading; self.articleDescription = articleDescription
         self.allowText = allowText; self.extra = extra; self.style = style
+        self.playgroundPrompt = playgroundPrompt
     }
 
     /// House style for Mostly Security chapter art, taken from the show logo (white italic block letters
     /// on purple/green/amber/red diagonal stripes over charcoal #212121), so every chapter looks like one
-    /// set. Its first sentence is the short form Image Playground gets (`styleSummary`).
+    /// set. Its first sentence is the default short form Image Playground gets (`housePlaygroundPrompt`).
     public static let houseStyle = "Flat geometric vector poster art in deep purple, green, amber and red on charcoal. "
         + "One centred subject built from simple bold shapes with solid flat fills and thick uniform outlines, reading clearly at thumbnail size. "
         + "Palette only: purple #64349B, green #349B63, amber #FB9C04, red #C9412B and off-white #F2F0EA, "
@@ -62,15 +65,25 @@ extension ArtPrompt {
         let s = effectiveStyle
         let first = s.components(separatedBy: ". ").first ?? s
         let trimmed = first.hasSuffix(".") ? String(first.dropLast()) : first
-        return String(trimmed.prefix(160)).trimmed
+        return String(trimmed.prefix(Self.playgroundPromptLimit)).trimmed
     }
 
-    /// Short text concepts for Image Playground, which takes a few brief phrases, not a long prompt:
-    /// the subject (chapter title), the topic heading when it adds something, and the style summary.
+    /// The default Image Playground prompt is the house style's first sentence.
+    public static let housePlaygroundPrompt = ArtPrompt(chapterTitle: "").styleSummary
+
+    /// Longest style phrase Image Playground is given.
+    static let playgroundPromptLimit = 160
+
+    /// Short text concepts for Image Playground include the chapter title, a distinct short topic heading,
+    /// and up to 160 characters from `playgroundPrompt` or `styleSummary`.
     public var playgroundConcepts: [String] {
         var out = [chapterTitle.trimmed]
         if let h = topicHeading?.trimmed, !h.isEmpty, h.lowercased() != chapterTitle.trimmed.lowercased(), h.count <= 80 { out.append(h) }
-        out.append(styleSummary)
+        if let prompt = playgroundPrompt?.trimmed, !prompt.isEmpty {
+            out.append(String(prompt.prefix(Self.playgroundPromptLimit)).trimmed)
+        } else {
+            out.append(styleSummary)
+        }
         return out.filter { !$0.isEmpty }
     }
 }
