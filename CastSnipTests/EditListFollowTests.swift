@@ -2,8 +2,7 @@
 //  EditListFollowTests.swift
 //  CastSnipTests
 //
-//  The multitrack editor's edit list follows the playhead during playback. Tests
-//  choose which listed edit to follow and check that stopping clears it.
+//  The multitrack edit list's playback targets, reveal requests, and filters.
 //
 
 import Foundation
@@ -17,8 +16,9 @@ struct EditListFollowTests {
         ReviewEdit(kind: .filler, scope: .track(0), startFrame: start, endFrame: end, fadeFrames: 0, isEnabled: true)
     }
 
-    private func follow(_ edits: [ReviewEdit], at frame: Int64, selected: UUID? = nil, context: Int64 = 0) -> UUID? {
-        MultitrackEditorModel.editToFollow(in: edits, at: frame, selected: selected, context: context)
+    private func follow(_ edits: [ReviewEdit], at frame: Int64,
+                        audition: MultitrackEditorModel.PlaybackAudition? = nil) -> UUID? {
+        MultitrackEditorModel.editToFollow(in: edits, at: frame, audition: audition)
     }
 
     @Test func followsTheEditAtOrNearestThePlayhead() {
@@ -34,15 +34,15 @@ struct EditListFollowTests {
         #expect(follow([], at: 10) == nil)
     }
 
-    @Test func prefersTheSelectedEditWithinItsAuditionContext() {
+    @Test func prefersAnExplicitlyAuditionedEditWithinItsPlaybackRange() {
         let a = edit(600, 650), b = edit(1000, 1100)
         #expect(follow([a, b], at: 640) == a.id)
         // Prefer b while auditioning its lead-in, even when the playhead is inside a.
-        #expect(follow([a, b], at: 640, selected: b.id, context: 500) == b.id)
+        #expect(follow([a, b], at: 640, audition: .edit(b.id, sourceFrames: 500...1600)) == b.id)
         // Beyond b's context, follow the edit at the playhead.
-        #expect(follow([a, b], at: 640, selected: b.id, context: 100) == a.id)
-        // Ignore hidden selections.
-        #expect(follow([a], at: 640, selected: b.id, context: 500) == a.id)
+        #expect(follow([a, b], at: 640, audition: .edit(b.id, sourceFrames: 900...1200)) == a.id)
+        // Ignore an auditioned edit that is hidden from the list.
+        #expect(follow([a], at: 640, audition: .edit(b.id, sourceFrames: 500...1600)) == a.id)
     }
 
     private func tempDir() throws -> URL {
@@ -80,23 +80,124 @@ struct EditListFollowTests {
         let model = try await loadedModel(dir)
 
         model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        let beforeAdding = model.editRevealRevision
         model.addManual(cut: false, kind: .filler)
         let filler = try #require(model.selectedEditID)
         #expect(model.visibleEdits.contains { $0.id == filler })
-        model.rangeSelection = .init(track: nil, start: 10, end: 11)
+        #expect(model.editRevealRevision != beforeAdding)
+        model.rangeSelection = .init(track: nil, start: 4, end: 5)
         model.addManual(cut: true)
         let cut = try #require(model.selectedEditID)
         #expect(model.visibleEdits.contains { $0.id == cut })
 
-        model.selectedEditID = nil
-        #expect(model.playheadEditID == nil)
+        defer { model.stop() }
         model.playhead = 2.5
         model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == nil)
+
+        // Ordinary playback can follow another row inside the selected edit's lead-in.
+        model.playbackDidStart(audition: nil)
+        model.updatePlayheadEdit()
         #expect(model.playheadEditID == filler)
+        #expect(model.playbackRevealID == filler)
+        #expect(model.selectedEditID == cut)
+
+        model.playbackDidStart(audition: .edit(cut, sourceFrames: model.frame(1)...model.frame(8)))
+        model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == cut)
+        model.playbackDidStart(audition: nil)
+        model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == filler)
+
         model.kindFilter.remove(.filler)
         model.updatePlayheadEdit()
         #expect(model.playheadEditID == cut)
         model.stop()
         #expect(model.playheadEditID == nil)
+        #expect(model.playbackRevealID == nil)
+
+        let beforeReselecting = model.editRevealRevision
+        model.select(cut, audition: false)
+        #expect(model.selectedEditID == cut)
+        #expect(model.editRevealRevision != beforeReselecting)
+        let beforeStepping = model.editRevealRevision
+        model.step(1)
+        #expect(model.selectedEditID == cut)
+        #expect(model.editRevealRevision != beforeStepping)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func chapterAuditionKeepsTheChapterAsThePlaybackTarget() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        defer { model.stop() }
+
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        model.addManual(cut: false)
+        let editID = try #require(model.selectedEditID)
+        model.playhead = 2.5
+        model.addChapterAtPlayhead()
+        let chapterID = try #require(model.selectedChapterID)
+
+        model.playbackDidStart(audition: .chapter(chapterID))
+        model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == chapterID)
+        #expect(model.playheadEditID == nil)
+
+        model.playbackDidStart(audition: nil)
+        model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == editID)
+        #expect(model.selectedChapterID == chapterID)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func invalidAuditionContextIsSafeDuringOrdinaryPlayback() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let suite = "edit-follow-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        defer { model.stop() }
+
+        model.playbackDidStart(audition: nil)
+        model.settings.auditionSeconds = .greatestFiniteMagnitude
+        model.updatePlayheadEdit()
+        #expect(model.playbackRevealID == nil)
+        #expect(model.auditionContext == model.duration)
+
+        for invalid in [-1.0, .infinity, .nan] {
+            model.settings.auditionSeconds = invalid
+            #expect(model.auditionContext == 0)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func visibleEditsRefreshAfterPlanAndFilterChanges() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let detection = ReviewEdit(FillerProposal(track: 0, score: 0.9, detectedStartSec: 2, detectedEndSec: 3,
+                                                  coreStartSec: 2, coreEndSec: 3, startSec: 2, endSec: 3,
+                                                  startFrame: model.frame(2), endFrame: model.frame(3), fadeFrames: 0,
+                                                  sampleRate: model.rate, context: "isolated", role: "speaker",
+                                                  otherSpeechFraction: 0, flags: [], tier: .review, isEnabled: false))
+        plan.edits = [detection]
+        plan.silenceMutes = [Mute(track: 0, startFrame: detection.startFrame, endFrame: detection.endFrame,
+                                  fadeFrames: 0, kind: "silence")]
+        #expect(model.visibleEdits.isEmpty)
+        model.editsChanged(plan, actionName: "Add Detection")
+        #expect(model.alreadySilentCount == 1)
+        #expect(model.visibleEdits.isEmpty)
+        model.showAlreadySilent = true
+        #expect(model.visibleEdits.map(\.id) == [detection.id])
+        model.showDisabled = false
+        #expect(model.visibleEdits.isEmpty)
+        model.showDisabled = true
+        model.showAlreadySilent = false
+        #expect(model.visibleEdits.isEmpty)
+        model.clearSilence()
+        #expect(model.alreadySilentCount == 0)
+        #expect(model.visibleEdits.map(\.id) == [detection.id])
     }
 }

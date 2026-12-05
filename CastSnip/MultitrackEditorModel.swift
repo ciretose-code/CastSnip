@@ -36,11 +36,21 @@ final class MultitrackEditorModel {
         var end: Double
     }
 
+    enum PlaybackAudition: Equatable {
+        case edit(UUID, sourceFrames: ClosedRange<Int64>)
+        case chapter(UUID)
+    }
+
     // Sources
     private(set) var trackURLs: [URL] = []
     private(set) var session: AutoEditSession?
     private(set) var player: EditPlayer?
-    private(set) var plan: EditPlan?
+    private(set) var plan: EditPlan? {
+        didSet {
+            cachedVisibleEdits = nil
+            cachedAlreadySilentIDs = nil
+        }
+    }
     var status: Status = .empty
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
     var lastAction: String?
@@ -94,7 +104,23 @@ final class MultitrackEditorModel {
     private(set) var playheadEditID: UUID?
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
-    var selectedEditID: UUID? { didSet { if selectedEditID != nil { selectedMoveID = nil; selectedGapID = nil; selectedChapterID = nil } } }
+    private var playbackAudition: PlaybackAudition?
+    var playbackRevealID: UUID? {
+        guard isPlaying else { return nil }
+        if case .chapter(let id) = playbackAudition { return showChapters ? id : nil }
+        return playheadEditID
+    }
+    /// Changes on each explicit selection, including a second selection of the same row.
+    private(set) var editRevealRevision = 0
+    var selectedEditID: UUID? {
+        didSet {
+            guard selectedEditID != nil else { return }
+            if selectedEditID != oldValue { editRevealRevision &+= 1 }
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedChapterID = nil
+        }
+    }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? { didSet { if selectedMoveID != nil { selectedChapterID = nil } } }
     var selectedGapID: UUID? { didSet { if selectedGapID != nil { selectedChapterID = nil } } }
@@ -131,8 +157,12 @@ final class MultitrackEditorModel {
     /// While dragging a selection to move it: where it would land (seconds, displayed timeline).
     var moveGhost: (track: Int, start: Double, end: Double)?
     var rangeSelection: RangeSelection?
-    var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases)
-    var showDisabled = true
+    var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases) {
+        didSet { if kindFilter != oldValue { cachedVisibleEdits = nil } }
+    }
+    var showDisabled = true {
+        didSet { if showDisabled != oldValue { cachedVisibleEdits = nil } }
+    }
     /// Playback speed (1, 1.25, 1.5), pitch preserved; remembered between sessions.
     var playbackRate: Double = UserDefaults.standard.object(forKey: "autoEditPlaybackRate") as? Double ?? 1 {
         didSet {
@@ -204,20 +234,36 @@ final class MultitrackEditorModel {
     var isBusy: Bool { if case .busy = status { return true } else { return false } }
 
     /// Also list detections that Remove Silence already mutes (≥ 90% inside a silence).
-    var showAlreadySilent = false
-
-    func isAlreadySilent(_ e: ReviewEdit) -> Bool {
-        e.proposal != nil && (plan?.silenceCoverage(e) ?? 0) >= 0.9
+    var showAlreadySilent = false {
+        didSet { if showAlreadySilent != oldValue { cachedVisibleEdits = nil } }
     }
 
-    var alreadySilentCount: Int { (plan?.edits ?? []).filter { isAlreadySilent($0) }.count }
+    @ObservationIgnored private var cachedAlreadySilentIDs: Set<UUID>?
+    @ObservationIgnored private var cachedVisibleEdits: [ReviewEdit]?
+
+    private var alreadySilentIDs: Set<UUID> {
+        guard let plan else { return [] }
+        if let cachedAlreadySilentIDs { return cachedAlreadySilentIDs }
+        let ids = Set(plan.edits.lazy.filter { $0.proposal != nil && plan.silenceCoverage($0) >= 0.9 }.map(\.id))
+        cachedAlreadySilentIDs = ids
+        return ids
+    }
+
+    var alreadySilentCount: Int { alreadySilentIDs.count }
 
     var visibleEdits: [ReviewEdit] {
-        (plan?.edits ?? []).filter {
-            kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && (showAlreadySilent || !isAlreadySilent($0))
+        // Read the inputs before using the cache so observers still track changes to them.
+        let plan = plan
+        let kindFilter = kindFilter, showDisabled = showDisabled, showAlreadySilent = showAlreadySilent
+        if let cachedVisibleEdits { return cachedVisibleEdits }
+        let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
+        let edits = (plan?.edits ?? []).filter {
+            kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
         }
         // content edits whose join check warns come first (they need a listen)
         .sorted { ($0.joinWarnings.isEmpty ? 1 : 0, $0.startFrame) < ($1.joinWarnings.isEmpty ? 1 : 0, $1.startFrame) }
+        cachedVisibleEdits = edits
+        return edits
     }
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
@@ -880,7 +926,7 @@ final class MultitrackEditorModel {
         markChapterAuditioned(id)
         guard let m = plan?.chapters.first(where: { $0.id == id }) else { return }
         let t = outputSeconds(m)
-        playOutput(from: t - before, until: t + Self.chapterHearAfter)
+        playOutput(from: t - before, until: t + Self.chapterHearAfter, audition: .chapter(id))
     }
 
     /// ▶ from the marker: play the edited result from the mark until stopped.
@@ -1285,7 +1331,7 @@ final class MultitrackEditorModel {
         let names = ["A", "B"]
         note(String(format: "Moved %@'s %.1f s to play after %@ finishes (%.1f s of room inserted).",
                     names[track], seconds(r.move.lengthFrames), names[1 - track], seconds(r.gap.lengthFrames)))
-        let start = max(0, Double(r.plan.outputFrame(ofSource: r.move.startFrame)) / rate - settings.auditionSeconds)
+        let start = max(0, Double(r.plan.outputFrame(ofSource: r.move.startFrame)) / rate - auditionContext)
         playOutput(from: start, until: Double(r.plan.destination(r.move) + r.move.lengthFrames) / rate + 1)
     }
 
@@ -1304,24 +1350,21 @@ final class MultitrackEditorModel {
     }
 
     /// Play a stretch of the edited timeline (seconds of output time; nil = until stopped).
-    func playOutput(from start: Double, until end: Double?) {
+    func playOutput(from start: Double, until end: Double?, audition: PlaybackAudition? = nil) {
         cancelPendingPreview()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
         do { try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) }) } catch { return }
-        isPlaying = true
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
+        playbackDidStart(audition: audition)
     }
 
     /// Hear a moved clip in place (P).
     func auditionMove(_ m: Move) {
         guard let p = plan else { return }
         let dest = Double(p.destination(m)) / rate
-        playOutput(from: max(0, dest - settings.auditionSeconds), until: dest + seconds(m.lengthFrames) + settings.auditionSeconds)
+        let context = auditionContext
+        playOutput(from: max(0, dest - context), until: dest + seconds(m.lengthFrames) + context)
     }
 
     /// Retag an edit (e.g. a detected "filler" that is really a breath → Other).
@@ -1414,12 +1457,12 @@ final class MultitrackEditorModel {
         return list[min(max(0, i + offset), list.count - 1)].id
     }
 
-    /// The listed edit to keep in view at source frame `frame`. Prefer the selected edit
-    /// within its audition context, then the nearest edit, favoring the earlier start on a tie.
-    static func editToFollow(in edits: [ReviewEdit], at frame: Int64, selected: UUID?, context: Int64) -> UUID? {
-        if let selected, let edit = edits.first(where: { $0.id == selected }),
-           edit.startFrame - context <= frame, frame <= edit.endFrame + context {
-            return selected
+    /// Prefer a listed edit inside its active audition range, then the nearest edit.
+    /// When edits are equally near, follow the earlier start.
+    static func editToFollow(in edits: [ReviewEdit], at frame: Int64, audition: PlaybackAudition? = nil) -> UUID? {
+        if case .edit(let id, let sourceFrames) = audition, sourceFrames.contains(frame),
+           edits.contains(where: { $0.id == id }) {
+            return id
         }
         func distance(_ edit: ReviewEdit) -> Int64 { max(0, edit.startFrame - frame, frame - edit.endFrame) }
         return edits.min { (distance($0), $0.startFrame) < (distance($1), $1.startFrame) }?.id
@@ -1427,13 +1470,16 @@ final class MultitrackEditorModel {
 
     /// Assign only when the followed edit changes so the list scrolls once per edit.
     func updatePlayheadEdit() {
-        let id = Self.editToFollow(in: visibleEdits, at: frame(playhead), selected: selectedEditID,
-                                   context: frame(settings.auditionSeconds))
+        guard isPlaying else { return }
+        if case .chapter = playbackAudition { return }
+        let id = Self.editToFollow(in: visibleEdits, at: frame(playhead), audition: playbackAudition)
         if id != playheadEditID { playheadEditID = id }
     }
 
     func select(_ id: UUID?, audition: Bool) {
+        let reselecting = id != nil && id == selectedEditID
         selectedEditID = id
+        if reselecting { editRevealRevision &+= 1 }
         guard let e = selectedEdit else { return }
         reveal(e)
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
@@ -1444,9 +1490,16 @@ final class MultitrackEditorModel {
         select(neighbour(of: selectedEditID, offset: offset), audition: true)
     }
 
+    /// Seconds of audition context, bounded by the loaded source duration.
+    var auditionContext: Double {
+        let context = settings.auditionSeconds
+        guard context.isFinite, context >= 0 else { return 0 }
+        return min(context, duration)
+    }
+
     /// Zoom so the edit and the audition context are visible.
     func reveal(_ e: ReviewEdit) {
-        let ctx = settings.auditionSeconds
+        let ctx = auditionContext
         let s = displayTime(seconds(e.startFrame)), t = displayTime(seconds(e.endFrame))
         let want = max(4, (t - s) + 2 * ctx + 1)
         if viewDuration > want * 3 || viewDuration < want { viewDuration = want * 1.6 }
@@ -1481,8 +1534,10 @@ final class MultitrackEditorModel {
         guard let e = selectedEdit else { return }
         markAuditioned(e.id)
         stop()
-        let ctx = settings.auditionSeconds
-        play(from: max(0, seconds(e.startFrame) - ctx), until: seconds(e.endFrame) + ctx, original: original)
+        let context = auditionContext
+        let start = min(duration, max(0, seconds(e.startFrame) - context))
+        let end = min(duration, max(start, seconds(e.endFrame) + context))
+        play(from: start, until: end, original: original, audition: .edit(e.id, sourceFrames: frame(start)...frame(end)))
     }
 
     // MARK: Playback
@@ -1503,7 +1558,7 @@ final class MultitrackEditorModel {
         }
     }
 
-    func play(from start: Double, until end: Double? = nil, original: Bool = false) {
+    func play(from start: Double, until end: Double? = nil, original: Bool = false, audition: PlaybackAudition? = nil) {
         cancelPendingPreview()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
@@ -1514,6 +1569,13 @@ final class MultitrackEditorModel {
             status = .failed("Playback failed: \(error.localizedDescription)")
             return
         }
+        playbackDidStart(audition: audition)
+    }
+
+    func playbackDidStart(audition: PlaybackAudition?) {
+        playbackAudition = audition
+        playheadEditCountdown = 0
+        if playheadEditID != nil { playheadEditID = nil }
         isPlaying = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -1531,6 +1593,7 @@ final class MultitrackEditorModel {
         isPlaying = false
         timer?.invalidate()
         timer = nil
+        playbackAudition = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
     }
