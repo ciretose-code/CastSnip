@@ -142,7 +142,11 @@ extension MultitrackEditorModel {
         let rate = preview.sampleRate, context = Self.acrossContext
         let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
         let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
-        playOutput(from: max(0, a - context), until: b + context)
+        let start = max(0, a - context), end = b + context
+        let sourceStart = preview.sourceFrame(ofOutput: frame(start))
+        let sourceEnd = preview.sourceFrame(ofOutput: frame(end))
+        let sourceFrames = sourceStart...max(sourceStart, sourceEnd)
+        playOutput(from: start, until: end, audition: .edit(edit.id, sourceFrames: sourceFrames))
         if !isPlaying {
             previewingPlan = false
             player.update(plan)
@@ -168,7 +172,9 @@ extension MultitrackEditorModel {
     func auditionRemoved(_ id: UUID) {
         guard let e = plan?.edits.first(where: { $0.id == id }) else { return }
         markAuditioned(id)
-        play(from: seconds(e.startFrame), until: seconds(e.endFrame), original: true)
+        let sourceFrames = e.startFrame...max(e.startFrame, e.endFrame)
+        play(from: seconds(e.startFrame), until: seconds(e.endFrame), original: true,
+             audition: .edit(id, sourceFrames: sourceFrames))
     }
 
     /// The speaker of a content edit (from its proposal), if one.

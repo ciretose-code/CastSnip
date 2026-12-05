@@ -554,7 +554,14 @@ struct EditListView: View {
                 .onDeleteCommand {
                     if let id = model.selectedEditID { model.delete(id) } else if let id = model.selectedChapterID { model.deleteChapter(id) }
                 }
-                .onChange(of: model.selectedEditID) { if let id = model.selectedEditID { proxy.scrollTo(id) } }
+                .onChange(of: model.playbackRevealID, initial: true) { _, id in
+                    guard let id else { return }
+                    scrollIntoView(id, proxy) { model.playbackRevealID == id }
+                }
+                .onChange(of: model.editRevealRevision) { _, revision in
+                    guard let id = model.selectedEditID else { return }
+                    scrollIntoView(id, proxy) { model.editRevealRevision == revision && model.selectedEditID == id }
+                }
                 .onChange(of: model.selectedChapterID) { if let id = model.selectedChapterID { proxy.scrollTo(id) } }
             }
             Divider()
@@ -576,6 +583,13 @@ struct EditListView: View {
                 }
                 .padding(8)
             }
+        }
+    }
+
+    /// Defer until the next main-queue turn so the list can lay out a newly inserted row.
+    private func scrollIntoView(_ id: UUID, _ proxy: ScrollViewProxy, ifCurrent isCurrent: @escaping () -> Bool) {
+        DispatchQueue.main.async {
+            if isCurrent() { proxy.scrollTo(id) }
         }
     }
 
