@@ -561,9 +561,10 @@ struct CastSnipApp: App {
     /// metadata edits into an MP3 and show no such choice, so the one left over from the last
     /// Encode must not strip the tags.
     @discardableResult
-    func write(to url: URL, includeTags: Bool? = nil) -> Bool {
+    func write(to url: URL, includeTags: Bool? = nil, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
         do {
-            try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
+            let tag = try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
+            didSaveTags(tag)
             #if os(macOS)
             NSApp.keyWindow?.isDocumentEdited = false
             #endif

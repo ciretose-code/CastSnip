@@ -97,7 +97,8 @@ class AudioFile: Identifiable {
         url.pathExtension.lowercased() == "mp3"
     }
 
-    func save(to destination: URL, includeTags: Bool = true) throws {
+    @discardableResult
+    func save(to destination: URL, includeTags: Bool = true) throws -> Data {
         guard let source = podcast.url else {
             throw ID3WriterError.unreadableSource
         }
@@ -105,7 +106,7 @@ class AudioFile: Identifiable {
         if Self.isMP3(destination), !Self.isMP3(source) {
             throw AudioFileSaveError.needsEncoding
         }
-        try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
+        let tag = try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
         podcast.url = destination
         if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let size = attributes[.size] as? UInt64 {
@@ -122,6 +123,7 @@ class AudioFile: Identifiable {
             )
         }
         markAsSaved()
+        return tag
     }
 
     func canSaveInPlace(to url: URL?) -> Bool {

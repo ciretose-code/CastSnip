@@ -24,6 +24,7 @@ final class PadAppState {
     /// A running job's title and progress (encode, export).
     var progressTitle: String?
     var progress: Double = 0
+    var aircheckExport: AircheckExporter.FolderExport?
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
     /// Restoring the last episode at launch waits for (and yields to) an incoming file.
@@ -132,7 +133,9 @@ extension CastSnipApp {
     @discardableResult
     func autosave() -> Bool {
         guard podcastAudioFile.hasUnsavedChanges, canAutosave, let url = autosaveURL else { return true }
-        return write(to: url, includeTags: true)
+        return write(to: url, includeTags: true) { tag in
+            pad.aircheckExport?.didSaveTags(tag, to: url)
+        }
     }
 
     /// The loaded episode's own file, while the window is still on it (see `PadNavigation.autosaveTarget`).
@@ -322,53 +325,29 @@ extension CastSnipApp {
         runAircheckExport(from: source, chapters: chapters)
     }
 
-    /// Writes the clips into a folder in Exports and offers the share sheet. If the system stops
-    /// the export in the background, it starts again on return if the source still holds the same audio.
-    private func runAircheckExport(from source: URL, chapters: [Chapter], startedFrom expected: String? = nil) {
-        let folder: URL
+    /// Writes the clips into a folder in Exports and offers the share sheet.
+    private func runAircheckExport(from source: URL, chapters: [Chapter]) {
         do {
-            folder = try ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips")
+            let folder = try ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips")
+            let export = try AircheckExporter.FolderExport(from: source, chapters: chapters)
+            pad.aircheckExport = export
+            pad.progressTitle = "Exporting chapter clips…"
+            export.start(using: .shared, to: folder) { result in
+                self.pad.aircheckExport = nil
+                self.pad.progressTitle = nil
+                switch result {
+                case .success(let clips):
+                    PlatformWorkspace.revealOrShare(clips)
+                case .failure(let error):
+                    self.logger.error("Aircheck export failed: \(error.localizedDescription)")
+                    self.podcastAudioFile.errorMessage = error.localizedDescription
+                }
+            }
         } catch {
             pad.progressTitle = nil
-            logger.error("Aircheck export destination failed: \(error.localizedDescription)")
+            logger.error("Aircheck export could not start: \(error.localizedDescription)")
             podcastAudioFile.errorMessage = error.localizedDescription
-            return
         }
-
-        pad.progressTitle = "Exporting chapter clips…"
-        let backgroundWork = BackgroundWork.shared
-        var job: BackgroundWork.Job?
-        // A restart compares the current source with the audio the export first read.
-        var audio = expected
-        let work = Task { @MainActor in
-            guard let job else { return }
-            do {
-                audio = try await AircheckExporter.checkSource(source, expected: expected)
-                let staged = try await AircheckExporter.stageFolder(from: source, chapters: chapters)
-                defer { staged.discard() }
-                let clips = try staged.publish(to: folder)
-                backgroundWork.end(job)
-                pad.progressTitle = nil
-                PlatformWorkspace.revealOrShare(clips)
-            } catch {
-                // An expired attempt leaves the overlay to its replacement.
-                guard !Task.isCancelled else { return }
-                backgroundWork.end(job, success: false)
-                pad.progressTitle = nil
-                logger.error("Aircheck export failed: \(error.localizedDescription)")
-                podcastAudioFile.errorMessage = error.localizedDescription
-            }
-        }
-        job = backgroundWork.begin("Exporting chapter clips", cancel: { work.cancel() },
-                                   resume: {
-                                       guard let audio else {
-                                           // The first attempt stopped before it recorded a fingerprint.
-                                           self.pad.progressTitle = nil
-                                           self.podcastAudioFile.errorMessage = AircheckExporter.ExportError.sourceChanged.localizedDescription
-                                           return
-                                       }
-                                       self.runAircheckExport(from: source, chapters: chapters, startedFrom: audio)
-                                   })
     }
 }
 
