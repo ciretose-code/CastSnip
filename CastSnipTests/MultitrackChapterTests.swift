@@ -5,6 +5,7 @@
 //  Chapters in the multitrack editor: marks follow edits, review actions and undo,
 //  and exported WAV markers come back as chapters on Mix & Open. Nothing is written
 //  to the review folder (savesReviews is off) and no audio plays (playsAudio is off).
+//  User edits are refused while a pass runs, so the pass cannot overwrite them.
 //
 
 #if os(macOS)
@@ -53,11 +54,253 @@ struct MultitrackChapterTests {
         undo.beginUndoGrouping(); action(); undo.endUndoGrouping()
     }
 
+    private func freshDefaults() -> UserDefaults {
+        let name = "MultitrackChapterTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
+    private func waitReady(_ model: MultitrackEditorModel) async throws {
+        for _ in 0..<400 where model.status != .ready {
+            if case .failed(let message) = model.status {
+                Issue.record("failed: \(message)")
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(model.status == .ready)
+    }
+
+    /// Compare every stored field of the plan.
+    private func encoded(_ model: MultitrackEditorModel) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(try #require(model.plan))
+    }
+
     private func suggestion(_ model: MultitrackEditorModel, at seconds: Double, keywords: String) -> ChapterMark {
         var m = model.plan!.placing(ChapterMark(anchorFrame: 0, keywords: keywords, status: .pending, score: 0.8, modelID: "test"),
                                     atOutput: model.frame(seconds))
         m.markProposed()
         return m
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aChangeDuringAPassIsRefusedNotLost() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil   // A pass registers undo outside an explicit group.
+        model.playhead = 6
+        model.removeSilence()
+        try #require(model.isBusy)
+        model.addChapterAtPlayhead()
+        let chaptersWhileRunning = model.chapters.count
+        #expect(chaptersWhileRunning == 0, "A chapter can't be added while a pass runs")
+        try await waitReady(model)
+        #expect(model.chapters.count == chaptersWhileRunning, "The pass preserves the chapter count")
+        model.addChapterAtPlayhead()
+        #expect(model.chapters.count == 1)
+
+        model.tighten()
+        try #require(model.isBusy)
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        model.addManual(cut: false)
+        let editsWhileRunning = model.plan?.edits.count
+        #expect(editsWhileRunning == 0, "A mute can't be added while a pass runs")
+        #expect(model.rangeSelection != nil, "The selection stays so it can be muted once the pass is done")
+        try await waitReady(model)
+        #expect(model.plan?.edits.count == editsWhileRunning)
+        model.addManual(cut: false)
+        #expect(model.plan?.edits.count == 1)
+        #expect(model.chapters.count == 1, "The chapter added after the first pass is kept")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func importingTracksDuringAPassKeepsTheSession() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        let tracks = model.trackURLs
+        let replacement = Array(tracks.reversed())
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let before = try encoded(model)
+
+        model.removeSilence()
+        let passStatus = model.status
+        try #require(model.isBusy)
+        model.importTracks(replacement, restore: false)
+        try #require(model.status == passStatus)
+        #expect(model.trackURLs == tracks)
+        #expect(try encoded(model) == before)
+
+        try await waitReady(model)
+        #expect(model.trackURLs == tracks)
+        #expect(model.session === session)
+        #expect(model.player === player)
+
+        model.importTracks(replacement, restore: false)
+        try await waitReady(model)
+        #expect(model.trackURLs == replacement)
+        #expect(model.session !== session)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aReviewSaveFailureKeepsThePassLocked() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        model.playhead = 6
+        model.addChapterAtPlayhead()
+        let chapters = model.chapters
+        let blockedFolder = dir.appendingPathComponent("NotADirectory")
+        try Data().write(to: blockedFolder)
+        model.reviewsFolder = blockedFolder
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+
+        model.tighten()
+        let passStatus = model.status
+        try #require(model.isBusy)
+        model.saveReviewNow()
+        #expect(model.status == passStatus)
+        let failure = try #require(model.reviewSaveError)
+        #expect(failure.hasPrefix("Could not save review labels:"))
+        model.playhead = 12
+        model.addChapterAtPlayhead()
+        #expect(model.chapters == chapters)
+
+        try await waitReady(model)
+        #expect(model.reviewSaveError == failure)
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.saveReviewNow()
+        #expect(model.reviewLogURL != nil)
+        #expect(model.reviewSaveError == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func everyPlanEditIsRefusedWhileBusyAndWorksAfterwards() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = false   // Judging steps forward without marking the next edit played.
+        settings.settings = try #require(model.plan).settings
+        model.settings = settings
+
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        model.addManual(cut: false)
+        let edit = try #require(model.selectedEditID)
+        model.rangeSelection = .init(track: 1, start: 8, end: 9)
+        model.addManual(cut: false, kind: .restart)
+        let content = try #require(model.selectedEditID)
+        model.rangeSelection = .init(track: 0, start: 14, end: 15)
+        model.moveSelection(toOutput: model.frame(16))
+        let move = try #require(model.selectedMoveID)
+        model.rangeSelection = nil
+        model.playhead = 17
+        model.insertGap()
+        let gap = try #require(model.selectedGapID)
+        model.addChapterSuggestions([suggestion(model, at: 4, keywords: "Bees")])
+        let pending = try #require(model.chapters.first { $0.isDetected }?.id)
+        model.playhead = 12
+        model.addChapterAtPlayhead()
+        let added = try #require(model.selectedChapterID)
+
+        func destination() -> Int64 {
+            let plan = model.plan!
+            return plan.destination(plan.moves.first { $0.id == move }!)
+        }
+
+        func chapterFrame() -> Int64 {
+            let plan = model.plan!
+            return plan.outputFrame(of: plan.chapters.first { $0.id == added }!)
+        }
+
+        let actions: [(String, @MainActor () -> Void)] = [
+            ("toggle", { model.toggle(edit) }),
+            ("judge", { model.judge(edit, isFiller: true) }),
+            ("type", { model.setKind(edit, .noise) }),
+            ("nudge edit", { model.setBounds(edit, start: 2.2, commit: true) }),
+            ("drag handle", {
+                model.beginDrag()
+                model.setBounds(edit, end: 3.3, commit: false)
+                model.endDrag(edit)
+            }),
+            ("mark played", { model.markAuditioned(edit) }),
+            ("time cut", { model.setContentCut(content, cut: true) }),
+            ("mute", {
+                model.rangeSelection = .init(track: 0, start: 5, end: 6)
+                model.addManual(cut: false)
+            }),
+            ("missed filler", {
+                model.rangeSelection = .init(track: 1, start: 5, end: 6)
+                model.addManual(cut: false, kind: .filler)
+            }),
+            ("cut", {
+                model.rangeSelection = .init(track: nil, start: 10, end: 10.5)
+                model.addManual(cut: true)
+            }),
+            ("move selection", {
+                model.rangeSelection = .init(track: 1, start: 6.5, end: 7)
+                model.moveSelection(toOutput: model.frame(7.5))
+            }),
+            ("nudge clip", { model.setMoveDestination(move, toOutput: destination() + model.frame(0.1), commit: true) }),
+            ("drag clip", {
+                #expect(model.beginDrag() == !model.isBusy)
+                model.setMoveDestination(move, toOutput: destination() + model.frame(0.1), commit: false)
+                model.endMoveDrag()
+            }),
+            ("insert room", {
+                model.rangeSelection = nil
+                model.playhead = 18
+                model.insertGap()
+            }),
+            ("room length", { model.setGapLength(gap, seconds: 1) }),
+            ("rename chapter", { model.renameChapter(added, to: "Bees") }),
+            ("chapter topic", { model.setTopic(added, to: nil) }),
+            ("chapter link", { model.setChapterURL(added, to: "example.com/bees") }),
+            ("chapter art", {
+                model.setChapterArt(added, path: dir.appendingPathComponent("art.jpg").path, source: "file", imageURL: nil)
+            }),
+            ("hear chapter", { model.hearChapter(added) }),
+            ("nudge chapter", { model.nudgeChapter(added, by: 0.5) }),
+            ("drag chapter", {
+                #expect(model.beginDrag() == !model.isBusy)
+                model.moveChapter(added, toOutput: chapterFrame() + model.frame(1), commit: false)
+                model.endChapterDrag(added)
+            }),
+            ("accept chapter", { model.acceptChapter(pending) }),
+            ("reopen chapter", { model.reopenChapter(pending) }),
+            ("reject chapter", { model.rejectChapter(pending) }),
+            ("add chapter", {
+                model.playhead = 6
+                model.addChapterAtPlayhead()
+            }),
+            ("delete chapter", { model.deleteChapter(added) }),
+            ("delete clip", { model.deleteMove(move) }),
+            ("delete room", { model.deleteGap(gap) }),
+            ("delete edit", { model.delete(edit) }),
+        ]
+        for (name, action) in actions {
+            let before = try encoded(model)
+            model.status = .busy("Removing silence…")
+            action()
+            #expect(try encoded(model) == before, "\(name) changed the plan while a pass was running")
+            model.status = .ready
+            action()
+            #expect(try encoded(model) != before, "\(name) did nothing once the pass was done")
+        }
+
+        let before = try encoded(model)
+        model.status = .busy("Removing silence…")
+        settings.settings.levelTracks.toggle()
+        model.applyLevelSettings()
+        #expect(try encoded(model) == before)
+        model.status = .ready
+        model.applyLevelSettings()
+        #expect(model.plan?.settings.levelTracks == settings.settings.levelTracks)
     }
 
     @Test(.timeLimit(.minutes(1))) func addChapterAtPlayheadIsUndoableAndFollowsCuts() async throws {

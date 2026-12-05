@@ -506,12 +506,14 @@ struct ContentPassEditorTests {
         try await waitReady(model)
         let (edit, other) = try warnedEdits(model)
 
-        model.detectContent()
+        // The drag snapshot holds an older scope for the edit the pass will recheck.
         model.setContentCut(other.id, cut: true)
         try #require(model.plan?.edits.first { $0.id == other.id }?.scope == .both)
-        model.beginDrag()
+        try #require(model.beginDrag())
+        model.setContentCut(other.id, cut: false)
         let newStart = model.seconds(edit.startFrame) + 0.1
         model.setBounds(edit.id, start: newStart, commit: false)
+        model.detectContent()
         try await waitReady(model)
 
         let rechecked = try #require(model.plan?.edits.first { $0.id == other.id })
