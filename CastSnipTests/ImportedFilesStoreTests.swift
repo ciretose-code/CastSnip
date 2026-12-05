@@ -430,23 +430,47 @@ struct ExportsAndRestoreTests {
         #expect(SessionRestore.load(defaults: defaults) == nil)
     }
 
-    @Test func leavingTheEpisodeUpdatesWhatARelaunchRestores() throws {
+    @Test @MainActor func leavingTheEpisodeUpdatesWhatARelaunchRestores() throws {
         let suite = "restore-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let tmp = FileManager.default.temporaryDirectory
         let wav = tmp.appendingPathComponent("restore-\(UUID().uuidString).wav")
         let next = tmp.appendingPathComponent("restore-\(UUID().uuidString).mp3")
-        defer { for url in [wav, next] { try? FileManager.default.removeItem(at: url) } }
-        for url in [wav, next] { try Data("x".utf8).write(to: url) }
+        let encoded = tmp.appendingPathComponent("restore-\(UUID().uuidString).mp3")
+        defer { for url in [wav, next, encoded] { try? FileManager.default.removeItem(at: url) } }
+        for url in [wav, next, encoded] { try Data("x".utf8).write(to: url) }
+
+        let save = SaveByEncoding()
+        var openURL: URL? = wav
+        func startSave(for action: CastSnipApp.PendingDocumentAction) -> UUID {
+            let request = UUID()
+            save.begin(request, done: CastSnipApp.leaveSaveCompletion(for: action, defaults: defaults) { action in
+                #expect(SessionRestore.load(defaults: defaults)?.url.path == wav.path)
+                switch action {
+                case .close: openURL = nil
+                case .open(let url): openURL = url
+                }
+            })
+            #expect(save.encodeStarted(request))
+            return request
+        }
 
         // The app recorded the WAV when it went to the background during encoding.
         SessionRestore.save(url: wav, playhead: 42.5, defaults: defaults)
-        SessionRestore.save(after: .close, defaults: defaults)
-        #expect(SessionRestore.load(defaults: defaults) == nil, "Episodes, not the source WAV")
+        save.finish(startSave(for: .close), saved: false)
+        #expect(openURL == wav)
+        let failed = try #require(SessionRestore.load(defaults: defaults))
+        #expect(failed.url.path == wav.path && failed.playhead == 42.5)
 
+        save.finish(startSave(for: .close), written: encoded, includeTags: true)
+        #expect(openURL == nil)
+        #expect(SessionRestore.load(defaults: defaults) == nil)
+
+        openURL = wav
         SessionRestore.save(url: wav, playhead: 42.5, defaults: defaults)
-        SessionRestore.save(after: .open(next), defaults: defaults)
+        save.finish(startSave(for: .open(next)), written: encoded, includeTags: true)
+        #expect(openURL == next)
         let r = try #require(SessionRestore.load(defaults: defaults))
         #expect(r.url.path == next.path && r.playhead == 0)
     }

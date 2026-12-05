@@ -257,7 +257,13 @@ extension CastSnipApp {
         pad.progressTitle = "Encoding \(name)…"
         pad.progress = 0
         var job: BackgroundWork.Job?
+        var outputWritten = false
         let work = Task { @MainActor in
+            var success = false
+            defer {
+                pad.progressTitle = nil
+                if let job { BackgroundWork.shared.end(job, success: success) }
+            }
             do {
                 let written = try await ExportsFolder.writeAtomically(to: dest) { temp in
                     try await PodcastEncoder.encode(from: source, to: temp, tagging: podcast, includeTags: includeTags,
@@ -270,10 +276,10 @@ extension CastSnipApp {
                                                         }
                                                     })
                 }
-                if let job { BackgroundWork.shared.end(job) }
-                pad.progressTitle = nil
-                await workspace.chapterTitles.carryOver(from: source, to: written)
+                outputWritten = true
+                try await workspace.chapterTitles.carryOver(from: source, to: written)
                 MixOrigin.carry(from: source, to: written)
+                success = true
                 guard podcastAudioFile.podcast === podcast,
                       (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL,
                       !showDiscardAlert, pad.saveByEncoding.canOpenOutput(for: saveID) else {
@@ -294,19 +300,18 @@ extension CastSnipApp {
                 PlatformWorkspace.revealOrShare([written])
                 pad.saveByEncoding.finish(saveID, written: written, includeTags: includeTags)
             } catch is CancellationError {
-                if let job { BackgroundWork.shared.end(job, success: false) }
-                pad.progressTitle = nil
                 // The resumed encode resolves any waiting Save after a background interruption.
             } catch {
-                if let job { BackgroundWork.shared.end(job, success: false) }
-                pad.progressTitle = nil
                 logger.error("Encode failed: \(error.localizedDescription)")
                 podcastAudioFile.errorMessage = error.localizedDescription
                 pad.saveByEncoding.finish(saveID, saved: false)
             }
         }
-        job = BackgroundWork.shared.begin("Encoding \(name)", continued: true, cancel: { work.cancel() },
+        // Once the file is written, its pending completion can continue when the app resumes.
+        job = BackgroundWork.shared.begin("Encoding \(name)", continued: true,
+                                          cancel: { if !outputWritten { work.cancel() } },
                                           resume: {
+                                              guard !outputWritten else { return }
                                               self.runEncode(from: source, format: format, podcast: podcast,
                                                              includeTags: includeTags, saveID: saveID)
                                           })

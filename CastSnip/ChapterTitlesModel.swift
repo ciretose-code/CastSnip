@@ -53,6 +53,23 @@ final class ChapterTitlesModel {
         case failed(String)
     }
 
+    private enum CarryOverError: LocalizedError {
+        case readOutput(Error)
+        case writeState(Error)
+        case writeTranscript(Error)
+
+        var errorDescription: String? {
+            switch self {
+            case .readOutput(let error):
+                return "Could not read the encoded audio to save chapter data. \(error.localizedDescription)"
+            case .writeState(let error):
+                return "Could not save chapter notes and titles for the encoded audio. \(error.localizedDescription)"
+            case .writeTranscript(let error):
+                return "Could not save the transcript for the encoded audio. \(error.localizedDescription)"
+            }
+        }
+    }
+
     /// A chapter's range on the file's timeline (seconds).
     struct ChapterRange: Equatable {
         var id: UUID
@@ -272,21 +289,36 @@ final class ChapterTitlesModel {
     /// (notes, articles, the editor's transcript) goes with it. It is also kept under the new
     /// file's SHA-256, so it is there after a relaunch or a rename even if the file is never
     /// opened in this window.
-    func carryOver(from source: URL, to output: URL) async {
+    func carryOver(from source: URL, to output: URL) async throws {
         guard let sha = audioSHA256, audioURL?.standardizedFileURL == source.standardizedFileURL else { return }
         let state = currentState(sha: sha, name: source.lastPathComponent)
         let transcript = self.transcript
         carried[output.standardizedFileURL] = (state, transcript)
-        guard let outputSHA = try? await Task.detached(priority: .userInitiated, operation: {
-                  try TitleTranscriptCache.sha256(of: output)
-              }).value,
-              loadState(outputSHA) == nil else { return }
-        var kept = state
-        kept.audioSHA256 = outputSHA
-        kept.audioName = output.lastPathComponent
-        kept.updated = Date()
-        writeState(kept)
-        if let transcript { try? store(transcript: transcript, sha: outputSHA) }
+        let outputSHA: String
+        do {
+            outputSHA = try await Task.detached(priority: .userInitiated) { try TitleTranscriptCache.sha256(of: output) }.value
+        } catch {
+            throw CarryOverError.readOutput(error)
+        }
+        if loadState(outputSHA) == nil {
+            var kept = state
+            kept.audioSHA256 = outputSHA
+            kept.audioName = output.lastPathComponent
+            kept.updated = Date()
+            do {
+                try writeState(kept)
+            } catch {
+                throw CarryOverError.writeState(error)
+            }
+        }
+        if let transcript, loadOwnTranscript(outputSHA) == nil,
+           TitleTranscriptCache.load(app: "CastSnip", audioSHA256: outputSHA, in: transcriptsDirectory) == nil {
+            do {
+                try store(transcript: transcript, sha: outputSHA)
+            } catch {
+                throw CarryOverError.writeTranscript(error)
+            }
+        }
     }
 
     // MARK: Shared transcript (Suggest Titles and Summary use this window's)
@@ -509,15 +541,15 @@ final class ChapterTitlesModel {
         guard let sha = audioSHA256 else { return }
         var s = currentState(sha: sha, name: audioURL?.lastPathComponent ?? "")
         s.updated = Date()
-        writeState(s)
+        try? writeState(s)
     }
 
-    private func writeState(_ s: ChapterTitleFileState) {
+    private func writeState(_ s: ChapterTitleFileState) throws {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.dateEncodingStrategy = .iso8601
-        try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
-        try? e.encode(s).write(to: stateURL(s.audioSHA256), options: .atomic)
+        try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
+        try e.encode(s).write(to: stateURL(s.audioSHA256), options: .atomic)
     }
 
     private func loadOwnTranscript(_ sha: String) -> ChapterTranscript? { try? ChapterTranscript.read(ownTranscriptURL(sha)) }

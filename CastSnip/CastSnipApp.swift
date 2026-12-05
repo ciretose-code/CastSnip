@@ -157,12 +157,7 @@ struct CastSnipApp: App {
                         #else
                         let action = pendingAction
                         pendingAction = nil
-                        padSave { saved in
-                            guard saved, let action else { return }
-                            perform(action)
-                            // An encoding Save can finish after the session was recorded in the background.
-                            SessionRestore.save(after: action)
-                        }
+                        padSave(done: Self.leaveSaveCompletion(for: action, perform: perform))
                         #endif
                     }
                     Button("Don't Save", role: .destructive) {
@@ -470,6 +465,16 @@ struct CastSnipApp: App {
         }
     }
 
+    /// An encoding Save can finish after the session was recorded in the background.
+    static func leaveSaveCompletion(for action: PendingDocumentAction?, defaults: UserDefaults = .standard,
+                                    perform: @escaping (PendingDocumentAction) -> Void) -> (Bool) -> Void {
+        { saved in
+            guard saved, let action else { return }
+            perform(action)
+            SessionRestore.save(after: action, defaults: defaults)
+        }
+    }
+
     func applyOpen(_ url: URL) {
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
@@ -651,17 +656,23 @@ struct CastSnipApp: App {
         let alert = NSAlert()
         alert.messageText = "Encoding…"
         alert.informativeText = "Creating a podcast file (\(rate.rawValue) kbps CBR \(format.channels.menuTitle.lowercased())\(format.sampleRate.hertz.map { ", \(Double($0) / 1000) kHz" } ?? "") MP3 via in-process LAME)."
-        alert.window.setAccessibilityIdentifier(EditorAccessibility.encoding)
+        let dismiss = alert.addButton(withTitle: "OK")
+        dismiss.isHidden = true
+        dismiss.isEnabled = false
         let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 16))
         bar.minValue = 0
         bar.maxValue = 1
         bar.isIndeterminate = false
         bar.doubleValue = 0
         alert.accessoryView = bar
+        alert.window.setAccessibilityIdentifier(EditorAccessibility.encoding)
 
         let window = NSApp.keyWindow
         if let window {
             alert.beginSheetModal(for: window) { _ in }
+        }
+        defer {
+            if let window { window.endSheet(alert.window) }
         }
 
         do {
@@ -679,10 +690,7 @@ struct CastSnipApp: App {
                     }
                 }
             )
-            if let window {
-                window.endSheet(alert.window)
-            }
-            await workspace.chapterTitles.carryOver(from: source, to: written)
+            try await workspace.chapterTitles.carryOver(from: source, to: written)
             MixOrigin.carry(from: source, to: written)   // the MP3 comes from the same multitrack edit
             workspace.summary.fileSaved(summary: podcastAudioFile.podcast.summary)
             fileURL = written
@@ -692,9 +700,6 @@ struct CastSnipApp: App {
                 podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
             }
         } catch {
-            if let window {
-                window.endSheet(alert.window)
-            }
             logger.error("Encode failed: \(error.localizedDescription)")
             podcastAudioFile.errorMessage = error.localizedDescription
         }

@@ -73,7 +73,7 @@ struct SharedTranscriptTests {
         // ⌘S encodes the mix to an MP3 (new bytes, same audio): the transcript goes with it
         let mp3 = dir.appendingPathComponent("mostlysecurity468.mp3")
         try Data("encoded mp3".utf8).write(to: mp3)
-        await titles.carryOver(from: mix, to: mp3)
+        try await titles.carryOver(from: mix, to: mp3)
         titles.open(url: mp3, duration: 20.03)
         try await suggest(model, mp3)
         #expect(calls.value == 0)
