@@ -69,6 +69,11 @@ struct TightenRestoreTests {
         let second = cuts[1]
         model.selectedTightenCut = first
 
+        let tightenOnExport = model.settings.tightenOnExport
+        model.settings.tightenOnExport = true
+        defer { model.settings.tightenOnExport = tightenOnExport }
+        #expect(!model.exportTightensPauses)
+
         step(undo) { model.restoreSelectedTightenCut() }
 
         let restored = try #require(model.plan)
@@ -80,9 +85,12 @@ struct TightenRestoreTests {
         let mid = (first.startFrame + first.endFrame) / 2
         #expect(restored.outputFrame(ofSource: mid) < restored.outputFrame(ofSource: first.endFrame))
 
+        #expect(!model.exportTightensPauses)
+
         undo.undo()
         #expect(model.plan?.tightenCuts == [first, second])
         #expect(model.plan?.tightenOverrides.isEmpty == true)
+        #expect(!model.exportTightensPauses)
 
         model.selectedTightenCut = first
         step(undo) { model.restoreSelectedTightenCut() }
@@ -94,11 +102,37 @@ struct TightenRestoreTests {
         undo.undo()
         #expect(model.plan?.tightenOverrides.count == 1)
         #expect(model.plan?.tightenCuts == [second])
+        #expect(!model.exportTightensPauses)
 
         step(undo) { model.clearTighten() }
         #expect(model.plan?.tightenCuts.isEmpty == true)
         #expect(model.plan?.tightenOverrides.count == 1)
         #expect(!model.tightenActive)
         #expect(model.selectedTightenCut == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func restoreAndRemoveWaitUntilThePassFinishes() async throws {
+        let (model, undo) = try await editor()
+        undo.beginUndoGrouping()
+        model.tighten()
+        try await waitUntilReady(model)
+        undo.endUndoGrouping()
+        let cuts = try #require(model.plan?.tightenCuts)
+        let first = cuts[0]
+
+        model.status = .busy("Tightening pauses…")
+        model.restoreTightenCut(first)
+        #expect(model.plan?.tightenCuts == cuts)
+        #expect(model.plan?.tightenOverrides.isEmpty == true)
+
+        model.status = .ready
+        step(undo) { model.restoreTightenCut(first) }
+        let keptID = try #require(model.selectedTightenOverrideID)
+
+        model.status = .busy("Tightening pauses…")
+        model.removeTightenOverride(keptID)
+        model.clearTightenOverrides()
+        #expect(model.plan?.tightenOverrides.map(\.id) == [keptID])
+        #expect(model.plan?.tightenCuts == Array(cuts.dropFirst()))
     }
 }

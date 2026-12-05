@@ -509,8 +509,10 @@ final class MultitrackEditorModel {
     private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil) {
         if undoable, let old = plan {
             let oldTighten = tightenActive
+            // Restoring a pause refreshes this after the snapshot is taken.
+            let oldSnapshot = lastTighten
             undoManager?.registerUndo(withTarget: self) { target in
-                target.restore(old, tightenActive: oldTighten)
+                target.restore(old, tightenActive: oldTighten, lastTighten: oldSnapshot)
             }
             if let actionName { undoManager?.setActionName(actionName) }
         }
@@ -520,16 +522,20 @@ final class MultitrackEditorModel {
         scheduleTopicMatch()
     }
 
-    private func restore(_ old: EditPlan, tightenActive: Bool) {
+    private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
         let current = plan
         let currentTighten = self.tightenActive
+        let currentSnapshot = self.lastTighten
         self.tightenActive = tightenActive
+        self.lastTighten = lastTighten
         plan = old
         player?.update(old)
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
-            undoManager?.registerUndo(withTarget: self) { $0.restore(current, tightenActive: currentTighten) }
+            undoManager?.registerUndo(withTarget: self) {
+                $0.restore(current, tightenActive: currentTighten, lastTighten: currentSnapshot)
+            }
         }
     }
 
@@ -607,7 +613,7 @@ final class MultitrackEditorModel {
     /// Put one tightened pause back and remember it, so a later Tighten leaves it alone.
     /// Other tighten cuts stay. One undo step.
     func restoreTightenCut(_ cut: Cut) {
-        guard var p = plan, let i = p.tightenCuts.firstIndex(of: cut) else { return }
+        guard !isBusy, var p = plan, let i = p.tightenCuts.firstIndex(of: cut) else { return }
         p.tightenCuts.remove(at: i)
         let kept = TightenOverride(startFrame: cut.startFrame, endFrame: cut.endFrame)
         p.tightenOverrides.append(kept)
@@ -624,7 +630,7 @@ final class MultitrackEditorModel {
 
     /// Forget one kept pause. The audio stays until the next Tighten, which may cut it again.
     func removeTightenOverride(_ id: UUID) {
-        guard var p = plan, p.tightenOverrides.contains(where: { $0.id == id }) else { return }
+        guard !isBusy, var p = plan, p.tightenOverrides.contains(where: { $0.id == id }) else { return }
         p.tightenOverrides.removeAll { $0.id == id }
         p.updateSegments()
         setPlan(p, actionName: "Remove Kept Pause")
@@ -634,7 +640,7 @@ final class MultitrackEditorModel {
 
     /// Forget every kept pause. Active cuts stay until the next Tighten.
     func clearTightenOverrides() {
-        guard var p = plan, !p.tightenOverrides.isEmpty else { return }
+        guard !isBusy, var p = plan, !p.tightenOverrides.isEmpty else { return }
         p.tightenOverrides = []
         p.updateSegments()
         setPlan(p, actionName: "Clear Kept Pauses")
