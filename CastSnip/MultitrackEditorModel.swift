@@ -1417,6 +1417,14 @@ final class MultitrackEditorModel {
         if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false) }
     }
 
+    /// Jump to an edit and play it with context from the current plan, regardless of auto-play.
+    /// Ignore IDs that belong to chapter rows or are missing from the plan.
+    func replay(_ id: UUID) {
+        guard plan?.edits.contains(where: { $0.id == id }) == true else { return }
+        select(id, audition: false)
+        playSelectedInPlan(original: false)
+    }
+
     func step(_ offset: Int) {
         select(neighbour(of: selectedEditID, offset: offset), audition: true)
     }

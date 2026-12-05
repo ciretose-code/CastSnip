@@ -545,6 +545,12 @@ struct EditListView: View {
                     }
                 }
                 .listStyle(.inset)
+                // Double-clicking an edit row plays its section again, even when it is already selected.
+                .contextMenu(forSelectionType: UUID.self) { _ in
+                    EmptyView()
+                } primaryAction: { ids in
+                    if let id = ids.first { model.replay(id) }
+                }
                 .onDeleteCommand {
                     if let id = model.selectedEditID { model.delete(id) } else if let id = model.selectedChapterID { model.deleteChapter(id) }
                 }

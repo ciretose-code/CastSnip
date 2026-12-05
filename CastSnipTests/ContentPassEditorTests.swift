@@ -740,6 +740,66 @@ struct ContentPassEditorTests {
     }
 
     @Test(arguments: [true, false])
+    func doubleClickingAnEditPlaysItAgain(autoPlayOnJump: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = autoPlayOnJump
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        try #require(!model.tightenActive)
+        let edit = try #require(content(model).first)
+        try #require(!edit.isEnabled && !edit.auditioned)
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+
+        // The first click always selects the edit. Auto-play controls playback.
+        model.select(edit.id, audition: true)
+        try #require(model.selectedEditID == edit.id)
+        try #require(model.plan?.edits.first { $0.id == edit.id }?.auditioned == autoPlayOnJump)
+
+        // Move the playhead away and load a preview with a shorter timeline.
+        let plan = try #require(model.plan)
+        let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        try #require(preview.outputFrames != plan.outputFrames)
+        model.previewingPlan = true
+        player.update(preview)
+        model.playhead = 0
+
+        model.replay(edit.id)
+
+        #expect(model.selectedEditID == edit.id)
+        #expect(model.playhead == max(0, model.seconds(edit.startFrame) - settings.auditionSeconds),
+                "the playhead is back at the start of the audition window")
+        #expect(model.acrossCutTask == nil, "replaying does not build an Across the Cut preview")
+        #expect(!model.previewingPlan, "replaying stops the preview and plays the committed plan")
+        let after = try #require(model.plan)
+        player.seek(to: after.totalFrames)
+        #expect(player.outputPosition == after.outputFrames, "the player has the committed timeline")
+        let played = try #require(after.edits.first { $0.id == edit.id })
+        #expect(played.auditioned, "replaying marks the edit as played")
+        #expect(!played.isEnabled, "the unchecked edit stays unchecked")
+    }
+
+    @Test func doubleClickingAChapterRowLeavesTheChapterSelected() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.playhead = 3.0
+        model.addChapterAtPlayhead()
+        let chapter = try #require(model.selectedChapterID)
+        model.playhead = 5.0
+
+        model.replay(chapter)
+
+        #expect(model.selectedChapterID == chapter)
+        #expect(model.selectedEditID == nil)
+        #expect(model.playhead == 5.0)
+    }
+
+    @Test(arguments: [true, false])
     func playAndAcrossTheCutStillPreviewAContentEditApplied(usesKeyboardShortcut: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
