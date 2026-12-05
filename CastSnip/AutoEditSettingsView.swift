@@ -55,8 +55,9 @@ struct AutoEditSettingsView: View {
                 number("Shorten to", $store.settings.keptPauseSeconds, "s", 2)
                 number("Quiet below", $store.settings.tightenThresholdDB, "dB", 0)
                 number("Crossfade", $store.settings.seamFadeSeconds, "s", 2)
+                Toggle("Tighten on export", isOn: $store.tightenOnExport)
             } header: { Text("Tighten") } footer: {
-                Text("Removes time only where both hosts are quiet. Runs on the current silence and filler edits.")
+                Text("Removes time only where both hosts are quiet. Runs on the current silence and filler edits. Tighten on export: Mix & Open and Export Tracks tighten the final edit once more; off, they export exactly what the editor plays.")
             }
             Section {
                 Toggle("Level tracks", isOn: $store.settings.levelTracks)

@@ -34,4 +34,15 @@ struct AutoEditSettingsTests {
         #expect(reloaded.settings.keptPauseSeconds == 0.5)
     }
 
+    @Test func tightenOnExportDefaultsOnAndPersists() {
+        let defaults = freshDefaults()
+        let store = AutoEditSettingsStore(defaults: defaults)
+        #expect(store.tightenOnExport, "on by default")
+        store.tightenOnExport = false
+        #expect(AutoEditSettingsStore(defaults: defaults).tightenOnExport == false)
+        store.reset()
+        #expect(store.tightenOnExport)
+        #expect(AutoEditSettingsStore(defaults: defaults).tightenOnExport)
+    }
+
 }

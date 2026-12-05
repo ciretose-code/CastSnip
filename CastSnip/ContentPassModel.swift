@@ -84,12 +84,10 @@ extension MultitrackEditorModel {
             status = .failed("Turn on Long Restarts or Content Sections (or add edit cues) in the Content menu or Settings → Auto Edit.")
             return
         }
-        let tightenAfter = tightenActive
         let label = transcriptLabel("Finding content edits…", sources: plan.sources)
         run(label, actionName: "Find Content Edits") { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            let p = session.detectContent(plan, transcript: t, options: options)
-            return tightenAfter ? session.tighten(p) : p
+            return session.detectContent(plan, transcript: t, options: options)
         } after: { model in
             model.kindFilter.formUnion(Self.contentKinds)
             let found = model.plan?.edits.filter(\.isDetectedContent) ?? []
