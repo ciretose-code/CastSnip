@@ -138,6 +138,8 @@ extension MultitrackEditorModel {
         guard self.session === session, let plan, let player else { return }
         stop()
         previewingPlan = true
+        var preview = preview
+        preview.trackOffsetDB = plan.trackOffsetDB
         player.update(preview)
         let rate = preview.sampleRate, context = Self.acrossContext
         let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate

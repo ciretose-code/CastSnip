@@ -370,7 +370,8 @@ final class MultitrackEditorModel {
                     guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
                             || !(saved.log.moves ?? []).isEmpty || !(saved.log.gaps ?? []).isEmpty
                             || saved.log.silenceApplied == true || saved.log.tightenApplied == true
-                            || saved.log.notes != nil else { return false }
+                            || saved.log.notes != nil
+                            || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 }) else { return false }
                     return restore ?? Self.askToContinue(saved.log)
                 }
                 if let saved {
@@ -501,6 +502,9 @@ final class MultitrackEditorModel {
             do {
                 let result = try await work(session, plan)
                 await MainActor.run {
+                    // Gain undo and redo can change the offsets while the pass runs.
+                    var result = result
+                    result.trackOffsetDB = self.plan?.trackOffsetDB ?? result.trackOffsetDB
                     self.setPlan(result, actionName: actionName)
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
@@ -1677,7 +1681,31 @@ final class MultitrackEditorModel {
         player?.update(leveled)
     }
 
-    func gainDB(_ track: Int) -> Double { plan?.trackGainDB[track] ?? 0 }
+    /// The gain a track plays at (leveling plus the user's offset), as the lane shows it.
+    func gainDB(_ track: Int) -> Double { plan?.effectiveGainDB(track) ?? 0 }
+    /// The leveling part (Settings → Auto Edit → Levels).
+    func levelGainDB(_ track: Int) -> Double { plan?.levelGainDB(track) ?? 0 }
+    /// The user's offset for a whole track (added after leveling).
+    func offsetDB(_ track: Int) -> Double { plan?.offsetDB(track) ?? 0 }
+
+    /// Set a track's offset in whole dB as one undo step. Wait for any running pass to finish first.
+    func setTrackGain(_ track: Int, dB: Double) {
+        guard !isBusy else { return }
+        applyTrackOffset(track, dB.rounded())
+    }
+
+    /// Apply the level in the current playback position and register an inverse for just this track.
+    private func applyTrackOffset(_ track: Int, _ dB: Double) {
+        guard var p = plan, (0..<2).contains(track) else { return }
+        let old = p.offsetDB(track)
+        p.setOffsetDB(track, dB)
+        guard p.offsetDB(track) != old else { return }
+        undoManager?.registerUndo(withTarget: self) { $0.applyTrackOffset(track, old) }
+        undoManager?.setActionName("Change Track Gain")
+        plan = p
+        player?.setLevels(p.trackGains)
+        scheduleReviewSave()
+    }
 
     private func tick() {
         guard let player else { return }
@@ -1821,7 +1849,7 @@ final class MultitrackEditorModel {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
-                || notes != nil else { return }
+                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         do {

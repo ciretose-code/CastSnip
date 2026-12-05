@@ -19,6 +19,7 @@ struct TrackLanesView: View {
     private let laneLabels = ["A", "B"]
 
     private let gutterWidth: CGFloat = 46
+    @State private var gainPopoverTrack: Int?
 
     var body: some View {
         GeometryReader { geo in
@@ -68,10 +69,16 @@ struct TrackLanesView: View {
                     .buttonStyle(.plain)
                     .help("Track \(laneLabels[t]): click to \(muted ? "unmute" : "mute") (\(t + 1)); ⌥-click to \(solo ? "un-solo" : "solo") (⇧\(t + 1))")
                     let g = model.gainDB(t)
-                    if abs(g) >= 0.5 {
-                        Text(String(format: "%+.0f dB", g)).font(.system(size: 9)).foregroundStyle(.secondary)
-                            .help("Leveling gain (Settings → Auto Edit → Levels)")
+                    Button { gainPopoverTrack = t } label: {
+                        Text(Self.dB(g)).font(.system(size: 9)).monospacedDigit()
+                            .foregroundStyle(model.offsetDB(t) == 0 ? Color.secondary : Color.primary)
                     }
+                    .buttonStyle(.plain)
+                    .disabled(model.plan == nil || model.isBusy)
+                    .help("Edit track \(laneLabels[t]) gain. Plays at \(Self.dB(g)), with \(Self.dB(model.offsetDB(t))) added after Level tracks (\(Self.dB(model.levelGainDB(t), decimals: 1))). With Level tracks off, only your gain applies. The leveler's −1 dB peak ceiling applies before your gain.")
+                    .popover(isPresented: Binding(get: { gainPopoverTrack == t },
+                                                  set: { if !$0 { gainPopoverTrack = nil } }),
+                             arrowEdge: .trailing) { gainPopover(t) }
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: laneHeight)
@@ -81,6 +88,33 @@ struct TrackLanesView: View {
             Spacer(minLength: 0)
         }
         .overlay(alignment: .trailing) { Divider() }
+    }
+
+    /// Format a signed gain at the given precision, with no sign for zero.
+    static func dB(_ v: Double, decimals: Int = 0) -> String {
+        let scale = pow(10, Double(decimals))
+        let shown = (v * scale).rounded() / scale
+        return shown == 0 ? "0 dB" : String(format: "%+.\(decimals)f dB", shown)
+    }
+
+    /// Whole-track gain for one lane, added after Level tracks for playback and export.
+    private func gainPopover(_ t: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Track \(laneLabels[t]) gain").font(.headline)
+            Stepper(value: Binding(get: { model.offsetDB(t) }, set: { model.setTrackGain(t, dB: $0) }),
+                    in: EditPlan.trackOffsetRangeDB, step: 1) {
+                Text("Your gain: \(Self.dB(model.offsetDB(t)))").monospacedDigit()
+            }
+            Text("Level tracks \(Self.dB(model.levelGainDB(t), decimals: 1)) · plays at \(Self.dB(model.gainDB(t), decimals: 1))")
+                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            Button("Reset to 0 dB") { model.setTrackGain(t, dB: 0) }
+                .disabled(model.offsetDB(t) == 0)
+            Text("Added after Level tracks. With Level tracks off, only your gain applies. The leveler's −1 dB peak ceiling applies before your gain. Heard in playback, Mix & Open, and Export.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(model.plan == nil || model.isBusy)
+        .padding(12)
+        .frame(width: 250)
     }
 
     private func x(_ t: Double, _ width: CGFloat) -> CGFloat {

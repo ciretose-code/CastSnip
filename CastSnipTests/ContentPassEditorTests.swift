@@ -661,6 +661,38 @@ struct ContentPassEditorTests {
         #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
     }
 
+    @Test func pendingAcrossTheCutUsesTheCurrentTrackGain() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        model.detectContent()
+        try await waitReady(model)
+        model.tighten()
+        try await waitReady(model)
+        try #require(model.tightenActive)
+        let edit = try #require(content(model).first)
+        let plan = try #require(model.plan)
+        let session = try #require(model.session)
+        let player = try #require(model.player)
+        let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        try #require(expected.tightenCuts != plan.tightenCuts)
+        let installedPlans = OSAllocatedUnfairLock(initialState: [EditPlan]())
+        player.setPlanUpdateObserver { plan in installedPlans.withLock { $0.append(plan) } }
+
+        model.auditionAcrossCut(edit.id)
+        let pending = try #require(model.acrossCutTask)
+        // The preview's MainActor completion runs after this gain change.
+        model.setTrackGain(0, dB: 6)
+        await pending.value
+
+        let preview = try #require(installedPlans.withLock { $0.first })
+        #expect(preview.tightenCuts == expected.tightenCuts)
+        #expect(preview.segments == expected.segments)
+        #expect(preview.trackOffsetDB == [6, 0])
+        #expect(preview.trackGains == model.plan?.trackGains)
+    }
+
     @Test(arguments: [false, true])
     func aNewerPlayOrStopDropsAPendingAcrossTheCut(stops: Bool) async throws {
         let dir = try tempDir()
