@@ -5,7 +5,8 @@
 //  The start screen's Imported list: audio copied into the app (Open in… from Google Drive,
 //  Share, the Files picker, drops). Tap a file to open it in the metadata editor. In Select
 //  mode, check two files as a multitrack edit's host tracks (in the order the names suggest,
-//  track A first). Long-press for Edit Metadata and Delete.
+//  track A first). Long-press for Edit Metadata and Delete. A funnel above the list draws the
+//  Edit → Finish workflow; its lanes show the checked files.
 //
 
 import SwiftUI
@@ -15,6 +16,7 @@ import UniformTypeIdentifiers
 struct ImportedListView: View {
     @Environment(\.openPodcast) private var openPodcast
     @Environment(Workspace.self) private var workspace
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var store = ImportedFilesStore.shared
     @State private var selection = Set<URL>()
     @State private var selecting = false
@@ -39,6 +41,9 @@ struct ImportedListView: View {
                 }
             }
             .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
+
+            PadFunnelHeader(lanes: HostLanes(selection: selecting ? selection : []),
+                            compact: PadFunnelLayout.isCompact(fileCount: store.files.count, narrow: sizeClass == .compact))
 
             if store.files.isEmpty && store.importing.isEmpty {
                 ContentUnavailableView {
@@ -147,7 +152,7 @@ struct ImportedListView: View {
     }
 
     private var hint: String {
-        guard selecting else { return "Tap a file to edit its metadata. Tap Select to pick two host tracks." }
+        guard selecting else { return WorkflowCopy.padSelectHint }
         switch selected.count {
         case 2: return "Host tracks: \(Workspace.ordered(selected.map(\.url)).map(\.lastPathComponent).joined(separator: " (A), ")) (B). Multitrack editing on iPad comes later."
         default: return "Check both hosts' tracks (\(selected.count) of 2)."
