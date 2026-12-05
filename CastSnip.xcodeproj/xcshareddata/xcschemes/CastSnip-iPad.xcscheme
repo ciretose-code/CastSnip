@@ -75,8 +75,6 @@
             ReferencedContainer = "container:CastSnip.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
-      <CommandLineArguments>
-      </CommandLineArguments>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"
@@ -94,14 +92,13 @@
             ReferencedContainer = "container:CastSnip.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
-      <CommandLineArguments>
-      </CommandLineArguments>
    </ProfileAction>
    <AnalyzeAction
       buildConfiguration = "Debug">
    </AnalyzeAction>
    <ArchiveAction
       buildConfiguration = "Release"
+      customArchiveName = "CastSnipEditor"
       revealArchiveInOrganizer = "YES">
    </ArchiveAction>
 </Scheme>
