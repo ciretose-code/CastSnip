@@ -1190,7 +1190,7 @@ struct ContentPassEditorTests {
 
         // Double-clicking the selected row plays it again with a preview still loaded.
         let plan = try #require(model.plan)
-        let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        let preview = session.tighten(MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id))
         try #require(preview.outputFrames != plan.outputFrames)
         model.previewingPlan = true
         player.update(preview)
