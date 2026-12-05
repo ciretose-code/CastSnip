@@ -92,7 +92,10 @@ final class ImportedFilesStore {
 
     func reload() {
         let keys: [URLResourceKey] = [.fileSizeKey, .creationDateKey]
-        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys,
+        // Listing a directory symlink directly returns nothing, so list its target.
+        // Use only the listed names and build URLs from `directory`.
+        let items = (try? FileManager.default.contentsOfDirectory(at: directory.resolvingSymlinksInPath(),
+                                                                   includingPropertiesForKeys: keys,
                                                                    options: [.skipsHiddenFiles])) ?? []
         files = items.filter(Self.isAudio).map { item in
             // Match `importFile`'s URL spelling because the listing can expand /var to /private/var.
