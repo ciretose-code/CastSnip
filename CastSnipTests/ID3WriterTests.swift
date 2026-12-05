@@ -16,7 +16,7 @@ import SwiftUI
 struct ID3ParserSafetyTests {
 
     @Test func getDataReadsLengthBytesFromOffset() {
-        var data = Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE])
+        let data = Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE])
         var offset = 1
         let slice = ID3Parser.getData(data, &offset, 2)
         #expect(Array(slice) == [0xBB, 0xCC])
@@ -24,7 +24,7 @@ struct ID3ParserSafetyTests {
     }
 
     @Test func getDataStopsAtEndOfBuffer() {
-        var data = Data([0x01, 0x02])
+        let data = Data([0x01, 0x02])
         var offset = 1
         let slice = ID3Parser.getData(data, &offset, 50)
         #expect(Array(slice) == [0x02])
@@ -32,7 +32,7 @@ struct ID3ParserSafetyTests {
     }
 
     @Test func getUInt32ReturnsNilWhenTruncated() {
-        var data = Data([0x00, 0x01])
+        let data = Data([0x00, 0x01])
         var offset = 0
         let value = ID3Parser.getUInt32(data, &offset)
         #expect(value == 0)
@@ -40,7 +40,7 @@ struct ID3ParserSafetyTests {
     }
 
     @Test func getTagHeaderReturnsEmptyNameWhenTruncated() {
-        var data = Data([0x41, 0x42])
+        let data = Data([0x41, 0x42])
         var offset = 0
         let header = ID3Parser.getTagHeader(data, &offset)
         #expect(header.name.isEmpty)
@@ -725,7 +725,7 @@ struct AudioFileDirtyStateTests {
         let audioFile = AudioFile()
         #expect(!audioFile.hasUnsavedChanges)
 
-        var title = audioFile.getTitle()
+        let title = audioFile.getTitle()
         title.wrappedValue = "Changed"
         #expect(audioFile.hasUnsavedChanges)
         #expect(audioFile.podcast.title == "Changed")

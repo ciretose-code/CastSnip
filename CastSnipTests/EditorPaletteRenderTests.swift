@@ -22,7 +22,7 @@ import AutoEditChapters
 
 @MainActor
 struct EditorPaletteRenderTests {
-    static let outputDir = ProcessInfo.processInfo.environment["CASTSNIP_PALETTE_RENDER_DIR"]
+    nonisolated static let outputDir = ProcessInfo.processInfo.environment["CASTSNIP_PALETTE_RENDER_DIR"]
 
     /// Two 30 s "speech" tracks: noise bursts shaped like phrases, with pauses between.
     private func loadedModel(_ dir: URL) async throws -> MultitrackEditorModel {

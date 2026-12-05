@@ -29,7 +29,7 @@ struct MultitrackNotesTests {
         return dir
     }
 
-    static let notesText = """
+    nonisolated static let notesText = """
         # Show notes
 
         ## Lighthouse keepers adopt solar lamps
