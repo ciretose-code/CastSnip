@@ -486,7 +486,7 @@ public final class AutoEditSession: @unchecked Sendable {
     }
 
     /// Rebuild a saved edit from its review file: same sources required. Silence and
-    /// tighten are recomputed with the saved settings; every edit comes back as it was.
+    /// Tighten in older reviews are recomputed with the saved settings.
     public func restore(_ log: ReviewLog, levelTracks: Bool? = nil) throws -> EditPlan {
         guard log.sources.map(\.sha256) == sources.map(\.sha256) else {
             throw AutoEditError.sourceChanged("saved edit is for different tracks")
@@ -504,8 +504,9 @@ public final class AutoEditSession: @unchecked Sendable {
         p.gaps = log.gaps ?? []
         p.moves = log.moves ?? []
         p.chapters = log.restoredChapters()
+        p.tightenCuts = log.tightenCuts ?? []
         p.updateSegments()
-        if log.tightenApplied ?? true { p = tighten(p) }
+        if log.tightenCuts == nil, log.tightenApplied ?? true { p = tighten(p) }
         return p
     }
 

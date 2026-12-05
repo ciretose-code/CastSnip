@@ -115,7 +115,8 @@ struct MultitrackEditorView: View {
                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
             passMenu("Tighten", "arrow.right.and.line.vertical.and.arrow.left", count: model.plan?.tightenCuts.count,
                      run: model.tighten, clear: model.clearTighten,
-                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.")
+                     about: "shortens pauses where both hosts are quiet (lengths in Settings → Auto Edit). Shown red-striped; removes time from both tracks.",
+                     canClear: model.tightenActive)
             passMenu("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
                      run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
@@ -159,11 +160,11 @@ struct MultitrackEditorView: View {
     }
 
     private func passMenu(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
-                          about: String, doneWord: String = "applied") -> some View {
+                          about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
         let done = (count ?? 0) > 0
         return Menu {
             Button(done ? "Run Again" : "Run") { run() }
-            Button("Clear") { clear() }.disabled(!done)
+            Button("Clear") { clear() }.disabled(!(canClear ?? done))
             Divider()
             SettingsLink { Text("Settings…") }
         } label: {
@@ -192,7 +193,7 @@ struct MultitrackEditorView: View {
             Label(count > 0 ? "Content (\(count))" : "Content", systemImage: "text.badge.minus")
         } primaryAction: { model.detectContent() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays what will export. Join warnings are listed first."
+        .help("Content: finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first."
               + (count > 0 ? " \(count) found; click to run again, or use the arrow to clear." : ""))
     }
 
@@ -791,7 +792,7 @@ struct EditListView: View {
     @ViewBuilder private func contentControls(_ e: ReviewEdit) -> some View {
         HStack {
             Button("▶ Across the Cut (P)") { model.auditionAcrossCut(e.id) }
-                .help("Play 3 s before, skip the edit, then 3 s after, as it will export once applied (even before you apply it). Muted time stays unless Tighten is on.")
+                .help("Play 3 s before, skip the edit, then 3 s after, as the editor plays it once applied (even before you apply it). Muted time stays unless a Tighten cut already shortens it.")
             Button("▶ What's Removed (O)") { model.auditionRemoved(e.id) }
                 .help("Play the audio this edit removes")
         }

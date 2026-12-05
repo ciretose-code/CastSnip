@@ -13,10 +13,13 @@ import Foundation
 import os
 import Testing
 @_spi(Testing) import AutoEditKit
+import AutoEditChapters
 @testable import CastSnip
 
 @MainActor
 struct ContentPassEditorTests {
+    private let tightenLine = "Pauses will be tightened on export (Settings → Auto Edit)"
+
     private func tempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mt-content-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -48,7 +51,8 @@ struct ContentPassEditorTests {
     }
 
     /// The optional `quiet` range leaves a shared pause on both tracks for Silence and Tighten.
-    private func loadedModel(_ dir: URL, cues: [String] = [], quiet: Range<Double>? = nil) async throws -> MultitrackEditorModel {
+    private func loadedModel(_ dir: URL, cues: [String] = [], quiet: Range<Double>? = nil,
+                             settings: AutoEditSettingsStore? = nil) async throws -> MultitrackEditorModel {
         let rate = 8000.0
         var tone = (0..<Int(rate * 16)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         if let quiet {
@@ -68,6 +72,7 @@ struct ContentPassEditorTests {
         model.fetchesArticleTitlesOnAttach = false
         model.flaggedWordsStore = FlaggedWordsStore(url: dir.appendingPathComponent("FlaggedWords.json"), defaults: freshDefaults())
         model.contentPassStore = store
+        if let settings { model.settings = settings }
         model.importTracks([a, b], restore: false)
         try await waitReady(model)
         model.useTranscriptForTesting(transcript())
@@ -290,7 +295,8 @@ struct ContentPassEditorTests {
         // Clear Content can leave a review with zero records and one pass applied.
         try FileManager.default.createDirectory(at: model.reviewsFolder, withIntermediateDirectories: true)
         let url = model.reviewsFolder.appendingPathComponent(ReviewLog.fileName(for: applied.sources))
-        let log = ReviewLog(plan: applied, app: "CastSnip", exported: false)
+        var log = ReviewLog(plan: applied, app: "CastSnip", exported: false)
+        log.tightenCuts = nil   // older reviews recorded only whether the pass ran
         try #require(log.records.isEmpty && log.userWork == 0)
         try #require(log.silenceApplied == silence && log.tightenApplied == !silence)
         try log.write(to: url)
@@ -549,71 +555,386 @@ struct ContentPassEditorTests {
         #expect(back.note == edit.note)
     }
 
-    @Test func acceptingAnEditStaysTightenedWhenTheNextOneIsPlayed() async throws {
-        // Y accepts an edit and moves to the next one, which marks that one as played while
-        // the accepted edit is still being re-tightened in the background.
+    @Test func anEditKeepsTightenCutsUntilTightenRuns() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: AutoEditSettingsStore(defaults: freshDefaults()))
         model.detectContent()
         try await waitReady(model)
+        #expect(model.summary.contains(tightenLine), "never tightened: export will tighten")
         model.tighten()
         try await waitReady(model)
-        let found = content(model)
-        try #require(found.count >= 2)
-        let first = found[0], next = found[1]
-        let before = try #require(model.plan).outputFrames
-        model.toggle(first.id)
-        model.markAuditioned(next.id)
+        let tightened = try #require(model.plan)
+        #expect(!model.exportTightensPauses && !model.summary.contains(tightenLine), "freshly tightened")
+
+        let edit = try #require(content(model).first)
+        model.toggle(edit.id)
         let accepted = try #require(model.plan)
         let session = try #require(model.session)
-        let player = try #require(model.player)
-        let committed = session.tighten(accepted)
-        let preview = MultitrackEditorModel.acrossCutPlan(accepted, enabling: next.id, session: session, tighten: true)
-        try #require(preview.outputFrames != committed.outputFrames)
-        // Install the preview before the re-tighten finishes, without starting the audio device.
-        model.previewingPlan = true
-        player.update(preview)
-        for _ in 0..<40 where model.plan?.tightenCuts != committed.tightenCuts {
+        let retightened = session.tighten(accepted)
+        try #require(retightened.tightenCuts != accepted.tightenCuts, "a Tighten pass would close the accepted edit's gap")
+        // Give asynchronous changes time to reach the editor.
+        for _ in 0..<20 where model.plan?.tightenCuts == tightened.tightenCuts {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        #expect(model.plan?.tightenCuts == tightened.tightenCuts, "the edit does not re-run Tighten")
+        #expect(model.plan?.outputFrames == tightened.outputFrames, "the muted time stays until Tighten runs")
+        #expect(model.summary.contains(tightenLine))
+
+        model.tighten()
+        try await waitReady(model)
+        #expect(model.plan?.tightenCuts == retightened.tightenCuts, "running Tighten closes the gap")
+        #expect(!model.summary.contains(tightenLine))
+    }
+
+    @Test(arguments: ["Remove Silence", "False Starts", "Repeats", "Content"])
+    func otherPassesLeaveTightenCutsAlone(pass: String) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, cues: ["let me start over"], quiet: 6.0..<9.0, settings: settings)
+        model.tighten()
+        try await waitReady(model)
+        let tightened = try #require(model.plan)
+        try #require(!tightened.tightenCuts.isEmpty)
+        settings.settings.keptPauseSeconds = 1.0
+        var retuned = tightened
+        retuned.settings = settings.settings
+        let session = try #require(model.session)
+        try #require(session.tighten(retuned).tightenCuts != tightened.tightenCuts)
+        switch pass {
+        case "Remove Silence": model.removeSilence()
+        case "False Starts": model.detectRestarts(.falseStart)
+        case "Repeats": model.detectRestarts(.repeatPhrase)
+        default: model.detectContent()
+        }
+        try await waitReady(model)
+        #expect(model.plan?.tightenCuts == tightened.tightenCuts, "\(pass) does not run Tighten")
+        #expect(model.summary.contains(tightenLine))
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func tightenOnExportRendersATightenedCopyAndLeavesTheEdit(tracks: Bool, hasPause: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, quiet: hasPause ? 6.0..<9.0 : nil, settings: settings)
+        try #require(model.settings.tightenOnExport)
+        let undo = UndoManager()
+        model.undoManager = undo
+        let before = try #require(model.plan)
+        try #require(before.tightenCuts.isEmpty && !model.tightenActive)
+        #expect(model.summary.contains(tightenLine))
+        let session = try #require(model.session)
+        settings.settings.keptPauseSeconds = 1.0
+        var exportInput = before
+        exportInput.settings.keptPauseSeconds = 1.0
+        let expected = session.tighten(exportInput)
+        try #require(expected.tightenCuts.isEmpty == !hasPause)
+
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let mix = out.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(tracks ? .twoTracks(directory: out) : .mix(url: mix)) { report = $0 }
+        try await waitReady(model)
+        let rendered = try #require(report)
+        #expect(rendered.outputSeconds == Double(expected.outputFrames) / expected.sampleRate, "the export is tightened")
+
         let after = try #require(model.plan)
-        #expect(after.tightenCuts == committed.tightenCuts)
-        #expect(after.edits.first { $0.id == next.id }?.auditioned == true, "the played mark is kept")
-        #expect(after.edits.first { $0.id == next.id }?.isEnabled == false)
-        #expect(after.edits.first { $0.id == first.id }?.isEnabled == true)
-        let removed = Double(before - after.outputFrames) / after.sampleRate
-        let span = Double(first.endFrame - first.startFrame) / after.sampleRate
-        #expect(removed > span / 2, "Tighten closed the accepted edit's gap (removed \(removed) s of a \(span) s edit)")
-        player.seek(to: after.totalFrames)
-        #expect(player.outputPosition == preview.outputFrames, "the next preview stays loaded")
-        model.stop()
-        player.seek(to: after.totalFrames)
-        #expect(player.outputPosition == after.outputFrames, "stopping restores the tightened edit")
+        #expect(after.tightenCuts.isEmpty && after.segments == before.segments, "the editor's plan is unchanged")
+        #expect(after.settings == before.settings)
+        #expect(!model.tightenActive)
+        #expect(!undo.canUndo, "export adds no undo step")
+        #expect(model.summary.contains(tightenLine))
+
+        if tracks {
+            let log = try ReviewLog.read(out.appendingPathComponent(ReviewLog.fileName(for: before.sources)))
+            #expect(log.tightenApplied == true, "the review beside the tracks records the tightened export")
+            #expect(log.settings == expected.settings)
+            let restored = try session.restore(log)
+            #expect(restored.tightenCuts == expected.tightenCuts, "restoring the review reproduces the exported pauses")
+        } else {
+            let side = try ChapterTranscript.read(ChapterSidecar.transcriptURL(forMix: mix))
+            #expect(side == ChapterTranscript(edited: transcript(), plan: expected), "the mix's transcript is on the tightened timeline")
+            if hasPause { #expect(side != ChapterTranscript(edited: transcript(), plan: before)) }
+        }
+    }
+
+    @Test func aTightenPassThatCutsNothingIsSavedAndRestored() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, settings: settings)   // no shared pause: Tighten cuts nothing
+        model.savesReviews = true
+        defer { model.savesReviews = false }   // pending autosaves must not recreate the folder
+        model.tighten()
+        try await waitReady(model)
+        try #require(model.tightenActive && model.plan?.tightenCuts.isEmpty == true)
+        try #require(!model.summary.contains(tightenLine))
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL, "a Tighten pass alone is saved")
+        #expect(try ReviewLog.read(url).tightenApplied == true)
+
+        let reopened = MultitrackEditorModel()
+        reopened.reviewsFolder = model.reviewsFolder
+        reopened.savesReviews = false
+        reopened.transcribesInBackground = false
+        reopened.playsAudio = false
+        reopened.settings = settings
+        reopened.importTracks(model.trackURLs, restore: true)
+        try await waitReady(reopened)
+        #expect(reopened.reviewLogURL == url)
+        #expect(reopened.tightenActive, "reopening restores Tighten as it was")
+        #expect(reopened.plan?.tightenCuts.isEmpty == true)
+        #expect(!reopened.summary.contains(tightenLine), "the reopened edit counts as freshly tightened")
+
+        model.savesReviews = false
+        reopened.savesReviews = true
+        defer { reopened.savesReviews = false }
+        reopened.clearTighten()
+        #expect(!reopened.tightenActive)
+        reopened.saveReviewNow()
+        #expect(try ReviewLog.read(url).tightenApplied == false)
+    }
+
+    @Test func undoingClearTightenSavesTheRestoredCuts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0, settings: settings)
+        model.tighten()
+        try await waitReady(model)
+        let tightened = try #require(model.plan)
+        try #require(model.tightenActive && !tightened.tightenCuts.isEmpty)
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        undo.beginUndoGrouping()
+        model.clearTighten()
+        undo.endUndoGrouping()
+        #expect(!model.tightenActive && model.plan?.tightenCuts.isEmpty == true)
+        undo.undo()
+        #expect(model.tightenActive)
+        #expect(model.plan?.tightenCuts == tightened.tightenCuts)
+
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.saveReviewNow()
+        let log = try ReviewLog.read(try #require(model.reviewLogURL))
+        #expect(log.tightenApplied == true)
+        let session = try #require(model.session)
+        let restored = try session.restore(log)
+        #expect(restored.tightenCuts == tightened.tightenCuts)
+        #expect(restored.outputFrames == tightened.outputFrames)
+
+        undo.redo()
+        #expect(!model.tightenActive && model.plan?.tightenCuts.isEmpty == true)
+    }
+
+    @Test(arguments: [false, true])
+    func workingAndTrackReviewsPreserveAnEmptyTightenCutList(tightened: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: settings)
+        if tightened {
+            model.tighten()
+            try await waitReady(model)
+        }
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        try #require(edit.scope == .muteBoth && !edit.isEnabled)
+        model.judge(edit.id, isFiller: true)
+        let plan = try #require(model.plan)
+        try #require(plan.tightenCuts.isEmpty && model.tightenActive == tightened)
+        let session = try #require(model.session)
+        try #require(session.tighten(plan).outputFrames < plan.outputFrames, "the newly accepted mute could be shortened")
+
+        model.savesReviews = true
+        model.saveReviewNow()
+        model.savesReviews = false
+        let workingReview = try #require(model.reviewLogURL)
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var report: AutoEditSession.RenderReport?
+        model.export(.twoTracks(directory: out)) { report = $0 }
+        try await waitReady(model)
+        let rendered = try #require(report)
+        #expect(rendered.outputSeconds == Double(plan.outputFrames) / plan.sampleRate)
+        let trackReview = out.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        for review in [workingReview, trackReview] {
+            let log = try ReviewLog.read(review)
+            #expect(log.tightenApplied == tightened)
+            #expect(log.tightenCuts == [])
+            #expect(log.settings == plan.settings)
+            let restored = try session.restore(log)
+            #expect(restored.tightenCuts.isEmpty)
+            #expect(restored.segments == plan.segments)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func anExportWritesTheNotesItStartedWith(tracks: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, settings: settings)
+        let notesURL = dir.appendingPathComponent("notes.md")
+        try MultitrackNotesTests.notesText.write(to: notesURL, atomically: true, encoding: .utf8)
+        try #require(model.attachNotes(from: notesURL))
+        let attached = try #require(model.notes)
+        let plan = try #require(model.plan)
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let mix = out.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(tracks ? .twoTracks(directory: out) : .mix(url: mix)) { report = $0 }
+        model.removeNotes()   // refused: editing is locked while the export renders (#114)
+        try await waitReady(model)
+        try #require(report != nil)
+        #expect(model.notes?.sha256 == attached.sha256)
+        if tracks {
+            let log = try ReviewLog.read(out.appendingPathComponent(ReviewLog.fileName(for: plan.sources)))
+            #expect(log.notes?.sha256 == attached.sha256, "the track review has the notes the export started with")
+        } else {
+            let side = try ChapterSidecar.read(ChapterSidecar.url(forMix: mix))
+            #expect(side.notes?.sha256 == attached.sha256, "the sidecar has the notes the export started with")
+        }
+    }
+
+    @Test func aMixUsesItsOwnTranscriptWhenAnotherImportStarts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = try await loadedModel(dir, settings: settings)
+        let original = try #require(model.plan)
+        let sourceTranscript = try #require(model.transcript)
+        let mix = dir.appendingPathComponent("mix.wav")
+        let nextTracks = try ["next-a.wav", "next-b.wav"].map { name in
+            let url = dir.appendingPathComponent(name)
+            try AutoEditSession.writeWAV([Float](repeating: 0, count: 8000), rate: 8000, to: url)
+            return url
+        }
+
+        var report: AutoEditSession.RenderReport?
+        model.export(.mix(url: mix)) { report = $0 }
+        model.importTracks(nextTracks, restore: false)   // refused while the export renders (#114)
+
+        for _ in 0..<400 where report == nil || model.plan == nil {
+            if case .failed(let message) = model.status {
+                Issue.record("failed: \(message)")
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(report != nil)
+        let next = try #require(model.plan)
+        #expect(next.sources == original.sources, "Import Tracks is locked during an export")
+        let side = try ChapterTranscript.read(ChapterSidecar.transcriptURL(forMix: mix))
+        #expect(side == ChapterTranscript(edited: sourceTranscript, plan: original))
+    }
+
+    @Test(arguments: [false, true])
+    func aMixUsesTheDiskTranscriptAvailableAtExportStart(alreadyCached: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = MultitrackEditorModel()
+        model.settings = settings
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+
+        // Give these tracks their own transcript cache key.
+        let prefix = withUnsafeBytes(of: UUID().uuid) { bytes in bytes.map { Float($0) / 512 } }
+        let samples = prefix + [Float](repeating: 0.2, count: 128_000 - prefix.count)
+        let tracks = try ["a.wav", "b.wav"].map { name in
+            let url = dir.appendingPathComponent(name)
+            try AutoEditSession.writeWAV(samples, rate: 8000, to: url)
+            return url
+        }
+        model.importTracks(tracks, restore: false)
+        try await waitReady(model)
+        let plan = try #require(model.plan)
+        let cacheURL = MultitrackEditorModel.transcriptURL(for: plan.sources)
+        try #require(model.transcript == nil && !FileManager.default.fileExists(atPath: cacheURL.path))
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+        let cached = transcript()
+        if alreadyCached { MultitrackEditorModel.saveTranscript(cached, for: plan.sources) }
+
+        let mix = dir.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(.mix(url: mix)) { report = $0 }
+        if alreadyCached {
+            try FileManager.default.removeItem(at: cacheURL)
+        } else {
+            MultitrackEditorModel.saveTranscript(cached, for: plan.sources)
+            try #require(MultitrackEditorModel.savedTranscript(for: plan.sources) == cached)
+        }
+        try await waitReady(model)
+        try #require(report != nil)
+        let sidecar = ChapterSidecar.transcriptURL(forMix: mix)
+        if alreadyCached {
+            #expect(try ChapterTranscript.read(sidecar) == ChapterTranscript(edited: cached, plan: plan))
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: sidecar.path))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func withTightenOnExportOffExportMatchesTheEditor(tightened: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0, settings: settings)
+        if tightened {
+            model.tighten()
+            try await waitReady(model)
+            settings.settings.keptPauseSeconds = 1.0
+        }
+        let plan = try #require(model.plan)
+        try #require(plan.tightenCuts.isEmpty != tightened)
+        #expect(!model.summary.contains(tightenLine))
+        let mix = dir.appendingPathComponent("mix.wav")
+        var report: AutoEditSession.RenderReport?
+        model.export(.mix(url: mix)) { report = $0 }
+        try await waitReady(model)
+        let rendered = try #require(report)
+        #expect(rendered.outputSeconds == Double(plan.outputFrames) / plan.sampleRate, "export renders what the editor plays")
+        #expect(model.plan?.tightenCuts == plan.tightenCuts)
     }
 
     @Test func muteBothWithTightenOffKeepsTheTimeAndPreviewMatchesExport() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.tightenOnExport = false
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: settings)
         model.detectContent()
         try await waitReady(model)
         try #require(!model.tightenActive)
         let edit = try #require(content(model).first)
         #expect(edit.scope == .muteBoth)
         #expect(model.gapStaysNote(edit) == nil, "nothing played or applied yet")
-        let session = try #require(model.session)
 
         // Build the preview before applying the edit.
-        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
-                                                         session: session, tighten: model.tightenActive)
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id)
+        #expect(preview.tightenCuts == model.plan?.tightenCuts, "the preview keeps the editor's Tighten cuts")
         model.auditionAcrossCut(edit.id)
         #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) != nil)
 
         model.judge(edit.id, isFiller: true)
         let exported = model.exportPlan(try #require(model.plan))
         #expect(exported.tightenCuts.isEmpty, "applying a mute-both edit does not run Tighten")
-        #expect(preview.tightenCuts.isEmpty, "the preview does not run Tighten either")
+        #expect(preview.tightenCuts == exported.tightenCuts)
         #expect(preview.segments == exported.segments, "the preview plays what will export")
         for track in 0..<2 {
             let mute = Mute(track: track, startFrame: edit.startFrame, endFrame: edit.endFrame,
@@ -630,35 +951,62 @@ struct ContentPassEditorTests {
         #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
     }
 
-    @Test func muteBothWithTightenOnClosesTheGapInPreviewAndExport() async throws {
+    @Test func acrossTheCutKeepsTheEditorsTightenCuts() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, cues: ["let me start over"], quiet: 6.0..<9.0, settings: settings)
         model.detectContent()
         try await waitReady(model)
         model.tighten()
         try await waitReady(model)
-        try #require(model.tightenActive)
-        let edit = try #require(content(model).first)
+        let tightenedPlan = try #require(model.plan)
+        try #require(model.tightenActive && !tightenedPlan.tightenCuts.isEmpty && settings.tightenOnExport)
+        // An edit no earlier Tighten cut covers.
+        let edit = try #require(content(model).first { e in
+            tightenedPlan.tightenCuts.allSatisfy { $0.endFrame <= e.startFrame || $0.startFrame >= e.endFrame }
+        })
+        try #require(edit.scope == .muteBoth && !edit.isEnabled)
         let session = try #require(model.session)
-        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
-                                                         session: session, tighten: model.tightenActive)
-        let span = edit.endFrame - edit.startFrame
-        #expect(preview.outputFrame(ofSource: edit.endFrame) - preview.outputFrame(ofSource: edit.startFrame) < span / 2,
-                "the preview closes the gap")
+        let preview = MultitrackEditorModel.acrossCutPlan(tightenedPlan, enabling: edit.id)
+        try #require(session.tighten(preview).tightenCuts != tightenedPlan.tightenCuts, "a Tighten pass would close the edit's gap")
 
+        #expect(preview.tightenCuts == tightenedPlan.tightenCuts, "P keeps the editor's Tighten cuts")
+        #expect(preview.settings == tightenedPlan.settings)
+        #expect(preview.outputFrame(ofSource: edit.endFrame) - preview.outputFrame(ofSource: edit.startFrame)
+                == edit.endFrame - edit.startFrame, "the muted gap is heard")
         model.toggle(edit.id)
-        let mix = dir.appendingPathComponent("mix.wav")
-        var report: AutoEditSession.RenderReport?
-        model.export(.mix(url: mix)) { report = $0 }
+        #expect(model.plan?.tightenCuts == tightenedPlan.tightenCuts)
+        #expect(model.plan?.segments == preview.segments, "P plays what the editor plays once the edit is checked")
+    }
+
+    @Test func theGapNoteFollowsTheTightenCutsOverTheMute() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        model.detectContent()
         try await waitReady(model)
-        let rendered = try #require(report)
-        #expect(rendered.outputSeconds == Double(preview.outputFrames) / preview.sampleRate)
-        let exported = model.exportPlan(try #require(model.plan))
-        #expect(!exported.tightenCuts.isEmpty)
-        #expect(preview.tightenCuts == exported.tightenCuts)
-        #expect(preview.segments == exported.segments, "preview and export close the same gap")
-        #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
+        let edit = try #require(content(model).first)
+        try #require(edit.scope == .muteBoth)
+        func current() throws -> ReviewEdit { try #require(model.plan?.edits.first { $0.id == edit.id }) }
+        func covered() throws -> Bool {
+            try #require(model.plan).tightenCuts.contains { $0.startFrame < edit.endFrame && $0.endFrame > edit.startFrame }
+        }
+        let note = "The gap stays until you run Tighten."
+
+        model.tighten()   // before the edit is applied: no Tighten cut over it
+        try await waitReady(model)
+        try #require(model.tightenActive && !(try covered()))
+        model.toggle(edit.id)
+        #expect(model.gapStaysNote(try current()) == note, "Tighten ran, but no cut shortens this mute")
+
+        model.tighten()
+        try await waitReady(model)
+        try #require(try covered())
+        #expect(model.gapStaysNote(try current()) == nil, "a Tighten cut shortens the mute")
+
+        model.clearTighten()
+        #expect(model.gapStaysNote(try current()) == note)
     }
 
     @Test func pendingAcrossTheCutUsesTheCurrentTrackGain() async throws {
@@ -675,8 +1023,10 @@ struct ContentPassEditorTests {
         let plan = try #require(model.plan)
         let session = try #require(model.session)
         let player = try #require(model.player)
-        let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
-        try #require(expected.tightenCuts != plan.tightenCuts)
+        // Across the Cut enables the suggestion and keeps the plan's own Tighten cuts (it never runs Tighten).
+        let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id)
+        try #require(expected.edits.first { $0.id == edit.id }?.isEnabled == true)
+        try #require(plan.edits.first { $0.id == edit.id }?.isEnabled == false)
         let installedPlans = OSAllocatedUnfairLock(initialState: [EditPlan]())
         player.setPlanUpdateObserver { plan in installedPlans.withLock { $0.append(plan) } }
 
@@ -687,7 +1037,8 @@ struct ContentPassEditorTests {
         await pending.value
 
         let preview = try #require(installedPlans.withLock { $0.first })
-        #expect(preview.tightenCuts == expected.tightenCuts)
+        #expect(preview.edits.first { $0.id == edit.id }?.isEnabled == true)
+        #expect(preview.tightenCuts == plan.tightenCuts)
         #expect(preview.segments == expected.segments)
         #expect(preview.trackOffsetDB == [6, 0])
         #expect(preview.trackGains == model.plan?.trackGains)
@@ -706,7 +1057,7 @@ struct ContentPassEditorTests {
         let player = try #require(model.player)
         let plan = try #require(model.plan)
         // A plan the player can tell apart from the edit (Tighten closes the muted span).
-        let marker = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        let marker = session.tighten(MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id))
         try #require(marker.outputFrames != plan.outputFrames)
 
         model.auditionAcrossCut(edit.id)
@@ -736,8 +1087,7 @@ struct ContentPassEditorTests {
         try await waitReady(model)
         let edit = try #require(content(model).first)
         let session = try #require(model.session)
-        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id,
-                                                         session: session, tighten: model.tightenActive)
+        let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id)
 
         // Deliver the old preview after the replacement session is installed.
         model.importTracks(model.trackURLs, restore: false)
@@ -776,9 +1126,8 @@ struct ContentPassEditorTests {
         let session = try #require(model.session)
         let player = try #require(model.player)
         let plan = try #require(model.plan)
-        // A preview of this edit still loaded from an earlier Across the Cut (Tighten closes
-        // the muted span, so the player can tell it apart). No audio device in tests.
-        let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        // Stand-in for a loaded preview (Tighten closes the muted span so the player can tell it apart).
+        let preview = session.tighten(MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id))
         try #require(preview.outputFrames != plan.outputFrames)
         model.previewingPlan = true
         player.update(preview)
@@ -842,7 +1191,7 @@ struct ContentPassEditorTests {
 
         // Double-clicking the selected row plays it again with a preview still loaded.
         let plan = try #require(model.plan)
-        let preview = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id, session: session, tighten: true)
+        let preview = session.tighten(MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id))
         try #require(preview.outputFrames != plan.outputFrames)
         model.previewingPlan = true
         player.update(preview)
@@ -891,11 +1240,13 @@ struct ContentPassEditorTests {
     func playAndAcrossTheCutStillPreviewAContentEditApplied(usesKeyboardShortcut: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let model = try await loadedModel(dir, cues: ["let me start over"])
-        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: settings)
         model.detectContent()
         try await waitReady(model)
         try #require(!model.tightenActive)
+        try #require(settings.tightenOnExport)
+        settings.settings.keptPauseSeconds = 1.0
         let edit = try #require(content(model).first)
         try #require(!edit.isEnabled && edit.scope == .muteBoth)
         let player = try #require(model.player)
@@ -920,6 +1271,14 @@ struct ContentPassEditorTests {
             #expect(preview.mutes.contains(mute))
         }
         #expect(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == false, "previewing does not apply the edit")
+        let plan = try #require(model.plan)
+        #expect(preview.tightenCuts == plan.tightenCuts, "P runs no Tighten pass, even with Tighten on export")
+        #expect(preview.settings == plan.settings)
+        #expect(preview.outputFrame(ofSource: edit.endFrame) - preview.outputFrame(ofSource: edit.startFrame)
+                == edit.endFrame - edit.startFrame, "the muted gap is heard")
+
+        model.toggle(edit.id)
+        #expect(model.plan?.segments == preview.segments, "P plays what the editor plays once the edit is checked")
     }
 
     @Test func nothingOnAsksForSettings() async throws {

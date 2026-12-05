@@ -24,6 +24,7 @@ final class AutoEditSettingsStore {
 
     static let auditionKey = "autoEditAuditionSeconds"
     static let autoPlayKey = "autoEditAutoPlayOnJump"
+    static let tightenOnExportKey = "autoEditTightenOnExport"
 
     /// Seconds of context played before and after an edit.
     var auditionSeconds: Double {
@@ -33,11 +34,16 @@ final class AutoEditSettingsStore {
     var autoPlayOnJump: Bool {
         didSet { defaults.set(autoPlayOnJump, forKey: Self.autoPlayKey) }
     }
+    /// Mix & Open and Export Tracks run one Tighten pass on the final edit before rendering.
+    var tightenOnExport: Bool {
+        didSet { defaults.set(tightenOnExport, forKey: Self.tightenOnExportKey) }
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         auditionSeconds = defaults.object(forKey: Self.auditionKey) == nil ? 3 : defaults.double(forKey: Self.auditionKey)
         autoPlayOnJump = defaults.object(forKey: Self.autoPlayKey) == nil ? true : defaults.bool(forKey: Self.autoPlayKey)
+        tightenOnExport = defaults.object(forKey: Self.tightenOnExportKey) == nil ? true : defaults.bool(forKey: Self.tightenOnExportKey)
         if let data = defaults.data(forKey: Self.key),
            var saved = try? JSONDecoder().decode(AutoEditSettings.self, from: data) {
             // settings saved before leveling existed: turn it on (the app default)
@@ -52,5 +58,10 @@ final class AutoEditSettingsStore {
     /// Library defaults plus what the app wants on: track leveling.
     static var appDefaults: AutoEditSettings { var s = AutoEditSettings(); s.levelTracks = true; return s }
 
-    func reset() { settings = Self.appDefaults; auditionSeconds = 3; autoPlayOnJump = true }
+    func reset() {
+        settings = Self.appDefaults
+        auditionSeconds = 3
+        autoPlayOnJump = true
+        tightenOnExport = true
+    }
 }

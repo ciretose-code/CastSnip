@@ -97,8 +97,38 @@ final class MultitrackEditorModel {
     /// Shown quietly in the footer while the background transcription runs.
     var backgroundTranscribing = false
 
-    // Layers that were run (so edits keep Tighten in sync)
+    // Tighten was run on this edit (and not cleared).
     private(set) var tightenActive = false
+
+    /// The inputs to a Tighten pass and the pause cuts it produced.
+    private struct TightenInputs: Equatable {
+        let mutes: [Mute]
+        let moves: [Move]
+        let gaps: [Gap]
+        let cuts: [Cut]
+        let tightenCuts: [Cut]
+        let thresholdDB: Double
+        let minimumPauseSeconds: Double
+        let keptPauseSeconds: Double
+        let seamFadeSeconds: Double
+
+        init(_ plan: EditPlan, settings: AutoEditSettings) {
+            mutes = plan.mutes
+            moves = plan.moves
+            gaps = plan.gaps
+            cuts = plan.edits.compactMap { edit in
+                guard edit.isEnabled, edit.scope == .both else { return nil }
+                return Cut(startFrame: edit.startFrame, endFrame: edit.endFrame)
+            }
+            tightenCuts = plan.tightenCuts
+            thresholdDB = settings.tightenThresholdDB
+            minimumPauseSeconds = settings.minimumPauseSeconds
+            keptPauseSeconds = settings.keptPauseSeconds
+            seamFadeSeconds = settings.seamFadeSeconds
+        }
+    }
+    /// The edit as the last Tighten pass left it (nil until Tighten runs on these tracks).
+    private var lastTighten: TightenInputs?
 
     // View
     var viewStart: Double = 0 { didSet { scheduleViewSave() } }
@@ -239,7 +269,6 @@ final class MultitrackEditorModel {
 
     var undoManager: UndoManager?
     private var timer: Timer?
-    private var retightenTask: Task<Void, Never>?
 
     /// Auto Edit settings (`.shared`; tests set a store on isolated defaults).
     @ObservationIgnored var settings = AutoEditSettingsStore.shared
@@ -303,6 +332,7 @@ final class MultitrackEditorModel {
         }
         if !plan.silenceMutes.isEmpty { parts.append("\(plan.silenceMutes.count) silences") }
         if !plan.tightenCuts.isEmpty { parts.append("\(plan.tightenCuts.count) pauses tightened") }
+        if exportTightensPauses { parts.append("Pauses will be tightened on export (Settings → Auto Edit)") }
         let fillers = plan.edits.filter { $0.kind == .filler }
         if !fillers.isEmpty { parts.append("\(fillers.filter(\.isEnabled).count)/\(fillers.count) fillers removed") }
         for kind in [ReviewEdit.Kind.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim] {
@@ -319,6 +349,16 @@ final class MultitrackEditorModel {
         let decided = (counts["positive"] ?? 0) + (counts["negative"] ?? 0)
         if decided > 0 { parts.append("\(decided) review decisions saved") }
         return parts.joined(separator: " · ")
+    }
+
+    /// Whether Tighten on export is enabled and the current inputs or cuts differ from the last pass.
+    var exportTightensPauses: Bool {
+        guard let tighten = exportTightenSettings, let plan else { return false }
+        return lastTighten != TightenInputs(plan, settings: tighten)
+    }
+
+    var exportTightenSettings: AutoEditSettings? {
+        settings.tightenOnExport ? settings.settings : nil
     }
 
     static func clock(_ seconds: Double, tenths: Bool = false) -> String {
@@ -345,6 +385,7 @@ final class MultitrackEditorModel {
         plan = nil
         selectedEditID = nil
         tightenActive = false
+        lastTighten = nil
         exported = false
         reviewLogURL = nil
         transcript = nil
@@ -387,6 +428,7 @@ final class MultitrackEditorModel {
                     self.player = player
                     self.tightenActive = tightened
                     self.setPlan(plan, undoable: false)
+                    if tightened { self.markTightened() }
                     if resume {
                         self.reviewLogURL = saved?.url
                         self.notes = saved?.log.notes
@@ -446,7 +488,7 @@ final class MultitrackEditorModel {
         }
     }
 
-    /// Edits changed: keep Tighten in sync (a disabled filler must not stay inside a cut).
+    /// Relink nested edits and update the timeline, keeping existing Tighten cuts.
     func editsChanged(_ new: EditPlan, actionName: String, changedEditID: UUID? = nil) {
         var p = new
         // A drag's undo snapshot can predate a Content pass that rechecked other edits.
@@ -460,29 +502,6 @@ final class MultitrackEditorModel {
         p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
         setPlan(p, actionName: actionName)
-        guard tightenActive, let session else { return }
-        retightenTask?.cancel()
-        retightenTask = Task.detached(priority: .userInitiated) { [p] in
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            if Task.isCancelled { return }
-            let cuts = session.tighten(p).tightenCuts
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                defer { self.retightenTask = nil }
-                // Chapter changes and played marks can arrive while Tighten scans the audio.
-                guard self.tightenActive, self.session === session, var current = self.plan,
-                      current.mutes == p.mutes, current.segments == p.segments, current.moves == p.moves,
-                      current.settings.tightenThresholdDB == p.settings.tightenThresholdDB,
-                      current.settings.minimumPauseSeconds == p.settings.minimumPauseSeconds,
-                      current.settings.keptPauseSeconds == p.settings.keptPauseSeconds else { return }
-                current.tightenCuts = cuts
-                current.updateSegments()
-                self.plan = current
-                // Keep the preview in the player until stop() restores the committed plan.
-                if !self.previewingPlan { self.player?.update(current) }
-                self.scheduleTopicMatch()
-            }
-        }
     }
 
     // MARK: Passes
@@ -518,11 +537,7 @@ final class MultitrackEditorModel {
     }
 
     func removeSilence() {
-        let tightenAfter = tightenActive
-        run("Removing silence…", actionName: "Remove Silence") { session, plan in
-            let p = session.removeSilence(plan)
-            return tightenAfter ? session.tighten(p) : p
-        }
+        run("Removing silence…", actionName: "Remove Silence") { session, plan in session.removeSilence(plan) }
     }
 
     func clearSilence() {
@@ -532,15 +547,21 @@ final class MultitrackEditorModel {
     }
 
     func tighten() {
-        run("Tightening pauses…", actionName: "Tighten") { session, plan in session.tighten(plan) } after: { $0.tightenActive = true }
+        run("Tightening pauses…", actionName: "Tighten") { session, plan in session.tighten(plan) } after: { $0.markTightened() }
     }
 
     func clearTighten() {
         guard var p = plan else { return }
         p.tightenCuts = []
         p.updateSegments()
-        tightenActive = false
         setPlan(p, actionName: "Clear Tighten")
+        tightenActive = false
+    }
+
+    /// Record the inputs and cuts after Tighten runs or a tightened review opens.
+    private func markTightened() {
+        tightenActive = true
+        lastTighten = plan.map { TightenInputs($0, settings: $0.settings) }
     }
 
     func detectFillers() {
@@ -548,11 +569,9 @@ final class MultitrackEditorModel {
             status = .failed("Install a filler model in Settings → Auto Edit.")
             return
         }
-        let tightenAfter = tightenActive
         run("Finding fillers…", actionName: "Remove Fillers") { session, plan in
             let model = try FillerModel(bundle: modelURL)
-            let p = try session.detectFillers(plan, model: model)
-            return tightenAfter ? session.tighten(p) : p
+            return try session.detectFillers(plan, model: model)
         } after: { model in
             model.kindFilter.insert(.filler)
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
@@ -567,7 +586,7 @@ final class MultitrackEditorModel {
             if let modelURL { p = try session.detectFillers(p, model: FillerModel(bundle: modelURL)) }
             return session.tighten(p)
         } after: { model in
-            model.tightenActive = true
+            model.markTightened()
             model.kindFilter.insert(.filler)
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
             if modelURL == nil { model.status = .failed("Silence and tighten done. Install a filler model in Settings → Auto Edit for fillers.") }
@@ -582,12 +601,10 @@ final class MultitrackEditorModel {
     /// Re-running replaces only that kind's suggestions; confident repeats start applied.
     func detectRestarts(_ kind: ReviewEdit.Kind) {
         guard let plan, kind == .falseStart || kind == .repeatPhrase else { return }
-        let tightenAfter = tightenActive
         let label = transcriptLabel("Finding \(kind.plural.lowercased())…", sources: plan.sources)
         run(label, actionName: kind == .falseStart ? "Find False Starts" : "Find Repeats") { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            let p = session.detectRestarts(plan, transcript: t, kinds: [kind])
-            return tightenAfter ? session.tighten(p) : p
+            return session.detectRestarts(plan, transcript: t, kinds: [kind])
         } after: { model in
             model.kindFilter.insert(kind)
             let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
@@ -1087,8 +1104,7 @@ final class MultitrackEditorModel {
         return "\(p.outputFrames)-\(p.cuts.count)-\(p.edits.filter(\.isEnabled).count)-\(p.silenceMutes.count)-\(p.moves.count)-\(p.gaps.count)"
     }
 
-    /// The two-track transcript mapped onto the edit (nil if there is no transcript yet;
-    /// this never starts a transcription).
+    /// Map the two-track transcript onto the current edit.
     private func editedTranscript() -> ChapterTranscript? {
         guard let plan else { return nil }
         let key = editKey
@@ -1226,6 +1242,16 @@ final class MultitrackEditorModel {
             if let t = fallbackTitle(for: out.chapters[i]) { out.chapters[i].title = t }
         }
         return out
+    }
+
+    /// Run one Tighten pass on a copy of the export plan with the current Tighten settings.
+    nonisolated static func tightenedForExport(_ plan: EditPlan, session: AutoEditSession, settings: AutoEditSettings) -> EditPlan {
+        var p = plan
+        p.settings.tightenThresholdDB = settings.tightenThresholdDB
+        p.settings.minimumPauseSeconds = settings.minimumPauseSeconds
+        p.settings.keptPauseSeconds = settings.keptPauseSeconds
+        p.settings.seamFadeSeconds = settings.seamFadeSeconds
+        return session.tighten(p)
     }
 
     /// Fetch the page titles and descriptions of each topic's first link (and chapters' own
@@ -1599,7 +1625,7 @@ final class MultitrackEditorModel {
 
     func auditionSelected(original: Bool) {
         guard let e = selectedEdit else { return }
-        // long content edits: across the cut as it will export (P), or what's removed (O)
+        // long content edits: across the cut as if applied (P), or what's removed (O)
         if Self.contentKinds.contains(e.kind) {
             if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
             return
@@ -1869,12 +1895,13 @@ final class MultitrackEditorModel {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
-                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) else { return }
+                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || tightenActive else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
+            log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
@@ -1957,42 +1984,49 @@ final class MultitrackEditorModel {
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
         guard let session, let current = plan else { return }
         status = .busy("Rendering…")
-        guard retightenTask != nil else {
-            renderExport(exportPlan(current), session: session, to: output, then: then)
-            return
-        }
-        Task {
-            // A newer edit can replace the pending calculation while export is waiting.
-            while self.session === session, let pending = retightenTask {
-                await pending.value
-            }
-            guard self.session === session, let current = plan else { return }
-            renderExport(exportPlan(current), session: session, to: output, then: then)
-        }
+        renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
     }
 
-    private func renderExport(_ plan: EditPlan, session: AutoEditSession, to output: AutoEditSession.Output,
+    private func renderExport(_ editorPlan: EditPlan, session: AutoEditSession, tighten: AutoEditSettings?, to output: AutoEditSession.Output,
                               then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        let plan = exportPlan(editorPlan)
+        let sourceTranscript: Transcript?
+        if case .mix = output {
+            sourceTranscript = transcript ?? Self.savedTranscript(for: plan.sources)
+        } else {
+            sourceTranscript = nil
+        }
+        // The finished export writes the notes and Tighten state the export started with.
+        let sourceNotes = notes
+        let editorTightened = tightenActive
         Task.detached(priority: .userInitiated) {
             do {
-                let report = try session.render(plan, to: output)
+                let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
+                let report = try session.render(rendered, to: output)
                 await MainActor.run {
                     self.exported = true
                     self.saveReviewNow()
-                    if case .twoTracks(let dir) = output, let plan = self.plan {
-                        // copy of the review labels next to the exported tracks
-                        var log = ReviewLog(plan: plan, app: "CastSnip", exported: true)
-                        log.attach(self.notes)
-                        try? log.write(to: dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources)))
+                    if case .twoTracks(let dir) = output {
+                        // Keep the editor's review labels and map chapter times through the rendered pause cuts.
+                        var reviewed = editorPlan
+                        reviewed.settings = rendered.settings
+                        reviewed.tightenCuts = rendered.tightenCuts
+                        reviewed.updateSegments()
+                        var log = ReviewLog(plan: reviewed, app: "CastSnip", exported: true)
+                        log.tightenApplied = tighten != nil || editorTightened
+                        log.attach(sourceNotes)
+                        try? log.write(to: dir.appendingPathComponent(ReviewLog.fileName(for: reviewed.sources)))
                     }
                     if case .mix(let url) = output {
                         // WAV markers carry only titles: links go in a sidecar the main editor reads on open
                         // with the notes and each chapter's topic, and the transcript on the mix's timeline,
                         // so the main window offers the same title options without notes or transcribing again
-                        try? ChapterSidecar(plan: plan, cues: plan.chapterCues(), notes: self.notes).write(to: ChapterSidecar.url(forMix: url))
+                        try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes).write(to: ChapterSidecar.url(forMix: url))
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
-                        if let edited = self.editedTranscript() { try? edited.write(to: transcriptURL) }
+                        if let source = sourceTranscript {
+                            try? ChapterTranscript(edited: source, plan: rendered).write(to: transcriptURL)
+                        }
                     }
                     self.status = .ready
                     then(report)
