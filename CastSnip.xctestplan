@@ -12,7 +12,7 @@
     "performanceAntipatternCheckerEnabled" : true,
     "targetForVariableExpansion" : {
       "containerPath" : "container:CastSnip.xcodeproj",
-      "identifier" : "7B1D20B22BD36A83006D1AA4",
+      "identifier" : "C4AC511F5AE35A0049D3C92F",
       "name" : "CastSnip"
     }
   },
@@ -20,14 +20,14 @@
     {
       "target" : {
         "containerPath" : "container:CastSnip.xcodeproj",
-        "identifier" : "7B2A958D2F2C74E600C924FB",
+        "identifier" : "214BEA663C088992D2BA15EE",
         "name" : "CastSnipTests"
       }
     },
     {
       "target" : {
         "containerPath" : "container:CastSnip.xcodeproj",
-        "identifier" : "A11380010001000100000004",
+        "identifier" : "1974D19C2AAFC19C2A7FB2F7",
         "name" : "CastSnipUITests"
       }
     }
