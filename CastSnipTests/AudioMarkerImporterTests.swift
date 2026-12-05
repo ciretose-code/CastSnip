@@ -623,7 +623,7 @@ private enum AIFFMarkerFixture {
         if value == 0 {
             return Data(count: 10)
         }
-        var n = value
+        let n = value
         var shift: Int = 31
         while shift > 0, (n & (1 << shift)) == 0 {
             shift -= 1

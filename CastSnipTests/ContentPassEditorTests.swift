@@ -1120,7 +1120,7 @@ struct ContentPassEditorTests {
         try #require(model.tightenActive)
         let edit = try #require(content(model).first)
         let plan = try #require(model.plan)
-        let session = try #require(model.session)
+        _ = try #require(model.session)
         let player = try #require(model.player)
         // Across the Cut enables the suggestion and keeps the plan's own Tighten cuts (it never runs Tighten).
         let expected = MultitrackEditorModel.acrossCutPlan(plan, enabling: edit.id)

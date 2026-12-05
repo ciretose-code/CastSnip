@@ -153,7 +153,7 @@ struct ID3ParserTests {
     // MARK: - Binary Data Reading Tests
     
     @Test func testGetUInt8() {
-        var data = Data([0xFF])
+        let data = Data([0xFF])
         var offset = 0
         let result = ID3Parser.getUInt8(data, &offset)
         #expect(result == 255)
@@ -161,7 +161,7 @@ struct ID3ParserTests {
     }
     
     @Test func testGetUInt16_BigEndian() {
-        var data = Data([0x01, 0x02])
+        let data = Data([0x01, 0x02])
         var offset = 0
         let result = ID3Parser.getUInt16(data, &offset)
         #expect(result == 258) // 0x0102 in big endian
@@ -169,7 +169,7 @@ struct ID3ParserTests {
     }
     
     @Test func testGetUInt32_BigEndian() {
-        var data = Data([0x00, 0x00, 0x03, 0xE8])
+        let data = Data([0x00, 0x00, 0x03, 0xE8])
         var offset = 0
         let result = ID3Parser.getUInt32(data, &offset)
         #expect(result == 1000) // 0x000003E8
@@ -508,7 +508,7 @@ struct AudioFileTests {
     @Test func testSetTitle() {
         let audioFile = AudioFile()
         
-        var binding = audioFile.getTitle()
+        let binding = audioFile.getTitle()
         binding.wrappedValue = "New Title"
         
         #expect(audioFile.podcast.title == "New Title")
@@ -517,7 +517,7 @@ struct AudioFileTests {
     @Test func testSetEpisode() {
         let audioFile = AudioFile()
         
-        var binding = audioFile.getEpisode()
+        let binding = audioFile.getEpisode()
         binding.wrappedValue = "New Episode"
         
         #expect(audioFile.podcast.episode == "New Episode")
@@ -526,7 +526,7 @@ struct AudioFileTests {
     @Test func testSetAuthorsMarksDirty() {
         let audioFile = AudioFile()
 
-        var binding = audioFile.getAuthors()
+        let binding = audioFile.getAuthors()
         binding.wrappedValue = "Mostly Security"
 
         #expect(audioFile.podcast.artist == "Mostly Security")
@@ -543,7 +543,7 @@ struct AudioFileTests {
     @Test func testSetYearMarksDirty() {
         let audioFile = AudioFile()
 
-        var binding = audioFile.getYear()
+        let binding = audioFile.getYear()
         binding.wrappedValue = "2026"
 
         #expect(audioFile.podcast.year == "2026")
@@ -553,7 +553,7 @@ struct AudioFileTests {
     @Test func testSetSummary() {
         let audioFile = AudioFile()
         
-        var binding = audioFile.getSummary()
+        let binding = audioFile.getSummary()
         binding.wrappedValue = "New Summary"
         
         #expect(audioFile.podcast.summary == "New Summary")
