@@ -267,9 +267,6 @@ targets:
         product: AutoEditTitles
       - package: AutoEditKit
         product: AutoEditChapterArt
-    scheme:
-      testTargets:
-        - CastSnipTests-iPad
 
   # The platform-neutral tests, hosted in the iPad app (iPad simulator).
   CastSnipTests-iPad:
@@ -308,3 +305,16 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: NO
         SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
         DEAD_CODE_STRIPPING: YES
+
+# The iPad target scheme cannot set an archive name. This scheme keeps
+# CastSnipTests-iPad and names archives CastSnipEditor, matching the product.
+schemes:
+  CastSnip-iPad:
+    build:
+      targets:
+        CastSnip-iPad: all
+    test:
+      targets:
+        - CastSnipTests-iPad
+    archive:
+      customArchiveName: CastSnipEditor
