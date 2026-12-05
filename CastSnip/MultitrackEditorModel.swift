@@ -34,6 +34,17 @@ final class MultitrackEditorModel {
         var track: Int?
         var start: Double
         var end: Double
+
+        /// Lane a selection drag should keep. `nil` means both tracks.
+        /// Leaving the start lane for the other lane promotes to both. The caller stores
+        /// that result, so crossing back stays both. The ruler and the space outside the
+        /// lanes (`pointerLane == nil`) do not promote. An Option or ruler drag starts
+        /// as both (`startLane == nil`) and stays both.
+        static func draggingTrack(from startLane: Int?, pointerLane: Int?) -> Int? {
+            guard let startLane else { return nil }
+            if let pointerLane, pointerLane != startLane { return nil }
+            return startLane
+        }
     }
 
     // Sources
@@ -1375,23 +1386,30 @@ final class MultitrackEditorModel {
         editsChanged(current, actionName: "Adjust Edit", changedEditID: id)
     }
 
-    /// Mute the dragged range on its track (as `kind`), or cut it from both tracks.
+    /// Mute the dragged range (as `kind`) on its track, or on both tracks when the
+    /// selection spans both lanes. A cut removes the range from both tracks as one edit.
     /// User-added edits become training labels: a filler mute is a filler the model missed.
     func addManual(cut: Bool, kind: ReviewEdit.Kind = .manual) {
         guard var p = plan, let sel = rangeSelection, sel.end - sel.start > 0.02 else { return }
-        if !cut && sel.track == nil {
-            note("Drag on one track to mute (hold Option or drag on the ruler to select both tracks for a cut).")
-            return
-        }
-        let scope: ReviewEdit.Scope = cut ? .both : .track(sel.track ?? 0)
         let fade = frame(min(0.01, (sel.end - sel.start) / 4))
-        let e = ReviewEdit(kind: kind, scope: scope, startFrame: frame(sel.start), endFrame: frame(sel.end),
-                           fadeFrames: fade, isEnabled: true, note: "added by you")
-        p.edits.append(e)
+        let start = frame(sel.start), end = frame(sel.end)
+        let scopes: [ReviewEdit.Scope]
+        if cut {
+            scopes = [.both]
+        } else if let track = sel.track {
+            scopes = [.track(track)]
+        } else {
+            scopes = [.track(0), .track(1)]
+        }
+        let added = scopes.map { scope in
+            ReviewEdit(kind: kind, scope: scope, startFrame: start, endFrame: end,
+                       fadeFrames: fade, isEnabled: true, note: "added by you")
+        }
+        p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
         kindFilter.insert(kind)
         editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
-        selectedEditID = e.id
+        selectedEditID = added.first?.id
         rangeSelection = nil
     }
 
