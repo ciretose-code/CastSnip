@@ -197,8 +197,12 @@ private struct EpisodeInspector: View {
             Section {
                 InspectorPromptField(hint: "Show", text: audioFile.getTitle())
                     .accessibilityIdentifier(EditorAccessibility.podcastTitle)
+                    .accessibilityHint(EditorAccessibility.podcastTitleHelp)
+                    .help(EditorAccessibility.podcastTitleHelp)
                 InspectorPromptField(hint: "Episode", text: audioFile.getEpisode())
                     .accessibilityIdentifier(EditorAccessibility.episodeTitle)
+                    .accessibilityHint(EditorAccessibility.episodeTitleHelp)
+                    .help(EditorAccessibility.episodeTitleHelp)
                 TitleSuggestionsView()
                 InspectorPromptField(hint: "Authors", text: audioFile.getAuthors())
                     .accessibilityIdentifier(EditorAccessibility.authors)

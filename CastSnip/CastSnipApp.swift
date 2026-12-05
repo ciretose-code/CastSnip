@@ -696,8 +696,8 @@ struct CastSnipApp: App {
             fileURL = written
             await podcastAudioFile.loadPodcast(from: written)
             RecentFilesStore.shared.remember(written)
-            if written.pathExtension.lowercased() != "mp3" {
-                podcastAudioFile.errorMessage = "Wrote AAC (.m4a) instead of MP3. In-process LAME encode failed; AAC is the fallback."
+            if let message = EncodeCopy.aacFallbackMessage(for: written) {
+                podcastAudioFile.errorMessage = message
             }
         } catch {
             logger.error("Encode failed: \(error.localizedDescription)")

@@ -12,6 +12,13 @@ enum EmptyEditorCopy {
     static let chapters = "Add a chapter at the playhead, or open a WAV with editor markers to import them."
 }
 
+enum EncodeCopy {
+    static func aacFallbackMessage(for output: URL) -> String? {
+        guard output.pathExtension.lowercased() == "m4a" else { return nil }
+        return "LAME failed to encode the MP3, so CastSnip wrote an AAC (.m4a) file. The file omits Show, Episode, and other episode tags."
+    }
+}
+
 enum SampleEpisode {
     static func url(in bundle: Bundle = .main) -> URL? {
         bundle.url(forResource: "intro", withExtension: "mp3")
@@ -38,6 +45,10 @@ enum EditorAccessibility {
     static let viewport = "Waveform zoom"
     static let podcastTitle = "Podcast title"
     static let episodeTitle = "Episode title"
+    /// Tooltip and VoiceOver hint explaining how the Show field is saved.
+    static let podcastTitleHelp = "Saved as the Album tag (TALB). Players show the Episode as the title."
+    /// Tooltip and VoiceOver hint explaining how the Episode field is saved.
+    static let episodeTitleHelp = "Saved as the Title tag (TIT2)."
     static let suggestTitles = "Suggest titles"
     static let authors = "Authors"
     static let year = "Year"

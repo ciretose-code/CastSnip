@@ -8,7 +8,8 @@
 //  - MP3: CBR at a chosen bitrate (64 / 96 / 128 / 192 kbps), mono or stereo,
 //    at the source rate or a chosen one (LAME resamples).
 //  - Fallback: AAC .m4a via AVAssetExportSession (AppleM4A) if LameEncoder
-//    throws. Chosen because Core Audio cannot emit MP3 on current macOS.
+//    throws and ID3 tags are off (the .m4a gets no tags). Chosen because Core
+//    Audio cannot emit MP3 on current macOS.
 //
 
 import AVFoundation
@@ -40,7 +41,9 @@ enum PodcastEncoder {
     }
 
     /// Encodes `input` toward `output`. AAC fallback rewrites the extension to `m4a`.
-    /// When `using` is nil, LAME failures fall back to AAC so the app still produces a file.
+    /// When `using` is nil and `includeTags` is false, LAME failures fall back to AAC so the
+    /// app still produces a file. The AAC file carries no ID3 tags, so with `includeTags` true
+    /// the LAME error is thrown instead of writing an untagged file.
     /// After a successful MP3 encode, `tagging` is written as ID3v2.3 (show, chapters, art).
     @discardableResult
     static func encode(
