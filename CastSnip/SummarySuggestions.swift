@@ -13,7 +13,7 @@
 //    Plain Text" turns it back into the paragraph in one (undoable) click.
 //
 //  - Inputs: the same transcript, notes, chapter topics and fetched articles as the chapter
-//    title options (`ChapterTitlesModel`: Mix & Open sidecars, per-SHA notes and transcripts).
+//    title options (`ChapterTitlesModel`: Mix & Finish sidecars, per-SHA notes and transcripts).
 //  - Labels: each draft, its inputs, whether it was used or copied, the summary after edits
 //    and the one saved go in Application Support/AutoEdit/SummaryLabels (per audio SHA-256).
 //

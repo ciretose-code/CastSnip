@@ -63,7 +63,8 @@ struct WorkflowFlowTests {
     @Test func finishNeverPromisesMasteringOrUpload() {
         var all = [WorkflowCopy.editLabel, WorkflowCopy.finishLabel, WorkflowCopy.editTitle, WorkflowCopy.editDetail,
                    WorkflowCopy.finishTitle, WorkflowCopy.finishDetail, WorkflowCopy.encodeChip,
-                   WorkflowCopy.skipHeading, WorkflowCopy.skipDetail, WorkflowCopy.padFinishHint, WorkflowCopy.padSelectHint]
+                   WorkflowCopy.skipHeading, WorkflowCopy.skipDetail, WorkflowCopy.padFinishHint, WorkflowCopy.padSelectHint,
+                   WorkflowCopy.chooseHeading, WorkflowCopy.chooseDetail, WorkflowCopy.continueHeading, WorkflowCopy.pendingHint("jon.mp3")]
         for row in WorkflowCopy.finishRows { all += [row.title, row.detail] }
         for text in all {
             for banned in ["master", "publish", "upload", "polish"] {
@@ -77,8 +78,22 @@ struct WorkflowFlowTests {
         #expect(WorkflowCopy.finishLabel == "Step 2 · Finish")
     }
 
-    @Test func finishRowsCoverChaptersTitleSummaryAndArt() {
-        #expect(WorkflowCopy.finishRows.map(\.title) == ["Chapters", "Episode title & summary", "Chapter art"])
+    @Test func finishRowsGroupTitleAndSummaryThenChaptersAndArt() {
+        #expect(WorkflowCopy.finishRows.map(\.title) == ["Episode title & summary", "Chapters & chapter art"])
+    }
+
+    @Test func pendingHintNamesTheDroppedFileAndAsksForTheOtherHost() {
+        let hint = WorkflowCopy.pendingHint("jon.mp3")
+        #expect(hint.contains("jon.mp3"))
+        #expect(hint.localizedCaseInsensitiveContains("other host"))
+    }
+
+    @Test func columnsShareTheWindowWithinLimits() {
+        // two columns + the gap + padding on both sides
+        let chrome = FlowLayoutMetrics.gap + FlowLayoutMetrics.outerPadding * 2
+        #expect(FlowLayoutMetrics.columnWidth(available: 3000) == FlowLayoutMetrics.maxColumn)
+        #expect(FlowLayoutMetrics.columnWidth(available: 1000) == (1000 - chrome) / 2)
+        #expect(FlowLayoutMetrics.columnWidth(available: 300) == FlowLayoutMetrics.minColumn)
     }
 
     @Test func padHintsPointAtFinish() {

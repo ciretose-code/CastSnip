@@ -12,9 +12,7 @@ import UIKit
 #endif
 
 struct EmptyPodcastView: View {
-    @Environment(\.openPodcast) private var openPodcast
     @Environment(\.openPodcastPanel) private var openPodcastPanel
-    @Environment(AudioFile.self) private var podcastAudioFile
     @State private var isDraggingAudio = false
     /// The start screen's "Already have a finished mix?" box: one row, no centered hero.
     var compact = false
@@ -23,9 +21,7 @@ struct EmptyPodcastView: View {
         Group {
             if compact { compactContent } else { fullContent }
         }
-        .onDrop(of: [.mp3, .wav, .aiff, .mpeg4Audio, .audio], isTargeted: $isDraggingAudio) { providers in
-            handleAudioDrop(providers: providers)
-        }
+        .openAudioDrop(isTargeted: $isDraggingAudio)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(Color.accentColor, lineWidth: 3)
@@ -77,7 +73,21 @@ struct EmptyPodcastView: View {
             .keyboardShortcut("o")
         }
         .padding(14)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Dropping one audio file opens it in the metadata editor. Shared by the empty-editor view
+/// and the start screen's Finish card.
+struct OpenAudioDrop: ViewModifier {
+    @Environment(\.openPodcast) private var openPodcast
+    @Environment(AudioFile.self) private var podcastAudioFile
+    @Binding var isTargeted: Bool
+
+    func body(content: Content) -> some View {
+        content.onDrop(of: [.mp3, .wav, .aiff, .mpeg4Audio, .audio], isTargeted: $isTargeted) { providers in
+            handleAudioDrop(providers: providers)
+        }
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
@@ -103,5 +113,11 @@ struct EmptyPodcastView: View {
         }
         return true
         #endif
+    }
+}
+
+extension View {
+    func openAudioDrop(isTargeted: Binding<Bool>) -> some View {
+        modifier(OpenAudioDrop(isTargeted: isTargeted))
     }
 }

@@ -22,7 +22,7 @@ extension Color {
     static let finishLine = Color.green
 }
 
-/// Two curves from the left edge (at 25% and 75% of the height) joining at the right-middle.
+/// Two lines from the left edge (at 25% and 75% of the height), straight at first, then curving to join at the right-middle.
 /// `only` draws one lane's curve, so each can be stroked in its own color.
 struct MergeShape: Shape {
     var only: Lane?
@@ -36,10 +36,14 @@ struct MergeShape: Shape {
         let join = Self.joinPoint(in: rect)
         for lane in [Lane.a, .b] where only == nil || only == lane {
             let y = rect.minY + rect.height * (lane == .a ? 0.25 : 0.75)
+            // run straight for the first 40% of the width, then curve into the join
+            let runEnd = rect.minX + rect.width * 0.4
+            let bend = (runEnd + join.x) / 2
             p.move(to: CGPoint(x: rect.minX, y: y))
+            p.addLine(to: CGPoint(x: runEnd, y: y))
             p.addCurve(to: join,
-                       control1: CGPoint(x: rect.midX, y: y),
-                       control2: CGPoint(x: rect.midX, y: join.y))
+                       control1: CGPoint(x: bend, y: y),
+                       control2: CGPoint(x: bend, y: join.y))
         }
         return p
     }
@@ -70,14 +74,16 @@ struct VerticalMergeShape: Shape {
 /// The lanes merging into one line, each curve in its host's color.
 struct MergeGraphic: View {
     var vertical = false
+    /// Matches the shaft of the bold 44pt arrow symbol the lines merge into.
+    static let lineWidth: CGFloat = 6.5
 
     var body: some View {
         ZStack {
-            ForEach([Lane.a, .b], id: \.self) { lane in
+            ForEach([Lane.b, .a], id: \.self) { lane in   // A last, so blue draws on top of orange
                 if vertical {
-                    VerticalMergeShape(only: lane).stroke(lane.color.opacity(0.85), style: .init(lineWidth: 5, lineCap: .round))
+                    VerticalMergeShape(only: lane).stroke(lane.color, style: .init(lineWidth: Self.lineWidth, lineCap: .butt))
                 } else {
-                    MergeShape(only: lane).stroke(lane.color.opacity(0.85), style: .init(lineWidth: 5, lineCap: .round))
+                    MergeShape(only: lane).stroke(lane.color, style: .init(lineWidth: Self.lineWidth, lineCap: .butt))
                 }
             }
         }
@@ -85,25 +91,15 @@ struct MergeGraphic: View {
     }
 }
 
-/// The merged episode line, then a green arrow into Finish.
+/// The green arrow the two host curves merge into, pointing at Finish: a single SF Symbol, no separate line.
 struct FlowArrow: View {
     var down = false
 
     var body: some View {
-        Group {
-            if down {
-                VStack(spacing: -2) {
-                    Capsule().fill(Color.episodeLine).frame(width: 6, height: 20)
-                    Image(systemName: "arrow.down").font(.system(size: 30, weight: .bold)).foregroundStyle(Color.finishLine)
-                }
-            } else {
-                HStack(spacing: -2) {
-                    Capsule().fill(Color.episodeLine).frame(width: 20, height: 6)
-                    Image(systemName: "arrow.right").font(.system(size: 30, weight: .bold)).foregroundStyle(Color.finishLine)
-                }
-            }
-        }
-        .accessibilityHidden(true)
+        Image(systemName: down ? "arrow.down" : "arrow.right")
+            .font(.system(size: 44, weight: .bold))
+            .foregroundStyle(Color.finishLine)
+            .accessibilityHidden(true)
     }
 }
 
@@ -172,6 +168,7 @@ struct HostLaneView: View {
         .frame(height: compact ? 36 : 62)
         .background {
             ZStack {
+                RoundedRectangle(cornerRadius: 10).fill(.background.secondary)   // opaque, so the merge curves read as emerging from behind the lane
                 RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.5))
                 if !compact {
                     WaveformBars(seed: lane == .a ? 3 : 5, color: lane.color)

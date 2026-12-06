@@ -3,7 +3,7 @@
 //  CastSnipTests
 //
 //  Chapter title options in the main window: the same options as the multitrack editor
-//  for a mix from Mix & Open (its notes, topics and transcript reused), and standalone
+//  for a mix from Mix & Finish (its notes, topics and transcript reused), and standalone
 //  (transcribe on demand, notes per audio SHA-256, articles on request, one-click apply,
 //  labels). Synthetic audio, notes and transcripts; no network, speech or language model
 //  (all injected); everything is written to temporary folders.
@@ -101,7 +101,7 @@ struct ChapterTitlesModelTests {
         #expect(editorOptions[0].map(\.source).prefix(4) == [.article, .articleFull, .topic, .topic])
         #expect(editorOptions.allSatisfy { $0.contains { $0.source == .spoken } })
 
-        // Mix & Open
+        // Mix & Finish
         let mix = dir.appendingPathComponent("episode-mix.wav")
         var done = false
         editor.export(.mix(url: mix)) { _ in done = true }

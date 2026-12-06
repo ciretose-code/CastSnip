@@ -7,7 +7,7 @@ CastSnip also edits the two hosts' raw tracks before the metadata step.
 - **Start:** drop both hosts' tracks on the start screen, or choose File → New Multitrack Edit… (⇧⌘N).
 - **Edit:** Remove Silence mutes each track where it is quiet. Remove Fillers finds "um" and "uh" with a small on-device model. Tighten removes time only where both hosts are quiet. Auto Edit runs those three in order. False Starts, Repeats and Flagged Words add suggestions that start switched off.
 - **Review:** every edit is in a list. Jump to it, play it against the original, switch it off or resize it.
-- **Mix & Open:** mixes the edit and opens it in the metadata window for titles, chapters and art. Encode to MP3 from there.
+- **Mix & Finish:** mixes the edit and opens it in the metadata window for titles, chapters and art. Encode to MP3 from there.
 - **Suggestions:** chapter starts, chapter titles, an episode title and a summary, from a transcript made on this Mac and, if you attach them, the episode's notes. Chapter art comes from the linked articles.
 
 ### What leaves your Mac

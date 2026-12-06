@@ -6,7 +6,7 @@
 //  multitrack editor shows (AutoEditChapters' ChapterTitleOptionsBuilder), for any opened
 //  episode file.
 //
-//  - Transcript: a mix from the editor's Mix & Open brings the edit's transcript
+//  - Transcript: a mix from the editor's Mix & Finish brings the edit's transcript
 //    (<mix>.transcript.json); otherwise the file's "Suggest Titles" transcript (cached by
 //    audio SHA-256 in Application Support/AutoEdit/Transcripts), or transcribe on demand.
 //  - Notes: the mix's sidecar brings the editor's notes and each chapter's topic; otherwise

@@ -109,7 +109,7 @@ struct TrackLanesView: View {
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             Button("Reset to 0 dB") { model.setTrackGain(t, dB: 0) }
                 .disabled(model.offsetDB(t) == 0)
-            Text("Added after Level tracks. With Level tracks off, only your gain applies. The leveler's −1 dB peak ceiling applies before your gain. Heard in playback, Mix & Open, and Export.")
+            Text("Added after Level tracks. With Level tracks off, only your gain applies. The leveler's −1 dB peak ceiling applies before your gain. Heard in playback, Mix & Finish, and Export.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .disabled(model.plan == nil || model.isBusy)

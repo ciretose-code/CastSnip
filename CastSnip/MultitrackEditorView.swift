@@ -113,13 +113,13 @@ struct MultitrackEditorView: View {
             chaptersMenu
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            // Split button: a click is the usual next step (Mix & Open); the arrow has the rest.
+            // Split button: a click is the usual next step (Mix & Finish); the arrow has the rest.
             Menu {
                 Button(EditorExportAction.mixAndOpen.title) { perform(.mixAndOpen) }
                 Button(EditorExportAction.exportTracks.title) { perform(.exportTracks) }
-            } label: { Label("Mix & Open", systemImage: "square.and.arrow.up") }
+            } label: { Label("Mix & Finish", systemImage: "square.and.arrow.up") }
             primaryAction: { perform(EditorExportAction.primary) }
-            .help("Mix & Open: mixes the edit and opens it in CastSnip for titles, chapters and art. "
+            .help("Mix & Finish: mixes the edit and opens it in CastSnip for titles, chapters and art. "
                   + "The arrow also exports the two edited tracks for Ferrite.")
             .disabled(model.plan == nil || model.isBusy)
             Button { showsEditList.toggle() } label: { Label("Edit List", systemImage: "sidebar.trailing") }
@@ -246,7 +246,7 @@ struct MultitrackEditorView: View {
             Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
         } primaryAction: { model.detectChapters() }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Open shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
+        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Finish shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
 
@@ -1128,7 +1128,7 @@ private struct ChapterPanel: View {
             }
             Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }
                 .disabled(model.isBusy)
-            Text("⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Open shows them in the chapter list.")
+            Text("⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Finish shows them in the chapter list.")
                 .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }
         .controlSize(.small)
@@ -1164,7 +1164,7 @@ enum EditorExportAction: CaseIterable {
 
     var title: String {
         switch self {
-        case .mixAndOpen: return "Mix & Open in CastSnip"
+        case .mixAndOpen: return "Mix & Finish"
         case .exportTracks: return "Export Edited Tracks…"
         }
     }

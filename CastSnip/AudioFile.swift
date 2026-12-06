@@ -55,7 +55,7 @@ class AudioFile: Identifiable {
         ShowAutofillStore.shared.applyToPodcastIfEmpty(podcast, filename: url.path)
 
         var didMutateOnOpen = false
-        // Mix & Open of an edit already mixed: what was typed on the previous mix comes back
+        // Mix & Finish of an edit already mixed: what was typed on the previous mix comes back
         if let carried = RemixCarryOver.take(for: url) {
             let outcome = carried.apply(to: podcast, newSidecar: try? ChapterSidecar.read(ChapterSidecar.url(forMix: url)))
             carryOverNote = outcome.note

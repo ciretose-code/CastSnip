@@ -27,15 +27,11 @@ CastSnip is two stages: **Edit** (two host tracks are cleaned up and reviewed, t
 ## Design
 
 ### Mac (variant A)
-`StartView` becomes a three-column flow, left to right:
+`StartView` is a two-column grid, always left to right (the Mac never uses the stacked layout), centered horizontally and vertically in the window (scrolls only when the content is larger than the window). The columns are equal width; each row's two cells are equal height.
 
-1. **Edit card** ("Step 1 · Edit", "Edit the host tracks"): copy keeps the existing sentence about removing silence, fillers and long pauses and reviewing every edit. Two lanes, Host A (blue) and Host B (orange), each a dashed drop slot with a faint placeholder waveform. "Choose Tracks…" button. The card is the drop target as today (`HostTracksDropPane.load`); the single-pending-track state (first file dropped, waiting for the second) fills lane A and prompts for lane B.
-2. **Merge + arrow graphic**: two curves from the lanes join into one purple line, then a green arrow into the Finish card. A SwiftUI `Shape` (or Canvas), not an image.
-3. **Finish card** ("Step 2 · Finish", "Get it ready to share"): rows for Chapters, Episode title & summary, Chapter art; ends in an "Encode MP3" chip. Informational, not a button.
-
-Under the flow: **Continue where you left off** under the Edit card (existing saved-edit list, up to 5), and **"Already have a finished mix?"** under the Finish card: the existing single-file drop target (`EmptyPodcastView`) shown compactly, with its Open… button (⌘O).
-
-Lane fill state: when files are chosen, lanes show the filename and a real or placeholder waveform; while only one is dropped, the other lane pulses.
+- **Row 1:** the **Edit card** ("Step 1 · Edit", "Edit the host tracks", Host A and Host B lanes; the card is the two-file drop target, the lanes fill from a single pending drop) and the **Finish card** ("Step 2 · Finish", "Get it ready to share"; two rows: "Episode title & summary", "Chapters & chapter art"; an "Encode MP3" chip). A merge graphic leaves the lanes and an arrow lands on the Finish card.
+- **Row 2:** the **Choose the host tracks** box (dashed, holds "Choose Tracks…" and the waiting-for-the-other-host message) and the **Already have a finished mix?** box (the existing single-file drop and Open…, ⌘O). Same size.
+- **Row 3:** **Continue where you left off**, one card per saved edit (up to 5, hidden when there are none), under the Choose Tracks box.
 
 ### iPad (variant C, adapted)
 iPad's start screen is the Imported library (`ImportedListView`): files are imported, then the user taps Select and checks two for a multitrack edit, or taps one to open in the Finish editor. A pure drop-two-files funnel doesn't fit, so:

@@ -4,7 +4,7 @@
 //
 //  Chapter art in both windows: candidates are found through a fake web (no network), cached,
 //  picked into a kept JPEG, hidden and generated (a fake generator: no keys or Keychain), and
-//  labelled; the editor's pick is undoable and reaches the mix's chapters on Mix & Open.
+//  labelled; the editor's pick is undoable and reaches the mix's chapters on Mix & Finish.
 //
 
 #if os(macOS)
