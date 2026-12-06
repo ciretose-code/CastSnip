@@ -123,6 +123,20 @@ extension CastSnipApp {
 
     // MARK: Lifecycle
 
+    /// The window's open route (see `DocumentLoad.Route`).
+    var padRoute: DocumentLoad.Route {
+        DocumentLoad.Route(document: { DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID) },
+                           setDocument: {
+                               fileURL = $0.fileURL
+                               documentReloadID = $0.reloadID
+                           },
+                           audioFile: podcastAudioFile, drafts: .shared, dialogs: .shared,
+                           remember: { url in
+                               SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
+                               RecentFilesStore.shared.remember(url)
+                           })
+    }
+
     func sceneChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
@@ -161,8 +175,7 @@ extension CastSnipApp {
 
     /// After the system ended the app: reopen the last episode.
     func restoreSession() {
-        SessionRestore.reopenLastEpisode(window: fileURL, audioFile: podcastAudioFile,
-                                         hasMultitrack: workspace.multitrack != nil, open: applyOpen)
+        padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil)
     }
 
     /// Keeps a draft when the episode's edits can't be written into the audio file.
@@ -199,8 +212,15 @@ extension CastSnipApp {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         guard AudioFile.isMP3(source) else { showEncodeOptions(for: source, isSaveAs: true); return }
         confirmSilence { go in
-            guard go, let dest = try? EditDrafts.shared.freeDestination(
-                for: source.deletingPathExtension().lastPathComponent + ".mp3", in: ExportsFolder.url) else { return }
+            guard go else { return }
+            let dest: URL
+            do {
+                dest = try EditDrafts.shared.freeDestination(
+                    for: source.deletingPathExtension().lastPathComponent + ".mp3", in: ExportsFolder.url)
+            } catch {
+                self.podcastAudioFile.errorMessage = error.localizedDescription
+                return
+            }
             if self.write(to: dest, includeTags: true) {
                 RecentFilesStore.shared.remember(dest)
                 self.fileURL = dest

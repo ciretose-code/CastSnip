@@ -5,15 +5,11 @@
 //  Unsaved iPad metadata and chapters are kept per file so they survive a background exit.
 //  A draft records the audio file's identity from the time it loaded. If the file changes,
 //  applying the draft requires confirmation.
+//  Artwork is not kept: applying a draft leaves the loaded cover and chapter art in place.
 //
 
 import Foundation
 import CryptoKit
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
 
 /// One file's unsaved edits.
 struct EditDraft: Codable, Equatable {
@@ -32,8 +28,6 @@ struct EditDraft: Codable, Equatable {
         var endTime: UInt32
         var isHidden: Bool
         var elementID: String
-        var imageDescription: String
-        var image: Data?
     }
 
     var file: FileIdentity
@@ -42,65 +36,40 @@ struct EditDraft: Codable, Equatable {
     var summary: String
     var artist: String
     var year: String
-    var logo: Data?
     var chapters: [ChapterValues]
 
-    init(podcast: Podcast, file: FileIdentity, archive: (PlatformImage) -> Data?,
-         decode: (Data) -> PlatformImage?) throws {
+    init(podcast: Podcast, file: FileIdentity) {
         self.file = file
         title = podcast.title
         episode = podcast.episode
         summary = podcast.summary
         artist = podcast.artist
         year = podcast.year
-        func artwork(_ image: PlatformImage?, named name: String) throws -> Data? {
-            guard let image else { return nil }
-            guard let data = archive(image), decode(data) != nil else { throw DraftArtworkError(name: name) }
-            return data
-        }
-        logo = try artwork(podcast.logo, named: "cover art")
-        chapters = try podcast.chapters.map { chapter in
-            try ChapterValues(title: chapter.title, url: chapter.url, startTime: chapter.startTime,
-                              endTime: chapter.endTime, isHidden: chapter.isHidden, elementID: chapter.elementID,
-                              imageDescription: chapter.imageDescription,
-                              image: artwork(chapter.image, named: "artwork for “\(chapter.title)”"))
+        chapters = podcast.chapters.map { chapter in
+            ChapterValues(title: chapter.title, url: chapter.url, startTime: chapter.startTime,
+                          endTime: chapter.endTime, isHidden: chapter.isHidden, elementID: chapter.elementID)
         }
     }
 
-    private struct DraftArtworkError: LocalizedError {
-        let name: String
-        var errorDescription: String? { "Couldn’t archive the \(name)." }
-    }
-
-    /// The cover art, then each chapter's art, decoded. Nil when any of it can't be decoded.
-    func images(decode: (Data) -> PlatformImage?) -> [PlatformImage?]? {
-        var images: [PlatformImage?] = []
-        for data in [logo] + chapters.map(\.image) {
-            guard let data else {
-                images.append(nil)
-                continue
-            }
-            guard let image = decode(data) else { return nil }
-            images.append(image)
-        }
-        return images
-    }
-
-    /// Replaces the episode's metadata and chapters with the draft's, using `images(decode:)`.
-    func apply(to podcast: Podcast, images: [PlatformImage?]) {
+    /// Replaces the episode's metadata and chapters with the draft's. The cover is left as it is.
+    /// Each chapter keeps the art of the first unused loaded chapter that starts at the same time.
+    func apply(to podcast: Podcast) {
         podcast.title = title
         podcast.episode = episode
         podcast.summary = summary
         podcast.artist = artist
         podcast.year = year
-        podcast.logo = images[0]
         let duration = podcast.durationInMillis ?? 0
-        podcast.chapters = zip(chapters, images.dropFirst()).map { values, image in
+        var loaded = podcast.chapters
+        podcast.chapters = chapters.map { values in
             let chapter = Chapter(title: values.title, url: values.url, startTime: values.startTime,
                                   endTime: values.endTime, podcastDuration: duration, isHidden: values.isHidden)
             chapter.elementID = values.elementID
-            chapter.imageDescription = values.imageDescription
-            chapter.image = image
+            if let index = loaded.firstIndex(where: { $0.startTime == values.startTime }) {
+                let art = loaded.remove(at: index)
+                chapter.image = art.image
+                chapter.imageDescription = art.imageDescription
+            }
             return chapter
         }
     }
@@ -120,26 +89,29 @@ final class EditDrafts {
     static let removalFailedMessage = "Couldn’t remove the saved edits for this episode."
     static let awaitingAnswerReason = "This file changed after your unsaved edits were saved. "
         + "Choose Apply or Discard to edit it. The question comes back when you reopen the file or return to CastSnip."
-    private static let undecodableArtwork = "its artwork couldn’t be decoded"
 
     let folder: URL
     let importedDirectory: URL
     /// Atomic writes leave the previous draft intact if a write fails.
     var writeData: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
-    var archiveImage: (PlatformImage) -> Data? = { $0.archivalRepresentation() }
-    var decodeImage: (Data) -> PlatformImage? = {
-        #if os(iOS)
-        // Reading the pixel data forces the lazy decoder to finish.
-        guard let image = PlatformImage(data: $0), image.cgImage?.dataProvider?.data != nil else { return nil }
-        return image
-        #else
-        PlatformImage(data: $0)
-        #endif
-    }
     var readAttributes: (URL) throws -> [FileAttributeKey: Any] = {
         try FileManager.default.attributesOfItem(atPath: $0.path)
     }
     var removeDraft: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+    /// Whether a draft file exists. Throws when that can't be checked.
+    var draftExists: (URL) throws -> Bool = { url in
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            return true
+        } catch {
+            let underlying = error as NSError
+            guard underlying.domain == NSCocoaErrorDomain,
+                  [CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue].contains(underlying.code) else {
+                throw error
+            }
+            return false
+        }
+    }
     var coordinateWrite: (URL, (URL) -> Void) throws -> Void = { url, write in
         var error: NSError?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &error, byAccessor: write)
@@ -187,6 +159,8 @@ final class EditDrafts {
     private struct Session {
         let id = UUID()
         weak var podcast: Podcast?
+        /// The editor showing `podcast`, whose read-only state belongs to this session.
+        weak var audioFile: AudioFile?
         var url: URL
         var identity: EditDraft.FileIdentity
         var awaitingAnswer: EditDraft?
@@ -218,19 +192,45 @@ final class EditDrafts {
         return folder.appendingPathComponent(digest + ".json")
     }
 
+    /// Names tried before giving up: `name`, `name copy`, … `name copy 999`.
+    private static let copyNameLimit = 1000
+
+    struct NoFreeName: LocalizedError {
+        let name: String
+        var errorDescription: String? {
+            "Couldn’t choose a free name for \(name): saved drafts couldn’t be checked, or every copy name is taken."
+        }
+    }
+
+    /// A name is taken while a draft is kept for it, or while that can't be checked.
+    private func draftReserves(_ url: URL) -> Bool {
+        (try? draftExists(draftURL(for: url))) ?? true
+    }
+
     /// A file in `folder` for a new copy named `name` that has neither an audio file nor a draft:
     /// `name`, then `name copy`, `name copy 2` … (as imports are named).
     func freeDestination(for name: String, in folder: URL) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        var n = 0
-        while true {
+        for n in 0..<Self.copyNameLimit {
             let candidate = folder.appendingPathComponent(ImportedFilesStore.keepBothName(name, n))
-            if !FileManager.default.fileExists(atPath: candidate.path),
-               !FileManager.default.fileExists(atPath: draftURL(for: candidate).path) {
+            if !FileManager.default.fileExists(atPath: candidate.path), !draftReserves(candidate) {
                 return candidate
             }
-            n += 1
         }
+        throw NoFreeName(name: name)
+    }
+
+    /// Moves `file` into `folder` under the first free name. The rename fails instead of replacing
+    /// a file that appeared meanwhile, and the next name is tried.
+    func place(_ file: URL, as name: String, in folder: URL) throws -> URL {
+        for n in 0..<Self.copyNameLimit {
+            let candidate = folder.appendingPathComponent(ImportedFilesStore.keepBothName(name, n))
+            guard !draftReserves(candidate) else { continue }
+            if renamex_np(file.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return candidate }
+            let code = errno
+            guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        }
+        throw NoFreeName(name: name)
     }
 
     func identity(of url: URL) throws -> EditDraft.FileIdentity {
@@ -270,6 +270,11 @@ final class EditDrafts {
         }
         draftRevisions[key] = nil
         if let session, self.key(for: session.url) == key {
+            // The question is moot once its draft is gone.
+            if session.awaitingAnswer != nil, let audioFile = session.audioFile, audioFile.podcast === session.podcast,
+               audioFile.readOnlyReason == Self.awaitingAnswerReason {
+                audioFile.readOnlyReason = nil
+            }
             self.session?.awaitingAnswer = nil
             self.session?.unreadDraft = false
         }
@@ -327,7 +332,7 @@ final class EditDrafts {
             audioFile.readOnlyReason = Self.uncheckedFileMessage
             return .draftNotChecked
         }
-        session = Session(podcast: podcast, url: url, identity: loadedIdentity)
+        session = Session(podcast: podcast, audioFile: audioFile, url: url, identity: loadedIdentity)
         switch stored(for: url) {
         case .none:
             return .none
@@ -335,17 +340,12 @@ final class EditDrafts {
             session?.unreadDraft = true
             return .unreadable(why)
         case .draft(let draft):
-            guard let images = draft.images(decode: decodeImage) else {
-                session?.unreadDraft = true
-                audioFile.readOnlyReason = Self.unreadableDraftMessage(for: url, why: Self.undecodableArtwork)
-                return .unreadable(Self.undecodableArtwork)
-            }
             guard draft.file == loadedIdentity else {
                 session?.awaitingAnswer = draft
                 audioFile.readOnlyReason = Self.awaitingAnswerReason
                 return .confirm
             }
-            put(draft, images: images, on: audioFile)
+            put(draft, on: audioFile)
             return .applied
         }
     }
@@ -400,14 +400,7 @@ final class EditDrafts {
             return
         }
         self.session?.awaitingAnswer = nil
-        guard let images = draft.images(decode: decodeImage) else {
-            self.session?.unreadDraft = true
-            let message = Self.unreadableDraftMessage(for: session.url, why: Self.undecodableArtwork)
-            audioFile.readOnlyReason = message
-            audioFile.errorMessage = message
-            return
-        }
-        put(draft, images: images, on: audioFile)
+        put(draft, on: audioFile)
         audioFile.readOnlyReason = nil
     }
 
@@ -426,8 +419,7 @@ final class EditDrafts {
         }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let draft = try EditDraft(podcast: audioFile.podcast, file: session.identity,
-                                      archive: archiveImage, decode: decodeImage)
+            let draft = EditDraft(podcast: audioFile.podcast, file: session.identity)
             let data = try JSONEncoder().encode(draft)
             try writeData(data, draftURL(for: session.url))
             draftRevisions[key(for: session.url)] = Revision(session: session.id, edit: audioFile.editRevision)
@@ -477,7 +469,7 @@ final class EditDrafts {
             self.session?.url = url
             self.session?.identity = writtenIdentity
         } else {
-            self.session = Session(podcast: audioFile.podcast, url: url, identity: writtenIdentity)
+            self.session = Session(podcast: audioFile.podcast, audioFile: audioFile, url: url, identity: writtenIdentity)
         }
         return SaveResult(tag: tag, resolutionError: failure)
     }
@@ -517,8 +509,8 @@ final class EditDrafts {
         return resolve(for: snapshot.source)
     }
 
-    private func put(_ draft: EditDraft, images: [PlatformImage?], on audioFile: AudioFile) {
-        draft.apply(to: audioFile.podcast, images: images)
+    private func put(_ draft: EditDraft, on audioFile: AudioFile) {
+        draft.apply(to: audioFile.podcast)
         audioFile.selectedChapters = []
         audioFile.markAsModified()
     }

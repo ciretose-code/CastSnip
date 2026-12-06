@@ -319,8 +319,10 @@ enum ExportsFolder {
             let written = try await write(temp)
             let wanted = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)
             // Choose the final name after encoding, using the actual output format.
-            let final = try drafts?.freeDestination(for: wanted.lastPathComponent, in: dir)
-                ?? ImportedFilesStore.freeName(wanted.lastPathComponent, in: dir)
+            if let drafts {
+                return try drafts.place(written, as: wanted.lastPathComponent, in: dir)
+            }
+            let final = ImportedFilesStore.freeName(wanted.lastPathComponent, in: dir)
             try FileManager.default.moveItem(at: written, to: final)
             return final
         } catch {

@@ -4,7 +4,6 @@ import Testing
 #if os(macOS)
 import AppKit
 #else
-import ImageIO
 import UIKit
 #endif
 @testable import CastSnip
@@ -15,6 +14,17 @@ struct EditDraftTests {
         let root: URL
         let imported: URL
         let drafts: EditDrafts
+    }
+
+    /// A window's open state, as the app keeps it.
+    @MainActor
+    private final class Window {
+        var document = DocumentOpenState()
+
+        func route(_ audioFile: AudioFile, drafts: EditDrafts, dialogs: DialogCenter) -> DocumentLoad.Route {
+            DocumentLoad.Route(document: { self.document }, setDocument: { self.document = $0 },
+                               audioFile: audioFile, drafts: drafts, dialogs: dialogs)
+        }
     }
 
     private func sandbox() throws -> Sandbox {
@@ -50,21 +60,25 @@ struct EditDraftTests {
 
     private func tapImported(_ entry: ImportedFile, in store: ImportedFilesStore,
                              audioFile: AudioFile, dialogs: DialogCenter) async throws {
-        var document = DocumentOpenState()
+        let route = Window().route(audioFile, drafts: store.drafts, dialogs: dialogs)
         var selection: Set<URL> = []
-        store.tapEpisode(entry, selecting: false, selection: &selection) { document.open($0) }
-        let url = try #require(document.fileURL)
-        await DocumentLoad.loadEpisode(url, wanted: { document.fileURL }, in: audioFile, drafts: store.drafts, dialogs: dialogs)
+        var load: Task<Void, Never>?
+        store.tapEpisode(entry, selecting: false, selection: &selection) { load = route.open($0) }
+        let task = try #require(load)
+        await task.value
     }
 
     private func reopenSession(_ audioFile: AudioFile, drafts: EditDrafts, dialogs: DialogCenter,
                                defaults: UserDefaults) async throws -> URL {
-        var document = DocumentOpenState()
-        SessionRestore.reopenLastEpisode(window: document.fileURL, audioFile: audioFile,
-                                         hasMultitrack: false, defaults: defaults) { document.open($0) }
-        let url = try #require(document.fileURL)
-        await DocumentLoad.loadEpisode(url, wanted: { document.fileURL }, in: audioFile, drafts: drafts, dialogs: dialogs)
-        return url
+        let window = Window()
+        let load = try #require(window.route(audioFile, drafts: drafts, dialogs: dialogs)
+            .restoreSession(hasMultitrack: false, defaults: defaults))
+        await load.value
+        return try #require(window.document.fileURL)
+    }
+
+    private func openInWindow(_ url: URL, _ audioFile: AudioFile, drafts: EditDrafts, dialogs: DialogCenter) async {
+        await Window().route(audioFile, drafts: drafts, dialogs: dialogs).open(url).value
     }
 
     private func edit(_ file: AudioFile, title: String, chapter: String) {
@@ -91,12 +105,9 @@ struct EditDraftTests {
         alpha.podcast.artist = "Host"
         alpha.podcast.summary = "Episode summary"
         alpha.podcast.year = "2024"
-        alpha.podcast.logo = TestImage.solid(.red, side: 2)
         let chapter = try #require(alpha.podcast.chapters.first)
         chapter.isHidden = true
         chapter.elementID = "chapter-one"
-        chapter.imageDescription = "Chapter art"
-        chapter.image = TestImage.solid(.blue, side: 2)
         #expect(s.drafts.keep(alpha, window: alphaURL) == .written)
 
         let (beta, _) = await open(betaURL, s.drafts)
@@ -115,7 +126,6 @@ struct EditDraftTests {
         #expect(restoredAlpha.podcast.artist == "Host")
         #expect(restoredAlpha.podcast.summary == "Episode summary")
         #expect(restoredAlpha.podcast.year == "2024")
-        #expect(restoredAlpha.podcast.logo != nil)
         #expect(restoredAlpha.podcast.chapters.map(\.title) == ["Alpha chapter"])
         let restoredChapter = try #require(restoredAlpha.podcast.chapters.first)
         #expect(restoredChapter.url == "https://example.com/c")
@@ -123,8 +133,6 @@ struct EditDraftTests {
         #expect(restoredChapter.endTime == 500)
         #expect(restoredChapter.isHidden)
         #expect(restoredChapter.elementID == "chapter-one")
-        #expect(restoredChapter.imageDescription == "Chapter art")
-        #expect(restoredChapter.image != nil)
         #expect(restoredAlpha.selectedChapters.isEmpty)
         #expect(restoredAlpha.hasUnsavedChanges)
         #expect(s.drafts.didLoad(restoredAlpha, from: alphaURL) == .none)
@@ -134,6 +142,46 @@ struct EditDraftTests {
         #expect(restoredBeta.podcast.title == "Beta title")
         #expect(restoredBeta.podcast.chapters.map(\.title) == ["Beta chapter"])
         #expect(restoredBeta.hasUnsavedChanges)
+    }
+
+    @Test func draftsHoldNoArtworkAndApplyingKeepsTheLoadedArt() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let url = try wav("art.wav", in: s.imported)
+        let (file, _) = await open(url, s.drafts)
+        edit(file, title: "Text only", chapter: "Moved chapter")
+        file.podcast.chapters.append(Chapter(title: "Kept start", url: "", startTime: 600,
+                                             endTime: 900, podcastDuration: 1000))
+        file.podcast.logo = TestImage.solid(.red, side: 2)
+        for chapter in file.podcast.chapters {
+            chapter.image = TestImage.solid(.blue, side: 2)
+            chapter.imageDescription = "Draft art"
+        }
+        #expect(s.drafts.keep(file, window: url) == .written)
+        let json = try String(contentsOf: s.drafts.draftURL(for: url), encoding: .utf8)
+        #expect(!json.contains("\"logo\""))
+        #expect(!json.contains("\"image\":"))
+        #expect(!json.contains("imageDescription"))
+
+        let reopened = AudioFile()
+        await reopened.loadPodcast(from: url)
+        let cover = TestImage.solid(.green, side: 2)
+        let loadedArt = TestImage.solid(.yellow, side: 2)
+        let loaded = Chapter(title: "Loaded chapter", url: "", startTime: 600, endTime: 900, podcastDuration: 1000)
+        loaded.image = loadedArt
+        loaded.imageDescription = "Loaded art"
+        reopened.podcast.logo = cover
+        reopened.podcast.chapters = [loaded]
+
+        #expect(s.drafts.didLoad(reopened, from: url) == .applied)
+        #expect(reopened.podcast.title == "Text only")
+        #expect(reopened.podcast.logo === cover)
+        #expect(reopened.hasUnsavedChanges)
+        let chapters = reopened.podcast.chapters.sorted()
+        try #require(chapters.map(\.title) == ["Moved chapter", "Kept start"])
+        #expect(chapters[0].image == nil)
+        #expect(chapters[1].image === loadedArt)
+        #expect(chapters[1].imageDescription == "Loaded art")
     }
 
     @Test func aDraftIsAppliedWhenOpenedFromImportedOrBySessionRestore() async throws {
@@ -175,7 +223,7 @@ struct EditDraftTests {
         try FileManager.default.createDirectory(at: otherDirectory, withIntermediateDirectories: true)
         let otherURL = try wav("gamma.wav", in: otherDirectory)
         let other = AudioFile()
-        await DocumentLoad.loadEpisode(otherURL, wanted: { otherURL }, in: other, drafts: s.drafts, dialogs: dialogs)
+        await openInWindow(otherURL, other, drafts: s.drafts, dialogs: dialogs)
         #expect(other.podcast.title == originalTitle)
         #expect(!other.hasUnsavedChanges)
         #expect(dialogs.current == nil)
@@ -253,6 +301,43 @@ struct EditDraftTests {
         replaced.sessionPlayhead.update(for: restored, seconds: 2.75)
         SessionRestore.save(window: restored, audioFile: replaced, defaults: defaults)
         #expect(SessionRestore.load(defaults: defaults)?.playhead == 2.75)
+    }
+
+    @Test func aRetriedDraftDeletionUnlocksTheEpisodeWaitingForAnswer() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let url = try wav("upsilon.wav", in: s.imported)
+        let (original, _) = await open(url, s.drafts)
+        edit(original, title: "Kept", chapter: "Kept chapter")
+        #expect(s.drafts.keep(original, window: url) == .written)
+
+        let store = ImportedFilesStore(directory: s.imported, drafts: s.drafts)
+        store.freeSpace = { nil }
+        let removeDraft = s.drafts.removeDraft
+        s.drafts.removeDraft = { _ in throw CocoaError(.fileWriteNoPermission) }
+        store.remove(try #require(store.files.first { $0.url == url }))
+        #expect(store.draftDeletionErrors[url] != nil)
+
+        _ = try wav("upsilon.wav", in: s.imported, seconds: 2)
+        store.reload()
+        let listed = try #require(store.files.first { $0.url == url })
+        let file = AudioFile()
+        let dialogs = DialogCenter()
+        try await tapImported(listed, in: store, audioFile: file, dialogs: dialogs)
+        let question = try #require(dialogs.current)
+        dialogs.dismiss(question.id)
+        #expect(file.readOnlyReason == EditDrafts.awaitingAnswerReason)
+
+        s.drafts.removeDraft = removeDraft
+        store.retryDraftDeletion(for: url)
+        #expect(store.draftDeletionErrors.isEmpty)
+        #expect(s.drafts.stored(for: url) == .none)
+        #expect(file.readOnlyReason == nil)
+
+        edit(file, title: "New draft", chapter: "New chapter")
+        #expect(s.drafts.keep(file, window: url) == .written)
+        s.drafts.askAboutChangedFile(file, dialogs: dialogs)
+        #expect(dialogs.current == nil)
     }
 
     @Test func aFailedLoadOrReadErrorKeepsTheDraft() async throws {
@@ -428,7 +513,7 @@ struct EditDraftTests {
         let url = try wav("encode.wav", in: s.imported)
         let file = AudioFile()
         let dialogs = DialogCenter()
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: s.drafts, dialogs: dialogs)
+        await openInWindow(url, file, drafts: s.drafts, dialogs: dialogs)
         edit(file, title: "First", chapter: "First chapter")
         #expect(s.drafts.keep(file, window: url) == .written)
         let first = try #require(s.drafts.encodeSnapshot(for: file, source: url))
@@ -446,7 +531,7 @@ struct EditDraftTests {
         #expect(draftTitle(s.drafts, url) == "Edited while encoding")
 
         let second = try #require(s.drafts.encodeSnapshot(for: file, source: url))
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: s.drafts, dialogs: dialogs)
+        await openInWindow(url, file, drafts: s.drafts, dialogs: dialogs)
         edit(file, title: "Reopened", chapter: "New chapter")
         #expect(s.drafts.keep(file, window: url) == .written)
         #expect(!s.drafts.isCurrent(second, in: file))
@@ -470,7 +555,7 @@ struct EditDraftTests {
 
         let invalidAudio = Data("not MP3 audio".utf8)
         try invalidAudio.write(to: url, options: .atomic)
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: s.drafts, dialogs: DialogCenter())
+        await openInWindow(url, file, drafts: s.drafts, dialogs: DialogCenter())
         #expect(file.podcast.file == nil)
         #expect(throws: EditDrafts.SaveError.episodeUnavailable) {
             try s.drafts.save(file, to: url, includeTags: true)
@@ -500,7 +585,7 @@ struct EditDraftTests {
         #expect(draftTitle(s.drafts, url) == "Kept")
 
         try FileManager.default.moveItem(at: moved, to: url)
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: s.drafts, dialogs: dialogs)
+        await openInWindow(url, file, drafts: s.drafts, dialogs: dialogs)
         #expect(file.podcast.title == "Kept")
         #expect(file.hasUnsavedChanges)
         #expect(dialogs.current == nil)
@@ -544,13 +629,13 @@ struct EditDraftTests {
         #expect(draftTitle(relaunched, url) == "Omicron")
 
         let plain = try wav("plain.wav", in: s.imported)
-        await DocumentLoad.loadEpisode(plain, wanted: { plain }, in: file, drafts: relaunched, dialogs: dialogs)
+        await openInWindow(plain, file, drafts: relaunched, dialogs: dialogs)
         #expect(file.errorMessage?.contains("Couldn’t read the size and date") == true)
         #expect(file.readOnlyReason != nil)
         #expect(dialogs.current == nil)
 
         relaunched.readAttributes = read
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: relaunched, dialogs: dialogs)
+        await openInWindow(url, file, drafts: relaunched, dialogs: dialogs)
         #expect(dialogs.current?.title.hasPrefix("This file changed") == true)
     }
 
@@ -635,6 +720,65 @@ struct EditDraftTests {
         #expect(s.drafts.stored(for: output) == .none)
     }
 
+    @Test func aNameWhoseDraftCantBeCheckedIsTaken() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let exports = s.root.appendingPathComponent("Exports", isDirectory: true)
+        let fresh = exports.appendingPathComponent("fresh.mp3")
+        let freshDraft = s.drafts.draftURL(for: fresh)
+        let draftExists = s.drafts.draftExists
+        s.drafts.draftExists = { url in
+            if url == freshDraft { throw CocoaError(.fileReadNoPermission) }
+            return try draftExists(url)
+        }
+
+        #expect(try s.drafts.freeDestination(for: "fresh.mp3", in: exports).lastPathComponent == "fresh copy.mp3")
+        let output = try await ExportsFolder.writeAtomically(to: fresh, avoidingDrafts: s.drafts) { temp in
+            try Data("audio".utf8).write(to: temp)
+            return temp
+        }
+        #expect(output.lastPathComponent == "fresh copy.mp3")
+
+        s.drafts.draftExists = { _ in throw CocoaError(.fileReadNoPermission) }
+        #expect(throws: EditDrafts.NoFreeName.self) {
+            try s.drafts.freeDestination(for: "other.mp3", in: exports)
+        }
+        let other = exports.appendingPathComponent("other.mp3")
+        await #expect(throws: EditDrafts.NoFreeName.self) {
+            try await ExportsFolder.writeAtomically(to: other, avoidingDrafts: s.drafts) { temp in
+                try Data("audio".utf8).write(to: temp)
+                return temp
+            }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: exports.path) == ["fresh copy.mp3"])
+    }
+
+    @Test func encodedSaveAsTakesTheNextNameWhenAFileAppearsFirst() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let exports = s.root.appendingPathComponent("Exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+        let requested = exports.appendingPathComponent("Late.mp3")
+        let requestedDraft = s.drafts.draftURL(for: requested)
+        let otherAudio = Data("other audio".utf8)
+        let newAudio = Data("new audio".utf8)
+        let draftExists = s.drafts.draftExists
+        s.drafts.draftExists = { url in
+            if url == requestedDraft, !FileManager.default.fileExists(atPath: requested.path) {
+                try otherAudio.write(to: requested)
+            }
+            return try draftExists(url)
+        }
+
+        let output = try await ExportsFolder.writeAtomically(to: requested, avoidingDrafts: s.drafts) { temp in
+            try newAudio.write(to: temp)
+            return temp
+        }
+        #expect(output.lastPathComponent == "Late copy.mp3")
+        #expect(try Data(contentsOf: requested) == otherAudio)
+        #expect(try Data(contentsOf: output) == newAudio)
+    }
+
     @Test func autosaveChecksForReplacementInsideTheCoordinatedWrite() async throws {
         let s = try sandbox()
         defer { try? FileManager.default.removeItem(at: s.root) }
@@ -652,136 +796,6 @@ struct EditDraftTests {
         #expect(s.drafts.keep(file, window: url) == .written)
         #expect(draftTitle(s.drafts, url) == "Old file")
     }
-
-    @Test func unarchivableCoverOrChapterArtLeavesTheCompleteDraftIntact() async throws {
-        let s = try sandbox()
-        defer { try? FileManager.default.removeItem(at: s.root) }
-        let url = try wav("art.wav", in: s.imported)
-        let (file, _) = await open(url, s.drafts)
-        edit(file, title: "First", chapter: "With art")
-        let cover = TestImage.solid(.red, side: 2)
-        let chapterArt = TestImage.solid(.blue, side: 2)
-        file.podcast.logo = cover
-        file.podcast.chapters.first?.image = chapterArt
-        #expect(s.drafts.keep(file, window: url) == .written)
-        let complete = s.drafts.stored(for: url)
-        file.getTitle().wrappedValue = "Second"
-
-        for image in [cover, chapterArt] {
-            s.drafts.archiveImage = { $0 === image ? nil : $0.archivalRepresentation() }
-            if case .failed = s.drafts.keep(file, window: url) {} else { Issue.record("Expected an artwork archive failure") }
-            #expect(s.drafts.stored(for: url) == complete)
-        }
-    }
-
-    @Test func undecodableDraftArtworkIsKeptAndNotApplied() async throws {
-        let s = try sandbox()
-        defer { try? FileManager.default.removeItem(at: s.root) }
-        let url = try wav("pi.wav", in: s.imported)
-        let (file, _) = await open(url, s.drafts)
-        edit(file, title: "Pi", chapter: "Kept chapter")
-        file.podcast.logo = TestImage.solid(.red, side: 2)
-        #expect(s.drafts.keep(file, window: url) == .written)
-        let draftURL = s.drafts.draftURL(for: url)
-        let saved = try Data(contentsOf: draftURL)
-
-        file.getTitle().wrappedValue = "Second"
-        let decode = s.drafts.decodeImage
-        s.drafts.decodeImage = { _ in nil }
-        if case .failed = s.drafts.keep(file, window: url) {} else { Issue.record("Expected an artwork decode failure") }
-        #expect(try Data(contentsOf: draftURL) == saved)
-
-        let store = ImportedFilesStore(directory: s.imported, drafts: s.drafts)
-        store.freeSpace = { nil }
-        let listed = try #require(store.files.first { $0.name == "pi.wav" })
-        let reopened = AudioFile()
-        let dialogs = DialogCenter()
-        try await tapImported(listed, in: store, audioFile: reopened, dialogs: dialogs)
-        #expect(reopened.podcast.title != "Pi")
-        #expect(!reopened.hasUnsavedChanges)
-        #expect(reopened.errorMessage?.contains("couldn’t be read") == true)
-        #expect(reopened.readOnlyReason == reopened.errorMessage)
-        #expect(dialogs.current == nil)
-        #expect(try Data(contentsOf: draftURL) == saved)
-        reopened.markAsModified()
-        if case .failed = s.drafts.keep(reopened, window: listed.url) {} else { Issue.record("Expected the draft write to be blocked") }
-
-        s.drafts.decodeImage = decode
-        let applied = AudioFile()
-        try await tapImported(listed, in: store, audioFile: applied, dialogs: dialogs)
-        #expect(applied.podcast.title == "Pi")
-        #expect(applied.podcast.logo != nil)
-        #expect(applied.readOnlyReason == nil)
-
-        s.drafts.decodeImage = { _ in nil }
-        _ = try wav("pi.wav", in: s.imported, seconds: 2)
-        let changed = AudioFile()
-        try await tapImported(listed, in: store, audioFile: changed, dialogs: dialogs)
-        #expect(dialogs.current == nil)
-        #expect(changed.errorMessage?.contains("couldn’t be read") == true)
-        #expect(changed.readOnlyReason == changed.errorMessage)
-        #expect(try Data(contentsOf: draftURL) == saved)
-
-        s.drafts.decodeImage = decode
-        try await tapImported(listed, in: store, audioFile: changed, dialogs: dialogs)
-        let question = try #require(dialogs.current)
-        let apply = try #require(question.choices.firstIndex { $0.title == "Apply" })
-        s.drafts.decodeImage = { _ in nil }
-        dialogs.answer(apply, for: question.id)
-        #expect(changed.podcast.title != "Pi")
-        #expect(!changed.hasUnsavedChanges)
-        #expect(changed.errorMessage?.contains("couldn’t be read") == true)
-        #expect(changed.readOnlyReason == changed.errorMessage)
-        s.drafts.askAboutChangedFile(changed, dialogs: dialogs)
-        #expect(dialogs.current == nil)
-        #expect(try Data(contentsOf: draftURL) == saved)
-
-        s.drafts.decodeImage = decode
-        try await tapImported(listed, in: store, audioFile: changed, dialogs: dialogs)
-        let retry = try #require(dialogs.current)
-        dialogs.answer(apply, for: retry.id)
-        #expect(changed.podcast.title == "Pi")
-        #expect(changed.readOnlyReason == nil)
-    }
-
-    #if os(iOS)
-    @Test func corruptArtworkPixelsFailDraftValidation() async throws {
-        let s = try sandbox()
-        defer { try? FileManager.default.removeItem(at: s.root) }
-        let url = try wav("cover.wav", in: s.imported)
-        let (file, _) = await open(url, s.drafts)
-        edit(file, title: "Kept title", chapter: "Kept chapter")
-        file.podcast.logo = TestImage.solid(.red, side: 2)
-        #expect(s.drafts.keep(file, window: url) == .written)
-        let draftURL = s.drafts.draftURL(for: url)
-        let saved = try Data(contentsOf: draftURL)
-
-        // The PNG has a valid header and chunk checksums but its IDAT data is invalid.
-        let damaged = try #require(Data(base64Encoded:
-            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVQAAAAAAAAAAAAAAAAAAAAACjEqYgAAAABJRU5ErkJggg=="))
-        let source = try #require(CGImageSourceCreateWithData(damaged as CFData, nil))
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]
-        #expect(properties?[kCGImagePropertyPixelWidth as String] as? Int == 2)
-        #expect(properties?[kCGImagePropertyPixelHeight as String] as? Int == 2)
-
-        s.drafts.archiveImage = { _ in damaged }
-        if case .failed = s.drafts.keep(file, window: url) {} else { Issue.record("Expected corrupt pixels to fail validation") }
-        #expect(try Data(contentsOf: draftURL) == saved)
-
-        var draft = try JSONDecoder().decode(EditDraft.self, from: saved)
-        draft.logo = damaged
-        let unreadable = try JSONEncoder().encode(draft)
-        try unreadable.write(to: draftURL)
-        let reopened = AudioFile()
-        let dialogs = DialogCenter()
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: reopened, drafts: s.drafts, dialogs: dialogs)
-        #expect(reopened.podcast.title != "Kept title")
-        #expect(reopened.podcast.logo == nil)
-        #expect(reopened.readOnlyReason != nil)
-        #expect(dialogs.current == nil)
-        #expect(try Data(contentsOf: draftURL) == unreadable)
-    }
-    #endif
 
     @Test(arguments: [false, true])
     func metadataUndoAndRedoSkipUnavailableEpisodes(replaceEpisode: Bool) {
@@ -829,7 +843,7 @@ struct EditDraftTests {
 
         let file = AudioFile()
         let dialogs = DialogCenter()
-        await DocumentLoad.loadEpisode(url, wanted: { url }, in: file, drafts: s.drafts, dialogs: dialogs)
+        await openInWindow(url, file, drafts: s.drafts, dialogs: dialogs)
         let question = try #require(dialogs.current)
         let discard = try #require(question.choices.firstIndex { $0.title == "Discard" })
         let remove = s.drafts.removeDraft

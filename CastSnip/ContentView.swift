@@ -80,6 +80,9 @@ struct ContentView: View {
             StartView()
         } else if let reason = podcastAudioFile.readOnlyReason {
             readOnlyNotice(reason)
+                // The player's controls are hidden here, so the previous file must not keep playing.
+                // The playhead to restore is consumed when the editor appears.
+                .onAppear { player.load(url: nil) }
         } else {
             editor
         }

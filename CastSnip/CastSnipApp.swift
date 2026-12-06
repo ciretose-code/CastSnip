@@ -51,6 +51,42 @@ enum DocumentLoad {
         }
         drafts.finishLoad(audioFile, window: wanted(), dialogs: dialogs)
     }
+
+    /// The iPad window's open route. Records the open, then loads the file the window is on
+    /// and applies its draft or asks what to do with it.
+    @MainActor
+    struct Route {
+        let document: @MainActor () -> DocumentOpenState
+        let setDocument: @MainActor (DocumentOpenState) -> Void
+        let audioFile: AudioFile
+        let drafts: EditDrafts
+        let dialogs: DialogCenter
+        /// Bookmarks and Recent.
+        var remember: @MainActor (URL) -> Void = { _ in }
+
+        /// The returned task ends once the load and draft check finish.
+        @discardableResult
+        func open(_ url: URL) -> Task<Void, Never> {
+            audioFile.sessionPlayhead.keepOnly(for: url)
+            remember(url)
+            var state = document()
+            state.open(url)
+            setDocument(state)
+            return Task { @MainActor in
+                await DocumentLoad.loadEpisode(url, wanted: { document().fileURL }, in: audioFile,
+                                               drafts: drafts, dialogs: dialogs)
+            }
+        }
+
+        /// After the system ended the app: reopen the last episode at its position.
+        @discardableResult
+        func restoreSession(hasMultitrack: Bool, defaults: UserDefaults = .standard) -> Task<Void, Never>? {
+            var load: Task<Void, Never>?
+            SessionRestore.reopenLastEpisode(window: document().fileURL, audioFile: audioFile,
+                                             hasMultitrack: hasMultitrack, defaults: defaults) { load = open($0) }
+            return load
+        }
+    }
 }
 
 @main
@@ -109,10 +145,12 @@ struct CastSnipApp: App {
                         saveAs: { saveAs() }
                     )
                     releaseChecks.startAutomaticChecks()
-                    #endif
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
                     }
+                    #else
+                    let launchLoad = UITestLaunchArguments().resolvedOpenURL().map { padRoute.open($0) }
+                    #endif
                     #if DEBUG
                     // Developer hook: [-multitrackModel <bundle>] -multitrackTracks <A> <B> [-multitrackAutoEdit]
                     let args = ProcessInfo.processInfo.arguments
@@ -127,15 +165,17 @@ struct CastSnipApp: App {
                         }
                     }
                     #endif
-                    if let url = fileURL {
-                        await loadDocument(url)
-                    }
                     #if os(iOS)
+                    await launchLoad?.value
                     // the last episode comes back unless the launch brought a file (Open in…)
                     try? await Task.sleep(for: LaunchRestoreGate.grace)
                     if pad.restoreGate.shouldRestore(somethingOpen: fileURL != nil || podcastAudioFile.podcast.url != nil
                                                      || workspace.multitrack != nil) {
                         restoreSession()
+                    }
+                    #else
+                    if let url = fileURL {
+                        await loadDocument(url)
                     }
                     #endif
                     #if os(iOS) && DEBUG
@@ -194,12 +234,15 @@ struct CastSnipApp: App {
                     AutofillMemoryView()
                 }
         }
+        #if os(macOS)
+        // On iPad, DocumentLoad.Route starts the load.
         .onChange(of: documentReloadID) {
             guard documentReloadID > 0, let url = fileURL else { return }
             Task {
                 await loadDocument(url)
             }
         }
+        #endif
         .commands {
             #if os(macOS)
             CommandGroup(after: .appInfo) {
@@ -509,15 +552,14 @@ struct CastSnipApp: App {
 
     func applyOpen(_ url: URL) {
         #if os(iOS)
-        podcastAudioFile.sessionPlayhead.keepOnly(for: url)
-        #endif
+        padRoute.open(url)
+        #else
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
         var state = DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID)
         state.open(url)
         fileURL = state.fileURL
         documentReloadID = state.reloadID
-        #if os(macOS)
         NSApp.keyWindow?.representedURL = url
         #endif
     }
