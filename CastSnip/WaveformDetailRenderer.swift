@@ -335,7 +335,9 @@ final class WaveformDetailRenderer {
         lastBakeKey = key
         bakeGeneration += 1
         let token = bakeGeneration
-        let stripPixelWidth = bounds.width * CGFloat(WaveformStripMath.widthInViewports)
+        // Same time→x scale as the live markers and playhead (view width per viewport), so a
+        // strip clamped at the file's ends (shorter than 3 viewports) still lines up with them.
+        let stripPixelWidth = CGFloat(stripWindow.duration / model.viewportDuration) * bounds.width
         let size = CGSize(width: stripPixelWidth, height: bounds.height)
         let markers = Self.markerDTOs(from: model.markers)
         let input = WaveformStripBaker.Input(
@@ -451,15 +453,17 @@ final class WaveformDetailRenderer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contentLayer.frame = bounds
-        if stripDuration > 0, stripPixelWidth > 0 {
-            // Same window as the SwiftUI ruler: clamped `viewportStart`, not hard-centered playhead.
-            let offset = WaveformStripMath.imageOffsetX(
-                visibleStart: model.viewportStart,
-                stripStart: stripStart,
-                stripDuration: stripDuration,
-                stripPixelWidth: stripPixelWidth
+        if stripDuration > 0, stripPixelWidth > 0, model.viewportDuration > 0 {
+            // Place the strip by *time* at the current zoom, exactly where the markers and
+            // playhead are. While a rebake after a zoom is pending the old image is stretched
+            // to the new scale, so the chapter tints never drift from their handles.
+            let pointsPerSecond = width / CGFloat(model.viewportDuration)
+            waveformLayer.frame = CGRect(
+                x: CGFloat(stripStart - model.viewportStart) * pointsPerSecond,
+                y: 0,
+                width: CGFloat(stripDuration) * pointsPerSecond,
+                height: height
             )
-            waveformLayer.frame = CGRect(x: offset, y: 0, width: stripPixelWidth, height: height)
         }
         updateMarkersLayer(width: width, height: height)
         updatePlayheadPath(at: playheadX, height: height)
