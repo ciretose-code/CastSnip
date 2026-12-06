@@ -54,8 +54,8 @@ struct WaveformView: View {
     /// Called when the user clicks or drags in the overview strip; the viewport should recenter.
     var onOverviewSeek: (TimeInterval) -> Void = { _ in }
 
-    /// Called on a pinch: true to zoom in, false to zoom out.
-    var onZoom: (Bool) -> Void = { _ in }
+    /// Continuous zoom: factor > 1 zooms in, around the time under the cursor / fingers (nil = playhead).
+    var onZoom: (Double, TimeInterval?) -> Void = { _, _ in }
 
     private let detailHeight: CGFloat = 56
     private let overviewHeight: CGFloat = 32
@@ -296,7 +296,7 @@ struct WaveformView: View {
     }
 
     #if os(macOS)
-    static let detailHelp = "Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch to zoom"
+    static let detailHelp = "Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch or ⌘-scroll to zoom"
     #else
     static let detailHelp = "Tap to seek · drag to scrub · drag a chapter edge to retime · double-tap to add a chapter · two fingers to pan · pinch to zoom"
     #endif
@@ -390,7 +390,7 @@ extension WaveformView {
         return copy
     }
 
-    func onZoom(_ action: @escaping (Bool) -> Void) -> Self {
+    func onZoom(_ action: @escaping (Double, TimeInterval?) -> Void) -> Self {
         var copy = self
         copy.onZoom = action
         return copy

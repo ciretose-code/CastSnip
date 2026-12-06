@@ -30,6 +30,43 @@ enum ViewportMath {
         return clamp(centeredStart, min: 0, max: duration - viewportDuration)
     }
 
+    /// Smallest zoomed-in window (seconds).
+    static let minZoomDuration: TimeInterval = 0.5
+
+    /// Continuous zoom, shared by the multitrack editor and the Finish waveform.
+    ///
+    /// `factor > 1` zooms in. The window is clamped to 0.5 s … the whole file
+    /// (at least 1 s), and the time under `anchor` keeps its relative x position.
+    static func zoomed(
+        start: TimeInterval,
+        duration: TimeInterval,
+        factor: Double,
+        anchor: TimeInterval,
+        audioDuration: TimeInterval
+    ) -> (start: TimeInterval, duration: TimeInterval) {
+        let newDuration = min(max(minZoomDuration, duration / factor), max(1, audioDuration))
+        let ratio = (anchor - start) / duration
+        let newStart = max(0, min(anchor - ratio * newDuration, max(0, audioDuration - newDuration)))
+        return (newStart, newDuration)
+    }
+
+    /// The whole file in view.
+    static func fitted(audioDuration: TimeInterval) -> (start: TimeInterval, duration: TimeInterval) {
+        (0, max(1, audioDuration))
+    }
+
+    /// Zoom factor for a ⌘-scroll wheel delta.
+    static func scrollZoomFactor(deltaY: Double) -> Double { pow(1.01, deltaY) }
+
+    /// Index of the preset within `epsilon` seconds of `duration`, or nil when off-preset.
+    static func matchingPresetIndex(
+        of duration: TimeInterval,
+        in presets: [TimeInterval],
+        epsilon: TimeInterval = 0.01
+    ) -> Int? {
+        presets.firstIndex { abs($0 - duration) <= epsilon }
+    }
+
     /// Maps a click x-position within the waveform canvas to a seek time.
     ///
     /// - Returns: A time in seconds, or `nil` when `width` or `viewportDuration` is not positive.

@@ -1914,18 +1914,20 @@ final class MultitrackEditorModel {
     // MARK: Viewport
 
     func zoom(by factor: Double, around anchor: Double? = nil) {
-        let a = anchor ?? displayPlayhead
-        let newDuration = min(max(0.5, viewDuration / factor), max(1, displayDuration))
-        let ratio = (a - viewStart) / viewDuration
-        viewDuration = newDuration
-        viewStart = max(0, min(a - ratio * newDuration, max(0, displayDuration - newDuration)))
+        let z = ViewportMath.zoomed(start: viewStart, duration: viewDuration, factor: factor,
+                                    anchor: anchor ?? displayPlayhead, audioDuration: displayDuration)
+        viewDuration = z.duration
+        viewStart = z.start
     }
 
     func pan(by seconds: Double) {
         viewStart = max(0, min(viewStart + seconds, max(0, displayDuration - viewDuration)))
     }
 
-    func zoomToFit() { viewStart = 0; viewDuration = max(1, displayDuration) }
+    func zoomToFit() {
+        let f = ViewportMath.fitted(audioDuration: displayDuration)
+        viewStart = f.start; viewDuration = f.duration
+    }
 
     // MARK: Waveform data
 

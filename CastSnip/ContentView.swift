@@ -28,11 +28,10 @@ struct ContentView: View {
     @State private var inspectorDragStartWidth: Double?
     @StateObject private var player = AudioPlayerManager()
     
-    private let minViewportDuration: TimeInterval = 10
+    private let minViewportDuration: TimeInterval = 10   // initial window before a file loads
     @State private var viewportDuration: TimeInterval = 10
     @State private var viewportStart: TimeInterval = 0
     @State private var viewportOptions: [TimeInterval] = []
-    @State private var selectedViewportIndex: Int = 0
     @State private var suppressViewportUpdateAfterWaveformSeek = false
     /// Set when a selection change comes from the waveform, which already positioned the playhead.
     @State private var suppressSeekOnNextSelection = false
@@ -159,9 +158,6 @@ struct ContentView: View {
                 player.seek(to: min(t, player.duration))
             }
             #endif
-        }
-        .onChange(of: selectedViewportIndex) { _, _ in
-            applySelectedViewport()
         }
         .onChange(of: player.currentTime) { _, newTime in
             updateViewport()
@@ -293,8 +289,8 @@ struct ContentView: View {
                 shouldSnapViewport = true
                 player.seek(to: time)
             }
-            .onZoom { zoomIn in
-                zoom(in: zoomIn)
+            .onZoom { factor, anchor in
+                zoom(by: factor, around: anchor)
             }
             .background(Color(platformColor: .platformTextBackground).opacity(0.4))
 
@@ -340,10 +336,21 @@ struct ContentView: View {
         Divider()
     }
 
+    /// Jump-to presets: the matching one is selected; off-preset (after a pinch) none is.
+    private var selectedPreset: Binding<Int?> {
+        Binding(
+            get: { ViewportMath.matchingPresetIndex(of: viewportDuration, in: viewportOptions) },
+            set: { index in
+                guard let index, viewportOptions.indices.contains(index) else { return }
+                applyPreset(viewportOptions[index])
+            }
+        )
+    }
+
     private var zoomControls: some View {
-        Picker(EditorAccessibility.viewport, selection: $selectedViewportIndex) {
+        Picker(EditorAccessibility.viewport, selection: selectedPreset) {
             ForEach(Array(viewportOptions.enumerated()), id: \.offset) { index, duration in
-                Text("\(Int(duration))s").tag(index)
+                Text("\(Int(duration))s").tag(Optional(index))
             }
         }
         .pickerStyle(.segmented)
@@ -442,13 +449,12 @@ struct ContentView: View {
                 podcastAudioFile.markAsModified()
             }
         }
-        let lastIndex = viewportOptions.count - 1
         return EditorCommands(
             addChapter: { addChapter(atMillis: actionPlayheadMillis) },
             setStartToPlayhead: setStart,
-            zoomIn: selectedViewportIndex > 0 ? { zoom(in: true) } : nil,
-            zoomOut: selectedViewportIndex < lastIndex ? { zoom(in: false) } : nil,
-            zoomToFit: selectedViewportIndex < lastIndex ? { selectedViewportIndex = lastIndex } : nil,
+            zoomIn: player.duration > 0 ? { zoom(by: 2) } : nil,
+            zoomOut: player.duration > 0 ? { zoom(by: 0.5) } : nil,
+            zoomToFit: player.duration > 0 ? { zoomToFit() } : nil,
             isInspectorShown: showInspector,
             toggleInspector: { showInspector.toggle() }
         )
@@ -487,10 +493,37 @@ struct ContentView: View {
         updateViewport()
     }
 
-    private func zoom(in zoomIn: Bool) {
-        guard !viewportOptions.isEmpty else { return }
-        let next = selectedViewportIndex + (zoomIn ? -1 : 1)
-        selectedViewportIndex = min(max(next, 0), viewportOptions.count - 1)
+    /// Continuous zoom, same math as the multitrack editor. Anchors on the time under the
+    /// cursor, or the playhead. Never snaps the window to the playhead.
+    private func zoom(by factor: Double, around anchor: TimeInterval? = nil) {
+        let duration = player.duration
+        guard duration > 0, factor.isFinite, factor > 0 else { return }
+        let z = ViewportMath.zoomed(
+            start: viewportStart,
+            duration: viewportDuration,
+            factor: factor,
+            anchor: anchor ?? player.currentTime,
+            audioDuration: duration
+        )
+        viewportDuration = z.duration
+        viewportStart = z.start
+        viewportFollowDetached = true
+    }
+
+    private func zoomToFit() {
+        let duration = player.duration
+        guard duration > 0 else { return }
+        let f = ViewportMath.fitted(audioDuration: duration)
+        viewportStart = f.start
+        viewportDuration = f.duration
+        viewportFollowDetached = true
+    }
+
+    /// A preset tap: set that duration and snap/center on the playhead.
+    private func applyPreset(_ duration: TimeInterval) {
+        viewportDuration = min(duration, player.duration)
+        shouldSnapViewport = true
+        updateViewport()
     }
 
     private func handleAudioDrop(providers: [NSItemProvider]) -> Bool {
@@ -525,35 +558,18 @@ struct ContentView: View {
         let duration = player.duration
         guard duration > 0 else {
             viewportOptions = []
-            selectedViewportIndex = 0
             return
         }
 
         let baseOptions: [TimeInterval] = [10, 20, 30, 45, 60, 90]
         viewportOptions = baseOptions.filter { $0 <= duration + 0.0001 }
 
-        // Re-select the closest option to the current duration.
-        if let closestIndex = viewportOptions.enumerated().min(by: {
-            abs($0.element - viewportDuration) < abs($1.element - viewportDuration)
-        })?.offset {
-            selectedViewportIndex = closestIndex
-        } else {
-            selectedViewportIndex = 0
+        // New file: open on the preset closest to the current window.
+        if let closest = viewportOptions.min(by: {
+            abs($0 - viewportDuration) < abs($1 - viewportDuration)
+        }) {
+            applyPreset(closest)
         }
-
-        applySelectedViewport()
-    }
-
-    private func applySelectedViewport() {
-        guard !viewportOptions.isEmpty else { return }
-        let clampedIndex = min(max(selectedViewportIndex, 0), viewportOptions.count - 1)
-        selectedViewportIndex = clampedIndex
-
-        let maxViewport = player.duration
-        viewportDuration = min(viewportOptions[clampedIndex], maxViewport)
-
-        shouldSnapViewport = true
-        updateViewport()
     }
 
     private func clampViewportDuration() {
@@ -563,9 +579,8 @@ struct ContentView: View {
             return
         }
 
-        let maxViewport = duration
-        let effectiveMinViewport = min(minViewportDuration, maxViewport)
-        viewportDuration = min(max(viewportDuration, effectiveMinViewport), maxViewport)
+        let maxViewport = max(1, duration)
+        viewportDuration = min(max(viewportDuration, ViewportMath.minZoomDuration), maxViewport)
     }
 
     private func updateViewport() {

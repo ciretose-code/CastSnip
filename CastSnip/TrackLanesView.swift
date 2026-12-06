@@ -595,7 +595,7 @@ private struct LaneInteraction: NSViewRepresentable {
             MainActor.assumeIsolated {
                 if event.modifierFlags.contains(.command) {
                     let anchor = time(convert(event.locationInWindow, from: nil).x)
-                    model.zoom(by: pow(1.01, Double(event.scrollingDeltaY)), around: anchor)
+                    model.zoom(by: ViewportMath.scrollZoomFactor(deltaY: Double(event.scrollingDeltaY)), around: anchor)
                     return
                 }
                 let dx = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) ? event.scrollingDeltaX : event.scrollingDeltaY
