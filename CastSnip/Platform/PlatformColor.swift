@@ -47,6 +47,24 @@ extension PlatformColor {
         #endif
     }
 
+    /// The editor's lane fill (`controlBackgroundColor` / `secondarySystemBackground`).
+    static var platformControlBackground: PlatformColor {
+        #if os(macOS)
+        .controlBackgroundColor
+        #else
+        .secondarySystemBackground
+        #endif
+    }
+
+    /// The editor's ruler fill (`windowBackgroundColor` / `systemBackground`).
+    static var platformWindowBackground: PlatformColor {
+        #if os(macOS)
+        .windowBackgroundColor
+        #else
+        .systemBackground
+        #endif
+    }
+
     /// The background behind text (`textBackgroundColor` / `systemBackground`).
     static var platformTextBackground: PlatformColor {
         #if os(macOS)
