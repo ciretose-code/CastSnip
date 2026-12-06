@@ -27,10 +27,9 @@ struct DocumentOpenState: Equatable {
     }
 }
 
-/// Loading the file the window is on. Opens can overlap and their loads finish in any order,
-/// so after each load this checks that what is loaded is what the window wants, and loads
-/// again until it is. Whichever load finishes last therefore ends on the newest open.
+/// Loads the file requested by the window.
 enum DocumentLoad {
+    /// On Mac, overlapping loads settle on the newest URL, regardless of their completion order.
     @MainActor
     static func settle(_ first: URL, wanted: () -> URL?, loaded: () -> URL?, load: (URL) async -> Void) async {
         var target = first
@@ -40,6 +39,45 @@ enum DocumentLoad {
             // a file that fails to load is not tried twice in a row
             guard let now = wanted(), now != target, loaded() != now else { return }
             target = now
+        }
+    }
+
+    /// The iPad window's open route. Records the open, then loads the file the window is on
+    /// and applies its draft or asks what to do with it.
+    @MainActor
+    struct Route {
+        let document: @MainActor () -> DocumentOpenState
+        let setDocument: @MainActor (DocumentOpenState) -> Void
+        let audioFile: AudioFile
+        let drafts: EditDrafts
+        let dialogs: DialogCenter
+        /// Bookmarks and Recent.
+        var remember: @MainActor (URL) -> Void = { _ in }
+
+        /// The returned task ends once the load and draft check finish.
+        @discardableResult
+        func open(_ url: URL) -> Task<Void, Never> {
+            audioFile.sessionPlayhead.keepOnly(for: url)
+            remember(url)
+            var state = document()
+            state.open(url)
+            setDocument(state)
+            let request = state
+            return Task { @MainActor in
+                // A newer open or a close can replace this request while it is queued or loading.
+                await audioFile.loadPodcast(from: url, whileWanted: { document() == request })
+                guard document() == request else { return }
+                drafts.finishLoad(audioFile, window: url, dialogs: dialogs)
+            }
+        }
+
+        /// After the system ended the app: reopen the last episode at its position.
+        @discardableResult
+        func restoreSession(hasMultitrack: Bool, defaults: UserDefaults = .standard) -> Task<Void, Never>? {
+            var load: Task<Void, Never>?
+            SessionRestore.reopenLastEpisode(window: document().fileURL, audioFile: audioFile,
+                                             hasMultitrack: hasMultitrack, defaults: defaults) { load = open($0) }
+            return load
         }
     }
 }
@@ -100,10 +138,12 @@ struct CastSnipApp: App {
                         saveAs: { saveAs() }
                     )
                     releaseChecks.startAutomaticChecks()
-                    #endif
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
                     }
+                    #else
+                    let launchLoad = UITestLaunchArguments().resolvedOpenURL().map { padRoute.open($0) }
+                    #endif
                     #if DEBUG
                     // Developer hook: [-multitrackModel <bundle>] -multitrackTracks <A> <B> [-multitrackAutoEdit]
                     let args = ProcessInfo.processInfo.arguments
@@ -118,15 +158,17 @@ struct CastSnipApp: App {
                         }
                     }
                     #endif
-                    if let url = fileURL {
-                        await loadDocument(url)
-                    }
                     #if os(iOS)
+                    await launchLoad?.value
                     // the last episode comes back unless the launch brought a file (Open in…)
                     try? await Task.sleep(for: LaunchRestoreGate.grace)
                     if pad.restoreGate.shouldRestore(somethingOpen: fileURL != nil || podcastAudioFile.podcast.url != nil
                                                      || workspace.multitrack != nil) {
                         restoreSession()
+                    }
+                    #else
+                    if let url = fileURL {
+                        await loadDocument(url)
                     }
                     #endif
                     #if os(iOS) && DEBUG
@@ -161,9 +203,13 @@ struct CastSnipApp: App {
                         #endif
                     }
                     Button("Don't Save", role: .destructive) {
+                        #if os(iOS)
+                        Self.leaveWithoutSaving(pendingAction, audioFile: podcastAudioFile, drafts: .shared, perform: perform)
+                        #else
                         if let pendingAction {
                             perform(pendingAction)
                         }
+                        #endif
                         pendingAction = nil
                     }
                     Button("Cancel", role: .cancel) {
@@ -181,12 +227,15 @@ struct CastSnipApp: App {
                     AutofillMemoryView()
                 }
         }
+        #if os(macOS)
+        // On iPad, DocumentLoad.Route starts the load.
         .onChange(of: documentReloadID) {
             guard documentReloadID > 0, let url = fileURL else { return }
             Task {
                 await loadDocument(url)
             }
         }
+        #endif
         .commands {
             #if os(macOS)
             CommandGroup(after: .appInfo) {
@@ -355,6 +404,7 @@ struct CastSnipApp: App {
         #endif
     }
 
+    #if os(macOS)
     /// Loads `url`; if another file was opened meanwhile, loads that one, and keeps going until
     /// what is loaded is what the window is on (see `DocumentLoad`).
     func loadDocument(_ url: URL) async {
@@ -362,6 +412,7 @@ struct CastSnipApp: App {
             await podcastAudioFile.loadPodcast(from: target)
         }
     }
+    #endif
 
     /// The window's content: the editor, plus on iPad the navigation bar (Settings, Undo,
     /// Redo), the Imported list's sheets and the encode progress.
@@ -479,14 +530,27 @@ struct CastSnipApp: App {
         }
     }
 
+    @MainActor
+    static func leaveWithoutSaving(_ action: PendingDocumentAction?, audioFile: AudioFile, drafts: EditDrafts,
+                                   perform: (PendingDocumentAction) -> Void) {
+        guard let action else { return }
+        if drafts.discardEdits(in: audioFile) != nil {
+            audioFile.errorMessage = EditDrafts.removalFailedMessage
+            return
+        }
+        perform(action)
+    }
+
     func applyOpen(_ url: URL) {
+        #if os(iOS)
+        padRoute.open(url)
+        #else
         SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
         RecentFilesStore.shared.remember(url)
         var state = DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID)
         state.open(url)
         fileURL = state.fileURL
         documentReloadID = state.reloadID
-        #if os(macOS)
         NSApp.keyWindow?.representedURL = url
         #endif
     }
@@ -497,6 +561,9 @@ struct CastSnipApp: App {
     }
 
     func applyClose() {
+        #if os(iOS)
+        podcastAudioFile.sessionPlayhead = SessionRestore.Playhead()
+        #endif
         fileURL = nil
         podcastAudioFile.closeDocument()
         #if os(macOS)
@@ -575,9 +642,17 @@ struct CastSnipApp: App {
     /// metadata edits into an MP3 and show no such choice, so the one left over from the last
     /// Encode must not strip the tags.
     @discardableResult
-    func write(to url: URL, includeTags: Bool? = nil, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
+    func write(to url: URL, includeTags: Bool? = nil, autosaving: Bool = false, didSaveTags: (Data) -> Void = { _ in }) -> Bool {
         do {
+            #if os(iOS)
+            let drafts = EditDrafts.shared
+            guard let result = try autosaving ? drafts.autosave(podcastAudioFile, at: url)
+                : drafts.save(podcastAudioFile, to: url, includeTags: includeTags ?? tagging.includeTags) else { return false }
+            if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: .shared) }
+            let tag = result.tag
+            #else
             let tag = try podcastAudioFile.save(to: url, includeTags: includeTags ?? tagging.includeTags)
+            #endif
             didSaveTags(tag)
             #if os(macOS)
             NSApp.keyWindow?.isDocumentEdited = false

@@ -59,7 +59,9 @@ final class ImportedFilesStore {
     nonisolated static let audioExtensions: Set<String> = ["mp3", "wav", "wave", "aif", "aiff", "aifc", "m4a"]
 
     let directory: URL
+    let drafts: EditDrafts
     private(set) var files: [ImportedFile] = []
+    private(set) var draftDeletionErrors: [URL: EditDrafts.ResolutionError] = [:]
     /// Imports whose file is still being read.
     private(set) var importing: [Importing] = []
     @ObservationIgnored private var cancellers: [UUID: () -> Void] = [:]
@@ -75,9 +77,10 @@ final class ImportedFilesStore {
         return values?.volumeAvailableCapacityForImportantUsage
     }
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, drafts: EditDrafts? = nil) {
         self.directory = directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Imported", isDirectory: true)
+        self.drafts = drafts ?? .shared
         reload()
     }
 
@@ -249,10 +252,24 @@ final class ImportedFilesStore {
         }
     }
 
-    /// Deletes an imported file.
+    /// Deletes an imported file and its draft.
     func remove(_ file: ImportedFile) {
-        try? FileManager.default.removeItem(at: file.url)
+        if (try? FileManager.default.removeItem(at: file.url)) != nil {
+            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url)
+        }
         reload()
+    }
+
+    func retryDraftDeletion(for url: URL) {
+        guard let error = draftDeletionErrors[url] else { return }
+        draftDeletionErrors[url] = drafts.retryResolution(error)
+    }
+
+    /// Routes an Imported row tap to the editor or the current selection.
+    func tapEpisode(_ file: ImportedFile, selecting: Bool, selection: inout Set<URL>, open: (URL) -> Void) {
+        guard let url = PadNavigation.tap(file.url, selecting: selecting, selection: &selection) else { return }
+        highlighted = nil
+        open(url)
     }
 
     /// `name`, or `name 2`, `name 3` … when taken.
@@ -290,17 +307,26 @@ enum ExportsFolder {
         return ImportedFilesStore.freeName(name, in: url)
     }
 
+    static func temporaryURL(for destination: URL) -> URL {
+        destination.deletingLastPathComponent()
+            .appendingPathComponent(".partial-\(UUID().uuidString)-\(destination.lastPathComponent)")
+    }
+
     /// Writes through a temporary name in the same folder and moves the result into place, so
     /// a job stopped part-way never leaves a half-written file under the real name.
-    static func writeAtomically(to dest: URL, _ write: (URL) async throws -> URL) async throws -> URL {
+    @MainActor
+    static func writeAtomically(to dest: URL, avoidingDrafts drafts: EditDrafts? = nil,
+                                _ write: (URL) async throws -> URL) async throws -> URL {
         let dir = dest.deletingLastPathComponent()
-        let temp = dir.appendingPathComponent(".partial-\(UUID().uuidString)-\(dest.lastPathComponent)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let temp = temporaryURL(for: dest)
         do {
             let written = try await write(temp)
             let wanted = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)
-            // Never replace a file that is already there. `dest` was free when the job started, but
-            // the writer may have fallen back to another format (whose name was never checked), or
-            // another export may have finished since.
+            // Choose the final name after encoding, using the actual output format.
+            if let drafts {
+                return try drafts.place(written, as: wanted.lastPathComponent, in: dir)
+            }
             let final = ImportedFilesStore.freeName(wanted.lastPathComponent, in: dir)
             try FileManager.default.moveItem(at: written, to: final)
             return final
@@ -318,9 +344,59 @@ enum SessionRestore {
     private static let pathKey = "sessionRestore.path"
     private static let playheadKey = "sessionRestore.playhead"
 
+    /// The current or pending position belongs to one file in the window.
+    struct Playhead {
+        private var url: URL?
+        private var seconds: Double = 0
+        private var needsSeek = false
+
+        mutating func prepare(for url: URL, seconds: Double) {
+            self.url = url.standardizedFileURL
+            self.seconds = max(seconds, 0)
+            needsSeek = true
+        }
+
+        mutating func keepOnly(for url: URL) {
+            if self.url != url.standardizedFileURL { self = Playhead() }
+        }
+
+        func position(for url: URL?) -> Double {
+            url?.standardizedFileURL == self.url ? seconds : 0
+        }
+
+        mutating func consume(for url: URL, duration: Double) -> Double? {
+            guard needsSeek, self.url == url.standardizedFileURL, duration > 0 else { return nil }
+            needsSeek = false
+            seconds = min(seconds, duration)
+            return seconds
+        }
+
+        mutating func update(for url: URL, seconds: Double) {
+            guard !needsSeek else { return }
+            self.url = url.standardizedFileURL
+            self.seconds = max(seconds, 0)
+        }
+    }
+
+    /// Requests the saved episode when the window is empty and holds its position until playback is ready.
+    @MainActor
+    static func reopenLastEpisode(window: URL?, audioFile: AudioFile, hasMultitrack: Bool,
+                                  defaults: UserDefaults = .standard, open: (URL) -> Void) {
+        guard window == nil, audioFile.podcast.url == nil, !hasMultitrack,
+              let last = load(defaults: defaults) else { return }
+        audioFile.sessionPlayhead.prepare(for: last.url, seconds: last.playhead)
+        open(last.url)
+    }
+
     static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard) {
         defaults.set(url?.path, forKey: pathKey)
         defaults.set(playhead, forKey: playheadKey)
+    }
+
+    @MainActor
+    static func save(window: URL?, audioFile: AudioFile, defaults: UserDefaults = .standard) {
+        let url = window ?? audioFile.podcast.url
+        save(url: url, playhead: audioFile.sessionPlayhead.position(for: url), defaults: defaults)
     }
 
     /// After leaving the episode: the file opened instead (from the start), or nothing for Episodes.

@@ -27,6 +27,10 @@ class AudioFile: Identifiable {
     /// After a re-mix: chapters typed on the previous mix that found no place in this one.
     var carryOverNote: String?
     var hasUnsavedChanges = false
+    /// While set, the window shows this reason in place of the editor.
+    var readOnlyReason: String?
+    @ObservationIgnored var sessionPlayhead = SessionRestore.Playhead()
+    @ObservationIgnored private(set) var editRevision: UInt64 = 0
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {
         get { selectedChapters.min() }
@@ -41,10 +45,15 @@ class AudioFile: Identifiable {
     private let logger = Logger(subsystem: "com.castsnip", category: "AudioFile")
     
     @MainActor
-    func loadPodcast(from url: URL) async {
+    func loadPodcast(from url: URL, whileWanted: () -> Bool = { true }) async {
+        guard whileWanted() else { return }
         isLoading = true
         errorMessage = nil
-        podcast = await loadingPodcast(from: url)
+        readOnlyReason = nil
+        let (loaded, markerError) = await loadingPodcast(from: url)
+        guard whileWanted() else { return }
+        podcast = loaded
+        errorMessage = markerError
         
         if podcast.asset == nil {
             errorMessage = "Failed to load audio file. The file may be corrupted or in an unsupported format."
@@ -98,7 +107,7 @@ class AudioFile: Identifiable {
     }
 
     @discardableResult
-    func save(to destination: URL, includeTags: Bool = true) throws -> Data {
+    func save(to destination: URL, includeTags: Bool = true, coordinatedURL: URL? = nil) throws -> Data {
         guard let source = podcast.url else {
             throw ID3WriterError.unreadableSource
         }
@@ -106,7 +115,13 @@ class AudioFile: Identifiable {
         if Self.isMP3(destination), !Self.isMP3(source) {
             throw AudioFileSaveError.needsEncoding
         }
-        let tag = try ID3Writer.write(podcast: podcast, from: source, to: destination, includeTags: includeTags)
+        let tag = try ID3Writer.write(podcast: podcast, from: coordinatedURL ?? source,
+                                      to: coordinatedURL ?? destination, includeTags: includeTags)
+        didSave(to: destination)
+        return tag
+    }
+
+    func didSave(to destination: URL) {
         podcast.url = destination
         if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let size = attributes[.size] as? UInt64 {
@@ -123,7 +138,6 @@ class AudioFile: Identifiable {
             )
         }
         markAsSaved()
-        return tag
     }
 
     func canSaveInPlace(to url: URL?) -> Bool {
@@ -141,6 +155,7 @@ class AudioFile: Identifiable {
     }
     
     func markAsModified() {
+        editRevision += 1
         hasUnsavedChanges = true
     }
     
@@ -153,6 +168,7 @@ class AudioFile: Identifiable {
         selectedChapter = nil
         hasUnsavedChanges = false
         errorMessage = nil
+        readOnlyReason = nil
         isLoading = false
     }
 
@@ -238,7 +254,7 @@ class AudioFile: Identifiable {
         }
     }
     
-    private func loadingPodcast(from url: URL) async -> Podcast {
+    private func loadingPodcast(from url: URL) async -> (Podcast, String?) {
         let pa = Podcast()
         pa.url = url
         pa.file = getFile(from: url)
@@ -271,7 +287,7 @@ class AudioFile: Identifiable {
         
         guard let asset = pa.asset else {
             logger.error("Asset is nil, cannot load metadata")
-            return pa
+            return (pa, nil)
         }
         
         var tocChildIDs: [String]?
@@ -330,12 +346,12 @@ class AudioFile: Identifiable {
             do {
                 pa.chapters = try await AudioMarkerImporter.chapters(from: url, durationMillis: pa.durationInMillis ?? 0)
             } catch {
-                errorMessage = error.localizedDescription
+                return (pa, error.localizedDescription)
             }
             Self.applyChapterLinks(to: pa.chapters, mix: url)
         }
         
-        return pa
+        return (pa, nil)
     }
 }
 

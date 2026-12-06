@@ -75,8 +75,8 @@ enum ID3Writer {
         let chapters = podcast.chapters.sorted()
         var visibleElementIDs: [String] = []
         for (index, chapter) in chapters.enumerated() {
-            let elementID = "chp\(index)"
-            frames.append(chapterFrame(chapter, index: index))
+            let elementID = chapterElementID(at: index)
+            frames.append(chapterFrame(chapter, elementID: elementID))
             if !chapter.isHidden {
                 visibleElementIDs.append(elementID)
             }
@@ -99,6 +99,10 @@ enum ID3Writer {
         tagData(for: podcast) + mpegAudioPayload(from: source)
     }
 
+    static func chapterElementID(at index: Int) -> String {
+        "chp\(index)"
+    }
+
     /// Returns the leading tag bytes written to the destination.
     @discardableResult
     static func write(
@@ -107,6 +111,12 @@ enum ID3Writer {
         to destinationURL: URL,
         includeTags: Bool = true
     ) throws -> Data {
+        try write(from: sourceURL, to: destinationURL, tag: includeTags ? tagData(for: podcast) : Data())
+    }
+
+    /// Writes a tag captured before an asynchronous encode started.
+    @discardableResult
+    static func write(from sourceURL: URL, to destinationURL: URL, tag preparedTag: @autoclosure () -> Data) throws -> Data {
         let source: Data
         do {
             source = try Data(contentsOf: sourceURL)
@@ -119,8 +129,8 @@ enum ID3Writer {
             throw ID3WriterError.noAudioPayload
         }
 
-        let tag = includeTags ? tagData(for: podcast) : Data()
-        let output = includeTags ? tag + audio : audio
+        let tag = preparedTag()
+        let output = tag.isEmpty ? audio : tag + audio
         do {
             try output.write(to: destinationURL, options: .atomic)
         } catch {
@@ -193,9 +203,9 @@ enum ID3Writer {
         return frame("WXXX", body: body)
     }
 
-    private static func chapterFrame(_ chapter: Chapter, index: Int) -> Data {
+    private static func chapterFrame(_ chapter: Chapter, elementID: String) -> Data {
         var body = Data()
-        body.append(contentsOf: "chp\(index)".utf8)
+        body.append(contentsOf: elementID.utf8)
         body.append(0x00)
         body.append(contentsOf: ID3Parser.uint32Bytes(chapter.startTime))
         body.append(contentsOf: ID3Parser.uint32Bytes(chapter.endTime))

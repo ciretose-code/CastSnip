@@ -25,8 +25,10 @@ struct DialogRequest: Identifiable {
     var message: String
     var style: Style = .informational
     var choices: [Choice]
-    /// Called with the index of the chosen button (the last one, Cancel, when dismissed).
+    /// Called with the index of the chosen button (the last one, Cancel, when dismissed and `onDismiss` is nil).
     var answer: (Int) -> Void
+    /// Called instead of `answer` when the alert closes without a button being chosen.
+    var onDismiss: (() -> Void)? = nil
 
     enum Style { case informational, warning }
 }
@@ -79,10 +81,20 @@ final class DialogCenter {
         if current == nil { current = r } else { queue.append(r) }
     }
 
-    func answer(_ index: Int) {
-        guard let r = current else { return }
+    func answer(_ index: Int, for id: UUID) {
+        guard let r = current, r.id == id else { return }
         current = queue.isEmpty ? nil : queue.removeFirst()
         r.answer(index)
+    }
+
+    func dismiss(_ id: UUID) {
+        guard let r = current, r.id == id else { return }
+        guard let onDismiss = r.onDismiss else {
+            answer(r.choices.count - 1, for: id)
+            return
+        }
+        current = queue.isEmpty ? nil : queue.removeFirst()
+        onDismiss()
     }
 }
 
@@ -94,12 +106,17 @@ struct DialogHost: ViewModifier {
         #if os(macOS)
         content
         #else
-        content.alert(center.current?.title ?? "", isPresented: Binding(
-            get: { center.current != nil },
-            set: { shown in if !shown, let r = center.current { center.answer(r.choices.count - 1) } }
-        ), presenting: center.current) { r in
+        let request = center.current
+        content.alert(request?.title ?? "", isPresented: Binding(
+            get: { request != nil && center.current?.id == request?.id },
+            set: { shown in
+                if !shown, let id = request?.id {
+                    Task { @MainActor in center.dismiss(id) }
+                }
+            }
+        ), presenting: request) { r in
             ForEach(Array(r.choices.enumerated()), id: \.offset) { i, c in
-                Button(c.title, role: c.role) { center.answer(i) }
+                Button(c.title, role: c.role) { center.answer(i, for: r.id) }
             }
         } message: { r in
             Text(r.message)
