@@ -122,6 +122,7 @@ final class WaveformDetailRenderer {
     private var stripDuration: TimeInterval = 0
     private var stripPixelWidth: CGFloat = 0
     private var bakeGeneration = 0
+    private var bakeTask: Task<Void, Never>?
     private var lastBakeKey: BakeKey?
     private var displayLink: CADisplayLink?
     private let displayLinkTarget = DisplayLinkProxy()
@@ -150,6 +151,8 @@ final class WaveformDetailRenderer {
         var overviewCount: Int
         var tileKeys: [Int]
         var fine: Bool
+        var fileURL: URL?
+        var peakScale: Float
         var markerIDs: [UUID]
         var markerTimes: [TimeInterval]
         var selectedID: UUID?
@@ -164,6 +167,8 @@ final class WaveformDetailRenderer {
                 && overviewCount == model.overview.count
                 && tileKeys == model.tiles.keys.sorted()
                 && fine == (model.viewportDuration <= WaveformStripBaker.maxFineViewport && model.fileURL != nil)
+                && fileURL == model.fileURL
+                && peakScale == model.peakScale
                 && markerIDs == model.markers.map(\.id)
                 && markerTimes == model.markers.map(\.time)
                 && selectedID == model.markers.first(where: \.isSelected)?.id
@@ -198,6 +203,7 @@ final class WaveformDetailRenderer {
     }
 
     func invalidate() {
+        bakeTask?.cancel()
         stopDisplayLink()
     }
 
@@ -316,6 +322,8 @@ final class WaveformDetailRenderer {
             overviewCount: model.overview.count,
             tileKeys: model.tiles.keys.sorted(),
             fine: model.viewportDuration <= WaveformStripBaker.maxFineViewport && model.fileURL != nil,
+            fileURL: model.fileURL,
+            peakScale: model.peakScale,
             markerIDs: model.markers.map(\.id),
             markerTimes: model.markers.map(\.time),
             selectedID: model.markers.first(where: \.isSelected)?.id,
@@ -348,8 +356,11 @@ final class WaveformDetailRenderer {
         let stripStart = stripWindow.start
         let stripDuration = stripWindow.duration
         let height = bounds.height
-        Task.detached(priority: .userInitiated) {
+        // A newer bake supersedes this one: cancel it so a fine-peak read stops decoding.
+        bakeTask?.cancel()
+        bakeTask = Task.detached(priority: .userInitiated) {
             let image = WaveformStripBaker.bake(input)
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 self?.finishBake(
                     image: image,

@@ -80,6 +80,7 @@ enum WaveformStripBaker {
         guard let reader = try? AudioFilePeakReader(url: url) else { return nil }
         let startFrame = Int64((input.stripStart * reader.sampleRate).rounded())
         let bucketFrames = max(1, Int(input.stripDuration * reader.sampleRate / Double(columns)))
+        // A cancelled bake (a newer pan/zoom superseded it) throws here and stops decoding.
         guard var raw = try? reader.minMaxPeaks(startFrame: startFrame, bucketFrames: bucketFrames, bucketCount: columns) else { return nil }
         let scale = input.peakScale
         raw = raw.map { max(-1, min($0 / scale, 1)) }
@@ -158,6 +159,7 @@ enum WaveformStripBaker {
         var envelope: [Float]?
         if input.stripDuration <= maxFineViewport * WaveformStripMath.widthInViewports {
             envelope = fineColumns(input, columns: columns)
+            if envelope == nil, Task.isCancelled { return nil }
         }
         if envelope == nil {
             let visibleBuckets: [Float]

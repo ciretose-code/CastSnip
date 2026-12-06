@@ -231,10 +231,11 @@ final class AudioFilePeakReader: WaveformPeakReader {
         var out: [Float] = []
         out.reserveCapacity(bucketCount * 2)
         var framesLeft = min(Int64(bucketFrames) * Int64(bucketCount), frameCount - startFrame)
-        var lo: Float = 0, hi: Float = 0
+        var lo = Float.infinity, hi = -Float.infinity
         var filled = 0
 
         while framesLeft > 0 {
+            try Task.checkCancellation()
             let request = AVAudioFrameCount(min(Int64(buffer.frameCapacity), framesLeft))
             try file.read(into: buffer, frameCount: request)
             let read = Int(buffer.frameLength)
@@ -249,7 +250,7 @@ final class AudioFilePeakReader: WaveformPeakReader {
                 offset += take
                 if filled == bucketFrames {
                     out.append(lo); out.append(hi)
-                    lo = 0; hi = 0; filled = 0
+                    lo = .infinity; hi = -.infinity; filled = 0
                 }
             }
         }
@@ -259,7 +260,7 @@ final class AudioFilePeakReader: WaveformPeakReader {
 
     private func minMax(offset: Int, count: Int) -> (Float, Float) {
         guard let channels = buffer.floatChannelData, count > 0 else { return (0, 0) }
-        var lo: Float = 0, hi: Float = 0
+        var lo = Float.infinity, hi = -Float.infinity
         for channel in 0..<Int(buffer.format.channelCount) {
             var a: Float = 0, b: Float = 0
             vDSP_minv(channels[channel] + offset, 1, &a, vDSP_Length(count))
