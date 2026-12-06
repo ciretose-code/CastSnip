@@ -81,6 +81,12 @@ enum EditPalette {
         return (c.r, c.g, c.b, c.a)
     }
     static func track(_ t: Int) -> Color { t == 0 ? trackA : trackB }
+    /// Track colour for text (the gutter label, the file name): system orange is only about
+    /// 2.3:1 on a light background, so B's text uses a deeper orange there (about 4.6:1) and
+    /// the system orange in dark.
+    static func trackText(_ t: Int) -> Color {
+        t == 0 ? trackA : dynamic(light: 0xB35F00, dark: 0xFF9F0A)
+    }
 
     // MARK: Chapters
 
