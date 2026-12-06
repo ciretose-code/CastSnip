@@ -221,6 +221,8 @@ final class EditDrafts {
         /// A draft folder already moved out of place, left to delete.
         fileprivate var aside: URL?
 
+        var draftWasMovedAside: Bool { aside != nil }
+
         var errorDescription: String? {
             "Couldn’t delete the draft for \(url.lastPathComponent): \(cause.localizedDescription)"
         }
@@ -446,14 +448,13 @@ final class EditDrafts {
         return failure
     }
 
+    /// Retires the editing session once the draft is out of place, even if cleanup still needs a retry.
     func discardEdits(in audioFile: AudioFile) -> ResolutionError? {
         guard let session, session.podcast === audioFile.podcast else { return nil }
-        if session.awaitingAnswer == nil, !session.unreadDraft,
-           let error = resolve(for: session.url) {
-            return error
-        }
+        let failure = session.awaitingAnswer == nil && !session.unreadDraft ? resolve(for: session.url) : nil
+        if let failure, !failure.draftWasMovedAside { return failure }
         self.session = nil
-        return nil
+        return failure
     }
 
     func offerResolutionRetry(_ error: ResolutionError, in dialogs: DialogCenter) {
@@ -554,7 +555,10 @@ final class EditDrafts {
             message: "\(session.url.lastPathComponent): Apply puts back your edits. Discard deletes them.",
             style: .warning,
             choices: [.init(title: "Discard", role: .destructive), .init(title: "Apply", role: nil)],
-            answer: { choice in self.answerChangedFile(apply: choice == 1, sessionID: sessionID, audioFile: audioFile) },
+            answer: { [weak dialogs] choice in
+                guard let dialogs else { return }
+                self.answerChangedFile(apply: choice == 1, sessionID: sessionID, audioFile: audioFile, dialogs: dialogs)
+            },
             onDismiss: {
                 if self.session?.id == sessionID { self.session?.question = nil }
             })
@@ -562,16 +566,19 @@ final class EditDrafts {
         dialogs.present(request)
     }
 
-    private func answerChangedFile(apply: Bool, sessionID: UUID, audioFile: AudioFile) {
+    private func answerChangedFile(apply: Bool, sessionID: UUID, audioFile: AudioFile, dialogs: DialogCenter) {
         guard let session, session.id == sessionID, session.podcast === audioFile.podcast,
               let draft = session.awaitingAnswer else { return }
         self.session?.question = nil
         guard apply else {
-            if resolve(for: session.url) == nil {
-                audioFile.readOnlyReason = nil
-            } else {
-                audioFile.errorMessage = Self.removalFailedMessage
+            if let failure = resolve(for: session.url) {
+                guard failure.draftWasMovedAside else {
+                    audioFile.errorMessage = Self.removalFailedMessage
+                    return
+                }
+                offerResolutionRetry(failure, in: dialogs)
             }
+            audioFile.readOnlyReason = nil
             return
         }
         self.session?.awaitingAnswer = nil

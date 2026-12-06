@@ -140,9 +140,9 @@ extension CastSnipApp {
     func sceneChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            // iPadOS may end the app from here: keep what was typed, and where we were.
-            keepUnsavedEdits()
+            // Record the episode and playhead before a draft write that iPadOS may interrupt.
             SessionRestore.save(window: fileURL, audioFile: podcastAudioFile)
+            keepUnsavedEdits()
         case .active:
             EditDrafts.shared.askAboutChangedFile(podcastAudioFile, dialogs: .shared)
             let restarted = BackgroundWork.shared.resumeInterrupted()

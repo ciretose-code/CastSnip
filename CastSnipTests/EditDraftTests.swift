@@ -542,8 +542,9 @@ struct EditDraftTests {
         #expect(s.drafts.stored(for: url) == .none)
         #expect(scratchEntries(s.drafts).count == 1)
 
-        edit(file, title: "Newer", chapter: "Chapter")
-        #expect(s.drafts.keep(file, window: url) == .written)
+        let (reopened, _) = await open(url, s.drafts)
+        edit(reopened, title: "Newer", chapter: "Chapter")
+        #expect(s.drafts.keep(reopened, window: url) == .written)
         #expect(s.drafts.retryResolution(failure) != nil)
         #expect(scratchEntries(s.drafts).count == 1)
 
@@ -1477,6 +1478,81 @@ struct EditDraftTests {
         dialogs.answer(discardAgain, for: again.id)
         #expect(s.drafts.stored(for: url) == .none)
         #expect(file.readOnlyReason == nil)
+    }
+
+    @Test func changedFileDiscardUnlocksTheEditorAndOffersCleanupRetry() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let url = try wav("changed-cleanup.wav", in: s.imported)
+        let (original, _) = await open(url, s.drafts)
+        edit(original, title: "Discarded", chapter: "Chapter")
+        #expect(s.drafts.keep(original, window: url) == .written)
+        _ = try wav("changed-cleanup.wav", in: s.imported, seconds: 2)
+
+        let dialogs = DialogCenter()
+        let file = AudioFile()
+        await openInWindow(url, file, drafts: s.drafts, dialogs: dialogs)
+        let question = try #require(dialogs.current)
+        let discard = try #require(question.choices.firstIndex { $0.title == "Discard" })
+        let remove = s.drafts.removeDraft
+        s.drafts.removeDraft = { url in
+            if url.lastPathComponent.hasPrefix(EditDrafts.scratchPrefix) { throw CocoaError(.fileWriteNoPermission) }
+            try remove(url)
+        }
+
+        dialogs.answer(discard, for: question.id)
+        #expect(file.readOnlyReason == nil)
+        #expect(file.errorMessage == nil)
+        #expect(s.drafts.stored(for: url) == .none)
+        #expect(scratchEntries(s.drafts).count == 1)
+        let retry = try #require(dialogs.current)
+        let retryChoice = try #require(retry.choices.firstIndex { $0.title == "Retry" })
+
+        edit(file, title: "Newer", chapter: "Chapter")
+        #expect(s.drafts.keep(file, window: url) == .written)
+        s.drafts.removeDraft = remove
+        dialogs.answer(retryChoice, for: retry.id)
+        #expect(dialogs.current == nil)
+        #expect(scratchEntries(s.drafts).isEmpty)
+        #expect(draftTitle(s.drafts, url) == "Newer")
+    }
+
+    @Test func dontSaveContinuesPendingNavigationAndOffersCleanupRetry() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let url = try wav("dont-save-cleanup.wav", in: s.imported)
+        let next = try wav("next.wav", in: s.imported)
+        let (file, _) = await open(url, s.drafts)
+        edit(file, title: "Discarded", chapter: "Chapter")
+        #expect(s.drafts.keep(file, window: url) == .written)
+        let remove = s.drafts.removeDraft
+        s.drafts.removeDraft = { url in
+            if url.lastPathComponent.hasPrefix(EditDrafts.scratchPrefix) { throw CocoaError(.fileWriteNoPermission) }
+            try remove(url)
+        }
+
+        let dialogs = DialogCenter()
+        var opened: URL?
+        CastSnipApp.leaveWithoutSaving(.open(next), audioFile: file, drafts: s.drafts, dialogs: dialogs) { action in
+            if case .open(let url) = action { opened = url }
+        }
+        #expect(opened == next)
+        #expect(file.errorMessage == nil)
+        #expect(s.drafts.stored(for: url) == .none)
+        #expect(s.drafts.keep(file, window: url) == .notNeeded)
+        let scratch = scratchEntries(s.drafts)
+        #expect(scratch.count == 1)
+
+        let firstRetry = try #require(dialogs.current)
+        let firstChoice = try #require(firstRetry.choices.firstIndex { $0.title == "Retry" })
+        dialogs.answer(firstChoice, for: firstRetry.id)
+        #expect(scratchEntries(s.drafts) == scratch)
+        let retry = try #require(dialogs.current)
+        let retryChoice = try #require(retry.choices.firstIndex { $0.title == "Retry" })
+        s.drafts.removeDraft = remove
+        dialogs.answer(retryChoice, for: retry.id)
+        #expect(dialogs.current == nil)
+        #expect(scratchEntries(s.drafts).isEmpty)
     }
 
     @Test func dontSaveTreatsAnAlreadyMissingDraftAsRemoved() async throws {
