@@ -136,6 +136,7 @@ private struct FlowStartView: View {
                 Grid(alignment: .top, horizontalSpacing: FlowLayoutMetrics.gap, verticalSpacing: 16) {
                     GridRow {
                         EditCard(pending: $pending).frame(width: column)
+                            .zIndex(1)   // the arrow tip draws over the Finish card
                         FinishCard().frame(width: column)
                     }
                     GridRow {
@@ -287,7 +288,7 @@ private struct ContinueList: View {
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.episodeLine.opacity(0.5)))
                         .contentShape(RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
@@ -312,15 +313,17 @@ private struct EditCard: View {
                 HostLaneView(lane: .a, file: lanes.a, isNext: lanes.nextEmptyLane == .a && pending != nil)
                 HostLaneView(lane: .b, file: lanes.b, isNext: lanes.nextEmptyLane == .b && pending != nil)
             }
-            .overlay(alignment: .trailing) {
-                // from the lanes' edge, across the card padding and the gap, to the Finish card's edge
-                let width = FlowLayoutMetrics.gap + 20
-                HStack(spacing: 0) {
-                    MergeGraphic().frame(width: width - 48)
+            .background(alignment: .trailing) {
+                // Behind the lanes, above the card: straight runs that curve in, starting just under each lane's
+                // right edge, merging in the gap into the green arrow, whose tip lands just inside the Finish card.
+                let behindLanes: CGFloat = 8, curves: CGFloat = 80
+                let total = FlowLayoutMetrics.gap + 24 + behindLanes
+                HStack(spacing: -14) {
+                    MergeGraphic().frame(width: curves).zIndex(1)   // square ends float on top of the arrow's tail
                     FlowArrow()
                 }
-                .frame(width: width, alignment: .leading)
-                .offset(x: width)
+                .frame(width: total, alignment: .leading)
+                .offset(x: total - behindLanes)
             }
         }
         .hostTracksDrop(pending: $pending, cornerRadius: 14)
@@ -382,5 +385,23 @@ private extension View {
     func hostTracksDrop(pending: Binding<URL?>, cornerRadius: CGFloat) -> some View {
         modifier(HostTracksDrop(pending: pending, cornerRadius: cornerRadius))
     }
+}
+#endif
+
+#Preview("Launch page") {
+    StartView()
+        .environment(Workspace())
+        .environment(AudioFile())
+        #if os(macOS)
+        .frame(width: 1180, height: 760)
+        #endif
+}
+
+#if os(macOS)
+#Preview("Launch page, narrow") {
+    StartView()
+        .environment(Workspace())
+        .environment(AudioFile())
+        .frame(width: 900, height: 600)
 }
 #endif
