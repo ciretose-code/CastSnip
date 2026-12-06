@@ -255,8 +255,8 @@ struct MultitrackEditorView: View {
     private var header: some View {
         HStack(spacing: 12) {
             if model.trackURLs.count == 2 {
-                trackControls(0, color: EditPalette.trackA, icon: "a.circle", mute: $model.muteA, solo: $model.soloA)
-                trackControls(1, color: EditPalette.trackB, icon: "b.circle", mute: $model.muteB, solo: $model.soloB)
+                trackControls(0, color: EditPalette.trackText(0), icon: "a.circle", mute: $model.muteA, solo: $model.soloA)
+                trackControls(1, color: EditPalette.trackText(1), icon: "b.circle", mute: $model.muteB, solo: $model.soloB)
             }
             Spacer()
             Toggle(isOn: $model.showTightened) {

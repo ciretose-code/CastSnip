@@ -66,19 +66,27 @@ enum EditPalette {
     static let moved = dynamic(light: 0x515685, dark: 0x9097CA)        // dusky indigo
     /// Inserted room: sand, an empty-space neutral.
     static let room = dynamic(light: 0x90856F, dark: 0xA89D86)
-    /// Solo highlight in the track gutter.
-    static let solo = dynamic(light: 0xBD871C, dark: 0xDEA645)
+    /// Solo highlight in the track gutter: orchid, so it can't be mistaken for the chapter
+    /// palette's amber (pending chapters) or the track colour.
+    static let solo = dynamic(light: 0xB5477F, dark: 0xE283B4)
 
-    /// Track waveforms in the metadata window's colours: A is the
-    /// CastSnip blue of the playing-chapter speaker icon, B is the chapter-palette green.
+    /// Track waveforms: A is the CastSnip blue of the playing-chapter speaker icon, B the launch
+    /// screen's orange for track B (`Lane.b`). B used to be the chapter palette's green, which is
+    /// also the accepted-chapter colour and chapter 2's tint.
     static let trackA = Color.castSnipBlue
-    static let trackB = WaveformView.chapterPalette[1]
+    static let trackB = Color.orange
     /// Track A as RGBA, for off-main CG drawing (the Finish waveform strokes).
     @MainActor static var trackRGBA: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
         let c = WaveformDetailRenderer.rgba(trackA)
         return (c.r, c.g, c.b, c.a)
     }
     static func track(_ t: Int) -> Color { t == 0 ? trackA : trackB }
+    /// Track colour for text (the gutter label, the file name): system orange is only about
+    /// 2.3:1 on a light background, so B's text uses a deeper orange there (about 4.6:1) and
+    /// the system orange in dark.
+    static func trackText(_ t: Int) -> Color {
+        t == 0 ? trackA : dynamic(light: 0xB35F00, dark: 0xFF9F0A)
+    }
 
     // MARK: Chapters
 

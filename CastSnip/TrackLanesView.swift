@@ -51,7 +51,7 @@ struct TrackLanesView: View {
                 let solo = t == 0 ? model.soloA : model.soloB
                 let audible = model.trackGains[t] > 0
                 VStack(spacing: 6) {
-                    Text(laneLabels[t]).font(.caption.bold()).foregroundStyle(EditPalette.track(t))
+                    Text(laneLabels[t]).font(.caption.bold()).foregroundStyle(EditPalette.trackText(t))
                     Button {
                         if NSEvent.modifierFlags.contains(.option) {
                             if t == 0 { model.soloA.toggle() } else { model.soloB.toggle() }
