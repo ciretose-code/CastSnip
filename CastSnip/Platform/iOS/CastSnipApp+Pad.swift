@@ -140,9 +140,9 @@ extension CastSnipApp {
     func sceneChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
-            // iPadOS may end the app from here: keep what was typed, and where we were.
-            keepUnsavedEdits()
+            // Record the episode and playhead before a draft write that iPadOS may interrupt.
             SessionRestore.save(window: fileURL, audioFile: podcastAudioFile)
+            keepUnsavedEdits()
         case .active:
             EditDrafts.shared.askAboutChangedFile(podcastAudioFile, dialogs: .shared)
             let restarted = BackgroundWork.shared.resumeInterrupted()
@@ -178,11 +178,12 @@ extension CastSnipApp {
         padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil)
     }
 
-    /// Keeps a draft when the episode's edits can't be written into the audio file.
+    /// Keeps a draft when the episode's edits can't be written into the audio file. The draft is
+    /// complete on disk before this returns.
     func keepUnsavedEdits() {
         guard podcastAudioFile.hasUnsavedChanges else { return }
         if canAutosave, autosave() { return }
-        if case .failed(let why) = EditDrafts.shared.keep(podcastAudioFile, window: fileURL) {
+        if case .failed(let why) = EditDrafts.shared.keepWhileBackgrounding(podcastAudioFile, window: fileURL) {
             logger.error("Unsaved edits not kept: \(why)")
             podcastAudioFile.errorMessage = "Your unsaved edits couldn't be kept in case CastSnip is closed: \(why) "
                 + "Save them before switching away from CastSnip."

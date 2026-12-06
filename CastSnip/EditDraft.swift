@@ -2,26 +2,34 @@
 //  EditDraft.swift
 //  CastSnip
 //
-//  Unsaved iPad metadata and chapters are kept per file so they survive a background exit.
+//  Unsaved iPad metadata, chapters and artwork are kept per file so they survive a background exit.
 //  A draft records the audio file's identity from the time it loaded. If the file changes,
 //  applying the draft requires confirmation.
-//  Artwork is not kept: applying a draft leaves the loaded cover and chapter art in place.
+//  Each draft is a folder: draft.json and one PNG per picture, named by its SHA-256. A new version is
+//  written in full in a scratch folder, then swapped in with one rename. Drafts from earlier versions
+//  are a single JSON file with text only.
 //
 
 import Foundation
 import CryptoKit
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// One file's unsaved edits.
-struct EditDraft: Codable, Equatable {
+struct EditDraft: Codable, Equatable, Sendable {
     /// The file as it was when the episode finished loading.
-    struct FileIdentity: Codable, Equatable {
+    struct FileIdentity: Codable, Equatable, Sendable {
         /// `Imported/<name>` for a direct import, or the full path for any other file.
         var path: String
         var size: Int64
         var modified: Date
     }
 
-    struct ChapterValues: Codable, Equatable {
+    struct ChapterValues: Codable, Equatable, Sendable {
+        var id: UUID?
         var title: String
         var url: String
         var startTime: UInt32
@@ -29,6 +37,9 @@ struct EditDraft: Codable, Equatable {
         var isHidden: Bool
         var elementID: String
         var sourceIdentity: Chapter.SourceIdentity?
+        var imageDescription: String?
+        /// The SHA-256 of this chapter's picture in the draft folder.
+        var art: String?
     }
 
     var file: FileIdentity
@@ -38,6 +49,15 @@ struct EditDraft: Codable, Equatable {
     var artist: String
     var year: String
     var chapters: [ChapterValues]
+    /// The SHA-256 of the cover picture in the draft folder.
+    var cover: String?
+    /// The draft folder's pictures by SHA-256, each checked against its name. Nil for a text-only
+    /// draft from an earlier version, whose chapters take the loaded chapters' art.
+    var pictures: [String: PlatformImage]?
+
+    private enum CodingKeys: String, CodingKey {
+        case file, title, episode, summary, artist, year, chapters, cover
+    }
 
     init(podcast: Podcast, file: FileIdentity) {
         self.file = file
@@ -47,9 +67,9 @@ struct EditDraft: Codable, Equatable {
         artist = podcast.artist
         year = podcast.year
         chapters = podcast.chapters.map { chapter in
-            ChapterValues(title: chapter.title, url: chapter.url, startTime: chapter.startTime,
+            ChapterValues(id: chapter.id, title: chapter.title, url: chapter.url, startTime: chapter.startTime,
                           endTime: chapter.endTime, isHidden: chapter.isHidden, elementID: chapter.elementID,
-                          sourceIdentity: chapter.sourceIdentity)
+                          sourceIdentity: chapter.sourceIdentity, imageDescription: chapter.imageDescription)
         }
     }
 
@@ -67,20 +87,28 @@ struct EditDraft: Codable, Equatable {
         }
     }
 
-    /// Replaces the episode's metadata and chapters with the draft's. The cover is left as it is.
-    /// Each chapter keeps the art of the loaded chapter it came from.
+    /// Replaces the episode's metadata and chapters with the draft's. A draft with pictures also
+    /// replaces the cover and each chapter's art. A text-only draft leaves the cover in place, and
+    /// each chapter keeps the art of the loaded chapter it came from.
     func apply(to podcast: Podcast) {
         podcast.title = title
         podcast.episode = episode
         podcast.summary = summary
         podcast.artist = artist
         podcast.year = year
+        if let pictures { podcast.logo = cover.flatMap { pictures[$0] } }
         let duration = podcast.durationInMillis ?? 0
         var loaded = podcast.chapters
         podcast.chapters = chapters.map { values in
             let chapter = Chapter(title: values.title, url: values.url, startTime: values.startTime,
-                                  endTime: values.endTime, podcastDuration: duration, isHidden: values.isHidden)
+                                  endTime: values.endTime, podcastDuration: duration, isHidden: values.isHidden,
+                                  id: values.id ?? UUID())
             chapter.elementID = values.elementID
+            if let pictures {
+                chapter.image = values.art.flatMap { pictures[$0] }
+                chapter.imageDescription = values.imageDescription ?? ""
+                return chapter
+            }
             // Older drafts only recorded a source identifier for chapters with an element ID.
             let source = values.sourceIdentity ?? (values.elementID.isEmpty ? nil : .elementID(values.elementID))
             if let source, let index = loaded.firstIndex(where: { $0.sourceIdentity == source }) {
@@ -111,7 +139,7 @@ final class EditDrafts {
 
     let folder: URL
     let importedDirectory: URL
-    /// Atomic writes leave the previous draft intact if a write fails.
+    /// Writes one file of a staged draft.
     var writeData: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
     var readAttributes: (URL) throws -> [FileAttributeKey: Any] = {
         try FileManager.default.attributesOfItem(atPath: $0.path)
@@ -137,20 +165,40 @@ final class EditDrafts {
         if let error { throw error }
     }
 
+    /// The boundaries of staging and publishing a draft. Throwing stops the write at that point.
+    enum WriteStep: Sendable { case picturesStaged, staged, swapped }
+    var writeStep: (WriteStep) throws -> Void = { _ in }
+    /// Lossless bytes for a draft picture.
+    var encodePicture: (PlatformImage) -> Data? = { $0.pngRepresentation() }
+    /// Staging and removed drafts, deleted at launch if a run ended before it could delete them.
+    static let scratchPrefix = ".scratch-"
+    static let draftFileName = "draft.json"
+    /// Reuses files for unchanged picture objects without keeping the pictures alive.
+    private let pictureDigests = NSMapTable<PlatformImage, NSString>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
+
     init(folder: URL, importedDirectory: URL) {
         self.folder = folder
         self.importedDirectory = importedDirectory
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where name.hasPrefix(Self.scratchPrefix) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
     }
 
     enum Stored: Equatable { case none, draft(EditDraft), unreadable(String) }
     enum LoadOutcome: Equatable {
         case none, applied, confirm, unreadable(String), identityUnavailable(String), draftNotChecked
     }
-    enum KeepOutcome: Equatable { case notNeeded, written, failed(String) }
+    enum KeepOutcome: Equatable, Sendable { case notNeeded, written, failed(String) }
 
     fileprivate struct Revision: Equatable {
         let session: UUID
         let edit: UInt64
+
+        func isCovered(by other: Revision) -> Bool {
+            session == other.session && edit <= other.edit
+        }
     }
 
     struct EncodeSnapshot {
@@ -170,6 +218,10 @@ final class EditDrafts {
         fileprivate let revision: Revision?
         fileprivate let cause: Error
         fileprivate var retiredSession: Session?
+        /// A draft folder already moved out of place, left to delete.
+        fileprivate var aside: URL?
+
+        var draftWasMovedAside: Bool { aside != nil }
 
         var errorDescription: String? {
             "Couldn’t delete the draft for \(url.lastPathComponent): \(cause.localizedDescription)"
@@ -219,6 +271,30 @@ final class EditDrafts {
         return folder.appendingPathComponent(digest + ".json")
     }
 
+    /// The folder holding a file's draft.json and pictures.
+    func draftFolder(for url: URL) -> URL {
+        draftURL(for: url).deletingPathExtension().appendingPathExtension("draft")
+    }
+
+    static func digest(of data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func scratchURL() -> URL {
+        folder.appendingPathComponent(Self.scratchPrefix + UUID().uuidString, isDirectory: true)
+    }
+
+    private static func isNoSuchFile(_ error: Error) -> Bool {
+        let underlying = error as NSError
+        return underlying.domain == NSCocoaErrorDomain
+            && [CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue].contains(underlying.code)
+    }
+
+    struct DamagedPicture: LocalizedError {
+        let name: String
+        var errorDescription: String? { "The saved picture \(name) is damaged." }
+    }
+
     struct NoFreeName: LocalizedError {
         let name: String
         var errorDescription: String? {
@@ -229,7 +305,7 @@ final class EditDrafts {
     /// A name is taken while a draft is kept for it, or while that can't be checked.
     private func draftReserves(_ url: URL, name: String) throws -> Bool {
         do {
-            return try draftExists(draftURL(for: url))
+            return try draftExists(draftURL(for: url)) || draftExists(draftFolder(for: url))
         } catch {
             // A problem with one entry reserves its name. A directory error prevents further checks.
             do {
@@ -283,6 +359,14 @@ final class EditDrafts {
     }
 
     func stored(for url: URL) -> Stored {
+        let draftFolder = draftFolder(for: url)
+        do {
+            return .draft(try readDraft(in: draftFolder))
+        } catch let error where !Self.isNoSuchFile(error) || FileManager.default.fileExists(atPath: draftFolder.path) {
+            return .unreadable(error.localizedDescription)
+        } catch {
+            // No draft folder: a text-only draft from an earlier version, or none.
+        }
         do {
             let data = try Data(contentsOf: draftURL(for: url))
             return .draft(try JSONDecoder().decode(EditDraft.self, from: data))
@@ -295,8 +379,33 @@ final class EditDrafts {
         }
     }
 
+    /// Reads a draft folder. Every picture must match its SHA-256 before the draft is returned.
+    private func readDraft(in draftFolder: URL) throws -> EditDraft {
+        let json = try Data(contentsOf: draftFolder.appendingPathComponent(Self.draftFileName))
+        var draft = try JSONDecoder().decode(EditDraft.self, from: json)
+        var pictures: [String: PlatformImage] = [:]
+        for digest in Set([draft.cover] + draft.chapters.map(\.art)).compactMap({ $0 }) {
+            let data = try Data(contentsOf: draftFolder.appendingPathComponent(digest + ".png"))
+            guard Self.digest(of: data) == digest, let picture = PlatformImage(data: data) else {
+                throw DamagedPicture(name: digest + ".png")
+            }
+            pictures[digest] = picture
+        }
+        draft.pictures = pictures
+        return draft
+    }
+
+    /// Puts a staged draft folder in place with one rename. A previous draft is swapped out to `staging`.
+    private func swap(_ staging: URL, into target: URL) throws {
+        let flags = FileManager.default.fileExists(atPath: target.path) ? RENAME_SWAP : RENAME_EXCL
+        guard renamex_np(staging.path, target.path, UInt32(flags)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
     /// Deletes the draft after a tagged Save or Encode, Don't Save, Discard, or file deletion.
-    /// Returns nil when it succeeded, including when there was no draft.
+    /// Returns nil when it succeeded, including when there was no draft. A moved-aside folder that couldn't be deleted is returned as an error.
+    /// The text-only file goes first, so an older draft can't outlive the folder.
     private func resolve(for url: URL) -> ResolutionError? {
         let key = key(for: url)
         do {
@@ -308,13 +417,26 @@ final class EditDrafts {
                 return ResolutionError(url: url, revision: draftRevisions[key], cause: error)
             }
         }
+        let aside = scratchURL()
+        var leftover: ResolutionError?
+        if renamex_np(draftFolder(for: url).path, aside.path, UInt32(RENAME_EXCL)) == 0 {
+            do {
+                try removeDraft(aside)
+            } catch let failure where !Self.isNoSuchFile(failure) {
+                // The draft is no longer in place. Only its moved-aside copy is left to delete.
+                leftover = ResolutionError(url: url, revision: nil, cause: failure, aside: aside)
+            } catch {}
+        } else if errno != ENOENT {
+            let cause = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            return ResolutionError(url: url, revision: draftRevisions[key], cause: cause)
+        }
         draftRevisions[key] = nil
         if let session, self.key(for: session.url) == key {
             session.clearAnswerNotice()
             self.session?.awaitingAnswer = nil
             self.session?.unreadDraft = false
         }
-        return nil
+        return leftover
     }
 
     func importedFileDeleted(at url: URL) -> ResolutionError? {
@@ -326,14 +448,13 @@ final class EditDrafts {
         return failure
     }
 
+    /// Retires the editing session once the draft is out of place, even if cleanup still needs a retry.
     func discardEdits(in audioFile: AudioFile) -> ResolutionError? {
         guard let session, session.podcast === audioFile.podcast else { return nil }
-        if session.awaitingAnswer == nil, !session.unreadDraft,
-           let error = resolve(for: session.url) {
-            return error
-        }
+        let failure = session.awaitingAnswer == nil && !session.unreadDraft ? resolve(for: session.url) : nil
+        if let failure, !failure.draftWasMovedAside { return failure }
         self.session = nil
-        return nil
+        return failure
     }
 
     func offerResolutionRetry(_ error: ResolutionError, in dialogs: DialogCenter) {
@@ -346,13 +467,22 @@ final class EditDrafts {
     }
 
     func retryResolution(_ error: ResolutionError) -> ResolutionError? {
-        guard draftRevisions[key(for: error.url)] == error.revision else { return nil }
-        if var failure = resolve(for: error.url) {
-            failure.retiredSession = error.retiredSession
-            return failure
+        if let aside = error.aside {
+            do {
+                try removeDraft(aside)
+            } catch let failure where !Self.isNoSuchFile(failure) {
+                return error
+            } catch {}
+            return nil
         }
-        error.retiredSession?.clearAnswerNotice()
-        return nil
+        guard draftRevisions[key(for: error.url)] == error.revision else { return nil }
+        var failure = resolve(for: error.url)
+        if failure == nil || failure?.aside != nil {
+            error.retiredSession?.clearAnswerNotice()
+        } else {
+            failure?.retiredSession = error.retiredSession
+        }
+        return failure
     }
 
     // MARK: The editor
@@ -425,7 +555,10 @@ final class EditDrafts {
             message: "\(session.url.lastPathComponent): Apply puts back your edits. Discard deletes them.",
             style: .warning,
             choices: [.init(title: "Discard", role: .destructive), .init(title: "Apply", role: nil)],
-            answer: { choice in self.answerChangedFile(apply: choice == 1, sessionID: sessionID, audioFile: audioFile) },
+            answer: { [weak dialogs] choice in
+                guard let dialogs else { return }
+                self.answerChangedFile(apply: choice == 1, sessionID: sessionID, audioFile: audioFile, dialogs: dialogs)
+            },
             onDismiss: {
                 if self.session?.id == sessionID { self.session?.question = nil }
             })
@@ -433,16 +566,19 @@ final class EditDrafts {
         dialogs.present(request)
     }
 
-    private func answerChangedFile(apply: Bool, sessionID: UUID, audioFile: AudioFile) {
+    private func answerChangedFile(apply: Bool, sessionID: UUID, audioFile: AudioFile, dialogs: DialogCenter) {
         guard let session, session.id == sessionID, session.podcast === audioFile.podcast,
               let draft = session.awaitingAnswer else { return }
         self.session?.question = nil
         guard apply else {
-            if resolve(for: session.url) == nil {
-                audioFile.readOnlyReason = nil
-            } else {
-                audioFile.errorMessage = Self.removalFailedMessage
+            if let failure = resolve(for: session.url) {
+                guard failure.draftWasMovedAside else {
+                    audioFile.errorMessage = Self.removalFailedMessage
+                    return
+                }
+                offerResolutionRetry(failure, in: dialogs)
             }
+            audioFile.readOnlyReason = nil
             return
         }
         self.session?.awaitingAnswer = nil
@@ -455,24 +591,72 @@ final class EditDrafts {
             + "The draft was kept. Reopen the file to try again."
     }
 
-    /// Keeps the loaded episode's unsaved edits when the app goes to the background.
+    /// Keeps the loaded episode's unsaved edits. The new draft folder is written in full beside the
+    /// old one, then swapped in with one rename, so the draft on disk is always one complete version.
     func keep(_ audioFile: AudioFile, window: URL?) -> KeepOutcome {
         guard audioFile.hasUnsavedChanges, !audioFile.isLoading, let session, session.podcast === audioFile.podcast,
-              PadNavigation.autosaveTarget(window: window, loaded: audioFile.podcast.url) != nil,
+              PadNavigation.autosaveTarget(window: window, loaded: audioFile.podcast.url)?.standardizedFileURL
+                == session.url.standardizedFileURL,
               session.awaitingAnswer == nil else { return .notNeeded }
         guard !session.unreadDraft else {
             return .failed("Unsaved edits kept earlier for this file couldn't be read, so they were left as they are.")
         }
+        let target = draftFolder(for: session.url)
+        let staging = scratchURL()
+        // After the swap, staging holds the previous version.
+        defer { try? FileManager.default.removeItem(at: staging) }
+        var staged: [ObjectIdentifier: (picture: PlatformImage, digest: String)] = [:]
+        func stage(_ picture: PlatformImage?) throws -> String? {
+            guard let picture else { return nil }
+            let id = ObjectIdentifier(picture)
+            if let known = staged[id] { return known.digest }
+            if let cached = pictureDigests.object(forKey: picture) as String? {
+                let file = staging.appendingPathComponent(cached + ".png")
+                if !FileManager.default.fileExists(atPath: file.path),
+                   (try? FileManager.default.linkItem(at: target.appendingPathComponent(cached + ".png"), to: file)) != nil,
+                   (try? Data(contentsOf: file)).map(Self.digest(of:)) != cached {
+                    try FileManager.default.removeItem(at: file)
+                }
+                if FileManager.default.fileExists(atPath: file.path) {
+                    staged[id] = (picture, cached)
+                    return cached
+                }
+            }
+            guard let data = encodePicture(picture) else { throw CocoaError(.fileWriteUnknown) }
+            let digest = Self.digest(of: data)
+            let file = staging.appendingPathComponent(digest + ".png")
+            if !FileManager.default.fileExists(atPath: file.path) { try writeData(data, file) }
+            staged[id] = (picture, digest)
+            return digest
+        }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let draft = EditDraft(podcast: audioFile.podcast, file: session.identity)
-            let data = try JSONEncoder().encode(draft)
-            try writeData(data, draftURL(for: session.url))
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            let podcast = audioFile.podcast
+            var draft = EditDraft(podcast: podcast, file: session.identity)
+            draft.cover = try stage(podcast.logo)
+            for (index, chapter) in podcast.chapters.enumerated() {
+                draft.chapters[index].art = try stage(chapter.image)
+            }
+            try writeStep(.picturesStaged)
+            try writeData(JSONEncoder().encode(draft), staging.appendingPathComponent(Self.draftFileName))
+            try writeStep(.staged)
+            try swap(staging, into: target)
             draftRevisions[key(for: session.url)] = Revision(session: session.id, edit: audioFile.editRevision)
+            pictureDigests.removeAllObjects()
+            for entry in staged.values { pictureDigests.setObject(entry.digest as NSString, forKey: entry.picture) }
+            try writeStep(.swapped)
             return .written
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    /// Writes the draft before returning, holding a background task so the system leaves time to finish.
+    func keepWhileBackgrounding(_ audioFile: AudioFile, window: URL?, work: BackgroundWork = .shared) -> KeepOutcome {
+        let job = work.begin("Keeping unsaved edits", cancel: {})
+        defer { work.end(job) }
+        return keep(audioFile, window: window)
     }
 
     /// Autosave must leave drafts awaiting a decision or a successful read alone.
@@ -581,13 +765,16 @@ final class EditDrafts {
     func encodeFinished(_ snapshot: EncodeSnapshot?, written: URL) -> ResolutionError? {
         guard let snapshot, AudioFile.isMP3(written) else { return nil }
         let current = draftRevisions[key(for: snapshot.source)]
-        let covered = current.map { $0.session == snapshot.revision.session && $0.edit <= snapshot.revision.edit } ?? false
+        let covered = current?.isCovered(by: snapshot.revision) ?? false
         guard current == snapshot.previousDraft || covered else { return nil }
         return resolve(for: snapshot.source)
     }
 
     private func put(_ draft: EditDraft, on audioFile: AudioFile) {
         draft.apply(to: audioFile.podcast)
+        // Restored pictures already have files in the draft folder.
+        pictureDigests.removeAllObjects()
+        for (digest, picture) in draft.pictures ?? [:] { pictureDigests.setObject(digest as NSString, forKey: picture) }
         audioFile.selectedChapters = []
         audioFile.markAsModified()
     }
