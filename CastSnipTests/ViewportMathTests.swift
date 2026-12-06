@@ -200,7 +200,7 @@ final class ViewportMathTests: XCTestCase {
     }
 
     func testFollowedStart_WhilePlaying_PlayheadExitsLeft_PagesWithInset() {
-        // Window [40, 60]; time 30 → start = 30 - 0.9*20 = 12
+        // Window [40, 60]; time 30 → start = 30 - 0.1*20 = 28
         let next = ViewportMath.followedStart(
             currentStart: 40,
             currentTime: 30,
@@ -209,19 +209,51 @@ final class ViewportMathTests: XCTestCase {
             isPlaying: true,
             snap: false
         )
-        XCTAssertEqual(next, 12, accuracy: 0.0001)
+        XCTAssertEqual(next, 28, accuracy: 0.0001)
     }
 
-    func testFollowedStart_WhilePlaying_PlayheadOnRightEdge_KeepsCurrentStart() {
+    func testFollowedStart_WhilePlaying_PlayheadPastNinetyFivePercent_Pages() {
+        // Window [10, 30]; 29.5 > 10 + 19 → start = 29.5 - 2
         let next = ViewportMath.followedStart(
-            currentStart: 10,
-            currentTime: 30,
-            duration: 120,
-            viewportDuration: 20,
-            isPlaying: true,
-            snap: false
+            currentStart: 10, currentTime: 29.5, duration: 120,
+            viewportDuration: 20, isPlaying: true, snap: false
         )
-        XCTAssertEqual(next, 10, accuracy: 0.0001)
+        XCTAssertEqual(next, 27.5, accuracy: 0.0001)
+    }
+
+    func testFollowedStart_WhilePlaying_PannedAway_IsPulledBack() {
+        let next = ViewportMath.followedStart(
+            currentStart: 80, currentTime: 30, duration: 120,
+            viewportDuration: 20, isPlaying: true, snap: false
+        )
+        XCTAssertEqual(next, 28, accuracy: 0.0001)
+    }
+
+    func testFollowedStart_NearEnd_ClampsToLastFullWindow() {
+        let next = ViewportMath.followedStart(
+            currentStart: 90, currentTime: 119.5, duration: 120,
+            viewportDuration: 20, isPlaying: true, snap: false
+        )
+        XCTAssertEqual(next, 100, accuracy: 0.0001)
+    }
+
+    func testPagedStart_MatchesEditorRule() {
+        XCTAssertEqual(ViewportMath.pagedStart(currentStart: 10, playhead: 20, viewportDuration: 20), 10)
+        XCTAssertEqual(ViewportMath.pagedStart(currentStart: 10, playhead: 29.01, viewportDuration: 20), 27.01, accuracy: 1e-9)
+        XCTAssertEqual(ViewportMath.pagedStart(currentStart: 10, playhead: 9, viewportDuration: 20), 7, accuracy: 1e-9)
+        XCTAssertEqual(ViewportMath.pagedStart(currentStart: 10, playhead: 1, viewportDuration: 20), 0)
+    }
+
+    func testPanDelta_LineWheelIsTwelveTimesPrecise() throws {
+        let precise = try XCTUnwrap(ViewportMath.panDeltaSeconds(deltaX: 0, deltaY: 3, width: 200, viewportDuration: 20))
+        let wheel = try XCTUnwrap(ViewportMath.panDeltaSeconds(deltaX: 0, deltaY: 3, preciseDeltas: false, width: 200, viewportDuration: 20))
+        XCTAssertEqual(wheel, precise * 12, accuracy: 1e-9)
+    }
+
+    func testCenteredStart_ClampsAtEnds() {
+        XCTAssertEqual(ViewportMath.centeredStart(on: 60, audioDuration: 120, viewportDuration: 20), 50)
+        XCTAssertEqual(ViewportMath.centeredStart(on: 2, audioDuration: 120, viewportDuration: 20), 0)
+        XCTAssertEqual(ViewportMath.centeredStart(on: 119, audioDuration: 120, viewportDuration: 20), 100)
     }
 
     func testFollowedStart_WhenSnapRequested_SnapsEvenIfPaused() {
@@ -246,32 +278,6 @@ final class ViewportMathTests: XCTestCase {
             snap: false
         )
         XCTAssertEqual(next, 12, accuracy: 0.0001)
-    }
-
-    func testFollowedStart_WhenDetachedWhilePlaying_KeepsCurrentStart() {
-        let next = ViewportMath.followedStart(
-            currentStart: 12,
-            currentTime: 40,
-            duration: 120,
-            viewportDuration: 20,
-            isPlaying: true,
-            snap: false,
-            detached: true
-        )
-        XCTAssertEqual(next, 12, accuracy: 0.0001)
-    }
-
-    func testFollowedStart_WhenDetachedAndSnapRequested_Recenters() {
-        let next = ViewportMath.followedStart(
-            currentStart: 12,
-            currentTime: 40,
-            duration: 120,
-            viewportDuration: 20,
-            isPlaying: true,
-            snap: true,
-            detached: true
-        )
-        XCTAssertEqual(next, 30, accuracy: 0.0001)
     }
 
     func testShouldPublishTransport_WhilePlaying_ThrottlesToInterval() {

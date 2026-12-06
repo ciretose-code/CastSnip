@@ -38,9 +38,6 @@ struct ContentView: View {
 
     /// Set to true to snap the viewport immediately on the next `updateViewport()` call.
     @State private var shouldSnapViewport = true
-    /// User panned the waveform. Playback leaves the window there until overview seek,
-    /// chapter jump, zoom, or play is pressed again.
-    @State private var viewportFollowDetached = false
 
     /// Throttled playhead for chapter list / toolbar labels (waveform uses `player.currentTime`).
     @State private var transportPlayheadMillis: UInt32 = 0
@@ -165,8 +162,8 @@ struct ContentView: View {
         }
         .onChange(of: player.isPlaying) { _, playing in
             if playing {
-                viewportFollowDetached = false
-                shouldSnapViewport = true
+                // Same as the editor: no re-center on play; the window pages only
+                // when the playhead is outside it (see `ViewportMath.pagedStart`).
                 updateViewport()
             }
             publishTransportIfNeeded(time: player.currentTime)
@@ -247,7 +244,7 @@ struct ContentView: View {
                 viewportDuration: viewportDuration,
                 currentTime: player.currentTime,
                 isPlaying: player.isPlaying,
-                followsPlayhead: player.isPlaying && !viewportFollowDetached,
+                followsPlayhead: player.isPlaying,
                 markers: WaveformView.makeMarkers(from: chapters, selectedID: podcastAudioFile.selectedChapter?.id),
                 onSeek: { time in
                     player.seek(to: time)
@@ -264,7 +261,6 @@ struct ContentView: View {
                         viewportDuration: viewportDuration
                     )
                     shouldSnapViewport = false
-                    viewportFollowDetached = true
                 }
             )
             .onMarkerMove { id, time in
@@ -286,8 +282,13 @@ struct ContentView: View {
                 addChapter(atMillis: UInt32(max(time, 0) * 1000))
             }
             .onOverviewSeek { time in
-                shouldSnapViewport = true
-                player.seek(to: time)
+                // Like the editor's overview strip: move the window, don't seek.
+                let duration = player.duration
+                guard duration > 0 else { return }
+                viewportStart = ViewportMath.centeredStart(
+                    on: time, audioDuration: duration, viewportDuration: viewportDuration
+                )
+                shouldSnapViewport = false
             }
             .onZoom { factor, anchor in
                 zoom(by: factor, around: anchor)
@@ -506,8 +507,9 @@ struct ContentView: View {
             audioDuration: duration
         )
         viewportDuration = z.duration
-        viewportStart = z.start
-        viewportFollowDetached = true
+        viewportStart = ViewportMath.clampViewportStart(
+            z.start, audioDuration: duration, viewportDuration: z.duration
+        )
     }
 
     private func zoomToFit() {
@@ -516,7 +518,6 @@ struct ContentView: View {
         let f = ViewportMath.fitted(audioDuration: duration)
         viewportStart = f.start
         viewportDuration = f.duration
-        viewportFollowDetached = true
     }
 
     /// A preset tap: set that duration and snap/center on the playhead.
@@ -601,12 +602,10 @@ struct ContentView: View {
             duration: duration,
             viewportDuration: viewportDuration,
             isPlaying: player.isPlaying,
-            snap: snap,
-            detached: viewportFollowDetached
+            snap: snap
         )
         if snap {
             shouldSnapViewport = false
-            viewportFollowDetached = false
         }
     }
 

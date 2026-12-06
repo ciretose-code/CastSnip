@@ -19,6 +19,9 @@ enum KeyboardShortcutsHelp {
     ⌘=     Zoom in
     ⌘-     Zoom out
     ⌘0     Zoom to fit
+           Pinch or ⌘-scroll to zoom around the cursor
+           ← / →  Pan the waveform by a quarter of the window (click it first)
+           Multitrack editor: = / + / - zoom, ⌘0 fit, ← / → pan
     ⌥⌘I    Show / hide inspector (edit list in the multitrack editor)
 
     Playback

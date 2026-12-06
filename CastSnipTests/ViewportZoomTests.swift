@@ -36,3 +36,16 @@ struct ViewportZoomTests {
         #expect(ViewportMath.matchingPresetIndex(of: 31.2, in: p) == nil)
     }
 }
+
+struct WaveformColumnTests {
+    @Test func symmetricColumnsTakeTheMaxPerColumn() {
+        let cols = WaveformStripBaker.symmetricColumns(from: [0.1, 0.9, 0.2, 0.3], count: 2)
+        #expect(cols == [-0.9, 0.9, -0.3, 0.3])
+    }
+
+    @Test func symmetricColumnsRepeatBucketsWhenZoomedIn() {
+        let cols = WaveformStripBaker.symmetricColumns(from: [0.5], count: 4)
+        #expect(cols.count == 8)
+        #expect(cols.allSatisfy { abs($0) == 0.5 })
+    }
+}

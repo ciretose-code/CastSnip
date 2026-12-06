@@ -91,6 +91,12 @@ enum ViewportMath {
         return target
     }
 
+    /// Points per line for non-precise (wheel) scroll deltas.
+    static let lineScrollPoints: Double = 12
+
+    /// Arrow-key pan: this fraction of the window per press.
+    static let arrowPanFraction: Double = 0.25
+
     /// Converts a scroll delta (points) into seconds of viewport pan.
     /// A positive delta yields a negative time delta so the waveform follows the gesture.
     ///
@@ -103,6 +109,7 @@ enum ViewportMath {
         deltaX: Double,
         deltaY: Double = 0,
         shift: Bool = false,
+        preciseDeltas: Bool = true,
         width: Double,
         viewportDuration: TimeInterval
     ) -> TimeInterval? {
@@ -116,7 +123,9 @@ enum ViewportMath {
             axis = deltaX
         }
         guard axis != 0 else { return nil }
-        return -axis * (viewportDuration / width)
+        // Line-based wheels (USB / Magic Mouse) report lines, not points: x12, as in the editor.
+        let points = preciseDeltas ? axis : axis * lineScrollPoints
+        return -points * (viewportDuration / width)
     }
 
     /// Clamps a proposed viewport start so a pan cannot move before 0 or past the last full window.
@@ -174,25 +183,33 @@ enum ViewportMath {
     /// The waveform uses the full display-link rate; these UIs stay cheaper.
     static let transportPublishInterval: TimeInterval = 0.1
 
-    /// Fraction of the viewport duration used as playhead inset after a page.
-    static let pageInsetFraction: Double = 0.1
+    /// The editor's playback-follow rule (`MultitrackEditorModel.tick`): when the playhead
+    /// passes 95% of the window or falls off the left edge, the window moves so the playhead
+    /// sits 10% in. Not clamped to the file end (the editor never did); callers that can't
+    /// draw past the end clamp afterwards.
+    static func pagedStart(
+        currentStart: TimeInterval,
+        playhead: TimeInterval,
+        viewportDuration: TimeInterval
+    ) -> TimeInterval {
+        if playhead > currentStart + viewportDuration * 0.95 || playhead < currentStart {
+            return max(0, playhead - viewportDuration * 0.1)
+        }
+        return currentStart
+    }
 
-    /// Next viewport start while the playhead advances through a fixed window.
+    /// Next viewport start for Finish.
     ///
-    /// When `snap` is requested the viewport hard-centers on `currentTime`.
-    /// A user pan sets `detached`: playback keeps the window where they put it
-    /// until an explicit snap (overview seek, chapter jump, zoom, or pressing
-    /// play). While playing and not detached, the window stays put while the
-    /// playhead is inside it and pages when the playhead leaves (inset by
-    /// `pageInsetFraction`). When paused without a snap, the existing start is kept.
+    /// `snap` hard-centers on `currentTime` (preset tap, chapter jump). While playing the
+    /// editor's paging rule applies, so a pan that leaves the playhead outside the window is
+    /// pulled back on the next update. When paused the window stays where it is.
     static func followedStart(
         currentStart: TimeInterval,
         currentTime: TimeInterval,
         duration: TimeInterval,
         viewportDuration: TimeInterval,
         isPlaying: Bool,
-        snap: Bool,
-        detached: Bool = false
+        snap: Bool
     ) -> TimeInterval {
         if snap {
             return viewportStart(
@@ -201,35 +218,19 @@ enum ViewportMath {
                 viewportDuration: viewportDuration
             )
         }
-        if detached || !isPlaying {
-            return clampViewportStart(
-                currentStart,
-                audioDuration: duration,
-                viewportDuration: viewportDuration
-            )
-        }
-        guard viewportDuration > 0 else { return currentStart }
-        let windowStart = clampViewportStart(
-            currentStart,
-            audioDuration: duration,
-            viewportDuration: viewportDuration
-        )
-        let windowEnd = windowStart + viewportDuration
-        if currentTime >= windowStart, currentTime <= windowEnd {
-            return windowStart
-        }
-        if currentTime > windowEnd {
-            return clampViewportStart(
-                currentTime - pageInsetFraction * viewportDuration,
-                audioDuration: duration,
-                viewportDuration: viewportDuration
-            )
+        guard isPlaying, viewportDuration > 0 else {
+            return clampViewportStart(currentStart, audioDuration: duration, viewportDuration: viewportDuration)
         }
         return clampViewportStart(
-            currentTime - (1 - pageInsetFraction) * viewportDuration,
+            pagedStart(currentStart: currentStart, playhead: currentTime, viewportDuration: viewportDuration),
             audioDuration: duration,
             viewportDuration: viewportDuration
         )
+    }
+
+    /// Window start that centers `time` (overview click / drag): moves the window, not the playhead.
+    static func centeredStart(on time: TimeInterval, audioDuration: TimeInterval, viewportDuration: TimeInterval) -> TimeInterval {
+        clampViewportStart(time - viewportDuration / 2, audioDuration: audioDuration, viewportDuration: viewportDuration)
     }
 
     /// Whether throttled transport UI (chapter list, time readout) should refresh.
@@ -281,6 +282,15 @@ enum ViewportMath {
         let major = niceRulerIntervals.last { $0 <= label / 2 + 1e-9 } ?? label
         let half = niceRulerIntervals.last { $0 <= major / 2 + 1e-9 } ?? major
         return RulerTickIntervals(half: half, major: major, label: label)
+    }
+
+    /// Ruler / editor clock text: `m:ss` or `h:mm:ss`, with tenths when asked.
+    static func clock(_ seconds: Double, tenths: Bool = false) -> String {
+        let s = max(0, seconds)
+        let whole = Int(s)
+        let base = whole >= 3600 ? String(format: "%d:%02d:%02d", whole / 3600, whole / 60 % 60, whole % 60)
+                                 : String(format: "%d:%02d", whole / 60, whole % 60)
+        return tenths ? base + String(format: ".%d", Int((s - Double(whole)) * 10)) : base
     }
 
     private static func clamp<T: Comparable>(_ value: T, min: T, max: T) -> T {

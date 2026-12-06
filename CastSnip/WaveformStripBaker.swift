@@ -37,6 +37,54 @@ enum WaveformStripBaker {
         var overviewBucketDuration: TimeInterval
         var tiles: [Int: [Float]]
         var markers: [MarkerDTO]
+        /// When set (tight zooms), per-pixel-column min/max is read straight from this file
+        /// instead of upsampling 0.1 s tiles. `peakScale` is the overview's raw maximum.
+        var fineURL: URL?
+        var peakScale: Float = 0
+        /// Waveform stroke colour, like the editor's lane colour.
+        var stroke: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) = (0.4, 0.4, 0.4, 0.85)
+    }
+
+    /// Windows up to this wide read per-column peaks from the file; wider ones use the tiles/overview.
+    nonisolated static let maxFineViewport: TimeInterval = 30
+
+    /// One (min, max) pair per pixel column, from 0…1 magnitude buckets (symmetric).
+    nonisolated static func symmetricColumns(from buckets: [Float], count columns: Int) -> [Float] {
+        guard columns > 0, !buckets.isEmpty else { return [] }
+        let perColumn = Double(buckets.count) / Double(columns)
+        var out = [Float](repeating: 0, count: columns * 2)
+        for c in 0..<columns {
+            let first = min(Int(floor(Double(c) * perColumn)), buckets.count - 1)
+            let last = min(max(first + 1, Int(floor(Double(c + 1) * perColumn))), buckets.count)
+            let peak = buckets[first..<last].max() ?? 0
+            out[2 * c] = -peak
+            out[2 * c + 1] = peak
+        }
+        return out
+    }
+
+    private final class FineCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var key: String?
+        private var value: [Float] = []
+        func get(_ k: String) -> [Float]? { lock.lock(); defer { lock.unlock() }; return key == k ? value : nil }
+        func set(_ k: String, _ v: [Float]) { lock.lock(); key = k; value = v; lock.unlock() }
+    }
+    private nonisolated static let fineCache = FineCache()
+
+    /// Raw min/max per column for the strip, normalized to the overview scale (-1…1).
+    nonisolated static func fineColumns(_ input: Input, columns: Int) -> [Float]? {
+        guard let url = input.fineURL, input.peakScale > 0, columns > 0, input.stripDuration > 0 else { return nil }
+        let key = "\(url.path)|\(input.stripStart)|\(input.stripDuration)|\(columns)|\(input.peakScale)"
+        if let hit = fineCache.get(key) { return hit }
+        guard let reader = try? AudioFilePeakReader(url: url) else { return nil }
+        let startFrame = Int64((input.stripStart * reader.sampleRate).rounded())
+        let bucketFrames = max(1, Int(input.stripDuration * reader.sampleRate / Double(columns)))
+        guard var raw = try? reader.minMaxPeaks(startFrame: startFrame, bucketFrames: bucketFrames, bucketCount: columns) else { return nil }
+        let scale = input.peakScale
+        raw = raw.map { max(-1, min($0 / scale, 1)) }
+        fineCache.set(key, raw)
+        return raw
     }
 
     /// Vertical bar for one amplitude sample in strip coordinates (y grows downward).
@@ -106,45 +154,50 @@ enum WaveformStripBaker {
             ctx.fill(rect)
         }
 
-        let visibleBuckets: [Float]
-        if stripDuration <= WaveformPeakStore.maxDetailWindow {
-            visibleBuckets = WaveformSampling.viewportPeaks(
-                overview: input.overview,
-                overviewBucketDuration: input.overviewBucketDuration,
-                tiles: input.tiles,
-                tileDuration: WaveformPeakStore.tileDuration,
-                detailBucketDuration: WaveformPeakStore.detailBucketDuration,
-                start: stripStart,
-                end: stripStart + stripDuration
-            )
-        } else {
-            visibleBuckets = WaveformSampling.samplesForViewport(
-                samples: input.overview,
-                audioDuration: audioDuration,
-                viewportStart: stripStart,
-                viewportDuration: stripDuration,
-                bucketDuration: input.overviewBucketDuration
-            )
+        let columns = max(1, Int(floor(width)))
+        var envelope: [Float]?
+        if input.stripDuration <= maxFineViewport * WaveformStripMath.widthInViewports {
+            envelope = fineColumns(input, columns: columns)
+        }
+        if envelope == nil {
+            let visibleBuckets: [Float]
+            if stripDuration <= WaveformPeakStore.maxDetailWindow {
+                visibleBuckets = WaveformSampling.viewportPeaks(
+                    overview: input.overview,
+                    overviewBucketDuration: input.overviewBucketDuration,
+                    tiles: input.tiles,
+                    tileDuration: WaveformPeakStore.tileDuration,
+                    detailBucketDuration: WaveformPeakStore.detailBucketDuration,
+                    start: stripStart,
+                    end: stripStart + stripDuration
+                )
+            } else {
+                visibleBuckets = WaveformSampling.samplesForViewport(
+                    samples: input.overview,
+                    audioDuration: audioDuration,
+                    viewportStart: stripStart,
+                    viewportDuration: stripDuration,
+                    bucketDuration: input.overviewBucketDuration
+                )
+            }
+            envelope = symmetricColumns(from: visibleBuckets, count: columns)
         }
 
-        if !visibleBuckets.isEmpty {
-            let targetBarCount = max(1, Int(floor(width)))
-            let bars = WaveformSampling.downsample(buckets: visibleBuckets, maxBars: targetBarCount)
-            let barWidth = width / CGFloat(bars.count)
-            ctx.setFillColor(PlatformColor.platformLabel.withAlphaComponent(0.55).cgColor)
-
-            for (index, sample) in bars.enumerated() {
-                let x = CGFloat(index) * barWidth
-                let rect = amplitudeBarRect(
-                    sample: sample,
-                    x: x,
-                    barWidth: barWidth,
-                    height: height
-                )
-                let radius = amplitudeBarCornerRadius(for: rect)
-                ctx.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
-                ctx.fillPath()
+        // The editor's style: one vertical min/max stroke per pixel column.
+        if let p = envelope, !p.isEmpty {
+            let mid = height / 2
+            let half = height / 2 - 2
+            let colWidth = width / CGFloat(columns)
+            ctx.setStrokeColor(CGColor(red: input.stroke.r, green: input.stroke.g, blue: input.stroke.b, alpha: input.stroke.a))
+            ctx.setLineWidth(max(1, colWidth))
+            for c in 0..<min(columns, p.count / 2) {
+                let lo = CGFloat(p[2 * c]), hi = CGFloat(p[2 * c + 1])
+                let x = (CGFloat(c) + 0.5) * colWidth
+                // y grows downward: max is above the midline
+                ctx.move(to: CGPoint(x: x, y: mid - min(1, hi) * half))
+                ctx.addLine(to: CGPoint(x: x, y: mid - max(-1, lo) * half + 0.5))
             }
+            ctx.strokePath()
         }
 
         return ctx.makeImage()

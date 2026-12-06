@@ -83,6 +83,19 @@ final class WaveformDetailSurface: NSView {
 
     override var isFlipped: Bool { true }
 
+    // Arrow keys pan by 25% of the window, like the editor. The surface takes focus on click.
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        let plain = event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+        guard plain, event.keyCode == 123 || event.keyCode == 124 else {
+            super.keyDown(with: event)
+            return
+        }
+        let step = renderer.model.viewportDuration * ViewportMath.arrowPanFraction
+        onViewportPan?(event.keyCode == 123 ? -step : step)
+    }
+
     override func layout() {
         super.layout()
         renderer.layout(bounds: bounds)
@@ -104,6 +117,7 @@ final class WaveformDetailSurface: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         let loc = convert(event.locationInWindow, from: nil)
         dragModeDecided = false
         renderer.dragMarkerID = nil
@@ -157,6 +171,7 @@ final class WaveformDetailSurface: NSView {
             deltaX: Double(event.scrollingDeltaX),
             deltaY: Double(event.scrollingDeltaY),
             shift: event.modifierFlags.contains(.shift),
+            preciseDeltas: event.hasPreciseScrollingDeltas,
             width: Double(bounds.width),
             viewportDuration: renderer.model.viewportDuration
         ) else { return }

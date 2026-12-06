@@ -152,6 +152,17 @@ protocol WaveformPeakReader: AnyObject {
     /// Peaks of up to `bucketCount` consecutive buckets of `bucketFrames` frames, starting at
     /// `startFrame`. Returns fewer buckets when the audio ends; the last may be partial.
     func peaks(startFrame: Int64, bucketFrames: Int, bucketCount: Int) throws -> [Float]
+    /// Interleaved (min, max) pairs for the same buckets, in raw sample units (-1…1) across all
+    /// channels. This is the per-pixel-column envelope the multitrack editor draws.
+    func minMaxPeaks(startFrame: Int64, bucketFrames: Int, bucketCount: Int) throws -> [Float]
+}
+
+extension WaveformPeakReader {
+    /// Readers without signed data fall back to a symmetric envelope.
+    func minMaxPeaks(startFrame: Int64, bucketFrames: Int, bucketCount: Int) throws -> [Float] {
+        try peaks(startFrame: startFrame, bucketFrames: bucketFrames, bucketCount: bucketCount)
+            .flatMap { [-$0, $0] }
+    }
 }
 
 /// Reads peaks from an audio file in large chunks, using Accelerate for each bucket's peak.
@@ -210,6 +221,52 @@ final class AudioFilePeakReader: WaveformPeakReader {
             peaks.append(bucketPeak)
         }
         return peaks
+    }
+
+    func minMaxPeaks(startFrame: Int64, bucketFrames: Int, bucketCount: Int) throws -> [Float] {
+        guard bucketFrames > 0, bucketCount > 0, startFrame < frameCount else { return [] }
+        if file.framePosition != startFrame {
+            file.framePosition = startFrame
+        }
+        var out: [Float] = []
+        out.reserveCapacity(bucketCount * 2)
+        var framesLeft = min(Int64(bucketFrames) * Int64(bucketCount), frameCount - startFrame)
+        var lo: Float = 0, hi: Float = 0
+        var filled = 0
+
+        while framesLeft > 0 {
+            let request = AVAudioFrameCount(min(Int64(buffer.frameCapacity), framesLeft))
+            try file.read(into: buffer, frameCount: request)
+            let read = Int(buffer.frameLength)
+            guard read > 0 else { break }
+            framesLeft -= Int64(read)
+            var offset = 0
+            while offset < read {
+                let take = min(bucketFrames - filled, read - offset)
+                let (a, b) = minMax(offset: offset, count: take)
+                lo = min(lo, a); hi = max(hi, b)
+                filled += take
+                offset += take
+                if filled == bucketFrames {
+                    out.append(lo); out.append(hi)
+                    lo = 0; hi = 0; filled = 0
+                }
+            }
+        }
+        if filled > 0 { out.append(lo); out.append(hi) }
+        return out
+    }
+
+    private func minMax(offset: Int, count: Int) -> (Float, Float) {
+        guard let channels = buffer.floatChannelData, count > 0 else { return (0, 0) }
+        var lo: Float = 0, hi: Float = 0
+        for channel in 0..<Int(buffer.format.channelCount) {
+            var a: Float = 0, b: Float = 0
+            vDSP_minv(channels[channel] + offset, 1, &a, vDSP_Length(count))
+            vDSP_maxv(channels[channel] + offset, 1, &b, vDSP_Length(count))
+            lo = min(lo, a); hi = max(hi, b)
+        }
+        return (lo, hi)
     }
 
     /// Loudest absolute sample across all channels.

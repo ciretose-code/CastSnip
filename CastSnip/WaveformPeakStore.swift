@@ -29,6 +29,8 @@ final class WaveformPeakStore {
     private(set) var tiles: [Int: [Float]] = [:]
     /// Raw overview maximum, used to put detail tiles on the same scale.
     private var scale: Float = 0
+    /// The overview's raw maximum (what normalized peaks are divided by).
+    var peakScale: Float { scale }
 
     var overviewBucketDuration: TimeInterval {
         overview.isEmpty ? 0 : duration / Double(overview.count)

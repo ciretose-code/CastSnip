@@ -404,11 +404,7 @@ final class MultitrackEditorModel {
     }
 
     static func clock(_ seconds: Double, tenths: Bool = false) -> String {
-        let s = max(0, seconds)
-        let whole = Int(s)
-        let base = whole >= 3600 ? String(format: "%d:%02d:%02d", whole / 3600, whole / 60 % 60, whole % 60)
-                                 : String(format: "%d:%02d", whole / 60, whole % 60)
-        return tenths ? base + String(format: ".%d", Int((s - Double(whole)) * 10)) : base
+        ViewportMath.clock(seconds, tenths: tenths)
     }
 
     func seconds(_ frame: Int64) -> Double { Double(frame) / rate }
@@ -1894,9 +1890,7 @@ final class MultitrackEditorModel {
         if !player.isPlaying { stop(); return }
         // keep the playhead in view
         let d = displayPlayhead
-        if d > viewStart + viewDuration * 0.95 || d < viewStart {
-            viewStart = max(0, d - viewDuration * 0.1)
-        }
+        viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: d, viewportDuration: viewDuration)
         // Check which edit to keep in view about four times per second.
         if playheadEditCountdown > 0 {
             playheadEditCountdown -= 1
