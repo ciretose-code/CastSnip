@@ -336,6 +336,9 @@ struct ContentPassEditorTests {
         model.saveReviewNow()
         let cleared = try ReviewLog.read(url)
         try #require(cleared.records.isEmpty && cleared.silenceApplied == false && cleared.tightenApplied == false)
+        // Done with this model: a debounced autosave from it landing later would overwrite the
+        // review log (same sources, same file) with the cleared state, under the models below.
+        model.savesReviews = false
 
         // The cleared review has no work to restore, so Continue starts a fresh session.
         let reopened = MultitrackEditorModel()
