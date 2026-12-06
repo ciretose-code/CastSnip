@@ -201,11 +201,17 @@ struct WaveformView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 0) {
+                    // The editor's treatment: lane fill, ruler fill, hairline between.
                     detail
+                        .background(Color(platformColor: .platformControlBackground))
                     Canvas { context, size in
                         drawViewportTimestamps(context: context, size: size)
                     }
                     .frame(height: rulerHeight)
+                    .background(Color(platformColor: .platformWindowBackground))
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 0.5)
+                    }
                     Divider()
                     overview
                 }
