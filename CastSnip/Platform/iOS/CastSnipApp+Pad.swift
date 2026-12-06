@@ -178,22 +178,12 @@ extension CastSnipApp {
         padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil)
     }
 
-    /// Keeps a draft when the episode's edits can't be written into the audio file.
+    /// Keeps a draft when the episode's edits can't be written into the audio file. The draft is
+    /// complete on disk before this returns.
     func keepUnsavedEdits() {
         guard podcastAudioFile.hasUnsavedChanges else { return }
         if canAutosave, autosave() { return }
-        let podcast = podcastAudioFile.podcast
-        let revision = podcastAudioFile.editRevision
-        let window = fileURL
-        var work: Task<EditDrafts.KeepOutcome, Never>?
-        let job = BackgroundWork.shared.begin("Keeping unsaved edits", cancel: { work?.cancel() })
-        let draft = EditDrafts.shared.keep(podcastAudioFile, window: self.fileURL)
-        work = draft
-        Task { @MainActor in
-            defer { BackgroundWork.shared.end(job) }
-            guard case .failed(let why) = await draft.value,
-                  podcastAudioFile.hasUnsavedChanges, podcastAudioFile.podcast === podcast,
-                  podcastAudioFile.editRevision == revision, fileURL == window else { return }
+        if case .failed(let why) = EditDrafts.shared.keepWhileBackgrounding(podcastAudioFile, window: fileURL) {
             logger.error("Unsaved edits not kept: \(why)")
             podcastAudioFile.errorMessage = "Your unsaved edits couldn't be kept in case CastSnip is closed: \(why) "
                 + "Save them before switching away from CastSnip."
