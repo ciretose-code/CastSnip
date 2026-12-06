@@ -66,13 +66,15 @@ enum EditPalette {
     static let moved = dynamic(light: 0x515685, dark: 0x9097CA)        // dusky indigo
     /// Inserted room: sand, an empty-space neutral.
     static let room = dynamic(light: 0x90856F, dark: 0xA89D86)
-    /// Solo highlight in the track gutter.
-    static let solo = dynamic(light: 0xBD871C, dark: 0xDEA645)
+    /// Solo highlight in the track gutter: orchid, so it can't be mistaken for the chapter
+    /// palette's amber (pending chapters) or either track colour.
+    static let solo = dynamic(light: 0xB5477F, dark: 0xE283B4)
 
-    /// Track waveforms in the metadata window's colours: A is the
-    /// CastSnip blue of the playing-chapter speaker icon, B is the chapter-palette green.
+    /// Track waveforms: A is the CastSnip blue of the playing-chapter speaker icon, B a teal
+    /// that sits outside the chapter palette (B used to be the palette's green, which is also
+    /// the accepted-chapter colour and chapter 2's tint).
     static let trackA = Color.castSnipBlue
-    static let trackB = WaveformView.chapterPalette[1]
+    static let trackB = dynamic(light: 0x1A9296, dark: 0x4FC4C0)
     /// Track A as RGBA, for off-main CG drawing (the Finish waveform strokes).
     @MainActor static var trackRGBA: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
         let c = WaveformDetailRenderer.rgba(trackA)
