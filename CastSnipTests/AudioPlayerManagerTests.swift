@@ -108,7 +108,9 @@ struct AudioPlayerManagerTests {
     }
 
     @Test func playPauseAndToggleUpdateIsPlayingAfterSuccessfulLoad() async throws {
-        let fixture = try PlayableAudioFixture.make(duration: 0.4)
+        // Long enough that playback can't run out between steps on a slow machine (a 0.4 s clip
+        // ended on its own, so isPlaying flipped back to false and the toggles got out of step).
+        let fixture = try PlayableAudioFixture.make(duration: 5)
         defer { fixture.tearDown() }
 
         let player = AudioPlayerManager()
