@@ -215,8 +215,9 @@ targets:
         CFBundleName: CastSnip
         # HTTPS and Apple frameworks only, so TestFlight does not stop on export compliance.
         ITSAppUsesNonExemptEncryption: false
-        CFBundleShortVersionString: "2.0"
-        CFBundleVersion: "155"
+        # Single-quoted so osxr's release bump (which rewrites double-quoted values) leaves these alone.
+        CFBundleShortVersionString: '$(MARKETING_VERSION)'
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
