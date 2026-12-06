@@ -34,7 +34,7 @@ final class AutoEditSettingsStore {
     var autoPlayOnJump: Bool {
         didSet { defaults.set(autoPlayOnJump, forKey: Self.autoPlayKey) }
     }
-    /// Mix & Open and Export Tracks run one Tighten pass on the final edit before rendering.
+    /// Mix & Finish and Export Tracks run one Tighten pass on the final edit before rendering.
     var tightenOnExport: Bool {
         didSet { defaults.set(tightenOnExport, forKey: Self.tightenOnExportKey) }
     }

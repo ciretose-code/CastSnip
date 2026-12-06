@@ -3,7 +3,7 @@
 //  CastSnipTests
 //
 //  Chapters in the multitrack editor: marks follow edits, review actions and undo,
-//  and exported WAV markers come back as chapters on Mix & Open. Nothing is written
+//  and exported WAV markers come back as chapters on Mix & Finish. Nothing is written
 //  to the review folder (savesReviews is off) and no audio plays (playsAudio is off).
 //  User edits are refused while a pass runs, so the pass cannot overwrite them.
 //
@@ -381,7 +381,7 @@ struct MultitrackChapterTests {
         #expect(model.chapters.map(\.keywords) == ["A"])
     }
 
-    /// The export writes accepted chapters as WAV markers; Mix & Open reads them back as chapters.
+    /// The export writes accepted chapters as WAV markers; Mix & Finish reads them back as chapters.
     @Test(.timeLimit(.minutes(1))) func exportedMarkersOpenAsChapters() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

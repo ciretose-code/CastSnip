@@ -60,7 +60,7 @@ struct SharedTranscriptTests {
         let (titles, model) = models(dir, calls: calls)
         model.transcriber = { _, _ in calls.add(); throw CancellationError() }
 
-        // Mix & Open: the mix with the editor's transcript beside it
+        // Mix & Finish: the mix with the editor's transcript beside it
         let mix = dir.appendingPathComponent("mostlysecurity468.wav")
         try Data("mixed audio".utf8).write(to: mix)
         try sidecarTranscript().write(to: ChapterSidecar.transcriptURL(forMix: mix))

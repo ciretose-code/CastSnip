@@ -406,7 +406,7 @@ struct ContentView: View {
                     Label("Back to Multitrack Edit", systemImage: "slider.horizontal.below.rectangle")
                 }
                 .help("Back to the multitrack edit that made this file (\(saved.title)). This file stays open: "
-                      + "close the edit to come back, or Mix & Open again — what you typed here carries over to the new mix.")
+                      + "close the edit to come back, or Mix & Finish again — what you typed here carries over to the new mix.")
             }
         }
         ToolbarItem(placement: .primaryAction) {
@@ -417,7 +417,7 @@ struct ContentView: View {
         }
     }
 
-    /// Mix & Open: open the new mix, carrying over what was typed on the previous mix of the
+    /// Mix & Finish: open the new mix, carrying over what was typed on the previous mix of the
     /// same edit (open here now, as the mix or its MP3).
     private func openMix(_ url: URL, previousSidecar: ChapterSidecar?) {
         let review = workspace.multitrack?.reviewFileName

@@ -290,7 +290,7 @@ struct ChapterArtSection: View {
 }
 
 /// The multitrack editor's chapter panel: the same strip; the pick is kept on the chapter mark
-/// (undoable) and goes into the mix's sidecar, so Mix & Open shows it on the chapter.
+/// (undoable) and goes into the mix's sidecar, so Mix & Finish shows it on the chapter.
 struct ChapterArtEditorSection: View {
     let mark: ChapterMark
     let model: MultitrackEditorModel

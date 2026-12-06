@@ -164,7 +164,7 @@ struct MixMetadataSnapshot {
     private static func distance(_ a: UInt32, _ b: UInt32) -> UInt32 { a > b ? a - b : b - a }
 }
 
-/// Snapshots waiting for their mix to open (Mix & Open → the new document's load).
+/// Snapshots waiting for their mix to open (Mix & Finish → the new document's load).
 @MainActor
 enum RemixCarryOver {
     private static var pending: [String: MixMetadataSnapshot] = [:]
