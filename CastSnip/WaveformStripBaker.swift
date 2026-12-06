@@ -144,15 +144,18 @@ enum WaveformStripBaker {
             guard end > stripStart, marker.time < stripStart + stripDuration else { continue }
             let x0 = xPosition(time: marker.time, stripStart: stripStart, stripDuration: stripDuration, width: width)
             let x1 = xPosition(time: end, stripStart: stripStart, stripDuration: stripDuration, width: width)
-            let rect = CGRect(x: x0, y: 0, width: max(x1 - x0, 0), height: height)
-            let opacity: CGFloat = marker.isSelected ? 0.24 : 0.10
-            ctx.setFillColor(CGColor(
-                red: marker.red,
-                green: marker.green,
-                blue: marker.blue,
-                alpha: marker.alpha * opacity
-            ))
-            ctx.fill(rect)
+            // The editor's chapter regions: a 3 pt band of the chapter colour along the edge next to
+            // the ruler, and a faint wash over the selected chapter only.
+            let regionWidth = max(x1 - x0, 0)
+            func fill(_ rect: CGRect, opacity: CGFloat) {
+                ctx.setFillColor(CGColor(red: marker.red, green: marker.green, blue: marker.blue,
+                                         alpha: marker.alpha * opacity))
+                ctx.fill(rect)
+            }
+            if marker.isSelected {
+                fill(CGRect(x: x0, y: 0, width: regionWidth, height: height), opacity: 0.08)
+            }
+            fill(CGRect(x: x0, y: height - 3, width: regionWidth, height: 3), opacity: marker.isSelected ? 1 : 0.7)
         }
 
         let columns = max(1, Int(floor(width)))
