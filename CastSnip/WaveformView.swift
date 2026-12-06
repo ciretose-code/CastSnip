@@ -57,7 +57,7 @@ struct WaveformView: View {
     /// Continuous zoom: factor > 1 zooms in, around the time under the cursor / fingers (nil = playhead).
     var onZoom: (Double, TimeInterval?) -> Void = { _, _ in }
 
-    private let detailHeight: CGFloat = 168
+    private let detailHeight: CGFloat = 172
     private let overviewHeight: CGFloat = 32
     private let rulerHeight: CGFloat = 22
 
