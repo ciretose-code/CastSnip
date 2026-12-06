@@ -51,15 +51,15 @@ struct WaveformView: View {
     /// Called when the user double-clicks the waveform to add a chapter there.
     var onAddChapter: (TimeInterval) -> Void = { _ in }
 
-    /// Called when the user clicks or drags in the overview strip; the viewport should recenter.
+    /// Called when the user clicks or drags in the overview strip; the window recenters on that time (no seek).
     var onOverviewSeek: (TimeInterval) -> Void = { _ in }
 
-    /// Called on a pinch: true to zoom in, false to zoom out.
-    var onZoom: (Bool) -> Void = { _ in }
+    /// Continuous zoom: factor > 1 zooms in, around the time under the cursor / fingers (nil = playhead).
+    var onZoom: (Double, TimeInterval?) -> Void = { _, _ in }
 
-    private let detailHeight: CGFloat = 56
+    private let detailHeight: CGFloat = 172
     private let overviewHeight: CGFloat = 32
-    private let rulerHeight: CGFloat = 20
+    private let rulerHeight: CGFloat = 22
 
     @State private var peaks = WaveformPeakStore()
     @State private var canvasWidth: CGFloat = 0
@@ -247,7 +247,7 @@ struct WaveformView: View {
                     onOverviewSeek(progress * audioDuration)
                 }
         )
-        .help("Whole episode — click to jump")
+        .help("Whole episode — click or drag to move the view")
     }
 
     private func drawOverviewChrome(context: GraphicsContext, size: CGSize) {
@@ -260,10 +260,8 @@ struct WaveformView: View {
         }
 
         let playheadX = CGFloat(currentTime / audioDuration) * width
-        var playhead = Path()
-        playhead.move(to: CGPoint(x: playheadX, y: 0))
-        playhead.addLine(to: CGPoint(x: playheadX, y: height))
-        context.stroke(playhead, with: .color(.primary), lineWidth: 1)
+        // Same as the editor's overview: a 1 pt red bar.
+        context.fill(Path(CGRect(x: playheadX, y: 0, width: 1, height: height)), with: .color(.red))
     }
 
     // MARK: - Detail
@@ -281,7 +279,9 @@ struct WaveformView: View {
                 tiles: peaks.tiles,
                 markers: markers,
                 followEpoch: followEpoch,
-                followsPlayhead: followsPlayhead
+                followsPlayhead: followsPlayhead,
+                fileURL: peaks.url,
+                peakScale: peaks.peakScale
             ),
             onSeek: onSeek,
             onViewportPan: onViewportPan,
@@ -296,7 +296,7 @@ struct WaveformView: View {
     }
 
     #if os(macOS)
-    static let detailHelp = "Click to seek · swipe to pan · drag a chapter edge to retime · double-click to add a chapter · pinch to zoom"
+    static let detailHelp = "Click to seek · swipe or ←/→ to pan · drag a chapter edge to retime · double-click to add a chapter · pinch or ⌘-scroll to zoom"
     #else
     static let detailHelp = "Tap to seek · drag to scrub · drag a chapter edge to retime · double-tap to add a chapter · two fingers to pan · pinch to zoom"
     #endif
@@ -325,42 +325,30 @@ struct WaveformView: View {
             viewportDuration: window.duration,
             width: Double(width)
         )
-        let halfTickInterval = intervals.half
+        // The editor's ruler: ticks at the bottom edge on multiples of `major`, `caption2`
+        // labels at the top, tenths when the label interval is under a second.
         let majorInterval = intervals.major
         let labelInterval = intervals.label
 
-        let firstTick = ceil(window.start / halfTickInterval) * halfTickInterval
-        var tick = firstTick
-
+        var tick = ceil(window.start / majorInterval) * majorInterval
+        var ticks = Path()
         while tick <= window.end + 0.0001 {
             let x = CGFloat((tick - window.start) / window.duration) * width
-
-            // Determine tick type.
-            let isMajor = abs((tick / majorInterval).rounded() - (tick / majorInterval)) < 0.0001
-            let tickHeight: CGFloat = isMajor ? 6 : 3
-
-            var tickPath = Path()
-            tickPath.move(to: CGPoint(x: x, y: 0))
-            tickPath.addLine(to: CGPoint(x: x, y: tickHeight))
-            context.stroke(tickPath, with: .color(.secondary), lineWidth: 1)
-
-            let isLabel = abs((tick / labelInterval).rounded() - (tick / labelInterval)) < 0.0001
+            let isLabel = abs((tick / labelInterval).rounded() * labelInterval - tick) < 1e-6
+            ticks.move(to: CGPoint(x: x, y: height - (isLabel ? 10 : 5)))
+            ticks.addLine(to: CGPoint(x: x, y: height))
             if isLabel {
-                let timeString = WaveformSampling.formatTimestamp(tick)
-                // Keep edge labels inside the view instead of clipping them.
-                let anchor: UnitPoint = x < 16 ? .bottomLeading : (x > width - 16 ? .bottomTrailing : .bottom)
                 context.draw(
-                    Text(timeString)
-                        .font(.system(size: 9))
-                        .monospacedDigit()
+                    Text(ViewportMath.clock(tick, tenths: labelInterval < 1))
+                        .font(.caption2)
                         .foregroundColor(.secondary),
-                    at: CGPoint(x: min(max(x, 2), width - 2), y: height - 1),
-                    anchor: anchor
+                    at: CGPoint(x: x + 3, y: 7),
+                    anchor: .leading
                 )
             }
-
-            tick += halfTickInterval
+            tick += majorInterval
         }
+        context.stroke(ticks, with: .color(.secondary.opacity(0.6)), lineWidth: 1)
     }
 
 }
@@ -390,7 +378,7 @@ extension WaveformView {
         return copy
     }
 
-    func onZoom(_ action: @escaping (Bool) -> Void) -> Self {
+    func onZoom(_ action: @escaping (Double, TimeInterval?) -> Void) -> Self {
         var copy = self
         copy.onZoom = action
         return copy

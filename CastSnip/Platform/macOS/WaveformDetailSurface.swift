@@ -19,7 +19,7 @@ struct WaveformDetailRepresentable: NSViewRepresentable {
     var onMarkerMove: (UUID, TimeInterval) -> Void
     var onMarkerMoveEnded: (UUID) -> Void
     var onAddChapter: (TimeInterval) -> Void
-    var onZoom: (Bool) -> Void
+    var onZoom: (Double, TimeInterval?) -> Void
 
     func makeNSView(context: Context) -> WaveformDetailSurface {
         let view = WaveformDetailSurface()
@@ -50,12 +50,11 @@ final class WaveformDetailSurface: NSView {
     var onMarkerMove: ((UUID, TimeInterval) -> Void)?
     var onMarkerMoveEnded: ((UUID) -> Void)?
     var onAddChapter: ((TimeInterval) -> Void)?
-    var onZoom: ((Bool) -> Void)?
+    var onZoom: ((Double, TimeInterval?) -> Void)?
 
     private var renderer: WaveformDetailRenderer!
     private var dragModeDecided = false
     private let markerGrabDistance = WaveformDetailHitTest.mouseGrabDistance
-    private var magnifyGesture: NSMagnificationGestureRecognizer?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -76,10 +75,6 @@ final class WaveformDetailSurface: NSView {
         }
         wantsLayer = true
         layer = renderer.rootLayer
-
-        let magnify = NSMagnificationGestureRecognizer(target: self, action: #selector(handleMagnify(_:)))
-        addGestureRecognizer(magnify)
-        magnifyGesture = magnify
     }
 
     deinit {
@@ -87,6 +82,19 @@ final class WaveformDetailSurface: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    // Arrow keys pan by 25% of the window, like the editor. The surface takes focus on click.
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        let plain = event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+        guard plain, event.keyCode == 123 || event.keyCode == 124 else {
+            super.keyDown(with: event)
+            return
+        }
+        let step = renderer.model.viewportDuration * ViewportMath.arrowPanFraction
+        onViewportPan?(event.keyCode == 123 ? -step : step)
+    }
 
     override func layout() {
         super.layout()
@@ -109,6 +117,7 @@ final class WaveformDetailSurface: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         let loc = convert(event.locationInWindow, from: nil)
         dragModeDecided = false
         renderer.dragMarkerID = nil
@@ -153,10 +162,16 @@ final class WaveformDetailSurface: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            let anchor = time(atX: convert(event.locationInWindow, from: nil).x)
+            onZoom?(ViewportMath.scrollZoomFactor(deltaY: Double(event.scrollingDeltaY)), anchor)
+            return
+        }
         guard let delta = ViewportMath.panDeltaSeconds(
             deltaX: Double(event.scrollingDeltaX),
             deltaY: Double(event.scrollingDeltaY),
             shift: event.modifierFlags.contains(.shift),
+            preciseDeltas: event.hasPreciseScrollingDeltas,
             width: Double(bounds.width),
             viewportDuration: renderer.model.viewportDuration
         ) else { return }
@@ -184,8 +199,9 @@ final class WaveformDetailSurface: NSView {
         addTrackingArea(area)
     }
 
-    @objc private func handleMagnify(_ gesture: NSMagnificationGestureRecognizer) {
-        guard gesture.state == .ended else { return }
-        onZoom?(gesture.magnification > 0)
+    /// `magnification` is a per-event delta, so each event zooms by `1 + magnification`.
+    override func magnify(with event: NSEvent) {
+        let anchor = time(atX: convert(event.locationInWindow, from: nil).x)
+        onZoom?(1 + Double(event.magnification), anchor)
     }
 }

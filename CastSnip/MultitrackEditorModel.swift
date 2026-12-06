@@ -404,11 +404,7 @@ final class MultitrackEditorModel {
     }
 
     static func clock(_ seconds: Double, tenths: Bool = false) -> String {
-        let s = max(0, seconds)
-        let whole = Int(s)
-        let base = whole >= 3600 ? String(format: "%d:%02d:%02d", whole / 3600, whole / 60 % 60, whole % 60)
-                                 : String(format: "%d:%02d", whole / 60, whole % 60)
-        return tenths ? base + String(format: ".%d", Int((s - Double(whole)) * 10)) : base
+        ViewportMath.clock(seconds, tenths: tenths)
     }
 
     func seconds(_ frame: Int64) -> Double { Double(frame) / rate }
@@ -1894,9 +1890,7 @@ final class MultitrackEditorModel {
         if !player.isPlaying { stop(); return }
         // keep the playhead in view
         let d = displayPlayhead
-        if d > viewStart + viewDuration * 0.95 || d < viewStart {
-            viewStart = max(0, d - viewDuration * 0.1)
-        }
+        viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: d, viewportDuration: viewDuration)
         // Check which edit to keep in view about four times per second.
         if playheadEditCountdown > 0 {
             playheadEditCountdown -= 1
@@ -1914,18 +1908,20 @@ final class MultitrackEditorModel {
     // MARK: Viewport
 
     func zoom(by factor: Double, around anchor: Double? = nil) {
-        let a = anchor ?? displayPlayhead
-        let newDuration = min(max(0.5, viewDuration / factor), max(1, displayDuration))
-        let ratio = (a - viewStart) / viewDuration
-        viewDuration = newDuration
-        viewStart = max(0, min(a - ratio * newDuration, max(0, displayDuration - newDuration)))
+        let z = ViewportMath.zoomed(start: viewStart, duration: viewDuration, factor: factor,
+                                    anchor: anchor ?? displayPlayhead, audioDuration: displayDuration)
+        viewDuration = z.duration
+        viewStart = z.start
     }
 
     func pan(by seconds: Double) {
         viewStart = max(0, min(viewStart + seconds, max(0, displayDuration - viewDuration)))
     }
 
-    func zoomToFit() { viewStart = 0; viewDuration = max(1, displayDuration) }
+    func zoomToFit() {
+        let f = ViewportMath.fitted(audioDuration: displayDuration)
+        viewStart = f.start; viewDuration = f.duration
+    }
 
     // MARK: Waveform data
 

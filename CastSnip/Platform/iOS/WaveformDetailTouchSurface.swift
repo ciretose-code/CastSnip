@@ -21,7 +21,7 @@ struct WaveformDetailRepresentable: UIViewRepresentable {
     var onMarkerMove: (UUID, TimeInterval) -> Void
     var onMarkerMoveEnded: (UUID) -> Void
     var onAddChapter: (TimeInterval) -> Void
-    var onZoom: (Bool) -> Void
+    var onZoom: (Double, TimeInterval?) -> Void
 
     func makeUIView(context: Context) -> WaveformDetailTouchSurface {
         let view = WaveformDetailTouchSurface()
@@ -50,7 +50,7 @@ final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIP
     var onMarkerMove: ((UUID, TimeInterval) -> Void)?
     var onMarkerMoveEnded: ((UUID) -> Void)?
     var onAddChapter: ((TimeInterval) -> Void)?
-    var onZoom: ((Bool) -> Void)?
+    var onZoom: ((Double, TimeInterval?) -> Void)?
 
     private var renderer: WaveformDetailRenderer!
     private let grabDistance = WaveformDetailHitTest.touchGrabDistance
@@ -175,8 +175,11 @@ final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIP
     }
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
-        guard g.state == .ended, abs(g.scale - 1) > 0.08 else { return }
-        onZoom?(g.scale > 1)
+        guard g.state == .began || g.state == .changed else { return }
+        // incremental: scale / lastScale == 1 + magnification on the Mac
+        let anchor = renderer.time(atX: g.location(in: self).x)
+        onZoom?(Double(g.scale), anchor)
+        g.scale = 1
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {

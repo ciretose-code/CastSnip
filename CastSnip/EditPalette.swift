@@ -73,6 +73,11 @@ enum EditPalette {
     /// CastSnip blue of the playing-chapter speaker icon, B is the chapter-palette green.
     static let trackA = Color.castSnipBlue
     static let trackB = WaveformView.chapterPalette[1]
+    /// Track A as RGBA, for off-main CG drawing (the Finish waveform strokes).
+    @MainActor static var trackRGBA: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+        let c = WaveformDetailRenderer.rgba(trackA)
+        return (c.r, c.g, c.b, c.a)
+    }
     static func track(_ t: Int) -> Color { t == 0 ? trackA : trackB }
 
     // MARK: Chapters

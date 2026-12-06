@@ -30,6 +30,9 @@ struct WaveformDetailModel: Equatable {
     /// While playing, scroll the strip with the playhead. After a user pan this is false
     /// and the strip stays anchored to `viewportStart`.
     var followsPlayhead: Bool
+    /// Source file and normalization scale, for per-pixel peaks at tight zooms.
+    var fileURL: URL? = nil
+    var peakScale: Float = 0
 
     static let empty = WaveformDetailModel(
         viewportStart: 0,
@@ -58,6 +61,8 @@ struct WaveformDetailModel: Equatable {
             && lhs.markers == rhs.markers
             && lhs.followEpoch == rhs.followEpoch
             && lhs.followsPlayhead == rhs.followsPlayhead
+            && lhs.fileURL == rhs.fileURL
+            && lhs.peakScale == rhs.peakScale
     }
 }
 
@@ -104,7 +109,6 @@ final class WaveformDetailRenderer {
     let rootLayer = CALayer()
     private let contentLayer = CALayer()
     private let waveformLayer = CALayer()
-    private let playedWashLayer = CALayer()
     private let markersLayer = CALayer()
     private let playheadLayer = CAShapeLayer()
 
@@ -118,6 +122,7 @@ final class WaveformDetailRenderer {
     private var stripDuration: TimeInterval = 0
     private var stripPixelWidth: CGFloat = 0
     private var bakeGeneration = 0
+    private var bakeTask: Task<Void, Never>?
     private var lastBakeKey: BakeKey?
     private var displayLink: CADisplayLink?
     private let displayLinkTarget = DisplayLinkProxy()
@@ -145,6 +150,9 @@ final class WaveformDetailRenderer {
         var scale: CGFloat
         var overviewCount: Int
         var tileKeys: [Int]
+        var fine: Bool
+        var fileURL: URL?
+        var peakScale: Float
         var markerIDs: [UUID]
         var markerTimes: [TimeInterval]
         var selectedID: UUID?
@@ -158,6 +166,9 @@ final class WaveformDetailRenderer {
                 && self.scale == scale
                 && overviewCount == model.overview.count
                 && tileKeys == model.tiles.keys.sorted()
+                && fine == (model.viewportDuration <= WaveformStripBaker.maxFineViewport && model.fileURL != nil)
+                && fileURL == model.fileURL
+                && peakScale == model.peakScale
                 && markerIDs == model.markers.map(\.id)
                 && markerTimes == model.markers.map(\.time)
                 && selectedID == model.markers.first(where: \.isSelected)?.id
@@ -176,14 +187,13 @@ final class WaveformDetailRenderer {
         contentLayer.masksToBounds = true
         waveformLayer.contentsGravity = .resize
         markersLayer.masksToBounds = true
-        playedWashLayer.backgroundColor = PlatformColor(Color.castSnipBlue).withAlphaComponent(0.28).cgColor
-        playheadLayer.fillColor = PlatformColor.white.withAlphaComponent(0.9).cgColor
-        playheadLayer.strokeColor = PlatformColor.black.withAlphaComponent(0.35).cgColor
+        // The editor's playhead: a red 1.5 pt bar. No cap, no played wash.
+        playheadLayer.fillColor = nil
+        playheadLayer.strokeColor = Self.rgba(.red).cg
         playheadLayer.lineWidth = 1.5
 
         rootLayer.addSublayer(contentLayer)
         contentLayer.addSublayer(waveformLayer)
-        rootLayer.addSublayer(playedWashLayer)
         rootLayer.addSublayer(markersLayer)
         rootLayer.addSublayer(playheadLayer)
 
@@ -193,6 +203,7 @@ final class WaveformDetailRenderer {
     }
 
     func invalidate() {
+        bakeTask?.cancel()
         stopDisplayLink()
     }
 
@@ -203,7 +214,6 @@ final class WaveformDetailRenderer {
         contentLayer.contentsScale = scale
         waveformLayer.contentsScale = scale
         markersLayer.contentsScale = scale
-        playedWashLayer.contentsScale = scale
         playheadLayer.contentsScale = scale
         requestBakeIfNeeded(force: false)
         updateChrome()
@@ -311,6 +321,9 @@ final class WaveformDetailRenderer {
             scale: scale,
             overviewCount: model.overview.count,
             tileKeys: model.tiles.keys.sorted(),
+            fine: model.viewportDuration <= WaveformStripBaker.maxFineViewport && model.fileURL != nil,
+            fileURL: model.fileURL,
+            peakScale: model.peakScale,
             markerIDs: model.markers.map(\.id),
             markerTimes: model.markers.map(\.time),
             selectedID: model.markers.first(where: \.isSelected)?.id,
@@ -334,14 +347,20 @@ final class WaveformDetailRenderer {
             overview: model.overview,
             overviewBucketDuration: model.overviewBucketDuration,
             tiles: model.tiles,
-            markers: markers
+            markers: markers,
+            fineURL: model.viewportDuration <= WaveformStripBaker.maxFineViewport ? model.fileURL : nil,
+            peakScale: model.peakScale,
+            stroke: (EditPalette.trackRGBA.r, EditPalette.trackRGBA.g, EditPalette.trackRGBA.b, 0.85)
         )
 
         let stripStart = stripWindow.start
         let stripDuration = stripWindow.duration
         let height = bounds.height
-        Task.detached(priority: .userInitiated) {
+        // A newer bake supersedes this one: cancel it so a fine-peak read stops decoding.
+        bakeTask?.cancel()
+        bakeTask = Task.detached(priority: .userInitiated) {
             let image = WaveformStripBaker.bake(input)
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 self?.finishBake(
                     image: image,
@@ -442,7 +461,6 @@ final class WaveformDetailRenderer {
             )
             waveformLayer.frame = CGRect(x: offset, y: 0, width: stripPixelWidth, height: height)
         }
-        playedWashLayer.frame = CGRect(x: 0, y: 0, width: max(playheadX, 0), height: height)
         updateMarkersLayer(width: width, height: height)
         updatePlayheadPath(at: playheadX, height: height)
         CATransaction.commit()
@@ -490,11 +508,6 @@ final class WaveformDetailRenderer {
         let path = CGMutablePath()
         path.move(to: CGPoint(x: x, y: 0))
         path.addLine(to: CGPoint(x: x, y: height))
-        // Cap
-        path.move(to: CGPoint(x: x - 5, y: 0))
-        path.addLine(to: CGPoint(x: x + 5, y: 0))
-        path.addLine(to: CGPoint(x: x, y: 7))
-        path.closeSubpath()
         playheadLayer.path = path
         playheadLayer.frame = bounds
     }
