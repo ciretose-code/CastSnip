@@ -22,7 +22,7 @@ enum ChapterValidationError {
 
 @Observable
 class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
-    enum SourceIdentity: Codable, Equatable {
+    enum SourceIdentity: Codable, Equatable, Sendable {
         case elementID(String)
         case marker(startTime: UInt32, occurrence: Int)
     }
@@ -30,7 +30,7 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
     static let DEFAULT_TITLE = "Chapter Title"
     static let DEFAULT_URL = "Chapter Link"
 
-    let id = UUID()
+    let id: UUID
     var title: String = ""
     var url: String = ""
     var startTime: UInt32 = 0
@@ -51,9 +51,11 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
         return description
     }
     
-    init() {}
+    init() { id = UUID() }
 
-    init(title: String = "", url: String = "", startTime: UInt32 = 1, endTime: UInt32 = 0, podcastDuration: UInt32 = 0, isHidden: Bool = false) {
+    init(title: String = "", url: String = "", startTime: UInt32 = 1, endTime: UInt32 = 0,
+         podcastDuration: UInt32 = 0, isHidden: Bool = false, id: UUID = UUID()) {
+        self.id = id
         self.title = title
         self.url = url
         self.startTime = startTime
@@ -63,6 +65,7 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
     }
     
     init(data: Data, podcastDuration: UInt32 = 0) {
+        id = UUID()
         self.podcastDuration = podcastDuration
         let toc = data.prefix(while: {$0 != 0x00})
         elementID = String(data: Data(toc), encoding: .isoLatin1) ?? ""
