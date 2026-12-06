@@ -307,6 +307,11 @@ enum ExportsFolder {
         return ImportedFilesStore.freeName(name, in: url)
     }
 
+    static func temporaryURL(for destination: URL) -> URL {
+        destination.deletingLastPathComponent()
+            .appendingPathComponent(".partial-\(UUID().uuidString)-\(destination.lastPathComponent)")
+    }
+
     /// Writes through a temporary name in the same folder and moves the result into place, so
     /// a job stopped part-way never leaves a half-written file under the real name.
     @MainActor
@@ -314,7 +319,7 @@ enum ExportsFolder {
                                 _ write: (URL) async throws -> URL) async throws -> URL {
         let dir = dest.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let temp = dir.appendingPathComponent(".partial-\(UUID().uuidString)-\(dest.lastPathComponent)")
+        let temp = temporaryURL(for: dest)
         do {
             let written = try await write(temp)
             let wanted = written == temp ? dest : dest.deletingPathExtension().appendingPathExtension(written.pathExtension)

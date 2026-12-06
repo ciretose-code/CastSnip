@@ -27,10 +27,9 @@ struct DocumentOpenState: Equatable {
     }
 }
 
-/// Loading the file the window is on. Opens can overlap and their loads finish in any order,
-/// so after each load this checks that what is loaded is what the window wants, and loads
-/// again until it is. Whichever load finishes last therefore ends on the newest open.
+/// Loads the file requested by the window.
 enum DocumentLoad {
+    /// On Mac, overlapping loads settle on the newest URL, regardless of their completion order.
     @MainActor
     static func settle(_ first: URL, wanted: () -> URL?, loaded: () -> URL?, load: (URL) async -> Void) async {
         var target = first
@@ -41,15 +40,6 @@ enum DocumentLoad {
             guard let now = wanted(), now != target, loaded() != now else { return }
             target = now
         }
-    }
-
-    @MainActor
-    static func loadEpisode(_ url: URL, wanted: () -> URL?, in audioFile: AudioFile,
-                            drafts: EditDrafts, dialogs: DialogCenter) async {
-        await settle(url, wanted: wanted, loaded: { audioFile.podcast.url }) { target in
-            await audioFile.loadPodcast(from: target)
-        }
-        drafts.finishLoad(audioFile, window: wanted(), dialogs: dialogs)
     }
 
     /// The iPad window's open route. Records the open, then loads the file the window is on
@@ -72,9 +62,12 @@ enum DocumentLoad {
             var state = document()
             state.open(url)
             setDocument(state)
+            let request = state
             return Task { @MainActor in
-                await DocumentLoad.loadEpisode(url, wanted: { document().fileURL }, in: audioFile,
-                                               drafts: drafts, dialogs: dialogs)
+                // A newer open or a close can replace this request while it is queued or loading.
+                await audioFile.loadPodcast(from: url, whileWanted: { document() == request })
+                guard document() == request else { return }
+                drafts.finishLoad(audioFile, window: url, dialogs: dialogs)
             }
         }
 
@@ -411,17 +404,15 @@ struct CastSnipApp: App {
         #endif
     }
 
+    #if os(macOS)
     /// Loads `url`; if another file was opened meanwhile, loads that one, and keeps going until
     /// what is loaded is what the window is on (see `DocumentLoad`).
     func loadDocument(_ url: URL) async {
-        #if os(iOS)
-        await DocumentLoad.loadEpisode(url, wanted: { fileURL }, in: podcastAudioFile, drafts: .shared, dialogs: .shared)
-        #else
         await DocumentLoad.settle(url, wanted: { fileURL }, loaded: { podcastAudioFile.podcast.url }) { target in
             await podcastAudioFile.loadPodcast(from: target)
         }
-        #endif
     }
+    #endif
 
     /// The window's content: the editor, plus on iPad the navigation bar (Settings, Undo,
     /// Redo), the Imported list's sheets and the encode progress.

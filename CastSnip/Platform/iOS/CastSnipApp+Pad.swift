@@ -212,19 +212,19 @@ extension CastSnipApp {
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         guard AudioFile.isMP3(source) else { showEncodeOptions(for: source, isSaveAs: true); return }
         confirmSilence { go in
-            guard go else { return }
-            let dest: URL
+            guard go, self.autosaveURL?.standardizedFileURL == source.standardizedFileURL else { return }
             do {
-                dest = try EditDrafts.shared.freeDestination(
-                    for: source.deletingPathExtension().lastPathComponent + ".mp3", in: ExportsFolder.url)
-            } catch {
-                self.podcastAudioFile.errorMessage = error.localizedDescription
-                return
-            }
-            if self.write(to: dest, includeTags: true) {
+                let drafts = EditDrafts.shared
+                let requested = ExportsFolder.url.appendingPathComponent(source.deletingPathExtension().lastPathComponent + ".mp3")
+                let (dest, result) = try drafts.saveCopy(self.podcastAudioFile, from: source, to: requested)
+                if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: .shared) }
+                self.workspace.summary.fileSaved(summary: self.podcastAudioFile.podcast.summary)
                 RecentFilesStore.shared.remember(dest)
                 self.fileURL = dest
                 PlatformWorkspace.revealOrShare([dest])
+            } catch {
+                self.logger.error("Save failed: \(error.localizedDescription)")
+                self.podcastAudioFile.errorMessage = error.localizedDescription
             }
         }
     }
@@ -354,9 +354,12 @@ extension CastSnipApp {
                 if AudioFile.isMP3(written) {
                     applyOpen(written)
                 } else {
-                    fileURL = written
-                    await loadDocument(written)
-                    RecentFilesStore.shared.remember(written)
+                    await padRoute.open(written).value
+                    guard fileURL == written, podcastAudioFile.podcast.url == written else {
+                        PlatformWorkspace.revealOrShare([written])
+                        pad.saveByEncoding.finish(saveID, saved: false)
+                        return
+                    }
                     if let message = EncodeCopy.aacFallbackMessage(for: written) {
                         let prior = podcastAudioFile.errorMessage
                         podcastAudioFile.errorMessage = prior.map { $0 + "\n\n" + message } ?? message

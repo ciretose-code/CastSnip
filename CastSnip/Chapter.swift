@@ -22,6 +22,11 @@ enum ChapterValidationError {
 
 @Observable
 class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConvertible, CustomDebugStringConvertible {
+    enum SourceIdentity: Codable, Equatable {
+        case elementID(String)
+        case marker(startTime: UInt32, occurrence: Int)
+    }
+
     static let DEFAULT_TITLE = "Chapter Title"
     static let DEFAULT_URL = "Chapter Link"
 
@@ -34,6 +39,8 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
     var image: PlatformImage? = nil
     var imageDescription: String = ""
     var elementID: String = ""
+    /// The chapter on disk that supplied this chapter, even if its editable timing changes.
+    @ObservationIgnored var sourceIdentity: SourceIdentity?
     var isHidden: Bool = false
     
     var description: String {

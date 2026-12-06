@@ -28,6 +28,7 @@ struct EditDraft: Codable, Equatable {
         var endTime: UInt32
         var isHidden: Bool
         var elementID: String
+        var sourceIdentity: Chapter.SourceIdentity?
     }
 
     var file: FileIdentity
@@ -47,12 +48,27 @@ struct EditDraft: Codable, Equatable {
         year = podcast.year
         chapters = podcast.chapters.map { chapter in
             ChapterValues(title: chapter.title, url: chapter.url, startTime: chapter.startTime,
-                          endTime: chapter.endTime, isHidden: chapter.isHidden, elementID: chapter.elementID)
+                          endTime: chapter.endTime, isHidden: chapter.isHidden, elementID: chapter.elementID,
+                          sourceIdentity: chapter.sourceIdentity)
+        }
+    }
+
+    /// Records marker identities before the editor can change any of their start times.
+    static func identifyLoadedChapters(_ chapters: [Chapter]) {
+        var occurrences: [UInt32: Int] = [:]
+        for chapter in chapters {
+            if chapter.elementID.isEmpty {
+                let occurrence = occurrences[chapter.startTime, default: 0]
+                occurrences[chapter.startTime] = occurrence + 1
+                chapter.sourceIdentity = .marker(startTime: chapter.startTime, occurrence: occurrence)
+            } else {
+                chapter.sourceIdentity = .elementID(chapter.elementID)
+            }
         }
     }
 
     /// Replaces the episode's metadata and chapters with the draft's. The cover is left as it is.
-    /// Each chapter keeps the art of the first unused loaded chapter that starts at the same time.
+    /// Each chapter keeps the art of the loaded chapter it came from.
     func apply(to podcast: Podcast) {
         podcast.title = title
         podcast.episode = episode
@@ -65,8 +81,11 @@ struct EditDraft: Codable, Equatable {
             let chapter = Chapter(title: values.title, url: values.url, startTime: values.startTime,
                                   endTime: values.endTime, podcastDuration: duration, isHidden: values.isHidden)
             chapter.elementID = values.elementID
-            if let index = loaded.firstIndex(where: { $0.startTime == values.startTime }) {
+            // Older drafts only recorded a source identifier for chapters with an element ID.
+            let source = values.sourceIdentity ?? (values.elementID.isEmpty ? nil : .elementID(values.elementID))
+            if let source, let index = loaded.firstIndex(where: { $0.sourceIdentity == source }) {
                 let art = loaded.remove(at: index)
+                chapter.sourceIdentity = source
                 chapter.image = art.image
                 chapter.imageDescription = art.imageDescription
             }
@@ -150,13 +169,14 @@ final class EditDrafts {
         fileprivate let url: URL
         fileprivate let revision: Revision?
         fileprivate let cause: Error
+        fileprivate var retiredSession: Session?
 
         var errorDescription: String? {
             "Couldn’t delete the draft for \(url.lastPathComponent): \(cause.localizedDescription)"
         }
     }
 
-    private struct Session {
+    fileprivate struct Session {
         let id = UUID()
         weak var podcast: Podcast?
         /// The editor showing `podcast`, whose read-only state belongs to this session.
@@ -167,6 +187,13 @@ final class EditDrafts {
         var unreadDraft = false
         /// The Apply/Discard question while it is shown or queued.
         var question: UUID?
+
+        @MainActor func clearAnswerNotice() {
+            if awaitingAnswer != nil, let audioFile, audioFile.podcast === podcast,
+               audioFile.readOnlyReason == EditDrafts.awaitingAnswerReason {
+                audioFile.readOnlyReason = nil
+            }
+        }
     }
     private var session: Session?
     // A duplicate load completion must not revive a retired draft session.
@@ -192,45 +219,58 @@ final class EditDrafts {
         return folder.appendingPathComponent(digest + ".json")
     }
 
-    /// Names tried before giving up: `name`, `name copy`, … `name copy 999`.
-    private static let copyNameLimit = 1000
-
     struct NoFreeName: LocalizedError {
         let name: String
         var errorDescription: String? {
-            "Couldn’t choose a free name for \(name): saved drafts couldn’t be checked, or every copy name is taken."
+            "Couldn’t choose a free name for \(name) because the saved drafts folder couldn’t be checked."
         }
     }
 
     /// A name is taken while a draft is kept for it, or while that can't be checked.
-    private func draftReserves(_ url: URL) -> Bool {
-        (try? draftExists(draftURL(for: url))) ?? true
+    private func draftReserves(_ url: URL, name: String) throws -> Bool {
+        do {
+            return try draftExists(draftURL(for: url))
+        } catch {
+            // A problem with one entry reserves its name. A directory error prevents further checks.
+            do {
+                if try draftExists(folder) {
+                    _ = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                    guard access(folder.path, X_OK) == 0 else { throw CocoaError(.fileReadNoPermission) }
+                }
+            } catch {
+                throw NoFreeName(name: name)
+            }
+            return true
+        }
     }
 
     /// A file in `folder` for a new copy named `name` that has neither an audio file nor a draft:
     /// `name`, then `name copy`, `name copy 2` … (as imports are named).
     func freeDestination(for name: String, in folder: URL) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for n in 0..<Self.copyNameLimit {
-            let candidate = folder.appendingPathComponent(ImportedFilesStore.keepBothName(name, n))
-            if !FileManager.default.fileExists(atPath: candidate.path), !draftReserves(candidate) {
-                return candidate
-            }
+        return try findDestination(for: name, in: folder) { candidate in
+            !FileManager.default.fileExists(atPath: candidate.path)
         }
-        throw NoFreeName(name: name)
     }
 
     /// Moves `file` into `folder` under the first free name. The rename fails instead of replacing
     /// a file that appeared meanwhile, and the next name is tried.
     func place(_ file: URL, as name: String, in folder: URL) throws -> URL {
-        for n in 0..<Self.copyNameLimit {
-            let candidate = folder.appendingPathComponent(ImportedFilesStore.keepBothName(name, n))
-            guard !draftReserves(candidate) else { continue }
-            if renamex_np(file.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return candidate }
+        try findDestination(for: name, in: folder) { candidate in
+            if renamex_np(file.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return true }
             let code = errno
-            guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            if code == EEXIST { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
-        throw NoFreeName(name: name)
+    }
+
+    private func findDestination(for name: String, in folder: URL, claim: (URL) throws -> Bool) throws -> URL {
+        var n = 0
+        while true {
+            let candidate = folder.appendingPathComponent(ImportedFilesStore.keepBothName(name, n))
+            if try !draftReserves(candidate, name: name), try claim(candidate) { return candidate }
+            n += 1
+        }
     }
 
     func identity(of url: URL) throws -> EditDraft.FileIdentity {
@@ -270,11 +310,7 @@ final class EditDrafts {
         }
         draftRevisions[key] = nil
         if let session, self.key(for: session.url) == key {
-            // The question is moot once its draft is gone.
-            if session.awaitingAnswer != nil, let audioFile = session.audioFile, audioFile.podcast === session.podcast,
-               audioFile.readOnlyReason == Self.awaitingAnswerReason {
-                audioFile.readOnlyReason = nil
-            }
+            session.clearAnswerNotice()
             self.session?.awaitingAnswer = nil
             self.session?.unreadDraft = false
         }
@@ -282,8 +318,12 @@ final class EditDrafts {
     }
 
     func importedFileDeleted(at url: URL) -> ResolutionError? {
-        if let session, key(for: session.url) == key(for: url) { self.session = nil }
-        return resolve(for: url)
+        var failure = resolve(for: url)
+        if let session, key(for: session.url) == key(for: url) {
+            failure?.retiredSession = session
+            self.session = nil
+        }
+        return failure
     }
 
     func discardEdits(in audioFile: AudioFile) -> ResolutionError? {
@@ -307,7 +347,12 @@ final class EditDrafts {
 
     func retryResolution(_ error: ResolutionError) -> ResolutionError? {
         guard draftRevisions[key(for: error.url)] == error.revision else { return nil }
-        return resolve(for: error.url)
+        if var failure = resolve(for: error.url) {
+            failure.retiredSession = error.retiredSession
+            return failure
+        }
+        error.retiredSession?.clearAnswerNotice()
+        return nil
     }
 
     // MARK: The editor
@@ -332,6 +377,7 @@ final class EditDrafts {
             audioFile.readOnlyReason = Self.uncheckedFileMessage
             return .draftNotChecked
         }
+        EditDraft.identifyLoadedChapters(podcast.chapters)
         session = Session(podcast: podcast, audioFile: audioFile, url: url, identity: loadedIdentity)
         switch stored(for: url) {
         case .none:
@@ -451,6 +497,32 @@ final class EditDrafts {
     /// A tagged Save resolves the source's draft. The written file becomes the loaded file.
     @discardableResult
     func save(_ audioFile: AudioFile, to url: URL, includeTags: Bool, coordinatedURL: URL? = nil) throws -> SaveResult {
+        try save(audioFile, includeTags: includeTags) {
+            let tag = try audioFile.save(to: url, includeTags: includeTags, coordinatedURL: coordinatedURL)
+            return (url, tag)
+        }.result
+    }
+
+    /// Writes a tagged MP3 beside its final destination, then claims a name without replacing a file.
+    func saveCopy(_ audioFile: AudioFile, from source: URL, to destination: URL) throws -> (url: URL, result: SaveResult) {
+        guard AudioFile.isMP3(source), AudioFile.isMP3(destination) else { throw AudioFileSaveError.needsEncoding }
+        guard source.standardizedFileURL == audioFile.podcast.url?.standardizedFileURL else {
+            throw SaveError.episodeUnavailable
+        }
+        return try save(audioFile, includeTags: true) {
+            let directory = destination.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let staged = ExportsFolder.temporaryURL(for: destination)
+            defer { try? FileManager.default.removeItem(at: staged) }
+            let tag = try ID3Writer.write(podcast: audioFile.podcast, from: source, to: staged)
+            let url = try place(staged, as: destination.lastPathComponent, in: directory)
+            audioFile.didSave(to: url)
+            return (url, tag)
+        }
+    }
+
+    private func save(_ audioFile: AudioFile, includeTags: Bool,
+                      write: () throws -> (url: URL, tag: Data)) throws -> (url: URL, result: SaveResult) {
         guard let session, session.podcast === audioFile.podcast, audioFile.podcast.file != nil, !audioFile.isLoading,
               session.url.standardizedFileURL == audioFile.podcast.url?.standardizedFileURL else {
             throw SaveError.episodeUnavailable
@@ -458,12 +530,17 @@ final class EditDrafts {
         guard session.awaitingAnswer == nil, !session.unreadDraft else {
             throw SaveError.draftUnresolved
         }
-        let tag = try audioFile.save(to: url, includeTags: includeTags, coordinatedURL: coordinatedURL)
+        let (url, tag) = try write()
+        // A tagged save writes fresh element IDs in chapter order.
+        for (index, chapter) in audioFile.podcast.chapters.sorted().enumerated() {
+            chapter.sourceIdentity = includeTags ? .elementID(ID3Writer.chapterElementID(at: index)) : nil
+        }
         let failure = includeTags ? resolve(for: session.url) : nil
+        let result = SaveResult(tag: tag, resolutionError: failure)
         guard let writtenIdentity = try? identity(of: url) else {
             self.session = nil
             audioFile.readOnlyReason = "Couldn’t check \(url.lastPathComponent) after saving it. Reopen it to keep editing."
-            return SaveResult(tag: tag, resolutionError: failure)
+            return (url, result)
         }
         if key(for: session.url) == key(for: url) {
             self.session?.url = url
@@ -471,7 +548,7 @@ final class EditDrafts {
         } else {
             self.session = Session(podcast: audioFile.podcast, audioFile: audioFile, url: url, identity: writtenIdentity)
         }
-        return SaveResult(tag: tag, resolutionError: failure)
+        return (url, result)
     }
 
     enum SaveError: LocalizedError, Equatable {

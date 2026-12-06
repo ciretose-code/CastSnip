@@ -45,11 +45,15 @@ class AudioFile: Identifiable {
     private let logger = Logger(subsystem: "com.castsnip", category: "AudioFile")
     
     @MainActor
-    func loadPodcast(from url: URL) async {
+    func loadPodcast(from url: URL, whileWanted: () -> Bool = { true }) async {
+        guard whileWanted() else { return }
         isLoading = true
         errorMessage = nil
         readOnlyReason = nil
-        podcast = await loadingPodcast(from: url)
+        let (loaded, markerError) = await loadingPodcast(from: url)
+        guard whileWanted() else { return }
+        podcast = loaded
+        errorMessage = markerError
         
         if podcast.asset == nil {
             errorMessage = "Failed to load audio file. The file may be corrupted or in an unsupported format."
@@ -113,6 +117,11 @@ class AudioFile: Identifiable {
         }
         let tag = try ID3Writer.write(podcast: podcast, from: coordinatedURL ?? source,
                                       to: coordinatedURL ?? destination, includeTags: includeTags)
+        didSave(to: destination)
+        return tag
+    }
+
+    func didSave(to destination: URL) {
         podcast.url = destination
         if let attributes = try? FileManager.default.attributesOfItem(atPath: destination.path),
            let size = attributes[.size] as? UInt64 {
@@ -129,7 +138,6 @@ class AudioFile: Identifiable {
             )
         }
         markAsSaved()
-        return tag
     }
 
     func canSaveInPlace(to url: URL?) -> Bool {
@@ -246,7 +254,7 @@ class AudioFile: Identifiable {
         }
     }
     
-    private func loadingPodcast(from url: URL) async -> Podcast {
+    private func loadingPodcast(from url: URL) async -> (Podcast, String?) {
         let pa = Podcast()
         pa.url = url
         pa.file = getFile(from: url)
@@ -279,7 +287,7 @@ class AudioFile: Identifiable {
         
         guard let asset = pa.asset else {
             logger.error("Asset is nil, cannot load metadata")
-            return pa
+            return (pa, nil)
         }
         
         var tocChildIDs: [String]?
@@ -338,12 +346,12 @@ class AudioFile: Identifiable {
             do {
                 pa.chapters = try await AudioMarkerImporter.chapters(from: url, durationMillis: pa.durationInMillis ?? 0)
             } catch {
-                errorMessage = error.localizedDescription
+                return (pa, error.localizedDescription)
             }
             Self.applyChapterLinks(to: pa.chapters, mix: url)
         }
         
-        return pa
+        return (pa, nil)
     }
 }
 

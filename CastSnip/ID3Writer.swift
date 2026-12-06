@@ -75,8 +75,8 @@ enum ID3Writer {
         let chapters = podcast.chapters.sorted()
         var visibleElementIDs: [String] = []
         for (index, chapter) in chapters.enumerated() {
-            let elementID = "chp\(index)"
-            frames.append(chapterFrame(chapter, index: index))
+            let elementID = chapterElementID(at: index)
+            frames.append(chapterFrame(chapter, elementID: elementID))
             if !chapter.isHidden {
                 visibleElementIDs.append(elementID)
             }
@@ -97,6 +97,10 @@ enum ID3Writer {
 
     static func taggedMP3(from source: Data, podcast: Podcast) -> Data {
         tagData(for: podcast) + mpegAudioPayload(from: source)
+    }
+
+    static func chapterElementID(at index: Int) -> String {
+        "chp\(index)"
     }
 
     /// Returns the leading tag bytes written to the destination.
@@ -199,9 +203,9 @@ enum ID3Writer {
         return frame("WXXX", body: body)
     }
 
-    private static func chapterFrame(_ chapter: Chapter, index: Int) -> Data {
+    private static func chapterFrame(_ chapter: Chapter, elementID: String) -> Data {
         var body = Data()
-        body.append(contentsOf: "chp\(index)".utf8)
+        body.append(contentsOf: elementID.utf8)
         body.append(0x00)
         body.append(contentsOf: ID3Parser.uint32Bytes(chapter.startTime))
         body.append(contentsOf: ID3Parser.uint32Bytes(chapter.endTime))
