@@ -1,4 +1,4 @@
-CastSnip - reimagined as a replacement for Ferrite and Forecast
+CastSnip - an open-source podcast editor and finisher for Mac and iPad, reimagined as a replacement for Ferrite and Forecast
 
 ## Editing host tracks
 
