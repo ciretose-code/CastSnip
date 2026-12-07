@@ -2,6 +2,10 @@
   "id" : "ead39b8c-6d6b-4472-aa25-96ebe820c42f",
   "targets" : [
     {
+      "id" : "ef72d3d1-9b2c-45e9-8dc4-4dd5c0fc3df4",
+      "name" : "CastSnip"
+    },
+    {
       "id" : "cba68123-7309-4047-8ab7-6de34ad869f6",
       "name" : "CastSnipEditor"
     }

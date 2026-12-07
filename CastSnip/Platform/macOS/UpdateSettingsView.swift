@@ -5,6 +5,7 @@
 //  Settings for GitHub release update checks.
 //
 
+#if OPEN_SOURCE
 import SwiftUI
 
 struct UpdateSettingsView: View {
@@ -35,3 +36,4 @@ struct UpdateSettingsView: View {
         .padding()
     }
 }
+#endif

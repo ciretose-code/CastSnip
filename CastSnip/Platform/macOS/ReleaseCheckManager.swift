@@ -1,3 +1,4 @@
+#if OPEN_SOURCE
 import AppKit
 import Combine
 import Foundation
@@ -364,3 +365,4 @@ final class ReleaseCheckManager: ObservableObject {
         return alert.runModal()
     }
 }
+#endif

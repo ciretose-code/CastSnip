@@ -98,7 +98,7 @@ struct CastSnipApp: App {
     @State var tagging = ID3TaggingStore.shared
     @State var encodeBitrate = EncodeBitrateStore.shared
     @State var silenceSettings = SilenceSettingsStore.shared
-    #if os(macOS)
+    #if os(macOS) && OPEN_SOURCE
     @StateObject var releaseChecks = ReleaseCheckManager()
     #endif
     @State var pendingAction: PendingDocumentAction?
@@ -137,7 +137,9 @@ struct CastSnipApp: App {
                         saveInPlace: { saveInPlace() },
                         saveAs: { saveAs() }
                     )
+                    #if OPEN_SOURCE
                     releaseChecks.startAutomaticChecks()
+                    #endif
                     if let url = UITestLaunchArguments().resolvedOpenURL() {
                         applyOpen(url)
                     }
@@ -237,14 +239,14 @@ struct CastSnipApp: App {
         }
         #endif
         .commands {
-            #if os(macOS)
+            #if os(macOS) && OPEN_SOURCE
             CommandGroup(after: .appInfo) {
                 Button(releaseChecks.isChecking ? "Checking for Updates…" : "Check for Updates…") {
                     releaseChecks.checkForUpdates()
                 }
                 .disabled(releaseChecks.isChecking)
             }
-            #else
+            #elseif os(iOS)
             // Replace the system Settings… command to keep a single ⌘, shortcut.
             // UIKit rejects duplicate shortcuts while building the main menu.
             CommandGroup(replacing: .appSettings) {
@@ -390,10 +392,12 @@ struct CastSnipApp: App {
                     .tabItem {
                         Label("Chapter Art", systemImage: "photo.on.rectangle")
                     }
+                #if OPEN_SOURCE
                 UpdateSettingsView(releaseChecks: releaseChecks)
                     .tabItem {
                         Label("Updates", systemImage: "arrow.triangle.2.circlepath")
                     }
+                #endif
                 DebugSettingsView()
                     .tabItem {
                         Label("Debug", systemImage: "ladybug")
