@@ -10,9 +10,16 @@ struct ReleaseChannelTests {
         #expect(!ReleaseChannel.appStore.offersGitHubUpdates)
     }
 
-    @Test("The tested build is the open-source channel")
-    func testedBuildIsOpenSource() {
+    @Test("The tested build matches its channel")
+    func testedBuildMatchesItsChannel() {
+        #if APP_STORE
+        #expect(ReleaseChannel.current == .appStore)
+        #expect(!ReleaseChannel.current.offersGitHubUpdates)
+        #elseif OPEN_SOURCE
         #expect(ReleaseChannel.current == .openSource)
         #expect(ReleaseChannel.current.offersGitHubUpdates)
+        #else
+        Issue.record("CastSnipTests defines neither OPEN_SOURCE nor APP_STORE")
+        #endif
     }
 }

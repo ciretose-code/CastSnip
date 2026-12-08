@@ -167,6 +167,16 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: NO
         SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
         DEAD_CODE_STRIPPING: YES
+      # Same flags as the app. Configurations are project-wide, so an AppStore
+      # test build hosts an app without the GitHub checker. The checker tests
+      # compile only when this target defines OPEN_SOURCE.
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG OPEN_SOURCE
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: OPEN_SOURCE
+        AppStore:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: APP_STORE
 
   CastSnipUITests:
     type: bundle.ui-testing
