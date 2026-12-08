@@ -554,7 +554,7 @@ final class MultitrackEditorModel {
     // MARK: Passes
 
     func run(_ label: String, actionName: String, _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
-                     after: @escaping (MultitrackEditorModel) -> Void = { _ in }) {
+             after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
             || plan.settings.levelTargetDB != settings.settings.levelTargetDB
@@ -562,19 +562,33 @@ final class MultitrackEditorModel {
             || plan.settings.silenceThresholdDB != settings.settings.silenceThresholdDB
         plan.settings = settings.settings
         if levelsChanged { plan = session.relevel(plan) }
+        let input = plan
+        runPass(label, actionName: actionName, work: { try await work(session, input) }, apply: { current, result in
+            // Gain undo and redo can change the offsets while the pass runs.
+            var result = result
+            result.trackOffsetDB = current.trackOffsetDB
+            return result
+        }, after: { model, _ in after(model) })
+    }
+
+    private func runPass<Result: Sendable>(
+        _ label: String, actionName: String,
+        work: @escaping @Sendable () async throws -> Result,
+        apply: @escaping @MainActor (EditPlan, Result) -> EditPlan,
+        after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
+    ) {
         status = .busy(label)
         let started = Date()
-        Task.detached(priority: .userInitiated) { [plan] in
+        Task.detached(priority: .userInitiated) {
             do {
-                let result = try await work(session, plan)
+                let result = try await work()
                 await MainActor.run {
-                    // Gain undo and redo can change the offsets while the pass runs.
-                    var result = result
-                    result.trackOffsetDB = self.plan?.trackOffsetDB ?? result.trackOffsetDB
-                    self.setPlan(result, actionName: actionName)
+                    if let current = self.plan {
+                        self.setPlan(apply(current, result), actionName: actionName)
+                    }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
-                    after(self)
+                    after(self, result)
                     self.autoFlagIfNeeded()
                 }
             } catch {
@@ -748,6 +762,40 @@ final class MultitrackEditorModel {
         p.edits.removeAll { $0.kind == kind && $0.proposal != nil }
         if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
         editsChanged(p, actionName: "Clear \(kind.plural)")
+    }
+
+    // MARK: Clicks
+
+    /// Click edits the pass made that are still Pops (for the Find menu).
+    var clickCount: Int { plan?.edits.filter { $0.isDetectedClick && $0.kind == .pop }.count ?? 0 }
+
+    /// Find digital clicks in the audio and mute each on its own track as one undo step.
+    /// Running again refreshes the pass's undecided Pop edits.
+    /// The message gives the clicks this run found and how many it newly muted.
+    func detectClicks() {
+        guard !isBusy, let session, plan != nil else { return }
+        runPass("Finding clicks…", actionName: "Find Clicks", work: { session.clickProposals() }) { current, proposals in
+            current.applyingClicks(proposals)
+        } after: { model, proposals in
+            model.kindFilter.insert(.pop)
+            model.lastAction = proposals.isEmpty ? "No clicks found" : model.clickCounts(proposals)
+            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+        }
+    }
+
+    /// How many clicks a run found, and how many of them it added as new mutes. A click
+    /// already listed, skipped or deleted counts as found but not as newly muted.
+    private func clickCounts(_ proposals: [ReviewEdit]) -> String {
+        let added = Set(proposals.map(\.id))
+        let muted = plan?.edits.filter { added.contains($0.id) && $0.isEnabled }.count ?? 0
+        return "\(proposals.count) click\(proposals.count == 1 ? "" : "s") found, \(muted) newly muted"
+    }
+
+    /// Clear the click pass's edits still listed as Pops.
+    func clearClicks() {
+        guard let p = plan?.clearingClicks() else { return }
+        if let id = selectedEditID, !p.edits.contains(where: { $0.id == id }) { selectedEditID = nil }
+        editsChanged(p, actionName: "Clear Clicks")
     }
 
     // MARK: Flagged words
@@ -1443,10 +1491,28 @@ final class MultitrackEditorModel {
         p.edits[i].isEnabled = isFiller
         p.edits[i].decision = isFiller ? .accepted : .rejected
         let kind = p.edits[i].kind
+        // Restore the detected click's single-track mute for either verdict so it can be re-enabled
+        // on its original track.
+        if kind == .pop, p.edits[i].isDetectedClick, let proposal = p.edits[i].proposal,
+           let track = proposal.track, p.sources.indices.contains(track) {
+            let limit = min(p.totalFrames, p.sources[track].frames)
+            var start = max(0, p.edits[i].startFrame)
+            var end = min(limit, p.edits[i].endFrame)
+            // A time cut outside the click's track falls back to the detector's mute span.
+            if start >= end {
+                start = proposal.startFrame
+                end = proposal.endFrame
+            }
+            p.edits[i].scope = .track(track)
+            p.edits[i].startFrame = start
+            p.edits[i].endFrame = end
+            p.edits[i].fadeFrames = max(0, min(p.edits[i].fadeFrames, (end - start) / 2 - 1))
+        }
         let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
             : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
+            : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
             : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
-        editsChanged(p, actionName: name)
+        editsChanged(p, actionName: name, changedEditID: id)
         step(1)
     }
 
@@ -1581,10 +1647,17 @@ final class MultitrackEditorModel {
     func setBounds(_ id: UUID, start: Double? = nil, end: Double? = nil, commit: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         var e = p.edits[i]
-        let minLength = frame(0.02)
-        if let start { e.startFrame = min(max(0, frame(start)), e.endFrame - minLength) }
-        if let end { e.endFrame = max(min(p.totalFrames, frame(end)), e.startFrame + minLength) }
-        e.fadeFrames = min(e.fadeFrames, (e.endFrame - e.startFrame) / 2 - 1)
+        var limit = p.totalFrames
+        if e.isDetectedClick, case .track(let track) = e.scope, p.sources.indices.contains(track) {
+            limit = min(limit, p.sources[track].frames)
+        }
+        guard limit > 0 else { return }
+        let minLength = e.isDetectedClick ? 1 : min(limit, max(1, frame(0.02)))
+        e.startFrame = min(limit - 1, max(0, e.startFrame))
+        e.endFrame = max(e.startFrame + 1, min(limit, e.endFrame))
+        if let start { e.startFrame = max(0, min(frame(start), e.endFrame - minLength)) }
+        if let end { e.endFrame = min(limit, max(frame(end), e.startFrame + minLength)) }
+        e.fadeFrames = max(0, min(e.fadeFrames, (e.endFrame - e.startFrame) / 2 - 1))
         if commit { e.decision = .adjusted; e.isEnabled = true }
         p.edits[i] = e
         if commit {

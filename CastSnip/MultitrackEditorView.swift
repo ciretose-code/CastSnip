@@ -150,8 +150,18 @@ struct MultitrackEditorView: View {
         } label: {
             Label(done ? "\(title) (\(count!))" : title, systemImage: icon)
         }
-        .help("\(title): \(about)" + (done ? " \(count!) \(doneWord); use Run Again, or Clear." : ""))
+        .help(Self.passHelp(title, about: about, count: count, doneWord: doneWord))
     }
+
+    /// Describes the pass and includes its count once there are results.
+    static func passHelp(_ title: String, about: String, count: Int?, doneWord: String) -> String {
+        "\(title): \(about)" + ((count ?? 0) > 0 ? " \(count!) \(doneWord); use Run Again, or Clear." : "")
+    }
+
+    /// The Find ▸ Clicks count includes clicks the user skipped.
+    static let clicksPass = (
+        about: "finds digital clicks (sharp spikes up to 2 ms wide, mostly in pauses) in each track's audio and mutes each one on its own track for about 10 ms. No transcript needed. Each is applied and listed as a Pop, so you can check or skip it. No time is removed.",
+        doneWord: "found")
 
     /// Clean Up: the passes that work from the audio itself (silence, fillers, tighten).
     private var cleanUpMenu: some View {
@@ -196,7 +206,8 @@ struct MultitrackEditorView: View {
               + (kept > 0 ? " \(kept) pause\(kept == 1 ? "" : "s") kept." : ""))
     }
 
-    /// Find: the passes that work from the on-device transcript (false starts, repeats, flagged words, content).
+    /// Find includes passes that work from the on-device transcript (false starts, repeats,
+    /// flagged words, content) and Clicks, from the audio.
     private var findMenu: some View {
         let total = model.findCount
         let store = model.contentPass
@@ -207,6 +218,8 @@ struct MultitrackEditorView: View {
             passItems("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
                       run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
                       about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
+            passItems("Clicks", "waveform.path.ecg", count: model.clickCount, run: model.detectClicks, clear: model.clearClicks,
+                      about: Self.clicksPass.about, doneWord: Self.clicksPass.doneWord)
             passItems("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
                       run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
                       about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
@@ -227,7 +240,7 @@ struct MultitrackEditorView: View {
             Label(total > 0 ? "Find (\(total))" : "Find", systemImage: "magnifyingglass")
         }
         .disabled(model.plan == nil || model.isBusy)
-        .help("Find: False Starts, Repeats, Flagged Words and Content from the on-device transcript, each with Run and Clear. Run All makes the transcript once and runs them all."
+        .help("Find includes False Starts, Repeats, Flagged Words and Content from the on-device transcript, and Clicks from the audio, each with Run and Clear. Run All uses one transcript to run the four transcript passes; run Clicks on its own."
               + (total > 0 ? " \(total) found." : ""))
     }
 
@@ -835,6 +848,11 @@ struct EditListView: View {
                         .help("Yes, a \(e.kind.title.lowercased()) to remove: apply it, save as a label, go to the next edit")
                     Button { model.judge(e.id, isFiller: false) } label: { Label("Keep (N)", systemImage: "xmark.circle") }
                         .help("Keep the audio (not a \(e.kind.title.lowercased()) to remove): skip it, save as a label, go to the next edit")
+                } else if e.kind == .pop && e.isDetectedClick {
+                    Button { model.judge(e.id, isFiller: true) } label: { Label("Mute Click (Y)", systemImage: "speaker.slash") }
+                        .help("Yes, a digital click: keep it muted on this track (about 10 ms; no time is removed), save the decision, go to the next edit")
+                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep Audio (N)", systemImage: "speaker.wave.2") }
+                        .help("Not a click to remove: play this audio unmuted, save the decision, go to the next edit")
                 } else {
                     Button { model.judge(e.id, isFiller: true) } label: { Label("Filler (Y)", systemImage: "checkmark.circle") }
                         .help("Yes, this is a filler: remove it, save as a filler label, go to the next edit")

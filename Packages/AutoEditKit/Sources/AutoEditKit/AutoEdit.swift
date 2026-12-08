@@ -209,6 +209,8 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         public var context: String?, role: String?, flags: [String]
         /// What the detector proposed it as (nil in filler-era files: filler).
         public var kind: String? = nil
+        /// The original track for a click proposal, even if the edit's scope changes.
+        public var track: Int? = nil
     }
     public enum Decision: String, Codable, Sendable {
         case accepted   // turned on, or kept on after an explicit apply
