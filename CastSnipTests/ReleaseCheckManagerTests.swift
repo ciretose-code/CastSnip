@@ -1,3 +1,4 @@
+#if OPEN_SOURCE
 import Foundation
 import Testing
 @testable import CastSnip
@@ -131,3 +132,4 @@ private final class MockReleaseFetcher: ReleaseFetching {
         (data, response)
     }
 }
+#endif
