@@ -182,6 +182,9 @@ extension EditPlan {
     public func settingContentCut(_ id: UUID, cut: Bool) -> EditPlan {
         var p = self
         guard let i = p.edits.firstIndex(where: { $0.id == id }), ContentEdits.kinds.contains(p.edits[i].kind) else { return self }
+        if p.edits[i].isDetectedClick, p.edits[i].proposal?.track == nil, case .track(let track) = p.edits[i].scope {
+            p.edits[i].proposal?.track = track
+        }
         p.edits[i].scope = cut ? .both : .muteBoth
         p.updateSegments()
         return p
