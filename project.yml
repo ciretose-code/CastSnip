@@ -54,7 +54,7 @@ settings:
     # osxr (versionSource=xcodegen) bumps CFBundleVersion; CURRENT_PROJECT_VERSION
     # references it so the bundle build matches. Seeded at 150 to continue past
     # the last commit-count release (v1.0.150).
-    CFBundleVersion: "156"
+    CFBundleVersion: "157"
     CURRENT_PROJECT_VERSION: "$(CFBundleVersion)"
     MARKETING_VERSION: "2.0"
     # LAME's macOS XCFramework is arm64-only; keep the build architecture restricted.
