@@ -16,12 +16,15 @@ enum TestImage {
     /// A `side` x `side` point image filled with `color`.
     static func solid(_ color: PlatformColor, side: CGFloat) -> PlatformImage {
         #if os(macOS)
-        let image = NSImage(size: NSSize(width: side, height: side))
-        image.lockFocus()
-        color.setFill()
-        NSRect(x: 0, y: 0, width: side, height: side).fill()
-        image.unlockFocus()
-        return image
+        // An explicit sRGB bitmap: `lockFocus` draws in the current display's color space,
+        // which makes exact pixel comparisons depend on the monitor.
+        let pixels = Int(side)
+        let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(color.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        return NSImage(cgImage: context.makeImage()!, size: NSSize(width: side, height: side))
         #else
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1

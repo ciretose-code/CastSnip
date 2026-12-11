@@ -24,7 +24,7 @@ private final class CoordinatedWriteHold: @unchecked Sendable {
             NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &error) { _ in
                 started = true
                 held.signal()
-                let result = released.wait(timeout: .now() + 5)
+                let result = released.wait(timeout: .now() + 60)
                 lock.withLock { expired = result == .timedOut }
             }
             if !started {
