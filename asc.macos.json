@@ -1,0 +1,11 @@
+{
+  "bundleId": "com.ciretose.podcast.CastSnip",
+  "platforms": ["MAC_OS"],
+  "locales": ["en-US"],
+  "xcodeproj": "CastSnip.xcodeproj",
+  "paths": {
+    "listing": "marketing/listing-macos",
+    "screenshots": "marketing/screenshots-macos/upload",
+    "review": "marketing/review-macos"
+  }
+}
