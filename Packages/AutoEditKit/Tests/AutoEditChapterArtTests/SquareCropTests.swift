@@ -77,6 +77,28 @@ struct SquareCropTests {
         #expect(throws: ImageDecodeError.undecodable) { try c.square(Data("not an image".utf8)) }
     }
 
+    /// More crops at once than the machine has cores: each must suspend its task rather than hold a pool thread.
+    @Test(.timeLimit(.minutes(1))) func manyConcurrentCropsAllFinish() async throws {
+        let n = 2 * ProcessInfo.processInfo.activeProcessorCount + 2
+        let images = (0..<n).map { i in
+            TestImages.make(width: 640, height: 400, subject: CGRect(x: 0.55, y: 0.2, width: 0.3, height: 0.5), seed: UInt64(i + 1))
+        }
+        let c = SquareCropper()
+        let sides = try await withThrowingTaskGroup(of: Int.self) { group in
+            for image in images {
+                group.addTask {
+                    let (jpeg, _) = try await c.square(image, mode: .crop)
+                    let out = try #require(ArtImage.decode(jpeg))
+                    #expect(out.width == out.height)
+                    return out.width
+                }
+            }
+            return try await group.reduce(into: [Int]()) { $0.append($1) }
+        }
+        #expect(sides.count == n)
+        #expect(sides.allSatisfy { $0 == 600 })   // 400 px short side is brought up to the 600 px minimum
+    }
+
     @Test(.timeLimit(.minutes(1))) func containmentFindsAHandCrop() throws {
         let img = TestImages.make(width: 1600, height: 1000, subject: CGRect(x: 0.5, y: 0.3, width: 0.2, height: 0.3), seed: 7)
         let crop = try #require(img.cropping(to: CGRect(x: 700, y: 200, width: 600, height: 520)))

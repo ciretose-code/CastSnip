@@ -160,7 +160,7 @@ public struct ChapterArtFinder: Sendable {
         }
         var out: [ArtCandidate] = []
         for (page, d) in kept.prefix(limit) {
-            guard let (jpeg, plan) = try? cropper.square(d.cg) else { continue }
+            guard let (jpeg, plan) = try? await cropper.square(d.cg) else { continue }
             out.append(ArtCandidate(rank: out.count + 1, origin: page == 0 && primary != nil ? .primary : .secondary,
                                     pageURL: urls[page], imageURL: d.image.url, source: d.image.source, alt: d.image.alt,
                                     width: d.cg.width, height: d.cg.height, originalExtension: ArtImage.fileExtension(d.data),

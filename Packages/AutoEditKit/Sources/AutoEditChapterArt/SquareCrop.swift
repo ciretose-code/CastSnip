@@ -2,6 +2,7 @@ import CoreGraphics
 import CoreImage
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import Vision
 
@@ -242,6 +243,7 @@ public struct SquareCropper: Sendable {
         return try square(image, mode: mode)
     }
 
+    /// Analyze, plan and render. Blocks the calling thread inside Vision. Async code uses the `async` overload.
     public func square(_ image: CGImage, mode: Mode? = nil) throws -> (jpeg: Data, plan: Plan) {
         guard min(image.width, image.height) >= minimumSourceSide else {
             throw ImageDecodeError.tooSmall(width: image.width, height: image.height)
@@ -256,6 +258,26 @@ public struct SquareCropper: Sendable {
         }
         guard let rendered = render(image, plan: p) else { throw ImageDecodeError.encodeFailed }
         return (try ArtImage.jpeg(rendered, maxBytes: maxBytes), p)
+    }
+
+    /// Serial queues outside the Swift concurrency pool where async callers' crops run, at most one per queue
+    /// at a time. Vision's `perform` blocks its thread until Vision's own work is done, and that work can need
+    /// a thread from the cooperative pool. If crops block every pool thread, none can finish.
+    /// Here a crop blocks one of these threads while its caller suspends.
+    private static let queues: [DispatchQueue] = (0..<max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))).map {
+        DispatchQueue(label: "AutoEditChapterArt.SquareCropper.\($0)")
+    }
+    private static let nextQueue = OSAllocatedUnfairLock(initialState: 0)
+
+    /// `square(_:mode:)` for async code: the same result, made on one of `queues` while the caller suspends.
+    public func square(_ image: CGImage, mode: Mode? = nil) async throws -> (jpeg: Data, plan: Plan) {
+        let queue = Self.nextQueue.withLock { i in
+            defer { i = (i + 1) % Self.queues.count }
+            return Self.queues[i]
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try self.square(image, mode: mode) }) }
+        }
     }
 
     /// A hand-chosen region of `image` (source pixels, top-left origin), e.g. from the crop sheet.
