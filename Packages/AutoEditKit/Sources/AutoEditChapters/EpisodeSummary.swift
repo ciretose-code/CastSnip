@@ -594,7 +594,7 @@ public enum EpisodeSummaryLanguageModel {
         let session = LanguageModelSession(model: model, instructions: request.instructions)
         let sampling: GenerationOptions.SamplingMode = request.seed.map { .random(probabilityThreshold: 0.9, seed: $0) } ?? .greedy
         let response = try await session.respond(to: request.prompt,
-                                                 options: GenerationOptions(sampling: sampling, temperature: request.seed == nil ? nil : 0.8,
+                                                 options: GenerationOptions(samplingMode: sampling, temperature: request.seed == nil ? nil : 0.8,
                                                                             maximumResponseTokens: 260))
         return response.content
     }

@@ -19,6 +19,7 @@ public final class EditPlayer: @unchecked Sendable {
         var outputTotal: Int64 = 0
         var level: [Float] = [1, 1]
         var mixScale: Float = 0.5
+        var shifts: [Int64] = [0, 0]
         var plan: EditPlan?
     }
 
@@ -162,6 +163,7 @@ public final class EditPlayer: @unchecked Sendable {
         s.outputTotal = plan.outputFrames
         s.level = plan.trackGains
         s.mixScale = plan.settings.levelTracks ? 1 : 0.5
+        s.shifts = (0..<2).map { plan.shiftFrames($0) }
         s.plan = plan
         let installed = s
         let observer = lock.withLock {
@@ -304,9 +306,10 @@ public final class EditPlayer: @unchecked Sendable {
             }
             var v: Float = 0
             if bypass {
-                let f = Int(cursor)
-                let va: Float = f < srcA.count ? srcA[f] : 0
-                let vb: Float = f < srcB.count ? srcB[f] : 0
+                let fa = Int(cursor) - Int(s.shifts[0])
+                let fb = Int(cursor) - Int(s.shifts[1])
+                let va: Float = (fa >= 0 && fa < srcA.count) ? srcA[fa] : 0
+                let vb: Float = (fb >= 0 && fb < srcB.count) ? srcB[fb] : 0
                 v = s.mixScale * (va * gains[0] * s.level[0] + vb * gains[1] * s.level[1])
             } else {
                 while segIndex < s.segments.count && s.segments[segIndex].outputEnd <= cursor { segIndex += 1 }
@@ -321,18 +324,19 @@ public final class EditPlayer: @unchecked Sendable {
                         if seg.sourceStart > 0 { edge = min(edge, Float(fr - seg.sourceStart) / Float(seam)) }
                         if seg.sourceEnd < s.total { edge = min(edge, Float(seg.sourceEnd - 1 - fr) / Float(seam)) }
                     }
-                    let f = Int(fr)
-                    var va: Float = f < srcA.count ? srcA[f] : 0
-                    var vb: Float = f < srcB.count ? srcB[f] : 0
+                    let fa = Int(fr) - Int(s.shifts[0])
+                    let fb = Int(fr) - Int(s.shifts[1])
+                    var va: Float = (fa >= 0 && fa < srcA.count) ? srcA[fa] : 0
+                    var vb: Float = (fb >= 0 && fb < srcB.count) ? srcB[fb] : 0
                     va *= muteGain(s.mutes[0], s.maxEnd[0], fr) * edge * s.level[0]
                     vb *= muteGain(s.mutes[1], s.maxEnd[1], fr) * edge * s.level[1]
                     v = s.mixScale * (va * gains[0] + vb * gains[1])
                 }
                 for c in s.clips where cursor >= c.dest && cursor < c.dest + c.move.lengthFrames {
                     let k = cursor - c.dest
-                    let f = Int(c.src + k)
+                    let f = Int(c.src + k) - Int(s.shifts[c.track])
                     let x = c.track == 0 ? srcA : srcB
-                    if f < x.count {
+                    if f >= 0 && f < x.count {
                         v += s.mixScale * x[f] * c.move.envelope(k) * s.level[c.track] * gains[c.track]
                     }
                 }

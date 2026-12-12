@@ -163,7 +163,7 @@ enum TitleModelPicker {
             not generic filler. Answer with their numbers, best first.
             """
         let response = try await session.respond(to: prompt, generating: Picks.self,
-                                                 options: GenerationOptions(sampling: .greedy))
+                                                 options: GenerationOptions(samplingMode: .greedy))
         var seen: Set<Int> = []
         let order = response.content.numbers.compactMap { n -> Int? in
             let i = n - 1

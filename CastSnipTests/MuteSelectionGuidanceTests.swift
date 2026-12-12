@@ -210,6 +210,21 @@ struct MuteSelectionGuidanceTests {
         model.typeSelection(as: .pop)
         #expect(model.plan?.edits == unchanged)
     }
+
+    @Test func footerNamesTheDragThenTheType() async throws {
+        #expect(MultitrackEditorModel.selectionCaption(from: 214, to: 223, verb: "selecting") == "selecting 3:34-3:43, 9 seconds")
+        #expect(MultitrackEditorModel.durationPhrase(1) == "1 second")
+        #expect(MultitrackEditorModel.durationPhrase(0.4) == "0.4 seconds")
+
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 13)
+        #expect(model.pointerCaption == "selecting 0:04-0:13, 9 seconds")
+        model.typeSelection(as: .contentTrim)
+        #expect(model.rangeSelection == nil)
+        #expect(model.pointerCaption == "Content trim")
+    }
 }
 
 /// Per-track gain has its own undo step, preserves the active preview, and is saved with the review.

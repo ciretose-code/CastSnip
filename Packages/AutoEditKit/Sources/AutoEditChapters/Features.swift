@@ -88,7 +88,7 @@ public struct ChapterFeatures: Codable, Sendable {
         let chunks = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount / 2))
         let size = (units.count + chunks - 1) / chunks
         let lock = NSLock()
-        var out = [[Float]?](repeating: nil, count: units.count)
+        nonisolated(unsafe) var out = [[Float]?](repeating: nil, count: units.count)   // written under `lock`
         DispatchQueue.concurrentPerform(iterations: chunks) { c in
             guard let model = NLEmbedding.sentenceEmbedding(for: .english) else { return }
             let lo = c * size, hi = min(units.count, lo + size)

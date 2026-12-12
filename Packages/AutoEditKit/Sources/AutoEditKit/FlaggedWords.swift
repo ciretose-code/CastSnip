@@ -320,7 +320,8 @@ extension EditPlan {
     public func applyingFlaggedWords(transcript: Transcript, terms: [FlaggedTerm], swearWords: Bool = false) -> EditPlan {
         let rate = sampleRate
         var fresh: [ReviewEdit] = []
-        for m in FlaggedWordDetector.detect(tracks: transcript.tracks, terms: terms, swearWords: swearWords) {
+        let aligned = transcript.aligned(to: self)
+        for m in FlaggedWordDetector.detect(tracks: aligned.tracks, terms: terms, swearWords: swearWords) {
             let s = Int64((max(0, m.start - FlaggedWordDetector.pad) * rate).rounded())
             let e = min(totalFrames, Int64(((m.end + FlaggedWordDetector.pad) * rate).rounded()))
             guard e > s else { continue }

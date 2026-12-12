@@ -25,7 +25,9 @@ extension ChapterTranscript {
             let trackMutes = mutes.filter { $0.track == t }
             let moves = plan.moves.filter { $0.track == t }
             for w in track {
-                let s = Int64((w.start * rate).rounded()), e = max(s, Int64((w.end * rate).rounded()))
+                let shift = plan.shiftFrames(t)
+                let s = Int64((w.start * rate).rounded()) + shift
+                let e = max(s, Int64((w.end * rate).rounded()) + shift)
                 let mid = (s + e) / 2
                 let text = Self.spaced(w.text)
                 guard !text.isEmpty else { continue }

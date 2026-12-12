@@ -24,6 +24,21 @@ public struct Transcript: Codable, Sendable, Equatable {
     public init(engine: String, locale: String, tracks: [[TranscriptWord]]) {
         self.engine = engine; self.locale = locale; self.tracks = tracks
     }
+
+    /// Word times on the shared timeline. File time plus each track's start delay.
+    /// Unchanged when both tracks still start at frame 0.
+    public func aligned(to plan: EditPlan) -> Transcript {
+        guard plan.hasTrackShift else { return self }
+        var copy = self
+        for t in copy.tracks.indices where t < 2 {
+            let delay = Double(plan.shiftFrames(t)) / plan.sampleRate
+            guard delay != 0 else { continue }
+            copy.tracks[t] = copy.tracks[t].map { w in
+                TranscriptWord(text: w.text, start: w.start + delay, end: w.end + delay, confidence: w.confidence)
+            }
+        }
+        return copy
+    }
 }
 
 public enum TranscriptionError: Error, CustomStringConvertible {

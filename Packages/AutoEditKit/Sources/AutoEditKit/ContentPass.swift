@@ -22,7 +22,8 @@ extension AutoEditSession {
     /// whose range comes back keeps your decision.
     public func detectContent(_ plan: EditPlan, transcript: Transcript, options: ContentPassOptions = .init(),
                               peaks: [[Float]]? = nil) -> EditPlan {
-        let proposals = ContentPass.proposals(transcript: transcript, peaks: peaks ?? restartPeaks(), options: options)
+        let proposals = ContentPass.proposals(transcript: transcript.aligned(to: plan),
+                                             peaks: peaks ?? restartPeaks(alignedTo: plan), options: options)
         let duration = Double(plan.totalFrames) / plan.sampleRate
         let fresh = proposals.compactMap { $0.clamped(to: duration) }.map { ReviewEdit(content: $0, rate: plan.sampleRate) }
         var kinds: Set<ReviewEdit.Kind> = []

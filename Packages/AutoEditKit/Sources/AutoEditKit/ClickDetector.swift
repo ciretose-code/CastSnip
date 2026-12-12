@@ -207,6 +207,10 @@ extension AutoEditSession {
 
     /// Find clicks on both tracks and mute each on its own track.
     public func detectClicks(_ plan: EditPlan) -> EditPlan {
-        plan.applyingClicks(clickProposals())
+        let fresh = clickProposals().map { edit -> ReviewEdit in
+            guard case .track(let t) = edit.scope else { return edit }
+            return edit.delayed(by: plan.shiftFrames(t))
+        }
+        return plan.applyingClicks(fresh)
     }
 }

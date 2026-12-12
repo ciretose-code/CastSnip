@@ -210,7 +210,7 @@ extension AutoEditSession {
         let fade = min(Int64((0.01 * rate).rounded()), (end - start) / 4)
         let mutes = plan.mutes + (0..<2).map { Mute(track: $0, startFrame: start, endFrame: end, fadeFrames: fade, kind: "content") }
         // the unedited audio (no Remove Silence mutes): speech near the edges, real room tone
-        let raw = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: [], window: w) }
+        let raw = (0..<2).map { localRMS($0, lo: lo, hi: hi, mutes: [], window: w, shift: plan.shiftFrames($0)) }
         func bin(_ f: Int64) -> Int { Int((f - lo) / Int64(w)) }
         func db(_ x: Double) -> Double { 20 * log10(max(x, 1e-9)) }
         var warnings: [JoinCheck.Warning] = []
@@ -336,20 +336,24 @@ extension AutoEditSession {
     }
 
     /// 10 ms RMS of `track` over source frames [lo, hi) after `mutes`.
-    func localRMS(_ track: Int, lo: Int64, hi: Int64, mutes: [Mute], window w: Int) -> [Double] {
+    func localRMS(_ track: Int, lo: Int64, hi: Int64, mutes: [Mute], window w: Int, shift: Int64 = 0) -> [Double] {
         let x = audio[track].samples
         let mine = mutes.filter { $0.track == track && $0.endFrame > lo && $0.startFrame < hi }
         let count = max(0, Int((hi - lo + Int64(w) - 1) / Int64(w)))
         var out = [Double](repeating: 0, count: count)
+        let delay = Int(shift)
         for b in 0..<count {
-            let s = Int(lo) + b * w, e = min(x.count, s + w, Int(hi))
+            let s = Int(lo) + b * w
+            let e = delay == 0 ? min(x.count, s + w, Int(hi)) : min(s + w, Int(hi))
             guard e > s else { continue }
             var energy = 0.0
             let active = mine.filter { $0.startFrame < Int64(e) && $0.endFrame > Int64(s) }
             for i in s..<e {
                 var g: Float = 1
                 for m in active { g = min(g, m.gain(Int64(i))) }
-                let v = Double(x[i]) * Double(g)
+                let file = i - delay
+                let sample = (file >= 0 && file < x.count) ? Double(x[file]) : 0
+                let v = sample * Double(g)
                 energy += v * v
             }
             out[b] = (energy / Double(e - s)).squareRoot()

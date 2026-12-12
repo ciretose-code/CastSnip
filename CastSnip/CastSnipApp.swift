@@ -485,14 +485,14 @@ struct CastSnipApp: App {
 
     @MainActor
     static func leaveWithoutSaving(_ action: PendingDocumentAction?, audioFile: AudioFile, drafts: EditDrafts,
-                                   dialogs: DialogCenter = .shared, perform: (PendingDocumentAction) -> Void) {
+                                   dialogs: DialogCenter? = nil, perform: (PendingDocumentAction) -> Void) {
         guard let action else { return }
         if let failure = drafts.discardEdits(in: audioFile) {
             guard failure.draftWasMovedAside else {
                 audioFile.errorMessage = EditDrafts.removalFailedMessage
                 return
             }
-            drafts.offerResolutionRetry(failure, in: dialogs)
+            drafts.offerResolutionRetry(failure, in: dialogs ?? .shared)
         }
         perform(action)
     }

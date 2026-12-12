@@ -113,13 +113,6 @@ final class AudioPlayerManager: ObservableObject {
             displayLink = link
             return
         }
-        #else
-        let link = CADisplayLink(target: displayLinkTarget, selector: #selector(DisplayLinkTarget.fire(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLink = link
-        return
-        #endif
-
         // Headless / no active display: stay near 60 Hz on the common run-loop modes.
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.tick()
@@ -127,6 +120,11 @@ final class AudioPlayerManager: ObservableObject {
         timer.tolerance = 1.0 / 120.0
         RunLoop.main.add(timer, forMode: .common)
         fallbackTimer = timer
+        #else
+        let link = CADisplayLink(target: displayLinkTarget, selector: #selector(DisplayLinkTarget.fire(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        #endif
     }
 
     private func stopDisplayClock() {
