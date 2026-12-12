@@ -618,6 +618,12 @@ struct MultitrackEditorView: View {
 /// Right-hand list of chapters and individual edits with kind filters.
 struct EditListView: View {
     @Bindable var model: MultitrackEditorModel
+    /// Share of the sidebar the chapter list keeps. Edits take the rest.
+    @AppStorage("editListChapterFraction") private var chapterFraction = 0.34
+    @State private var chapterDragStart: Double?
+    /// The edit row the edits list is easing toward while audio plays.
+    @State private var followedEditScroll: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -638,19 +644,20 @@ struct EditListView: View {
 
     @ViewBuilder private var editList: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    chip("Chapters", color: EditPalette.chapter, on: model.showChapters) { model.showChapters.toggle() }
-                        .help("Show chapter marks on the tracks and in this list")
-                    ForEach(ReviewEdit.Kind.allCases, id: \.self) { kind in
-                        let on = model.kindFilter.contains(kind)
-                        chip(kind.plural, color: EditPalette.color(kind), on: on) {
-                            if on { model.kindFilter.remove(kind) } else { model.kindFilter.insert(kind) }
-                        }
+            ChipWrap(spacing: 6, lineSpacing: 6) {
+                chip("Chapters", color: EditPalette.chapter, on: model.showChapters) { model.showChapters.toggle() }
+                    .help("Show chapter marks on the tracks and in this list")
+                ForEach(ReviewEdit.Kind.allCases, id: \.self) { kind in
+                    let on = model.kindFilter.contains(kind)
+                    chip(kind.plural, color: EditPalette.color(kind), on: on) {
+                        if on { model.kindFilter.remove(kind) } else { model.kindFilter.insert(kind) }
                     }
                 }
-                .padding(8)
             }
+            // Take the sidebar's width. Without this, SwiftUI asks for an ideal
+            // width and the chips stay on one row that runs off the right edge.
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
             HStack {
                 Toggle("Show skipped", isOn: $model.showDisabled)
                 if model.alreadySilentCount > 0 {
@@ -660,48 +667,15 @@ struct EditListView: View {
             }
             .controlSize(.small).padding(.horizontal, 8)
             Divider().padding(.top, 6)
-            ScrollViewReader { proxy in
-                List(selection: Binding(get: { model.selectedEditID ?? model.selectedChapterID },
-                                        set: { id in
-                                            model.noteListSelection(id)
-                                            if let id, model.chapters.contains(where: { $0.id == id }) {
-                                                model.selectChapter(id, audition: true)
-                                            } else {
-                                                model.select(id, audition: true)
-                                            }
-                                        })) {
-                    if !model.visibleChapters.isEmpty {
-                        Section("Chapters") {
-                            ForEach(model.visibleChapters) { c in
-                                ChapterRow(mark: c, model: model).tag(c.id).id(c.id)
-                            }
-                        }
-                    }
-                    Section(model.visibleChapters.isEmpty ? "" : "Edits") {
-                        ForEach(model.visibleEdits) { e in
-                            EditRow(edit: e, model: model).tag(e.id).id(e.id)
-                        }
-                    }
+            GeometryReader { geo in
+                let panes = paneHeights(in: geo.size.height)
+                VStack(spacing: 0) {
+                    chapterPane
+                        .frame(height: panes.chapters)
+                    chapterDivider(in: geo.size.height)
+                    editPane
+                        .frame(height: panes.edits)
                 }
-                .listStyle(.inset)
-                // Double-clicking an edit row plays its section again, even when it is already selected.
-                .contextMenu(forSelectionType: UUID.self) { _ in
-                    EmptyView()
-                } primaryAction: { ids in
-                    if let id = ids.first { model.replayFromDoubleClick(id) }
-                }
-                .onDeleteCommand {
-                    if let id = model.selectedEditID { model.delete(id) } else if let id = model.selectedChapterID { model.deleteChapter(id) }
-                }
-                .onChange(of: model.playbackRevealID, initial: true) { _, id in
-                    guard let id else { return }
-                    scrollIntoView(id, proxy) { model.playbackRevealID == id }
-                }
-                .onChange(of: model.editRevealRevision) { _, revision in
-                    guard let id = model.selectedEditID else { return }
-                    scrollIntoView(id, proxy) { model.editRevealRevision == revision && model.selectedEditID == id }
-                }
-                .onChange(of: model.selectedChapterID) { if let id = model.selectedChapterID { proxy.scrollTo(id) } }
             }
             Divider()
             if let sel = model.rangeSelection {
@@ -731,10 +705,186 @@ struct EditListView: View {
         }
     }
 
+    /// Chapters stay in their own list above the divider. Shrinking the divider
+    /// scrolls this list; it does not push the chapters off the top.
+    private var chapterPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Chapters")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8).padding(.top, 4)
+            ScrollViewReader { proxy in
+                List(selection: chapterSelection) {
+                    if model.visibleChapters.isEmpty {
+                        Text(model.showChapters ? "No chapters" : "Chapters hidden")
+                            .font(.caption).foregroundStyle(.tertiary)
+                    } else {
+                        ForEach(model.visibleChapters) { c in
+                            ChapterRow(mark: c, model: model).tag(c.id).id(c.id)
+                        }
+                    }
+                }
+                .listStyle(.inset)
+                .onDeleteCommand { if let id = model.selectedChapterID { model.deleteChapter(id) } }
+                .onChange(of: model.selectedChapterID) { _, id in
+                    guard let id else { return }
+                    scrollIntoView(id, proxy) { model.selectedChapterID == id }
+                }
+                .onChange(of: model.playbackRevealID, initial: true) { _, id in
+                    guard let id, model.visibleChapters.contains(where: { $0.id == id }) else { return }
+                    scrollIntoView(id, proxy) { model.playbackRevealID == id }
+                }
+            }
+        }
+    }
+
+    /// Edits scroll on their own. While audio plays, the row at the playhead eases
+    /// up so its timestamp stays in view.
+    private var editPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Edits")
+                .font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8).padding(.top, 4)
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if model.visibleEdits.isEmpty {
+                            Text("No edits")
+                                .font(.caption).foregroundStyle(.tertiary)
+                                .padding(8)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(model.visibleEdits) { edit in
+                                    VStack(spacing: 0) {
+                                        editScrollRow(edit)
+                                        Divider().padding(.leading, 36)
+                                    }
+                                    .id(edit.id)
+                                }
+                            }
+                            .scrollTargetLayout()
+                        }
+                        // Room under the last row so it can sit up with the playhead.
+                        Color.clear.frame(height: max(0, geo.size.height * 0.72))
+                    }
+                }
+                .scrollPosition(id: $followedEditScroll, anchor: UnitPoint(x: 0.5, y: 0.22))
+                .onChange(of: model.playbackRevealID, initial: true) { _, id in
+                    guard let id, model.visibleEdits.contains(where: { $0.id == id }) else { return }
+                    scrollEdit(id, slowly: true) { model.playbackRevealID == id }
+                }
+                .onChange(of: model.editRevealRevision) { _, revision in
+                    guard let id = model.selectedEditID else { return }
+                    scrollEdit(id, slowly: false) { model.editRevealRevision == revision && model.selectedEditID == id }
+                }
+                .onChange(of: model.pausedPlayheadRevision, initial: true) { _, revision in
+                    // While audio plays, the playback target above owns the scroll.
+                    // This initial pass only matters when the list is recreated paused.
+                    guard !model.isPlaying else { return }
+                    guard let id = model.playheadEditID, model.visibleEdits.contains(where: { $0.id == id }) else { return }
+                    scrollEdit(id, slowly: false) { model.pausedPlayheadRevision == revision && model.playheadEditID == id && !model.isPlaying }
+                }
+            }
+        }
+    }
+
+    private func editScrollRow(_ edit: ReviewEdit) -> some View {
+        EditRow(edit: edit, model: model)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(model.selectedEditID == edit.id ? Color.accentColor.opacity(0.16) : Color.clear)
+            )
+            .overlay {
+                // Leave the checkbox's hit area alone. A click selects; a click on the
+                // row that is already selected still jumps and plays. A double-click
+                // replays once, unless that first click already played it.
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: 36).allowsHitTesting(false)
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { model.replayFromDoubleClick(edit.id) }
+                        .simultaneousGesture(TapGesture().onEnded {
+                            let down = Date()
+                            if model.selectedEditID == edit.id {
+                                model.clickEditRow(edit.id, pressedAt: down)
+                            } else {
+                                model.select(edit.id, audition: true)
+                                model.noteListSelection(edit.id)
+                            }
+                        })
+                }
+            }
+    }
+
+    private var chapterSelection: Binding<UUID?> {
+        Binding {
+            model.selectedChapterID
+        }         set: { id in
+            guard let id else { return }
+            model.noteListSelection(id)
+            model.selectChapter(id, audition: true)
+        }
+    }
+
+    /// Chapters on top, edits below. The drag fraction is clamped, and each pane
+    /// keeps enough height to scroll inside itself.
+    private func paneHeights(in total: CGFloat) -> (chapters: CGFloat, edits: CGFloat) {
+        let handle: CGFloat = 8
+        let usable = max(0, total - handle)
+        let minChapters: CGFloat = 72
+        let minEdits: CGFloat = 120
+        let share = min(0.55, max(0.18, chapterFraction.isFinite ? chapterFraction : 0.34))
+        guard usable > minChapters + minEdits else {
+            let chapters = usable * share
+            return (chapters, usable - chapters)
+        }
+        let chapters = min(max(usable * share, minChapters), usable - minEdits)
+        return (chapters, usable - chapters)
+    }
+
+    private func chapterDivider(in total: CGFloat) -> some View {
+        ZStack {
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
+        }
+        .frame(height: 8)
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { value in
+                    if chapterDragStart == nil { chapterDragStart = chapterFraction }
+                    let start = chapterDragStart ?? 0.34
+                    let next = start + value.translation.height / max(total, 1)
+                    chapterFraction = min(0.55, max(0.18, next.isFinite ? next : 0.34))
+                }
+                .onEnded { _ in chapterDragStart = nil }
+        )
+        .help("Drag to give chapters more or less room. Chapters stay on top.")
+        .accessibilityLabel("Resize chapters and edits")
+    }
+
     /// Defer until the next main-queue turn so the list can lay out a newly inserted row.
     private func scrollIntoView(_ id: UUID, _ proxy: ScrollViewProxy, ifCurrent isCurrent: @escaping () -> Bool) {
         DispatchQueue.main.async {
             if isCurrent() { proxy.scrollTo(id) }
+        }
+    }
+
+    /// Ease the current edit up into view while playing. A click jumps there.
+    private func scrollEdit(_ id: UUID, slowly: Bool, ifCurrent isCurrent: @escaping () -> Bool) {
+        DispatchQueue.main.async {
+            guard isCurrent() else { return }
+            if slowly && !reduceMotion {
+                withAnimation(.easeInOut(duration: 1.5)) { followedEditScroll = id }
+            } else {
+                followedEditScroll = id
+            }
         }
     }
 
@@ -1007,32 +1157,90 @@ struct EditListView: View {
     }
 }
 
+/// Left to right, then onto the next row. The filter chips used to scroll off the right edge.
+private struct ChipWrap: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = containerWidth(proposal, subviews: subviews)
+        let lines = rows(in: width, subviews: subviews)
+        let height = lines.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(0, lines.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    /// A finite proposed width is the sidebar column, so chips wrap inside it.
+    /// An unspecified or infinite proposal has no column yet; one row is the ideal
+    /// width, and the frame above is what turns the next pass into a real column.
+    private func containerWidth(_ proposal: ProposedViewSize, subviews: Subviews) -> CGFloat {
+        if let width = proposal.width, width.isFinite, width > 0 { return width }
+        let sum = subviews.reduce(CGFloat(0)) { $0 + $1.sizeThatFits(.unspecified).width + spacing }
+        return max(sum, 1)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for line in rows(in: bounds.width, subviews: subviews) {
+            var x = bounds.minX
+            for item in line.items {
+                item.view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: item.size.width, height: item.size.height))
+                x += item.size.width + spacing
+            }
+            y += line.height + lineSpacing
+        }
+    }
+
+    private struct Row {
+        var items: [(view: LayoutSubview, size: CGSize)]
+        var height: CGFloat
+    }
+
+    private func rows(in width: CGFloat, subviews: Subviews) -> [Row] {
+        var lines: [Row] = []
+        var items: [(view: LayoutSubview, size: CGSize)] = []
+        var x: CGFloat = 0
+        var height: CGFloat = 0
+        let limit = max(width, 1)
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if !items.isEmpty, x + size.width > limit {
+                lines.append(Row(items: items, height: height))
+                items = []
+                x = 0
+                height = 0
+            }
+            items.append((view, size))
+            height = max(height, size.height)
+            x += size.width + spacing
+        }
+        if !items.isEmpty { lines.append(Row(items: items, height: height)) }
+        return lines
+    }
+}
+
 private struct EditRow: View {
     let edit: ReviewEdit
     let model: MultitrackEditorModel
-    /// When the mouse went down on this row (nil between clicks).
-    @State private var pressedAt: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Kind-colored wash. Rises as the playhead enters this edit, then fades.
+    @State private var flash = 0.0
 
     var body: some View {
         HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
                 .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
             rowContent
-                .contentShape(Rectangle())
-                // The list reports a click only when the selection changes. A click on the row that
-                // is already selected still jumps to it and plays it.
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in if pressedAt == nil { pressedAt = Date() } }
-                        .onEnded { drag in
-                            let down = pressedAt ?? Date()
-                            pressedAt = nil
-                            if abs(drag.translation.width) < 4, abs(drag.translation.height) < 4 {
-                                model.clickEditRow(edit.id, pressedAt: down)
-                            }
-                        })
         }
         .opacity(edit.isEnabled ? 1 : 0.6)
+        .overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(EditPalette.color(edit.kind).opacity(flash))
+                .allowsHitTesting(false)
+        }
+        .onChange(of: model.passingEditID, initial: true) { _, id in
+            if id == edit.id { showPass() }
+            else if reduceMotion { flash = 0 }
+        }
     }
 
     private var rowContent: some View {
@@ -1059,6 +1267,19 @@ private struct EditRow: View {
                     .foregroundStyle(d == .rejected ? EditPalette.cut : EditPalette.chapterAccepted)
                     .help(decisionHelp(d))
             }
+        }
+    }
+
+    /// Light the row as the playhead reaches its timestamp, then let it fade.
+    /// Reduced motion keeps a steady wash until the playhead leaves.
+    private func showPass() {
+        if reduceMotion {
+            flash = 0.28
+            return
+        }
+        flash = 0.55
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 1.8)) { flash = 0 }
         }
     }
 

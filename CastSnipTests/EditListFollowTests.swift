@@ -21,6 +21,16 @@ struct EditListFollowTests {
         MultitrackEditorModel.editToFollow(in: edits, at: frame, audition: audition)
     }
 
+    @Test func pausedRevealStaysOnTheSelectedOverlap() {
+        let earlier = edit(100, 500), later = edit(200, 400)
+        let list = [earlier, later]
+        #expect(follow(list, at: 300) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: later.id) == later.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: earlier.id) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 450, selected: later.id) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: nil) == earlier.id)
+    }
+
     @Test func followsTheEditAtOrNearestThePlayhead() {
         let a = edit(100, 200), b = edit(400, 500), c = edit(450, 900)
         let list = [a, b, c]
@@ -32,6 +42,17 @@ struct EditListFollowTests {
         #expect(follow(list, at: 0) == a.id)     // before every edit
         #expect(follow(list, at: 5000) == c.id)  // after every edit
         #expect(follow([], at: 10) == nil)
+    }
+
+    @Test func flashesOnlyWhileThePlayheadIsInsideTheFollowedEdit() {
+        let a = edit(100, 200), b = edit(400, 500)
+        let list = [a, b]
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: list, at: 150, following: a.id) == a.id)
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: list, at: 200, following: a.id) == nil)
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: list, at: 150, following: b.id) == nil)
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: list, at: 450, following: b.id) == b.id)
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: list, at: 450, following: nil) == nil)
+        #expect(MultitrackEditorModel.editUnderPlayhead(in: [], at: 10, following: a.id) == nil)
     }
 
     @Test func prefersAnExplicitlyAuditionedEditWithinItsPlaybackRange() {
@@ -99,22 +120,56 @@ struct EditListFollowTests {
         model.playbackDidStart(audition: nil)
         model.updatePlayheadEdit()
         #expect(model.playheadEditID == filler)
+        #expect(model.passingEditID == filler)
         #expect(model.playbackRevealID == filler)
         #expect(model.selectedEditID == cut)
 
         model.playbackDidStart(audition: .edit(cut, sourceFrames: model.frame(1)...model.frame(8)))
         model.updatePlayheadEdit()
         #expect(model.playbackRevealID == cut)
+        // The playhead is still in the lead-in, before the cut's timestamp.
+        #expect(model.passingEditID == nil)
         model.playbackDidStart(audition: nil)
         model.updatePlayheadEdit()
         #expect(model.playbackRevealID == filler)
+        #expect(model.passingEditID == filler)
 
         model.kindFilter.remove(.filler)
         model.updatePlayheadEdit()
         #expect(model.playheadEditID == cut)
+        #expect(model.passingEditID == nil)
         model.stop()
         #expect(model.playheadEditID == nil)
+        #expect(model.passingEditID == nil)
         #expect(model.playbackRevealID == nil)
+
+        // A click that places the playhead while paused scrolls to that time,
+        // and does not flash the row (nothing is passing).
+        model.kindFilter.insert(.filler)
+        let beforeSeek = model.pausedPlayheadRevision
+        model.seek(to: 4.5)
+        #expect(model.isPlaying == false)
+        #expect(model.playheadEditID == cut)
+        #expect(model.passingEditID == nil)
+        #expect(model.playbackRevealID == nil)
+        #expect(model.pausedPlayheadRevision != beforeSeek)
+        let sameEdit = model.pausedPlayheadRevision
+        model.seek(to: 4.2)
+        #expect(model.playheadEditID == cut)
+        #expect(model.pausedPlayheadRevision != sameEdit)
+        model.seek(to: 2.5)
+        #expect(model.playheadEditID == filler)
+
+        // Placing the playhead inside the selected edit still scrolls there,
+        // and a later click moves on to the edit at the new time.
+        model.select(filler, audition: false)
+        let held = model.pausedPlayheadRevision
+        model.seek(to: 2.2)
+        #expect(model.playheadEditID == filler)
+        #expect(model.pausedPlayheadRevision != held)
+        #expect(model.selectedEditID == filler)
+        model.seek(to: 4.5)
+        #expect(model.playheadEditID == cut)
 
         let beforeReselecting = model.editRevealRevision
         model.select(cut, audition: false)
@@ -124,6 +179,35 @@ struct EditListFollowTests {
         model.step(1)
         #expect(model.selectedEditID == cut)
         #expect(model.editRevealRevision != beforeStepping)
+
+        // A paused click inside an overlap keeps the edit that click selected.
+        // The nearer-start follower would scroll to the earlier filler instead.
+        model.rangeSelection = .init(track: 0, start: 2.2, end: 2.8)
+        model.addManual(cut: true)
+        let overlap = try #require(model.selectedEditID)
+        #expect(overlap != filler)
+        model.seek(to: 2.5)
+        #expect(model.selectedEditID == overlap)
+        #expect(model.playheadEditID == overlap)
+
+        // Selecting or stepping replaces that paused target. A recreated list
+        // scrolls to playheadEditID, so it has to be the row just chosen.
+        model.seek(to: 4.5)
+        #expect(model.playheadEditID == cut)
+        model.select(filler, audition: false)
+        #expect(model.selectedEditID == filler)
+        #expect(model.playheadEditID == filler)
+        let stepped = model.neighbour(of: filler, offset: 1)
+        // A private suite, so turning autoplay off does not write the shared preference.
+        let suite = "edit-follow-step-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        model.settings.autoPlayOnJump = false
+        model.step(1)
+        #expect(model.selectedEditID == stepped)
+        #expect(stepped != filler)
+        #expect(model.playheadEditID == stepped)
     }
 
     @Test(.timeLimit(.minutes(1))) func chapterAuditionKeepsTheChapterAsThePlaybackTarget() async throws {
@@ -143,10 +227,12 @@ struct EditListFollowTests {
         model.updatePlayheadEdit()
         #expect(model.playbackRevealID == chapterID)
         #expect(model.playheadEditID == nil)
+        #expect(model.passingEditID == nil)
 
         model.playbackDidStart(audition: nil)
         model.updatePlayheadEdit()
         #expect(model.playbackRevealID == editID)
+        #expect(model.passingEditID == editID)
         #expect(model.selectedChapterID == chapterID)
     }
 
