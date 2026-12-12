@@ -93,7 +93,7 @@ extension MultitrackEditorModel {
             let found = model.plan?.edits.filter(\.isDetectedContent) ?? []
             let warn = found.filter { !$0.joinWarnings.isEmpty }.count
             model.lastAction = found.isEmpty ? "No content edits found"
-                : "\(found.count) content edit\(found.count == 1 ? "" : "s") to review" + (warn > 0 ? " (\(warn) with join warnings, listed first)" : "")
+                : "\(found.count) content edit\(found.count == 1 ? "" : "s") to review" + (warn > 0 ? " (\(warn) with join warnings, marked in the list)" : "")
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
         }
     }
@@ -166,6 +166,14 @@ extension MultitrackEditorModel {
         guard e.scope == .muteBoth, e.isEnabled || e.auditioned, let plan else { return nil }
         let shortened = plan.tightenCuts.contains { $0.startFrame < e.endFrame && $0.endFrame > e.startFrame }
         return shortened ? nil : "The gap stays until you run Tighten."
+    }
+
+    /// Help text for the warning marker on an Edits list row: every join-check warning in full.
+    /// Nil when the edit has none.
+    static func joinWarningHelp(_ e: ReviewEdit) -> String? {
+        let warnings = e.joinWarnings
+        guard !warnings.isEmpty else { return nil }
+        return "Needs a listen: " + warnings.map(\.text).joined(separator: "; ")
     }
 
     /// "▶ What's removed": the original audio of the span.

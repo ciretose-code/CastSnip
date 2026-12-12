@@ -286,4 +286,39 @@ struct EditListFollowTests {
         #expect(model.alreadySilentCount == 0)
         #expect(model.visibleEdits.map(\.id) == [detection.id])
     }
+
+    @Test(.timeLimit(.minutes(1))) func listedEditsStayInTimeOrderWhenSomeNeedAListen() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        func trim(_ start: Double, _ end: Double, _ warnings: [JoinCheck.Warning] = []) -> ReviewEdit {
+            ReviewEdit(content: ContentProposal(kind: .contentTrim, track: 0, start: start, end: end, score: 0.8,
+                                                reason: "section", flags: warnings.map { "join:" + $0.rawValue }),
+                       rate: model.rate)
+        }
+        let early = trim(1, 2)
+        let warnedMid = trim(4, 5, [.gapStays])
+        let filler = edit(model.frame(6), model.frame(6.5))
+        let late = trim(8, 9)
+        let warnedLate = trim(12, 13, [.clipsWord, .levelJump])
+        var plan = try #require(model.plan)
+        plan.edits = [warnedLate, late, filler, warnedMid, early]   // deliberately out of order
+        model.editsChanged(plan, actionName: "Add Edits")
+
+        // Warned and unwarned edits interleave by start time.
+        #expect(model.visibleEdits.map { $0.id } == [early.id, warnedMid.id, filler.id, late.id, warnedLate.id])
+
+        // The same with a single kind selected.
+        model.kindFilter = [.contentTrim]
+        #expect(model.visibleEdits.map { $0.id } == [early.id, warnedMid.id, late.id, warnedLate.id])
+
+        // Warned rows carry every warning in full for their marker.
+        let listed = model.visibleEdits
+        let mid = try #require(listed.first { $0.id == warnedMid.id })
+        let last = try #require(listed.first { $0.id == warnedLate.id })
+        #expect(MultitrackEditorModel.joinWarningHelp(mid) == "Needs a listen: " + JoinCheck.Warning.gapStays.text)
+        #expect(MultitrackEditorModel.joinWarningHelp(last)
+                == "Needs a listen: " + [JoinCheck.Warning.clipsWord.text, JoinCheck.Warning.levelJump.text].joined(separator: "; "))
+        #expect(listed.filter { $0.joinWarnings.isEmpty }.allSatisfy { MultitrackEditorModel.joinWarningHelp($0) == nil })
+    }
 }

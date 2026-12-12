@@ -448,9 +448,11 @@ struct ContentPassEditorTests {
         #expect(after.joinWarnings == other.joinWarnings)
         #expect(other.joinWarnings.allSatisfy { after.note.contains($0.text) })
         let visible = model.visibleEdits
-        let warnedIndex = try #require(visible.firstIndex { $0.id == other.id })
-        let changedIndex = try #require(visible.firstIndex { $0.id == edit.id })
-        #expect(warnedIndex < changedIndex)
+        #expect(visible.contains { $0.id == other.id } && visible.contains { $0.id == edit.id })
+        #expect(zip(visible, visible.dropFirst()).allSatisfy { $0.startFrame <= $1.startFrame },
+                "the list stays in time order whatever the warnings")
+        #expect(MultitrackEditorModel.joinWarningHelp(after) != nil, "the other edit keeps its warning marker")
+        #expect(MultitrackEditorModel.joinWarningHelp(changed) == nil, "the changed edit loses its marker")
 
         undo.undo()
         #expect(model.plan?.edits.first { $0.id == edit.id } == edit)

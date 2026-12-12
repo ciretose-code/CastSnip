@@ -235,7 +235,7 @@ struct MultitrackEditorView: View {
                       about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
                       doneWord: "found")
             passItems("Content", "text.badge.minus", count: model.contentCount, run: model.detectContent, clear: model.clearContent,
-                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first.",
+                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Edits with join warnings show a warning triangle in the list.",
                       doneWord: "found")
             Divider()
             Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
@@ -1261,6 +1261,11 @@ private struct EditRow: View {
             if edit.kind == .flaggedWord || !(model.plan?.flaggedLinks(edit).isEmpty ?? true) {
                 Image(systemName: "flag.fill").foregroundStyle(EditPalette.color(.flaggedWord))
                     .help(edit.kind == .flaggedWord ? "Flagged word: check this spot" : "Contains a flagged word")
+            }
+            if let warning = MultitrackEditorModel.joinWarningHelp(edit) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .help(warning)
+                    .accessibilityLabel(warning)
             }
             if let d = edit.decision {
                 Image(systemName: d == .rejected ? "xmark.circle.fill" : "checkmark.circle.fill")
