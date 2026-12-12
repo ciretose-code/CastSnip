@@ -737,11 +737,13 @@ private struct OverviewStripBase: View {
                          with: .color(EditPalette.moved))
             }
 
-            // edits: ticks along the bottom in their kind's colour
-            for e in plan.edits where model.kindFilter.contains(e.kind) {
+            // Edit ticks use their kind's colour. A selected edit whose type is hidden keeps its
+            // tick at half its usual opacity, as on the track lanes.
+            for e in plan.edits where model.showsEdit(e) {
                 let ex = WaveformOverviewStyle.x(model.displayTime(Double(e.startFrame) / plan.sampleRate), duration: total, width: size.width)
+                let dim = model.kindFilter.contains(e.kind) ? 1.0 : 0.5
                 ctx.fill(Path(CGRect(x: ex, y: size.height - 4, width: 1.5, height: 4)),
-                         with: .color(EditPalette.color(e.kind).opacity(e.isEnabled ? 1 : 0.4)))
+                         with: .color(EditPalette.color(e.kind).opacity((e.isEnabled ? 1 : 0.4) * dim)))
             }
 
             WaveformOverviewStyle.drawBoundaries(chapters.boundaries, duration: total, in: ctx, size: size)

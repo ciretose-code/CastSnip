@@ -25,14 +25,22 @@ struct MuteSelectionGuidanceTests {
         return dir
     }
 
+    private func freshDefaults() -> UserDefaults {
+        let name = "MuteSelectionGuidanceTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defaults.removePersistentDomain(forName: name)
+        return defaults
+    }
+
     /// An editor with two 20 s tone tracks loaded (nothing saved, no audio played).
-    private func loadedModel(_ dir: URL) async throws -> (MultitrackEditorModel, UndoManager) {
+    private func loadedModel(_ dir: URL,
+                             settings: AutoEditSettingsStore = .shared) async throws -> (MultitrackEditorModel, UndoManager) {
         let rate = 8000.0
         let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
-        let model = MultitrackEditorModel()
+        let model = MultitrackEditorModel(settings: settings)
         model.savesReviews = false
         model.transcribesInBackground = false
         model.playsAudio = false
@@ -234,16 +242,26 @@ struct MuteSelectionGuidanceTests {
         model.typeSelection(as: .cough)
         let cough = try #require(model.selectedEdit)
         #expect(cough.id == filler.id && cough.kind == .cough)
+        #expect(cough.isEnabled)
         #expect(model.kindFilter == chips)
         #expect(!model.kindFilter.contains(.filler) && !model.kindFilter.contains(.cough))
         #expect(model.visibleEdits.contains { $0.id == cough.id })
 
+        // The hidden type removes the cough from the list when deselected, even while it is applied.
+        model.selectedEditID = nil
+        #expect(model.plan?.edits.first { $0.id == cough.id }?.isEnabled == true)
+        #expect(!model.visibleEdits.contains { $0.id == cough.id })
+        #expect(!model.showsEdit(cough))
+
+        // Selecting it again lists it again. Skipped, it stays listed while selected.
+        model.select(cough.id, audition: false)
+        #expect(model.visibleEdits.contains { $0.id == cough.id })
         model.toggle(cough.id)
         #expect(model.selectedEdit?.id == cough.id)
         #expect(model.selectedEdit?.isEnabled == false)
         #expect(model.visibleEdits.contains { $0.id == cough.id })
 
-        // A chip that was on stays on, and moving the selection to another edit hides the cough again.
+        // A chip that was on stays on, and moving the selection to another edit hides the skipped cough.
         model.rangeSelection = .init(track: 1, start: 8, end: 8.5)
         model.addManual(cut: false, kind: .pop)
         let pop = try #require(model.selectedEdit)
@@ -253,16 +271,50 @@ struct MuteSelectionGuidanceTests {
         #expect(!model.visibleEdits.contains { $0.id == cough.id })
         #expect(!model.showsEdit(cough))
 
-        // Clearing the selection keeps it hidden. Selecting it again lists it again.
+        // Clearing the selection keeps it hidden.
         model.selectedEditID = nil
         #expect(!model.visibleEdits.contains { $0.id == cough.id })
         #expect(model.visibleEdits.contains { $0.id == pop.id })
-        model.select(cough.id, audition: false)
-        #expect(model.visibleEdits.contains { $0.id == cough.id })
+    }
 
-        // Deselecting the cough removes it from the cached list.
-        model.selectedEditID = nil
-        #expect(!model.visibleEdits.contains { $0.id == cough.id })
+    @Test(.timeLimit(.minutes(1))) func rejectingAHiddenTypeEditMovesOnWithoutReplayingIt() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        let (model, _) = try await loadedModel(dir, settings: settings)
+        model.undoManager = nil   // these actions are not wrapped in undo groups
+        model.kindFilter.remove(.cough)
+        let chips = model.kindFilter
+        func auditioned(_ id: UUID) -> Bool { model.plan?.edits.first { $0.id == id }?.auditioned == true }
+
+        model.rangeSelection = .init(track: 0, start: 4, end: 4.5)
+        model.addManual(cut: false, kind: .pop)
+        let pop = try #require(model.selectedEditID)
+        model.rangeSelection = .init(track: 0, start: 10, end: 10.5)
+        model.addManual(cut: false, kind: .cough)
+        let cough = try #require(model.selectedEditID)
+        try #require(model.visibleEdits.last?.id == cough, "the hidden cough is listed last only because it is selected")
+
+        // With no eligible edit ahead, N clears the selection without starting an audition.
+        model.judge(cough, isFiller: false)
+        #expect(model.plan?.edits.first { $0.id == cough }?.isEnabled == false)
+        #expect(model.selectedEditID == nil)
+        #expect(!auditioned(cough), "the rejected edit is not played again")
+        #expect(!auditioned(pop), "the selection does not move back to an earlier edit")
+        #expect(!model.visibleEdits.contains { $0.id == cough })
+        #expect(model.kindFilter == chips)
+
+        // With an eligible edit ahead, N selects and auditions it.
+        model.rangeSelection = .init(track: 1, start: 15, end: 15.5)
+        model.addManual(cut: false, kind: .pop)
+        let later = try #require(model.selectedEditID)
+        model.select(cough, audition: false)
+        model.judge(cough, isFiller: false)
+        #expect(model.selectedEditID == later)
+        #expect(auditioned(later))
+        #expect(!auditioned(cough))
+        #expect(model.kindFilter == chips)
     }
 
     @Test(.timeLimit(.minutes(1))) func selectedDetectionStaysListedWhenAlreadySilentEditsAreHidden() async throws {
