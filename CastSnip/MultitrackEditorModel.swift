@@ -1915,8 +1915,8 @@ final class MultitrackEditorModel {
         editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
-    /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection
-    /// according to `nextAfterVerdict(on:)`.
+    /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
+    /// A rejection clears the selection when no eligible edit follows.
     /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
     func judge(_ id: UUID, isFiller: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
@@ -1945,7 +1945,12 @@ final class MultitrackEditorModel {
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
             : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
         editsChanged(p, actionName: name, changedEditID: id)
-        select(nextAfterVerdict(on: id), audition: true)
+        if let next = nextAfterVerdict(on: id), isFiller || next != id {
+            select(next, audition: true)
+        } else {
+            cancelPendingPreview()
+            select(nil, audition: true)
+        }
     }
 
     // MARK: Moving audio

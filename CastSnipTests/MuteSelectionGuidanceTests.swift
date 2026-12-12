@@ -13,8 +13,9 @@
 import AppKit
 #endif
 import Foundation
+import os
 import Testing
-import AutoEditKit
+@_spi(Testing) import AutoEditKit
 @testable import CastSnip
 
 @MainActor
@@ -315,6 +316,62 @@ struct MuteSelectionGuidanceTests {
         #expect(auditioned(later))
         #expect(!auditioned(cough))
         #expect(model.kindFilter == chips)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func rejectingTheLastVisibleEditClearsSelectionWithShowSkippedOn() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        let (model, _) = try await loadedModel(dir, settings: settings)
+        model.undoManager = nil
+        model.showDisabled = true
+
+        model.rangeSelection = .init(track: 0, start: 4, end: 4.5)
+        model.addManual(cut: false, kind: .pop)
+        let id = try #require(model.selectedEditID)
+        try #require(model.kindFilter.contains(.pop))
+        try #require(model.visibleEdits.map { $0.id } == [id])
+
+        model.judge(id, isFiller: false)
+
+        #expect(model.selectedEditID == nil)
+        let skipped = try #require(model.visibleEdits.first { $0.id == id })
+        #expect(!skipped.isEnabled)
+        #expect(!skipped.auditioned)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func rejectingAHiddenContentEditCancelsItsPendingPreview() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        let (model, _) = try await loadedModel(dir, settings: settings)
+        model.undoManager = nil
+        model.showDisabled = true
+        model.kindFilter.remove(.restart)
+        model.rangeSelection = .init(track: 0, start: 4, end: 5)
+        model.addManual(cut: true, kind: .restart)
+        let id = try #require(model.selectedEditID)
+        try #require(model.visibleEdits.map { $0.id } == [id])
+
+        let player = try #require(model.player)
+        let installedPlans = OSAllocatedUnfairLock(initialState: [EditPlan]())
+        player.setPlanUpdateObserver { plan in installedPlans.withLock { $0.append(plan) } }
+
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        // The preview completes on the main actor, so the verdict runs first.
+        model.judge(id, isFiller: false)
+
+        #expect(model.selectedEditID == nil)
+        #expect(pending.isCancelled)
+        #expect(model.acrossCutTask == nil)
+        await pending.value
+
+        let plans = installedPlans.withLock { $0 }
+        try #require(plans.count == 1, "only the verdict's plan was installed")
+        #expect(plans.first?.edits.first { $0.id == id }?.isEnabled == false)
     }
 
     @Test(.timeLimit(.minutes(1))) func selectedDetectionStaysListedWhenAlreadySilentEditsAreHidden() async throws {
