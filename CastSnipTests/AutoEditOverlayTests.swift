@@ -104,3 +104,89 @@ struct AutoEditOverlayTests {
         return try #require(nil as AutoEditRun.Report?)
     }
 }
+
+/// #164: an Undo that arrives while a pass runs stands, and the pass result is dropped.
+@MainActor
+struct UndoDuringPassTests {
+    @Test func undoDuringAPassStandsAndKeepsRedo() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("undo-pass-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 8)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone, rate: rate, to: b)
+        let model = MultitrackEditorModel()
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        model.matchesTopicsAutomatically = false
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<400 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready)
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var edited = try #require(model.plan)
+        edited.silenceMutes = [Mute(track: 0, startFrame: 1000, endFrame: 4000, fadeFrames: 0, kind: "silence")]
+        undo.beginUndoGrouping()
+        model.editsChanged(edited, actionName: "Test Edit")
+        undo.endUndoGrouping()
+
+        // A slow pass that would hand back the plan it started from, mute included.
+        model.run("Slow pass…", actionName: "Slow Pass") { _, plan in
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return plan
+        }
+        #expect(model.isBusy)
+        undo.undo()
+        #expect(model.plan?.silenceMutes.isEmpty == true)
+
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(model.status == .ready)
+        #expect(model.plan?.silenceMutes.isEmpty == true, "the finished pass does not put the undone mute back")
+        #expect(undo.canRedo, "Redo still brings the mute back")
+        #expect(model.lastAction == "Slow Pass canceled by Undo")
+    }
+
+    @Test func aFailingPassAfterAnUndoIsStillCanceled() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("undo-fail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 8)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone, rate: rate, to: b)
+        let model = MultitrackEditorModel()
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        model.matchesTopicsAutomatically = false
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<400 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var edited = try #require(model.plan)
+        edited.silenceMutes = [Mute(track: 0, startFrame: 1000, endFrame: 4000, fadeFrames: 0, kind: "silence")]
+        undo.beginUndoGrouping()
+        model.editsChanged(edited, actionName: "Test Edit")
+        undo.endUndoGrouping()
+
+        struct Boom: Error {}
+        model.run("Failing pass…", actionName: "Failing Pass") { _, _ in
+            try await Task.sleep(nanoseconds: 300_000_000)
+            throw Boom()
+        }
+        undo.undo()
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(model.status == .ready, "the undo wins over the failure")
+        #expect(model.lastAction == "Failing Pass canceled by Undo")
+    }
+}
