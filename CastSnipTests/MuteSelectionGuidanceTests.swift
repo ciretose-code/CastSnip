@@ -186,7 +186,7 @@ struct MuteSelectionGuidanceTests {
         #expect(cough.scope == filler.scope)
         #expect(cough.startFrame == filler.startFrame && cough.endFrame == filler.endFrame)
         #expect(cough.isEnabled == filler.isEnabled)
-        #expect(model.kindFilter.contains(.cough))
+        #expect(model.visibleEdits.contains { $0.id == cough.id })
         #expect(model.plan?.edits.count == before + 2)
 
         // A range takes priority over the selected edit, as in the side panel.
@@ -209,6 +209,54 @@ struct MuteSelectionGuidanceTests {
         let unchanged = model.plan?.edits
         model.typeSelection(as: .pop)
         #expect(model.plan?.edits == unchanged)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func addingOrRetypingAnEditLeavesHiddenTypesHidden() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil   // these actions are not wrapped in undo groups
+        model.kindFilter.remove(.filler)
+        model.kindFilter.remove(.cough)
+        let chips = model.kindFilter
+
+        // F with Fillers hidden: the chip stays off and the new filler is listed while selected.
+        model.rangeSelection = .init(track: 0, start: 5, end: 5.4)
+        model.addManual(cut: false, kind: .filler)
+        let filler = try #require(model.selectedEdit)
+        #expect(filler.kind == .filler)
+        #expect(model.kindFilter == chips)
+        #expect(model.visibleEdits.contains { $0.id == filler.id })
+        #expect(model.showsEdit(filler))
+
+        // ⌥C retypes it with Coughs hidden: neither chip turns on, and it stays listed while selected.
+        model.typeSelection(as: .cough)
+        let cough = try #require(model.selectedEdit)
+        #expect(cough.id == filler.id && cough.kind == .cough)
+        #expect(model.kindFilter == chips)
+        #expect(!model.kindFilter.contains(.filler) && !model.kindFilter.contains(.cough))
+        #expect(model.visibleEdits.contains { $0.id == cough.id })
+
+        // A chip that was on stays on, and moving the selection to another edit hides the cough again.
+        model.rangeSelection = .init(track: 1, start: 8, end: 8.5)
+        model.addManual(cut: false, kind: .pop)
+        let pop = try #require(model.selectedEdit)
+        #expect(model.kindFilter == chips)
+        #expect(model.kindFilter.contains(.pop))
+        #expect(model.visibleEdits.contains { $0.id == pop.id })
+        #expect(!model.visibleEdits.contains { $0.id == cough.id })
+        #expect(!model.showsEdit(cough))
+
+        // Clearing the selection keeps it hidden. Selecting it again lists it again.
+        model.selectedEditID = nil
+        #expect(!model.visibleEdits.contains { $0.id == cough.id })
+        #expect(model.visibleEdits.contains { $0.id == pop.id })
+        model.select(cough.id, audition: false)
+        #expect(model.visibleEdits.contains { $0.id == cough.id })
+
+        // Deselecting the cough removes it from the cached list.
+        model.selectedEditID = nil
+        #expect(!model.visibleEdits.contains { $0.id == cough.id })
     }
 
     @Test func footerNamesTheDragThenTheType() async throws {

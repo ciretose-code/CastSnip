@@ -334,14 +334,15 @@ struct TrackLanesView: View {
         }
 
         // Individual edits
-        for e in plan.edits where visible(e.startFrame, e.endFrame) && model.kindFilter.contains(e.kind) {
+        for e in plan.edits where visible(e.startFrame, e.endFrame) && model.showsEdit(e) {
             let x0 = xs(e.startFrame), x1 = max(xs(e.startFrame) + 2, xs(e.endFrame))
             let rect: CGRect
             switch e.scope {
             case .track(let t): rect = CGRect(x: x0, y: rulerHeight + CGFloat(t) * laneHeight + 2, width: x1 - x0, height: laneHeight - 4)
             case .both, .muteBoth: rect = CGRect(x: x0, y: lanesTop + 2, width: x1 - x0, height: lanesBottom - lanesTop - 4)
             }
-            let color = EditPalette.color(e.kind)
+            // A selected edit stays visible at half opacity while its type is filtered out.
+            let color = EditPalette.color(e.kind).opacity(model.kindFilter.contains(e.kind) ? 1 : 0.5)
             let selected = e.id == model.selectedEditID
             let shape = Path(roundedRect: rect, cornerRadius: 3)
             if e.isEnabled {
@@ -614,7 +615,7 @@ private struct LaneInteraction: NSViewRepresentable {
             // clicking inside an edit selects it; otherwise move the playhead
             if let l = lane(p.y),
                let hit = model.plan?.edits.last(where: { e in
-                   guard model.kindFilter.contains(e.kind), f >= e.startFrame, f < e.endFrame else { return false }
+                   guard model.showsEdit(e), f >= e.startFrame, f < e.endFrame else { return false }
                    if case .track(let tr) = e.scope { return tr == l }
                    return true
                }) {

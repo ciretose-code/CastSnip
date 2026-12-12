@@ -173,8 +173,9 @@ struct WaveformOverviewStyleTests {
         #expect(pop.scope == .track(0))
         #expect(!model.isAlreadySilent(pop))
 
-        // Adding an edit enables its kind filter, so restore the original defaults.
-        model.kindFilter = defaultKindFilter
+        #expect(model.kindFilter == defaultKindFilter)
+        // A selected edit is listed whatever its chip, so check the filter with nothing selected.
+        model.selectedEditID = nil
         #expect(model.visibleEdits.map(\.id).contains(pop.id))
         model.kindFilter.remove(.pop)
         #expect(!model.visibleEdits.map(\.id).contains(pop.id))

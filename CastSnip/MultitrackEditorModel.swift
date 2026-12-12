@@ -311,6 +311,8 @@ final class MultitrackEditorModel {
     private(set) var editRevealRevision = 0
     var selectedEditID: UUID? {
         didSet {
+            // The selected edit is listed even when its type is filtered out.
+            if selectedEditID != oldValue { cachedVisibleEdits = nil }
             guard selectedEditID != nil else { return }
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
             selectedMoveID = nil
@@ -493,16 +495,21 @@ final class MultitrackEditorModel {
         // Read the inputs before using the cache so observers still track changes to them.
         let plan = plan
         let kindFilter = kindFilter, showDisabled = showDisabled, showAlreadySilent = showAlreadySilent
+        let selectedEditID = selectedEditID
         if let cachedVisibleEdits { return cachedVisibleEdits }
         let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
         let edits = (plan?.edits ?? []).filter {
-            kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
+            (kindFilter.contains($0.kind) || $0.id == selectedEditID)
+                && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
         }
         // content edits whose join check warns come first (they need a listen)
         .sorted { ($0.joinWarnings.isEmpty ? 1 : 0, $0.startFrame) < ($1.joinWarnings.isEmpty ? 1 : 0, $1.startFrame) }
         cachedVisibleEdits = edits
         return edits
     }
+
+    /// The edit's type chip is on, or the edit is selected and stays in view dimmed.
+    func showsEdit(_ e: ReviewEdit) -> Bool { kindFilter.contains(e.kind) || e.id == selectedEditID }
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
 
@@ -2040,7 +2047,6 @@ final class MultitrackEditorModel {
     func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
         p.edits[i].kind = kind
-        kindFilter.insert(kind)
         editsChanged(p, actionName: "Change Edit Type")
     }
 
@@ -2152,7 +2158,6 @@ final class MultitrackEditorModel {
         }
         p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
-        kindFilter.insert(kind)
         editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
         selectedEditID = added.first?.id
         rangeSelection = nil
