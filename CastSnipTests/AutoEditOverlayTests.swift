@@ -105,10 +105,10 @@ struct AutoEditOverlayTests {
     }
 }
 
-/// #164: an Undo that arrives while a pass runs waits for the pass instead of being overwritten.
+/// #164: an Undo that arrives while a pass runs stands, and the pass result is dropped.
 @MainActor
 struct UndoDuringPassTests {
-    @Test func undoWaitsForTheRunningPass() async throws {
+    @Test func undoDuringAPassStandsAndKeepsRedo() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("undo-pass-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -130,22 +130,25 @@ struct UndoDuringPassTests {
         let undo = UndoManager()
         undo.groupsByEvent = false
         model.undoManager = undo
-        let before = try #require(model.plan)
-        var edited = before
+        var edited = try #require(model.plan)
         edited.silenceMutes = [Mute(track: 0, startFrame: 1000, endFrame: 4000, fadeFrames: 0, kind: "silence")]
         undo.beginUndoGrouping()
         model.editsChanged(edited, actionName: "Test Edit")
         undo.endUndoGrouping()
-        #expect(model.plan?.silenceMutes.count == 1)
 
-        model.status = .busy("A pass is running…")
+        // A slow pass that would hand back the plan it started from, mute included.
+        model.run("Slow pass…", actionName: "Slow Pass") { _, plan in
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return plan
+        }
+        #expect(model.isBusy)
         undo.undo()
-        #expect(model.plan?.silenceMutes.count == 1, "the undo does not touch the plan under a running pass")
+        #expect(model.plan?.silenceMutes.isEmpty == true)
 
-        model.status = .ready
-        undo.beginUndoGrouping()
-        model.applyDeferredRestores()
-        undo.endUndoGrouping()
-        #expect(model.plan?.silenceMutes.isEmpty == true, "the undo runs when the pass is done")
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(model.status == .ready)
+        #expect(model.plan?.silenceMutes.isEmpty == true, "the finished pass does not put the undone mute back")
+        #expect(undo.canRedo, "Redo still brings the mute back")
+        #expect(model.lastAction == "Slow Pass canceled by Undo")
     }
 }

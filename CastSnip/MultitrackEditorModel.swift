@@ -632,23 +632,14 @@ final class MultitrackEditorModel {
         scheduleTopicMatch()
     }
 
-    /// Undo or Redo that arrived while a pass was running. The pass installs the plan it started
-    /// from, so applying these now would be overwritten; they run once the pass is done.
-    private var deferredRestores: [(plan: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?)] = []
-
-    /// Apply the Undo or Redo steps that waited for a pass, in the order they were asked.
-    func applyDeferredRestores() {
-        guard !isBusy, !deferredRestores.isEmpty else { return }
-        let waiting = deferredRestores
-        deferredRestores = []
-        for step in waiting { restore(step.plan, tightenActive: step.tightenActive, lastTighten: step.lastTighten) }
-    }
+    /// A pass is running off the main actor. It will install the plan it started from.
+    @ObservationIgnored private var passRunning = false
+    /// Undo or Redo ran while that pass was running. The pass result is then dropped, because
+    /// installing it would put back what the Undo took away.
+    @ObservationIgnored private var restoredDuringPass = false
 
     private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
-        if isBusy {
-            deferredRestores.append((old, tightenActive, lastTighten))
-            return
-        }
+        if passRunning { restoredDuringPass = true }
         // Undo changes the plan the results card describes, so the card closes first.
         dismissAutoEditOverlay()
         let current = plan
@@ -717,11 +708,23 @@ final class MultitrackEditorModel {
         after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
     ) {
         status = .busy(label)
+        passRunning = true
+        restoredDuringPass = false
         let started = Date()
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
                 await MainActor.run {
+                    self.passRunning = false
+                    if self.restoredDuringPass {
+                        // The editor undid or redid while this ran. The Undo stands; the pass is dropped.
+                        self.restoredDuringPass = false
+                        self.status = .ready
+                        self.lastAction = "\(actionName) canceled by Undo"
+                        self.autoEditRun = nil
+                        self.autoEditStarted = nil
+                        return
+                    }
                     if let current = self.plan {
                         self.setPlan(apply(current, result), actionName: actionName)
                     }
@@ -730,13 +733,13 @@ final class MultitrackEditorModel {
                     // Flag words before `after` snapshots the plan for the Auto Edit card.
                     self.autoFlagIfNeeded()
                     after(self, result)
-                    self.applyDeferredRestores()
                 }
             } catch {
                 await MainActor.run {
+                    self.passRunning = false
+                    self.restoredDuringPass = false
                     let message = "\(error)"
                     self.status = .failed(message)
-                    self.applyDeferredRestores()
                     if var run = self.autoEditRun {
                         run.phase = .failed(message)
                         self.autoEditRun = run
