@@ -321,14 +321,22 @@ struct MultitrackEditorView: View {
                 timeReadout("Edited time", model.editedDuration, help: "Length after removed pauses and cuts")
                     .padding(.trailing, 12)
             }
-            if let caption = model.pointerCaption {
-                Text(caption).foregroundStyle(.secondary).monospacedDigit()
+            if case .busy(let label) = model.status, model.autoEditRun == nil {
+                ProgressView().controlSize(.small)
+                Text(label)
             } else if case .failed(let message) = model.status {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
                 Text(message).foregroundStyle(.red).lineLimit(2)
             }
+            if let caption = model.pointerCaption {
+                Text(caption).foregroundStyle(.secondary).monospacedDigit()
+            }
             ForEach([model.playbackError, model.reviewSaveError].compactMap { $0 }, id: \.self) { message in
                 Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(2)
+            }
+            if model.backgroundTranscribing, !model.isBusy {
+                Text("· Transcribing in the background…").foregroundStyle(.tertiary)
+                    .help("Both tracks are being transcribed on this Mac for False Starts, Repeats and Chapters. Keep editing; those passes wait only if it isn't done yet.")
             }
             Spacer()
             if model.plan != nil {
@@ -418,6 +426,8 @@ struct MultitrackEditorView: View {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
         if let run = model.autoEditRun {
+            // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus.
+            if event.modifierFlags.contains(.command) { return false }
             if case .working = run.phase { return true }
             if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
                 model.dismissAutoEditOverlay()

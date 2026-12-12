@@ -445,7 +445,9 @@ final class MultitrackEditorModel {
     /// The footer names only what the pointer is doing: a drag, then the type of the edit it lands on.
     var pointerCaption: String? {
         if let ghost = moveGhost {
-            return Self.selectionCaption(from: ghost.start, to: ghost.end, verb: "moving")
+            // A drag past the start lands at 0, so the length shrinks with it.
+            let shift = max(0, -min(ghost.start, ghost.end))
+            return Self.selectionCaption(from: ghost.start + shift, to: ghost.end + shift, verb: "moving")
         }
         if let sel = rangeSelection {
             let start = displayTime(min(sel.start, sel.end))
@@ -631,6 +633,8 @@ final class MultitrackEditorModel {
     }
 
     private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
+        // Undo changes the plan the results card describes, so the card closes first.
+        dismissAutoEditOverlay()
         let current = plan
         let currentTighten = self.tightenActive
         let currentSnapshot = self.lastTighten
@@ -707,8 +711,9 @@ final class MultitrackEditorModel {
                     }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
-                    after(self, result)
+                    // Flag words before `after` snapshots the plan for the Auto Edit card.
                     self.autoFlagIfNeeded()
+                    after(self, result)
                 }
             } catch {
                 await MainActor.run {
@@ -831,7 +836,6 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(.filler)
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
             model.finishAutoEditOverlay()
-            if modelURL == nil { model.status = .failed(AutoEditRun.fillerModelNote) }
         }
     }
 
@@ -2097,7 +2101,7 @@ final class MultitrackEditorModel {
 
     /// Apply changed level settings now (Settings → Auto Edit → Levels).
     func applyLevelSettings() {
-        guard !isBusy, let session, var p = plan else { return }
+        guard !isBusy, autoEditRun == nil, let session, var p = plan else { return }
         let s = settings.settings
         guard p.settings.levelTracks != s.levelTracks || p.settings.levelTargetDB != s.levelTargetDB
                 || p.settings.levelMaxBoostDB != s.levelMaxBoostDB else { return }
@@ -2118,7 +2122,7 @@ final class MultitrackEditorModel {
 
     /// Set a track's offset in whole dB as one undo step. Wait for any running pass to finish first.
     func setTrackGain(_ track: Int, dB: Double) {
-        guard !isBusy else { return }
+        guard !isBusy, autoEditRun == nil else { return }
         applyTrackOffset(track, dB.rounded())
     }
 

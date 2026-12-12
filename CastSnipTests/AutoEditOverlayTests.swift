@@ -59,11 +59,12 @@ struct AutoEditOverlayTests {
         #expect(model.summary.contains(report.tightenStat))
         #expect(model.summary.contains(report.durationStat))
         #expect(model.summary.contains(report.elapsedStat))
-        if case .failed(let message) = model.status {
-            #expect(message == AutoEditRun.fillerModelNote)
+        if case .finished = model.autoEditRun?.phase {
+            #expect(model.autoEditRun?.fillersSkipped == true, "the card says fillers were skipped")
         } else {
-            Issue.record("a missing filler model is still reported after the card's counts")
+            Issue.record("the card shows the results with the missing-model note")
         }
+        if case .failed = model.status { Issue.record("a missing filler model is not a failure") }
 
         model.dismissAutoEditOverlay()
         #expect(model.autoEditRun == nil)
