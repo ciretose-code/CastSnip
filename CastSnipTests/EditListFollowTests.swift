@@ -480,6 +480,31 @@ struct EditListFollowTests {
         #expect(model.visibleEdits.map { $0.id } == [a.id, b.id, c.id, f.id])
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func judgingTheLastRowWithHideReviewedWrapsToTheFirstEligibleEdit(isFiller: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let skipped = listed(model, at: 1, enabled: false)
+        let reviewed = listed(model, at: 3, decision: .accepted)
+        let first = listed(model, at: 5)
+        let later = listed(model, at: 7)
+        let last = listed(model, at: 9)
+        plan.edits = [skipped, reviewed, first, later, last]
+        model.editsChanged(plan, actionName: "Add Edits")
+
+        model.hideReviewed = true
+        model.showDisabled = false
+        model.select(last.id, audition: false)
+        model.judge(last.id, isFiller: isFiller)
+
+        #expect(model.plan?.edits.first { $0.id == last.id }?.decision == (isFiller ? .accepted : .rejected))
+        #expect(model.selectedEditID == first.id)
+        #expect(model.visibleEdits.map { $0.id } == [first.id, later.id])
+        #expect(model.listReviewProgress.left == 2)
+    }
+
     @Test(.timeLimit(.minutes(1))) func hideReviewedKeepsTheSelectedSkippedEditUntilSelectionMoves() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -568,5 +593,35 @@ struct EditListFollowTests {
         #expect(!defaults.bool(forKey: MultitrackEditorModel.hideReviewedKey))
         #expect(!MultitrackEditorModel(listDefaults: defaults).hideReviewed)
         #expect(!MultitrackEditorModel().hideReviewed)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideReviewedUpdatesInAnAlreadyOpenModel() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-list-hide-reviewed-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = MultitrackEditorModel(listDefaults: defaults)
+        let secondDefaults = try #require(UserDefaults(suiteName: suite))
+        let second = try await loadedModel(dir, listDefaults: secondDefaults)
+        var plan = try #require(second.plan)
+        let open = listed(second, at: 1)
+        let reviewed = listed(second, at: 3, decision: .accepted)
+        let later = listed(second, at: 5)
+        plan.edits = [open, reviewed, later]
+        second.editsChanged(plan, actionName: "Add Edits")
+        second.select(open.id, audition: false)
+        #expect(!second.hideReviewed)
+        #expect(second.visibleEdits.map { $0.id } == [open.id, reviewed.id, later.id])
+
+        first.hideReviewed = true
+        #expect(second.hideReviewed)
+        #expect(second.visibleEdits.map { $0.id } == [open.id, later.id])
+        second.judge(open.id, isFiller: true)
+        #expect(second.selectedEditID == later.id)
+
+        second.hideReviewed = false
+        #expect(!first.hideReviewed)
+        #expect(second.visibleEdits.map { $0.id } == [open.id, reviewed.id, later.id])
     }
 }

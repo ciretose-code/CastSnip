@@ -489,7 +489,18 @@ final class MultitrackEditorModel {
     init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil) {
         self.settings = settings
         self.listDefaults = listDefaults
-        hideReviewed = listDefaults?.bool(forKey: Self.hideReviewedKey) ?? false
+        guard listDefaults != nil else { return }
+        // A write can come from another model using a different instance for the same defaults.
+        listDefaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshHideReviewed() }
+        }
+        refreshHideReviewed()
+    }
+
+    isolated deinit {
+        if let listDefaultsObserver { NotificationCenter.default.removeObserver(listDefaultsObserver) }
     }
 
     // MARK: Derived
@@ -509,16 +520,27 @@ final class MultitrackEditorModel {
 
     /// Leave edits with a decision (accepted, rejected or adjusted) out of the list. The selected
     /// edit stays listed until the selection moves off it.
-    var hideReviewed = false {
-        didSet {
-            guard hideReviewed != oldValue else { return }
-            cachedVisibleEdits = nil
-            listDefaults?.set(hideReviewed, forKey: Self.hideReviewedKey)
+    var hideReviewed: Bool {
+        get { hidesReviewedEdits }
+        set {
+            guard newValue != hidesReviewedEdits else { return }
+            hidesReviewedEdits = newValue
+            listDefaults?.set(newValue, forKey: Self.hideReviewedKey)
         }
+    }
+    private var hidesReviewedEdits = false {
+        didSet { cachedVisibleEdits = nil }
     }
     static let hideReviewedKey = "editListHideReviewed"
     /// Where list options are remembered between sessions. Nil keeps them for this model only.
     private let listDefaults: UserDefaults?
+    @ObservationIgnored private var listDefaultsObserver: NSObjectProtocol?
+
+    private func refreshHideReviewed() {
+        guard let listDefaults else { return }
+        let value = listDefaults.bool(forKey: Self.hideReviewedKey)
+        if value != hidesReviewedEdits { hidesReviewedEdits = value }
+    }
 
     @ObservationIgnored private var cachedAlreadySilentIDs: Set<UUID>?
     @ObservationIgnored private var cachedVisibleEdits: [ReviewEdit]?
@@ -1972,7 +1994,7 @@ final class MultitrackEditorModel {
     }
 
     /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
-    /// A rejection clears the selection when no eligible edit follows.
+    /// A rejection clears the selection if it cannot move to another edit.
     /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
     func judge(_ id: UUID, isFiller: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
@@ -2249,13 +2271,15 @@ final class MultitrackEditorModel {
     }
 
     /// A verdict on a hidden selected edit moves forward to the next edit that passes the filters,
-    /// or clears the selection when none follows. An edit that passes the filters moves as `neighbour` does.
+    /// wrapping to the first eligible edit when Hide Reviewed is on. An edit that passes the
+    /// filters moves as `neighbour` does.
     func nextAfterVerdict(on id: UUID) -> UUID? {
         let list = visibleEdits
         guard let i = list.firstIndex(where: { $0.id == id }), !passesFilters(list[i]) else {
             return neighbour(of: id, offset: 1)
         }
-        return list[(i + 1)...].first(where: passesFilters)?.id
+        if let next = list[(i + 1)...].first(where: passesFilters) { return next.id }
+        return hideReviewed ? list[..<i].first(where: passesFilters)?.id : nil
     }
 
     /// Prefer a listed edit inside its active audition range, then the nearest edit.
