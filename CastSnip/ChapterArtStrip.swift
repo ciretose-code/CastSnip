@@ -175,8 +175,7 @@ struct ChapterArtStrip: View {
     }
 
     private func hideCurrent() {
-        guard let result = model.hideCurrent(request, isCurrent: isCurrent) else { return }
-        if let next = result.next { use(next, fit: false) } else { onClear() }
+        model.hideCurrent(request, isCurrent: isCurrent, onPick: onPick, onClear: onClear)
     }
 
     /// A dropped or pasted image: joins the strip as "Yours" and becomes the chapter's art (undoable via onPick).
