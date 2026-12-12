@@ -6,6 +6,8 @@
 //  The three passes use the Clean Up menu's symbols and the lane colours. The footer
 //  stays quiet until the card is dismissed; the finished card uses the footer's words.
 //
+//  Find Chapters uses the same scrim and material card (`ChapterFindOverlayCard`).
+//
 
 import SwiftUI
 
@@ -292,5 +294,133 @@ struct AutoEditOverlayCard: View {
         AutoEditRun.Stage.allCases.map { stage in
             "\(stage.title), \(caption(stage))"
         }.joined(separator: ". ")
+    }
+}
+
+/// Find Chapters, in the same scrim and material card as Auto Edit. One progress line while
+/// the transcript and chapter model run, then the result or the failure until Dismiss.
+struct ChapterFindOverlayCard: View {
+    let run: ChapterFindRun
+    let dismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.34)
+            card
+                .frame(width: 600)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            header
+            switch run.phase {
+            case .working:
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(EditPalette.chapter)
+            case .failed(let message):
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            case .finished(let report):
+                Text(report.headline)
+                    .font(.headline)
+                    .monospacedDigit()
+                    .frame(maxWidth: .infinity, alignment: .center)
+                if report.pendingCount > 0 {
+                    Text(report.message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if showsDismiss {
+                Button("Dismiss", action: dismiss)
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .help("Dismiss (Escape)")
+            }
+        }
+        .padding(24)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
+        }
+        .shadow(color: .black.opacity(0.22), radius: 28, y: 12)
+        .padding(28)
+    }
+
+    private var showsDismiss: Bool {
+        if case .working = run.phase { return false }
+        return true
+    }
+
+    private var isWorking: Bool {
+        if case .working = run.phase { return true }
+        return false
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: headerSymbol)
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(headerColor)
+                .symbolEffect(.pulse, options: .repeating, isActive: isWorking && !reduceMotion)
+                .frame(width: 32, height: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(headerTitle)
+                    .font(.title3.weight(.semibold))
+                Text(subtitle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if case .finished(let report) = run.phase {
+                    Text(report.elapsedStat)
+                        .font(.callout)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var headerTitle: String {
+        switch run.phase {
+        case .working: "Find Chapters"
+        case .finished: "Find Chapters finished"
+        case .failed: "Find Chapters stopped"
+        }
+    }
+
+    private var headerSymbol: String {
+        switch run.phase {
+        case .working: "list.bullet.rectangle"
+        case .finished: "checkmark.circle.fill"
+        case .failed: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var headerColor: Color {
+        switch run.phase {
+        case .working: Color.accentColor
+        case .finished: EditPalette.chapterAccepted
+        case .failed: EditPalette.cut
+        }
+    }
+
+    private var subtitle: String {
+        switch run.phase {
+        case .working(let label): label
+        case .finished(let report): report.pendingCount == 0 ? report.message : "Suggestions stay dashed until you accept them."
+        case .failed: "Nothing was changed."
+        }
     }
 }

@@ -67,9 +67,12 @@ struct MultitrackEditorView: View {
             if let run = model.autoEditRun {
                 AutoEditOverlayCard(run: run, dismiss: { model.dismissAutoEditOverlay() })
                     .transition(.opacity)
+            } else if let run = model.chapterFindRun {
+                ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
+                    .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil)
+        .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
             showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
@@ -109,7 +112,7 @@ struct MultitrackEditorView: View {
                 Label(model.isPlaying ? "Pause" : "Play", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }
             .help(model.isPlaying ? "Pause (Space)" : "Play the edited result from the playhead (Space)")
-            .disabled(model.plan == nil || model.autoEditRun != nil)
+            .disabled(model.plan == nil || model.autoEditRun != nil || model.chapterFindRun != nil)
         }
         ToolbarItemGroup {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
@@ -311,8 +314,8 @@ struct MultitrackEditorView: View {
         .onChange(of: solo.wrappedValue) { model.updateSolo() }
     }
 
-    /// True while a pass runs, or while the Auto Edit card is still up.
-    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil }
+    /// True while a pass runs, or while the Auto Edit or Find Chapters card is still up.
+    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil }
 
     private var footer: some View {
         HStack {
@@ -321,8 +324,10 @@ struct MultitrackEditorView: View {
                 timeReadout("Edited time", model.editedDuration, help: "Length after removed pauses and cuts")
                     .padding(.trailing, 12)
             }
-            if case .busy(let label) = model.status, model.autoEditRun == nil {
-                ProgressView().controlSize(.small)
+            if case .busy(let label) = model.status, model.autoEditRun == nil, model.chapterFindRun == nil {
+                // A fixed side keeps the indeterminate spinner from adopting the window width
+                // and stretching this row until the header and overview are squeezed out.
+                ProgressView().controlSize(.small).frame(width: 16, height: 16)
                 Text(label)
             } else if case .failed(let message) = model.status {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
@@ -421,16 +426,26 @@ struct MultitrackEditorView: View {
         }
     }
 
+    /// A results card is showing a pass that has not finished. Escape and Return do not dismiss it.
+    private var overlayPassIsWorking: Bool {
+        if let run = model.autoEditRun, case .working = run.phase { return true }
+        if let run = model.chapterFindRun, case .working = run.phase { return true }
+        return false
+    }
+
     /// True when the event was an editor shortcut (consumed).
     private func handleKey(_ event: NSEvent) -> Bool {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
-        if let run = model.autoEditRun {
+        if model.autoEditRun != nil || model.chapterFindRun != nil {
             // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus.
             if event.modifierFlags.contains(.command) { return false }
-            if case .working = run.phase { return true }
+            if overlayPassIsWorking {
+                return true
+            }
             if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
                 model.dismissAutoEditOverlay()
+                model.dismissChapterFindOverlay()
             }
             return true
         }
