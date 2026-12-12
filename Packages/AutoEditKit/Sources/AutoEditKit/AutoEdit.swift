@@ -582,7 +582,7 @@ public final class AutoEditSession: @unchecked Sendable {
         var t0 = Date()
         let decoded = audio
         try cancel(); try Task.checkCancellation()
-        let results = UnsafeMutableBufferPointer<Result<FillerFeatures, Error>>.allocate(capacity: 2)
+        nonisolated(unsafe) let results = UnsafeMutableBufferPointer<Result<FillerFeatures, Error>>.allocate(capacity: 2)   // each worker writes its own slot
         defer { results.deallocate() }
         withUnsafeCurrentTask { current in
             // the workers have no task of their own: they check the caller's (alive until this returns)

@@ -653,7 +653,8 @@ final class EditDrafts {
     }
 
     /// Writes the draft before returning, holding a background task so the system leaves time to finish.
-    func keepWhileBackgrounding(_ audioFile: AudioFile, window: URL?, work: BackgroundWork = .shared) -> KeepOutcome {
+    func keepWhileBackgrounding(_ audioFile: AudioFile, window: URL?, work: BackgroundWork? = nil) -> KeepOutcome {
+        let work = work ?? BackgroundWork.shared
         let job = work.begin("Keeping unsaved edits", cancel: {})
         defer { work.end(job) }
         return keep(audioFile, window: window)
