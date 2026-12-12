@@ -114,7 +114,7 @@ struct MultitrackEditorView: View {
         ToolbarItemGroup {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
                 .disabled(model.plan == nil || passesLocked)
-                .help("Auto Edit: Remove Silence, Remove Fillers, then Tighten, in one step (your Ferrite order)")
+                .help("Auto Edit: Remove Silence, Remove Fillers, every Find pass, then Tighten, in one step. Applies only what is confident; false starts, content and flagged words are listed for review.")
             cleanUpMenu
             findMenu
             chaptersMenu
@@ -182,7 +182,7 @@ struct MultitrackEditorView: View {
                       about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
             tightenItems
             Divider()
-            Button("Run All Three") { model.autoEditAll() }
+            Button("Run All Passes") { model.autoEditAll() }
             SettingsLink { Text("Settings…") }
         } label: {
             Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "scissors")

@@ -16,8 +16,8 @@ import AutoEditKit
 struct AutoEditOverlayTests {
     @Test func stageOrderMatchesCleanUp() {
         let stages = AutoEditRun.Stage.allCases
-        #expect(stages.map(\.title) == ["Remove Silence", "Remove Fillers", "Tighten"])
-        #expect(stages.map(\.symbolName) == ["speaker.slash", "waveform.badge.minus", "arrow.right.and.line.vertical.and.arrow.left"])
+        #expect(stages.map(\.title) == ["Remove Silence", "Remove Fillers", "Find", "Tighten"])
+        #expect(stages.map(\.symbolName) == ["speaker.slash", "waveform.badge.minus", "magnifyingglass", "arrow.right.and.line.vertical.and.arrow.left"])
     }
 
     @Test func finishedCardUsesTheFooterWords() {
@@ -28,7 +28,18 @@ struct AutoEditOverlayTests {
         #expect(report.fillerStat == "2/5 fillers removed")
         #expect(report.tightenStat == "3 pauses tightened")
         #expect(report.elapsedStat == "Auto Edit took 1.2 s")
+        #expect(report.findStat == "0 applied, 0 to review")
+        #expect(report.totalStat == "Applied 9 · 0 to review")
         #expect(report.durationStat == "Raw \(MultitrackEditorModel.clock(62)) → edited \(MultitrackEditorModel.clock(48.5))")
+    }
+
+    @Test func findPassesCountInTheTotal() {
+        let report = AutoEditRun.Report.make(
+            silenceCount: 4, fillersRemoved: 2, fillersFound: 5, pausesTightened: 3,
+            findApplied: 1, findToReview: 9,
+            rawSeconds: 62, editedSeconds: 48.5, elapsed: 1.24)
+        #expect(report.findStat == "1 applied, 9 to review")
+        #expect(report.totalStat == "Applied 10 · 9 to review")
     }
 
     @Test func autoEditKeepsTheCardUntilDismissed() async throws {
@@ -55,6 +66,7 @@ struct AutoEditOverlayTests {
         #expect(report.pausesTightened == plan.tightenCuts.count)
         #expect(report.pausesTightened > 0)
         #expect(report.fillersFound == 0)
+        #expect(report.findApplied == 0 && report.findToReview == 0, "an empty transcript finds nothing")
         #expect(model.summary.contains(report.silenceStat))
         #expect(model.summary.contains(report.tightenStat))
         #expect(model.summary.contains(report.durationStat))
@@ -89,6 +101,8 @@ struct AutoEditOverlayTests {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         try #require(model.status == .ready)
+        // Find reads this instead of transcribing the tones.
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
         return model
     }
 

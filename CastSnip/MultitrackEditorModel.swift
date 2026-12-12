@@ -25,12 +25,13 @@ struct AutoEditRun: Equatable {
     static let fillerModelNote = "Silence and tighten done. Install a filler model in Settings → Auto Edit for fillers."
 
     enum Stage: String, Equatable, Hashable, CaseIterable, Sendable {
-        case silence, fillers, tighten
+        case silence, fillers, find, tighten
 
         var title: String {
             switch self {
             case .silence: "Remove Silence"
             case .fillers: "Remove Fillers"
+            case .find: "Find"
             case .tighten: "Tighten"
             }
         }
@@ -40,6 +41,7 @@ struct AutoEditRun: Equatable {
             switch self {
             case .silence: "speaker.slash"
             case .fillers: "waveform.badge.minus"
+            case .find: "magnifyingglass"
             case .tighten: "arrow.right.and.line.vertical.and.arrow.left"
             }
         }
@@ -48,6 +50,7 @@ struct AutoEditRun: Equatable {
             switch self {
             case .silence: "Muting quiet stretches"
             case .fillers: "Finding ums and uhs"
+            case .find: "Listening for false starts, repeats and more (about a minute the first time)"
             case .tighten: "Closing long pauses"
             }
         }
@@ -67,24 +70,36 @@ struct AutoEditRun: Equatable {
         var fillersRemoved: Int
         var fillersFound: Int
         var pausesTightened: Int
+        /// False starts, repeats, content and flagged words the Find passes applied, and those left for review.
+        var findApplied: Int
+        var findToReview: Int
         var silenceStat: String
         var fillerStat: String
+        var findStat: String
         var tightenStat: String
+        /// Everything applied across the passes, and what still waits for the editor.
+        var totalStat: String
         var durationStat: String
         var elapsedStat: String
 
         @MainActor
         static func make(silenceCount: Int, fillersRemoved: Int, fillersFound: Int, pausesTightened: Int,
+                         findApplied: Int = 0, findToReview: Int = 0,
                          rawSeconds: Double, editedSeconds: Double, elapsed: TimeInterval) -> Report {
-            Report(
+            let applied = silenceCount + fillersRemoved + pausesTightened + findApplied
+            return Report(
                 elapsed: elapsed,
                 silenceCount: silenceCount,
                 fillersRemoved: fillersRemoved,
                 fillersFound: fillersFound,
                 pausesTightened: pausesTightened,
+                findApplied: findApplied,
+                findToReview: findToReview,
                 silenceStat: "\(silenceCount) silences",
                 fillerStat: "\(fillersRemoved)/\(fillersFound) fillers removed",
+                findStat: "\(findApplied) applied, \(findToReview) to review",
                 tightenStat: "\(pausesTightened) pauses tightened",
+                totalStat: "Applied \(applied) · \(findToReview) to review",
                 durationStat: "Raw \(MultitrackEditorModel.clock(rawSeconds)) → edited \(MultitrackEditorModel.clock(editedSeconds))",
                 elapsedStat: String(format: "Auto Edit took %.1f s", elapsed))
         }
@@ -841,10 +856,14 @@ final class MultitrackEditorModel {
         }
     }
 
-    /// The manual Ferrite order in one step: remove silence → remove fillers → tighten.
+    /// The wand: remove silence → remove fillers → every Find pass → tighten, in one undo step.
+    /// Only what is already confident is applied (silence, fillers, Tighten, clear repeats).
+    /// False starts, content and flagged words are listed for review.
     /// `fillerModelURL` defaults to the installed model. Tests pass nil to skip fillers.
     func autoEditAll(fillerModelURL: URL? = AutoEditModelStore.shared.currentURL) {
         let modelURL = fillerModelURL
+        let content = contentPass.anythingOn ? contentPass.options : nil
+        let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
         run("Auto editing…", actionName: "Auto Edit", autoEdit: AutoEditRun.Start(fillersSkipped: modelURL == nil)) { session, plan in
             await self.noteAutoEditStage(.silence)
             var p = session.removeSilence(plan)
@@ -854,11 +873,15 @@ final class MultitrackEditorModel {
                     Task { @MainActor in self.noteAutoEditFraction(.fillers, fraction) }
                 })
             }
+            await self.noteAutoEditStage(.find)
+            p = try await self.findAll(session: session, p, content: content, flagging: flagging)
             await self.noteAutoEditStage(.tighten)
             return session.tighten(p)
         } after: { model in
             model.markTightened()
             model.kindFilter.insert(.filler)
+            model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
+            if flagging != nil { model.kindFilter.insert(.flaggedWord) }
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
             model.finishAutoEditOverlay()
         }
@@ -888,11 +911,15 @@ final class MultitrackEditorModel {
         }
         let elapsed = autoEditStarted.map { Date().timeIntervalSince($0) } ?? 0
         let fillers = plan.edits.filter { $0.kind == .filler }
+        let findKinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase, .flaggedWord] + Self.contentKinds
+        let found = plan.edits.filter { findKinds.contains($0.kind) && $0.proposal != nil }
         let report = AutoEditRun.Report.make(
             silenceCount: plan.silenceMutes.count,
             fillersRemoved: fillers.filter(\.isEnabled).count,
             fillersFound: fillers.count,
             pausesTightened: plan.tightenCuts.count,
+            findApplied: found.filter(\.isEnabled).count,
+            findToReview: found.filter { !$0.isEnabled }.count,
             rawSeconds: duration,
             editedSeconds: editedDuration,
             elapsed: elapsed)
@@ -951,18 +978,25 @@ final class MultitrackEditorModel {
         let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
         let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
         run(label, actionName: "Find All") { session, plan in
-            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
-            if let content { p = session.detectContent(p, transcript: t, options: content) }
-            if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
-            p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
-            return p
+            try await self.findAll(session: session, plan, content: content, flagging: flagging)
         } after: { model in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.afterFlagging(announceNone: false) }
             model.lastAction = model.findCount == 0 ? "Nothing found" : "\(model.findCount) found to review"
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
         }
+    }
+
+    /// False starts, repeats, content and flagged words from one transcript. Find ▸ Run All and Auto Edit share it.
+    /// Repeats that are clear stumbles are applied; everything else is listed for review.
+    private func findAll(session: AutoEditSession, _ plan: EditPlan, content: ContentPassOptions?,
+                         flagging: (terms: [FlaggedTerm], swears: Bool)?) async throws -> EditPlan {
+        let t = try await ensureTranscript(session: session, sources: plan.sources)
+        var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
+        if let content { p = session.detectContent(p, transcript: t, options: content) }
+        if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+        p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
+        return p
     }
 
     /// Clear the detector's false starts or repeats (edits of that kind you added stay).

@@ -18,7 +18,7 @@ struct AutoEditOverlayCard: View {
         ZStack {
             Color.black.opacity(0.34)
             card
-                .frame(width: 520)
+                .frame(width: 600)
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
@@ -38,6 +38,12 @@ struct AutoEditOverlayCard: View {
                 rail
                 if case .working(let stage, let fraction) = run.phase {
                     progress(stage: stage, fraction: fraction)
+                }
+                if case .finished(let report) = run.phase {
+                    Text(report.totalStat)
+                        .font(.headline)
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .center)
                 }
                 if case .finished = run.phase, run.fillersSkipped {
                     Text(AutoEditRun.fillerModelNote)
@@ -128,10 +134,11 @@ struct AutoEditOverlayCard: View {
         VStack(spacing: 8) {
             GeometryReader { geo in
                 HStack(spacing: 0) {
-                    link(filled: passed(.silence))
-                    link(filled: passed(.fillers))
+                    ForEach(AutoEditRun.Stage.allCases.dropLast(), id: \.self) { stage in
+                        link(filled: passed(stage))
+                    }
                 }
-                .padding(.horizontal, geo.size.width / 6)
+                .padding(.horizontal, geo.size.width / CGFloat(AutoEditRun.Stage.allCases.count * 2))
                 .frame(maxHeight: .infinity, alignment: .center)
             }
             .frame(height: 58)
@@ -219,6 +226,7 @@ struct AutoEditOverlayCard: View {
         switch stage {
         case .silence: EditPalette.silence
         case .fillers: EditPalette.filler.color
+        case .find: EditPalette.falseStart.color
         case .tighten: EditPalette.cut
         }
     }
@@ -267,6 +275,7 @@ struct AutoEditOverlayCard: View {
             switch stage {
             case .silence: return report.silenceStat
             case .fillers: return report.fillerStat
+            case .find: return report.findStat
             case .tighten: return report.tightenStat
             }
         }
