@@ -934,15 +934,24 @@ final class MultitrackEditorModel {
                                  .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         if !gone.isEmpty {
             p.edits.removeAll { isRestartSuggestion($0) && gone[findKey($0)] != nil }
-            p.deletedEdits += gone.values
+            // A retagged deletion is still on the list: add only what is missing.
+            p.deletedEdits += gone.values.filter { record in !p.deletedEdits.contains { $0.id == record.id } }
         }
-        for i in p.edits.indices where isRestartSuggestion(p.edits[i]) {
-            if let before = touched[findKey(p.edits[i])] {
-                p.edits[i] = before   // keeps the verdict, a retag and any moved edges
-            } else if p.edits[i].kind == .repeatPhrase, p.edits[i].confident, p.edits[i].decision == nil {
-                p.edits[i].isEnabled = true
+        // The detector leaves an edit alone when the editor retagged it to another kind; it is still in the plan.
+        let present = Set(p.edits.map(\.id))
+        var settled: [ReviewEdit] = []
+        for var e in p.edits {
+            if isRestartSuggestion(e) {
+                if let before = touched[findKey(e)] {
+                    if before.id != e.id && present.contains(before.id) { continue }   // drop the fresh copy
+                    e = before   // keeps the verdict, a retag and any moved edges
+                } else if e.kind == .repeatPhrase, e.confident, e.decision == nil {
+                    e.isEnabled = true
+                }
             }
+            settled.append(e)
         }
+        p.edits = settled
         // Nesting notes were written for the fresh suggestions; write them for what is left.
         p.linkFlaggedWords()
         p.linkContentEdits()

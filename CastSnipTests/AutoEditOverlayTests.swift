@@ -103,6 +103,18 @@ struct AutoEditOverlayTests {
         #expect(plan.edits.count == 1)
         #expect(plan.edits.first?.kind == .noise, "the retag stays and the original suggestion is not applied")
         #expect(plan.edits.first?.isEnabled == false)
+
+        // A rerun leaves the retagged edit in the plan next to the fresh suggestion: one edit, not two.
+        plan.edits = [retagged, try detected(.repeatPhrase, 1000, confident: true)]
+        plan.deletedEdits = [retagged]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged], deleted: [retagged])
+        #expect(plan.edits.isEmpty, "the retagged edit was deleted, so neither copy stays")
+        #expect(plan.deletedEdits.count == 1, "and its deletion is recorded once")
+
+        plan.edits = [retagged, try detected(.repeatPhrase, 1000, confident: true)]
+        plan.deletedEdits = []
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged])
+        #expect(plan.edits.map(\.id) == [retagged.id], "one edit, with one id")
     }
 
     @Test func theSameSpanOnTheOtherHostIsADifferentSuggestion() async throws {
