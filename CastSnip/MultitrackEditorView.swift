@@ -648,7 +648,7 @@ struct EditListView: View {
             ScrollViewReader { proxy in
                 List(selection: Binding(get: { model.selectedEditID ?? model.selectedChapterID },
                                         set: { id in
-                                            model.noteListSelection()
+                                            model.noteListSelection(id)
                                             if let id, model.chapters.contains(where: { $0.id == id }) {
                                                 model.selectChapter(id, audition: true)
                                             } else {

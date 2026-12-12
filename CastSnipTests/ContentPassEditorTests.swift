@@ -1334,14 +1334,14 @@ struct ContentPassEditorTests {
         func plays() -> Int { requests.withLock { $0.count } }
 
         // Clicking another row: the list's binding selects it and plays it. The click is not counted twice.
-        model.noteListSelection()
+        model.noteListSelection(edit.id)
         model.select(edit.id, audition: true)
         model.clickEditRow(edit.id, pressedAt: Date().addingTimeInterval(-0.01))
         #expect(plays() == (autoPlayOnJump ? 1 : 0), "the click that selected the row plays once")
 
         // A pass left the first edit selected without playing it, or the editor wants to hear it again:
         // a later click on the selected row plays it.
-        try await Task.sleep(nanoseconds: 600_000_000)
+        try await Task.sleep(nanoseconds: UInt64((MultitrackEditorModel.doubleClickWindow + 0.15) * 1_000_000_000))
         model.clickEditRow(edit.id, pressedAt: Date())
         #expect(plays() == (autoPlayOnJump ? 2 : 0), "a click on the selected row plays it again")
 
@@ -1351,9 +1351,32 @@ struct ContentPassEditorTests {
         #expect(plays() == (autoPlayOnJump ? 2 : 1), "a double-click plays once")
 
         // A double-click when nothing has just played still replays it.
-        try await Task.sleep(nanoseconds: 600_000_000)
+        try await Task.sleep(nanoseconds: UInt64((MultitrackEditorModel.doubleClickWindow + 0.15) * 1_000_000_000))
         model.replayFromDoubleClick(edit.id)
         #expect(plays() == (autoPlayOnJump ? 3 : 2), "a double-click replays regardless of auto-play")
+    }
+
+    /// #181 review: a recent audition that was not a click on this row must not swallow the click.
+    @Test
+    func aRecentKeyboardAuditionDoesNotSwallowAClick() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: true)          // a keyboard step: no click on the row
+        #expect(requests.withLock { $0.count } == 1)
+        model.clickEditRow(edit.id, pressedAt: Date()) // clicking the selected row right after still plays
+        #expect(requests.withLock { $0.count } == 2, "only a click on this row counts toward a double-click")
+        model.replayFromDoubleClick(edit.id)
+        #expect(requests.withLock { $0.count } == 2, "and its double-click plays once")
     }
 
     @Test(arguments: [false, true])
