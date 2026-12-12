@@ -120,10 +120,10 @@ struct EditListFollowTests {
         return dir
     }
 
-    /// Load two 20-second tone tracks with review saving and playback disabled.
-    private func loadedModel(_ dir: URL, listDefaults: UserDefaults? = nil) async throws -> MultitrackEditorModel {
+    /// Load two tone tracks (20 seconds unless asked) with review saving and playback disabled.
+    private func loadedModel(_ dir: URL, listDefaults: UserDefaults? = nil, seconds: Double = 20) async throws -> MultitrackEditorModel {
         let rate = 8000.0
-        let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let tone = (0..<Int(rate * seconds)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
@@ -499,6 +499,43 @@ struct EditListFollowTests {
         #expect(model.playhead == 2)
         #expect(!model.isPlaying)
         #expect(!edit.auditioned)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func findPassWithNoResultsLeavesTheViewportAlone() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = try await loadedModel(dir, seconds: 90)
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        model.settings.auditionSeconds = 1
+        model.settings.autoPlayOnJump = false
+
+        // Leave the manual mute at 2 s in the list and clear its selection.
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        model.addManual(cut: false)
+        let manual = try #require(model.selectedEditID)
+        model.selectedEditID = nil
+        model.viewStart = 60
+        model.viewDuration = 10
+
+        // Speech with no restart in it.
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [
+            [TranscriptWord(text: " Thanks", start: 30, end: 30.4),
+             TranscriptWord(text: " for", start: 30.45, end: 30.6),
+             TranscriptWord(text: " listening.", start: 30.65, end: 31.2)],
+            []
+        ]))
+        model.detectRestarts(.falseStart)
+        for _ in 0..<200 where model.isBusy {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(model.status == .ready)
+        try #require(model.plan?.edits.contains { $0.kind == .falseStart } == false)
+        #expect(model.visibleEdits.map { $0.id } == [manual])
+        #expect(model.selectedEditID == nil)
+        #expect(view(model, is: 60, 10))
     }
 
     @Test(.timeLimit(.minutes(1))) func zoomToEditStillFitsTheWholeEdit() async throws {

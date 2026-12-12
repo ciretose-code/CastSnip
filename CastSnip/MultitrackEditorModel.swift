@@ -1018,7 +1018,7 @@ final class MultitrackEditorModel {
             return try session.detectFillers(plan, model: model)
         } after: { model in
             model.kindFilter.insert(.filler)
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: [.filler])
         }
     }
 
@@ -1057,7 +1057,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(.filler)
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: [.filler] + model.autoEditFindKinds)
             model.finishAutoEditOverlay()
         }
     }
@@ -1234,7 +1234,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(kind)
             let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
             if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: [kind])
         }
     }
 
@@ -1254,7 +1254,8 @@ final class MultitrackEditorModel {
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
             let found = model.findCount
             model.lastAction = found == 0 ? "Nothing found" : "\(found) found"
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: [.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds)
+                                                 + (flagging == nil ? [] : [.flaggedWord]))
         }
     }
 
@@ -1293,7 +1294,7 @@ final class MultitrackEditorModel {
         } after: { model, proposals in
             model.kindFilter.insert(.pop)
             model.lastAction = proposals.isEmpty ? "No clicks found" : model.clickCounts(proposals)
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: [.pop])
         }
     }
 
@@ -2371,8 +2372,11 @@ final class MultitrackEditorModel {
     }
 
     /// Show the initial result of a pass without moving the playhead or starting an audition.
-    func selectFirstVisibleEditIfNeeded() {
-        guard selectedEditID == nil, let edit = visibleEdits.first else { return }
+    /// A result is a listed edit of one of `kinds` that a detector proposed. With none listed,
+    /// the selection and the view stay as they are.
+    func selectFirstVisibleEditIfNeeded(kinds: [ReviewEdit.Kind]) {
+        guard selectedEditID == nil,
+              let edit = visibleEdits.first(where: { kinds.contains($0.kind) && $0.proposal != nil }) else { return }
         selectedEditID = edit.id
         scrollToShow(edit)
     }

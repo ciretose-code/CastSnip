@@ -235,7 +235,8 @@ enum ViewportMath {
 
     /// Window start that shows an edit and its audition range at the current zoom.
     /// All bounds are in displayed time. When space is limited, prefer both edit handles
-    /// and the lead-in. For a long edit with a lead-in wider than the view, center the start.
+    /// and the lead-in. For a long edit whose lead-in is as wide as the view or wider, center
+    /// the start. The start counts as visible only before the window's end, as the lanes draw it.
     static func startShowingEdit(
         start: TimeInterval,
         end: TimeInterval,
@@ -256,8 +257,8 @@ enum ViewportMath {
             if leadIn >= currentStart && end <= windowEnd { return currentStart }
             target = leadIn
         } else {
-            let leadIn = start <= contextStart + viewportDuration ? contextStart : start - viewportDuration / 2
-            if leadIn >= currentStart && start <= windowEnd { return currentStart }
+            let leadIn = start < contextStart + viewportDuration ? contextStart : start - viewportDuration / 2
+            if leadIn >= currentStart && start < windowEnd { return currentStart }
             target = leadIn
         }
         return clampViewportStart(target, audioDuration: audioDuration, viewportDuration: viewportDuration)

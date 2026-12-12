@@ -257,8 +257,9 @@ final class ViewportMathTests: XCTestCase {
     }
 
     func testStartShowingEdit_KeepsWindowWhenEditAndContextAreInView() {
-        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, contextStart: 9, contextEnd: 12, currentStart: 8,
-                                                     viewportDuration: 5, audioDuration: 100), 8)
+        // The window is off-center. Recentering would move its start to 8.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, contextStart: 9, contextEnd: 12, currentStart: 7.5,
+                                                     viewportDuration: 5, audioDuration: 100), 7.5)
     }
 
     func testStartShowingEdit_CentersAnEditThatFitsWithoutZooming() {
@@ -297,6 +298,15 @@ final class ViewportMathTests: XCTestCase {
         // Keep a narrow window that already shows the start and more of the lead-in.
         XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 8.5,
                                                      viewportDuration: 2, audioDuration: 100), 8.5)
+    }
+
+    func testStartShowingEdit_LeadInAsWideAsTheViewKeepsTheStartInside() {
+        // The lead-in (7…10) fills the window, so center the edit's start.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 0,
+                                                     viewportDuration: 3, audioDuration: 100), 8.5, accuracy: 1e-9)
+        // A start exactly at the window's end is outside the visible range.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 7,
+                                                     viewportDuration: 3, audioDuration: 100), 8.5, accuracy: 1e-9)
     }
 
     func testFollowedStart_WhenSnapRequested_SnapsEvenIfPaused() {

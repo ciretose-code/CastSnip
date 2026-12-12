@@ -94,7 +94,7 @@ extension MultitrackEditorModel {
             let warn = found.filter { !$0.joinWarnings.isEmpty }.count
             model.lastAction = found.isEmpty ? "No content edits found"
                 : "\(found.count) content edit\(found.count == 1 ? "" : "s") to review" + (warn > 0 ? " (\(warn) with join warnings, marked in the list)" : "")
-            model.selectFirstVisibleEditIfNeeded()
+            model.selectFirstVisibleEditIfNeeded(kinds: Self.contentKinds)
         }
     }
 
