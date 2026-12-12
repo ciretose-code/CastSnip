@@ -305,6 +305,7 @@ final class MultitrackEditorModel {
     private(set) var timelineSeekJumpsList = false
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
+    @ObservationIgnored private var playbackKeepsView = false
     private var playbackAudition: PlaybackAudition?
     var playbackRevealID: UUID? {
         guard isPlaying else { return nil }
@@ -1017,7 +1018,7 @@ final class MultitrackEditorModel {
             return try session.detectFillers(plan, model: model)
         } after: { model in
             model.kindFilter.insert(.filler)
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded()
         }
     }
 
@@ -1056,7 +1057,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(.filler)
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded()
             model.finishAutoEditOverlay()
         }
     }
@@ -1233,7 +1234,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(kind)
             let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
             if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded()
         }
     }
 
@@ -1253,7 +1254,7 @@ final class MultitrackEditorModel {
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
             let found = model.findCount
             model.lastAction = found == 0 ? "Nothing found" : "\(found) found"
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded()
         }
     }
 
@@ -1292,7 +1293,7 @@ final class MultitrackEditorModel {
         } after: { model, proposals in
             model.kindFilter.insert(.pop)
             model.lastAction = proposals.isEmpty ? "No clicks found" : model.clickCounts(proposals)
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded()
         }
     }
 
@@ -2366,7 +2367,14 @@ final class MultitrackEditorModel {
         if !keepsView { scrollToShow(e) }
         playhead = max(0, seconds(e.startFrame) - auditionContext)
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
-        if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false) }
+        if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false, keepsView: keepsView) }
+    }
+
+    /// Show the initial result of a pass without moving the playhead or starting an audition.
+    func selectFirstVisibleEditIfNeeded() {
+        guard selectedEditID == nil, let edit = visibleEdits.first else { return }
+        selectedEditID = edit.id
+        scrollToShow(edit)
     }
 
     /// Jump to an edit and play it with context from the current plan, regardless of auto-play.
@@ -2431,12 +2439,21 @@ final class MultitrackEditorModel {
         return min(context, duration)
     }
 
+    /// Audition bounds in source seconds.
+    private func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
+        let context = auditionContext
+        let start = min(duration, max(0, seconds(edit.startFrame) - context))
+        let end = min(duration, max(start, seconds(edit.endFrame) + context))
+        return start...end
+    }
+
     /// Scroll to show the edit at the current zoom.
     private func scrollToShow(_ e: ReviewEdit) {
+        let range = auditionRange(for: e)
         let start = ViewportMath.startShowingEdit(
             start: displayTime(seconds(e.startFrame)), end: displayTime(seconds(e.endFrame)),
-            context: auditionContext, currentStart: viewStart, viewportDuration: viewDuration,
-            audioDuration: displayDuration)
+            contextStart: displayTime(range.lowerBound), contextEnd: displayTime(range.upperBound),
+            currentStart: viewStart, viewportDuration: viewDuration, audioDuration: displayDuration)
         if start != viewStart { viewStart = start }
     }
 
@@ -2477,14 +2494,13 @@ final class MultitrackEditorModel {
     /// Play the selected edit with context before and after, as the current plan has it
     /// (unchecked edits audible, checked ones applied). A loaded preview is stopped first,
     /// so the committed plan plays.
-    private func playSelectedInPlan(original: Bool) {
+    private func playSelectedInPlan(original: Bool, keepsView: Bool = false) {
         guard let e = selectedEdit else { return }
         markAuditioned(e.id)
         stop()
-        let context = auditionContext
-        let start = min(duration, max(0, seconds(e.startFrame) - context))
-        let end = min(duration, max(start, seconds(e.endFrame) + context))
-        play(from: start, until: end, original: original, audition: .edit(e.id, sourceFrames: frame(start)...frame(end)))
+        let range = auditionRange(for: e)
+        play(from: range.lowerBound, until: range.upperBound, original: original,
+             audition: .edit(e.id, sourceFrames: frame(range.lowerBound)...frame(range.upperBound)), keepsView: keepsView)
     }
 
     // MARK: Playback
@@ -2505,7 +2521,8 @@ final class MultitrackEditorModel {
         }
     }
 
-    func play(from start: Double, until end: Double? = nil, original: Bool = false, audition: PlaybackAudition? = nil) {
+    func play(from start: Double, until end: Double? = nil, original: Bool = false,
+              audition: PlaybackAudition? = nil, keepsView: Bool = false) {
         cancelPendingPreview()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
@@ -2516,12 +2533,13 @@ final class MultitrackEditorModel {
             playbackError = "Playback failed: \(error.localizedDescription)"
             return
         }
-        playbackDidStart(audition: audition)
+        playbackDidStart(audition: audition, keepsView: keepsView)
     }
 
-    func playbackDidStart(audition: PlaybackAudition?) {
+    func playbackDidStart(audition: PlaybackAudition?, keepsView: Bool = false) {
         playbackError = nil
         playbackAudition = audition
+        playbackKeepsView = keepsView
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2543,6 +2561,7 @@ final class MultitrackEditorModel {
         timer?.invalidate()
         timer = nil
         playbackAudition = nil
+        playbackKeepsView = false
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2632,9 +2651,10 @@ final class MultitrackEditorModel {
         playheadOutput = player.outputPosition.map { ($0, source) }
         playhead = source
         if !player.isPlaying { stop(); return }
-        // keep the playhead in view
-        let d = displayPlayhead
-        viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: d, viewportDuration: viewDuration)
+        if !playbackKeepsView {
+            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayPlayhead,
+                                               viewportDuration: viewDuration)
+        }
         // Check which edit to keep in view about four times per second.
         // The flash updates every tick, so it starts as the playhead enters the row.
         if playheadEditCountdown > 0 {

@@ -7,7 +7,7 @@
 
 import Foundation
 import Testing
-import AutoEditKit
+@_spi(Testing) import AutoEditKit
 @testable import CastSnip
 
 @MainActor
@@ -384,10 +384,10 @@ struct EditListFollowTests {
         #expect(model.selectedEditID == long)
         #expect(view(model, is: 5, 2))
 
-        // With the long edit's start already visible, clicking its selected row keeps the view in place.
+        // Reselecting the row brings its lead-in into view alongside the visible start handle.
         model.viewStart = 5.5
         model.clickEditRow(long, pressedAt: Date())
-        #expect(view(model, is: 5.5, 2))
+        #expect(view(model, is: 5, 2))
 
         // Center the offscreen short edit at the current zoom, clamped to the start of the file.
         model.viewStart = 7
@@ -397,6 +397,108 @@ struct EditListFollowTests {
         // Already in view.
         model.select(short, audition: false)
         #expect(view(model, is: 0, 13))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func timelineAuditionKeepsTheViewportDuringPlayback() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, _, long) = try await modelWithShortAndLongEdit(dir, defaults: defaults)
+        defer { model.stop() }
+        let player = try #require(model.player)
+        player.setPlaybackRequestObserver { _ in }
+        model.playsAudio = true
+        model.settings.autoPlayOnJump = true
+        model.viewStart = 15
+        model.viewDuration = 2
+
+        model.select(long, audition: true, keepsView: true)
+        try #require(model.isPlaying)
+        #expect(player.position == model.frame(5))
+        player.seek(to: model.frame(5.5))
+        // Wait for a playback tick to publish the player's new position.
+        for _ in 0..<100 where model.playhead != 5.5 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(model.playhead == 5.5)
+        #expect(view(model, is: 15, 2))
+
+        model.play(from: 7)
+        for _ in 0..<100 where model.playhead != 7 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(model.playhead == 7)
+        #expect(view(model, is: 6.8, 2))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func selectionShowsSourceAuditionContextAcrossInsertedRoom() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        model.settings.auditionSeconds = 1
+        let wasShowingTightened = model.showTightened
+        model.showTightened = false
+        defer { model.showTightened = wasShowingTightened }
+
+        model.playhead = 9.5
+        model.rangeSelection = .init(track: nil, start: 0, end: 2)
+        model.insertGap()
+        try #require(model.collapsed)
+        model.rangeSelection = .init(track: 0, start: 10, end: 11)
+        model.addManual(cut: false)
+        let id = try #require(model.selectedEditID)
+        model.viewStart = 0
+        model.viewDuration = 6
+
+        model.select(id, audition: false)
+        #expect(view(model, is: 8.5, 6))
+        #expect(model.displayPlayhead == 9)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func findFalseStartsShowsTheInitialResultWithoutAuditioning() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        model.settings.auditionSeconds = 1
+        model.settings.autoPlayOnJump = true
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [
+            [TranscriptWord(text: " We", start: 10.5, end: 10.7),
+             TranscriptWord(text: " were,", start: 10.75, end: 11),
+             TranscriptWord(text: " we", start: 11.5, end: 11.7),
+             TranscriptWord(text: " decided", start: 11.75, end: 12.3)],
+            []
+        ]))
+        model.viewStart = 0
+        model.viewDuration = 5
+        model.playhead = 2
+        try #require(model.selectedEditID == nil)
+
+        model.detectRestarts(.falseStart)
+        for _ in 0..<200 where model.isBusy {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(model.status == .ready)
+        let edit = try #require(model.selectedEdit)
+        let start = model.seconds(edit.startFrame)
+        let end = model.seconds(edit.endFrame)
+        #expect(edit.kind == .falseStart)
+        #expect(model.viewStart > 5)
+        #expect(model.viewDuration == 5)
+        #expect(model.viewStart <= start - 1)
+        #expect(model.viewStart + model.viewDuration >= end + 1)
+        #expect(model.playhead == 2)
+        #expect(!model.isPlaying)
+        #expect(!edit.auditioned)
     }
 
     @Test(.timeLimit(.minutes(1))) func zoomToEditStillFitsTheWholeEdit() async throws {

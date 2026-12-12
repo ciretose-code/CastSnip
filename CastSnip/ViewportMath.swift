@@ -233,31 +233,32 @@ enum ViewportMath {
         clampViewportStart(time - viewportDuration / 2, audioDuration: audioDuration, viewportDuration: viewportDuration)
     }
 
-    /// Window start that shows an edit, with `context` seconds either side, without changing the zoom.
-    ///
-    /// The window stays where it is when the edit and its context fit and are already in view, or,
-    /// for an edit (with context) longer than the window, when the edit's start is in view. Otherwise
-    /// an edit that fits is centered, and a longer one is shown from its start less the context (its
-    /// start centered when the window is narrower than twice the context). Clamped to the file.
+    /// Window start that shows an edit and its audition range at the current zoom.
+    /// All bounds are in displayed time. When space is limited, prefer both edit handles
+    /// and the lead-in. For a long edit with a lead-in wider than the view, center the start.
     static func startShowingEdit(
         start: TimeInterval,
         end: TimeInterval,
-        context: TimeInterval,
+        contextStart: TimeInterval,
+        contextEnd: TimeInterval,
         currentStart: TimeInterval,
         viewportDuration: TimeInterval,
         audioDuration: TimeInterval
     ) -> TimeInterval {
         guard viewportDuration > 0 else { return currentStart }
-        let lower = max(0, start - context)
-        let upper = max(lower, min(end + context, audioDuration))
         let windowEnd = currentStart + viewportDuration
         let target: TimeInterval
-        if upper - lower <= viewportDuration {
-            if lower >= currentStart && upper <= windowEnd { return currentStart }
-            target = (lower + upper) / 2 - viewportDuration / 2
+        if contextEnd <= contextStart + viewportDuration {
+            if contextStart >= currentStart && contextEnd <= windowEnd { return currentStart }
+            target = (contextStart + contextEnd - viewportDuration) / 2
+        } else if end <= start + viewportDuration {
+            let leadIn = max(contextStart, end - viewportDuration)
+            if leadIn >= currentStart && end <= windowEnd { return currentStart }
+            target = leadIn
         } else {
-            if start >= currentStart && start <= windowEnd { return currentStart }
-            target = max(lower, start - viewportDuration / 2)
+            let leadIn = start <= contextStart + viewportDuration ? contextStart : start - viewportDuration / 2
+            if leadIn >= currentStart && start <= windowEnd { return currentStart }
+            target = leadIn
         }
         return clampViewportStart(target, audioDuration: audioDuration, viewportDuration: viewportDuration)
     }
