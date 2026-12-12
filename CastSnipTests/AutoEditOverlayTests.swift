@@ -51,7 +51,7 @@ struct AutoEditOverlayTests {
     private func detected(_ kind: ReviewEdit.Kind, _ start: Int64, confident: Bool, track: Int = 0) throws -> ReviewEdit {
         var e = ReviewEdit(kind: kind, scope: .both, startFrame: start, endFrame: start + 800, fadeFrames: 10, isEnabled: false)
         e.confident = confident
-        let json = #"{"modelID":"restarts-v1","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":["track\#(track)"]}"#
+        let json = #"{"modelID":"restarts-v1","kind":"\#(kind.rawValue)","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":["track\#(track)"]}"#
         e.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
         return e
     }
@@ -88,6 +88,21 @@ struct AutoEditOverlayTests {
         #expect(edit(20000) == nil)
         #expect(plan.edits.contains { $0.startFrame == 30000 } == false, "a deleted suggestion does not come back")
         #expect(plan.deletedEdits.contains { $0.startFrame == 30000 }, "and stays recorded as deleted")
+    }
+
+    @Test func aRetaggedSuggestionIsNotRecreated() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-retag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        var retagged = try detected(.repeatPhrase, 1000, confident: true)
+        retagged.kind = .noise                              // the editor changed its Type
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true)]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged])
+        #expect(plan.edits.count == 1)
+        #expect(plan.edits.first?.kind == .noise, "the retag stays and the original suggestion is not applied")
+        #expect(plan.edits.first?.isEnabled == false)
     }
 
     @Test func theSameSpanOnTheOtherHostIsADifferentSuggestion() async throws {

@@ -907,29 +907,45 @@ final class MultitrackEditorModel {
         let start = e.proposal?.startFrame ?? e.startFrame, end = e.proposal?.endFrame ?? e.endFrame
         // The same span can be suggested on either host's track.
         let track = e.proposal?.flags.first { $0.hasPrefix("track") } ?? ""
-        return "\(e.kind.rawValue):\(start):\(end):\(track)"
+        // The detector's own kind: the Type picker can retag the edit without changing what was suggested.
+        return "\(e.proposal?.kind ?? e.kind.rawValue):\(start):\(end):\(track)"
+    }
+
+    /// A false start or repeat the restart detector suggested, whatever the editor has retagged it as.
+    nonisolated private static func isRestartSuggestion(_ e: ReviewEdit) -> Bool {
+        guard let proposal = e.proposal, proposal.modelID == RestartDetector.modelID else { return false }
+        return proposal.kind == ReviewEdit.Kind.falseStart.rawValue || proposal.kind == ReviewEdit.Kind.repeatPhrase.rawValue
+    }
+
+    /// The editor has a verdict on it, retagged it, or moved its edges.
+    nonisolated private static func isTouched(_ e: ReviewEdit) -> Bool {
+        guard let proposal = e.proposal else { return false }
+        return e.decision != nil || e.kind.rawValue != proposal.kind
+            || e.startFrame != proposal.startFrame || e.endFrame != proposal.endFrame
     }
 
     /// After the restart detectors ran again: put back the verdicts the editor already gave the same
     /// spans, and switch on the clear repeats nobody has judged. False starts stay off for review.
     nonisolated static func settleRestarts(_ p: inout EditPlan, keeping old: [ReviewEdit], deleted: [ReviewEdit] = []) {
-        let kinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase]
-        let decided = Dictionary(old.filter { kinds.contains($0.kind) && $0.proposal != nil && $0.decision != nil }
+        let touched = Dictionary(old.filter { isRestartSuggestion($0) && isTouched($0) }
                                     .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         // A suggestion the editor deleted stays deleted: the detector forgets those, so put them back.
-        let gone = Dictionary(deleted.filter { kinds.contains($0.kind) && $0.proposal != nil }
+        let gone = Dictionary(deleted.filter { isRestartSuggestion($0) }
                                  .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
         if !gone.isEmpty {
-            p.edits.removeAll { $0.proposal != nil && gone[findKey($0)] != nil }
+            p.edits.removeAll { isRestartSuggestion($0) && gone[findKey($0)] != nil }
             p.deletedEdits += gone.values
         }
-        for i in p.edits.indices where kinds.contains(p.edits[i].kind) && p.edits[i].proposal != nil {
-            if let before = decided[findKey(p.edits[i])] {
-                p.edits[i] = before   // keeps the verdict and any moved edges
+        for i in p.edits.indices where isRestartSuggestion(p.edits[i]) {
+            if let before = touched[findKey(p.edits[i])] {
+                p.edits[i] = before   // keeps the verdict, a retag and any moved edges
             } else if p.edits[i].kind == .repeatPhrase, p.edits[i].confident, p.edits[i].decision == nil {
                 p.edits[i].isEnabled = true
             }
         }
+        // Nesting notes were written for the fresh suggestions; write them for what is left.
+        p.linkFlaggedWords()
+        p.linkContentEdits()
         p.updateSegments()
     }
 
