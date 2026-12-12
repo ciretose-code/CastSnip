@@ -55,6 +55,54 @@ struct EditListFollowTests {
         #expect(MultitrackEditorModel.editUnderPlayhead(in: [], at: 10, following: a.id) == nil)
     }
 
+    @Test func kindChipClickTogglesAndOptionClickSolos() {
+        let all = Set(ReviewEdit.Kind.allCases)
+        func click(_ filter: Set<ReviewEdit.Kind>, _ kind: ReviewEdit.Kind, solo: Bool) -> Set<ReviewEdit.Kind> {
+            MultitrackEditorModel.kindFilter(filter, clicking: kind, solo: solo)
+        }
+        // A plain click toggles only that kind.
+        #expect(click(all, .falseStart, solo: false) == all.subtracting([.falseStart]))
+        #expect(click(all.subtracting([.falseStart]), .falseStart, solo: false) == all)
+        #expect(click([.falseStart], .falseStart, solo: false).isEmpty)
+        // Option-click shows only that kind, whether it was on or off.
+        #expect(click(all, .falseStart, solo: true) == [.falseStart])
+        #expect(click([.filler, .pop], .falseStart, solo: true) == [.falseStart])
+        #expect(click([.filler, .falseStart], .falseStart, solo: true) == [.falseStart])
+        #expect(click([.filler], .falseStart, solo: true) == [.falseStart])
+        // Option-clicking the only kind shown brings every kind back.
+        #expect(click([.falseStart], .falseStart, solo: true) == all)
+    }
+
+    @Test func soloAndShowAllLeaveChaptersAlone() {
+        let model = MultitrackEditorModel()
+        let all = Set(ReviewEdit.Kind.allCases)
+        #expect(model.showsAllKinds)
+
+        model.clickKindChip(.repeatPhrase, solo: true)
+        #expect(model.kindFilter == [.repeatPhrase])
+        #expect(!model.showsAllKinds)
+        #expect(model.showChapters)
+        model.clickKindChip(.repeatPhrase, solo: true)
+        #expect(model.kindFilter == all)
+
+        model.showOnlyKind(.flaggedWord)
+        #expect(model.kindFilter == [.flaggedWord])
+        model.showOnlyKind(.flaggedWord)
+        #expect(model.kindFilter == [.flaggedWord])
+        model.showAllKinds()
+        #expect(model.kindFilter == all)
+        #expect(model.showsAllKinds)
+
+        model.clickKindChip(.pop, solo: false)
+        #expect(model.kindFilter == all.subtracting([.pop]))
+
+        // Hidden chapters stay hidden through solo and All.
+        model.showChapters = false
+        model.clickKindChip(.filler, solo: true)
+        model.showAllKinds()
+        #expect(model.showChapters == false)
+    }
+
     @Test func prefersAnExplicitlyAuditionedEditWithinItsPlaybackRange() {
         let a = edit(600, 650), b = edit(1000, 1100)
         #expect(follow([a, b], at: 640) == a.id)
@@ -285,5 +333,10 @@ struct EditListFollowTests {
         model.clearSilence()
         #expect(model.alreadySilentCount == 0)
         #expect(model.visibleEdits.map(\.id) == [detection.id])
+
+        model.clickKindChip(.pop, solo: true)
+        #expect(model.visibleEdits.isEmpty)
+        model.clickKindChip(.pop, solo: true)
+        #expect(model.visibleEdits.map { $0.id } == [detection.id])
     }
 }
