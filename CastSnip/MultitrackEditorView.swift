@@ -648,6 +648,7 @@ struct EditListView: View {
             ScrollViewReader { proxy in
                 List(selection: Binding(get: { model.selectedEditID ?? model.selectedChapterID },
                                         set: { id in
+                                            model.noteListSelection(id)
                                             if let id, model.chapters.contains(where: { $0.id == id }) {
                                                 model.selectChapter(id, audition: true)
                                             } else {
@@ -672,7 +673,7 @@ struct EditListView: View {
                 .contextMenu(forSelectionType: UUID.self) { _ in
                     EmptyView()
                 } primaryAction: { ids in
-                    if let id = ids.first { model.replay(id) }
+                    if let id = ids.first { model.replayFromDoubleClick(id) }
                 }
                 .onDeleteCommand {
                     if let id = model.selectedEditID { model.delete(id) } else if let id = model.selectedChapterID { model.deleteChapter(id) }
@@ -994,11 +995,33 @@ struct EditListView: View {
 private struct EditRow: View {
     let edit: ReviewEdit
     let model: MultitrackEditorModel
+    /// When the mouse went down on this row (nil between clicks).
+    @State private var pressedAt: Date?
 
     var body: some View {
         HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
                 .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
+            rowContent
+                .contentShape(Rectangle())
+                // The list reports a click only when the selection changes. A click on the row that
+                // is already selected still jumps to it and plays it.
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in if pressedAt == nil { pressedAt = Date() } }
+                        .onEnded { drag in
+                            let down = pressedAt ?? Date()
+                            pressedAt = nil
+                            if abs(drag.translation.width) < 4, abs(drag.translation.height) < 4 {
+                                model.clickEditRow(edit.id, pressedAt: down)
+                            }
+                        })
+        }
+        .opacity(edit.isEnabled ? 1 : 0.6)
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 2).fill(EditPalette.color(edit.kind)).frame(width: 4, height: 26)
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
@@ -1022,7 +1045,6 @@ private struct EditRow: View {
                     .help(decisionHelp(d))
             }
         }
-        .opacity(edit.isEnabled ? 1 : 0.6)
     }
 
     private var speaker: String {

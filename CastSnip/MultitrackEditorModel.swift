@@ -1804,6 +1804,7 @@ final class MultitrackEditorModel {
     // MARK: Individual edits
 
     func toggle(_ id: UUID) {
+        lastRowClick = nil   // a checkbox click between two row clicks is not part of a double-click
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled.toggle()
         p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
@@ -2103,6 +2104,8 @@ final class MultitrackEditorModel {
     }
 
     func select(_ id: UUID?, audition: Bool) {
+        // Moving to another edit ends any double-click in progress on this one.
+        if lastRowClick?.id != id { lastRowClick = nil }
         let reselecting = id != nil && id == selectedEditID
         selectedEditID = id
         if reselecting { editRevealRevision &+= 1 }
@@ -2114,6 +2117,49 @@ final class MultitrackEditorModel {
 
     /// Jump to an edit and play it with context from the current plan, regardless of auto-play.
     /// Ignore IDs that belong to chapter rows or are missing from the plan.
+    /// The last click on an edit row: which row, when, whether it played the edit, and whether the
+    /// list's selection binding handled it. A double-click is two of these on the same row.
+    @ObservationIgnored private var lastRowClick: (id: UUID, at: Date, played: Bool, viaSelection: Bool)?
+    /// Two clicks on a row this close together are a double-click.
+    static var doubleClickWindow: TimeInterval {
+        #if os(macOS)
+        NSEvent.doubleClickInterval
+        #else
+        0.4
+        #endif
+    }
+
+    private func isSecondClick(on id: UUID) -> Bool {
+        guard let last = lastRowClick, last.id == id else { return false }
+        return Date().timeIntervalSince(last.at) < Self.doubleClickWindow
+    }
+
+    /// The Edits list calls this when its selection binding fires for a row, so that click is not also
+    /// read as a click on a row that was already selected. Auto-play decides whether the click plays.
+    func noteListSelection(_ id: UUID?) {
+        guard let id else { return }
+        lastRowClick = (id, Date(), settings.autoPlayOnJump, true)
+    }
+
+    /// A click on an edit row. The list's selection binding stays silent for the row that is already
+    /// selected, so a click there jumps and plays here, as clicking another row does. Auto-play on
+    /// jump still decides whether it plays.
+    func clickEditRow(_ id: UUID, pressedAt: Date) {
+        guard id == selectedEditID, plan?.edits.contains(where: { $0.id == id }) == true else { return }
+        // This click selected the row and the binding already handled it.
+        if let last = lastRowClick, last.id == id, last.viaSelection, last.at >= pressedAt.addingTimeInterval(-0.05) { return }
+        // The second click of a double-click on this row: the first click already acted on it.
+        if isSecondClick(on: id) { return }
+        select(id, audition: true)
+        lastRowClick = (id, Date(), settings.autoPlayOnJump, false)
+    }
+
+    /// A double-click on a row replays it once, unless the first click of that double-click just played it.
+    func replayFromDoubleClick(_ id: UUID) {
+        if isSecondClick(on: id), lastRowClick?.played == true { return }
+        replay(id)
+    }
+
     func replay(_ id: UUID) {
         guard plan?.edits.contains(where: { $0.id == id }) == true else { return }
         select(id, audition: false)

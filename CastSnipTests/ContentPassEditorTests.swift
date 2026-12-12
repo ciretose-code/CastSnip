@@ -1317,6 +1317,77 @@ struct ContentPassEditorTests {
         #expect(!played.isEnabled, "the unchecked edit stays unchecked")
     }
 
+    /// #181: a click on the row that is already selected jumps to it and plays it.
+    @Test(arguments: [true, false])
+    func clickingTheSelectedEditPlaysIt(autoPlayOnJump: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = autoPlayOnJump
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        func plays() -> Int { requests.withLock { $0.count } }
+
+        // Clicking another row: the list's binding selects it and plays it. The click is not counted twice.
+        model.noteListSelection(edit.id)
+        model.select(edit.id, audition: true)
+        model.clickEditRow(edit.id, pressedAt: Date().addingTimeInterval(-0.01))
+        #expect(plays() == (autoPlayOnJump ? 1 : 0), "the click that selected the row plays once")
+
+        // A pass left the first edit selected without playing it, or the editor wants to hear it again:
+        // a later click on the selected row plays it.
+        try await Task.sleep(nanoseconds: UInt64((MultitrackEditorModel.doubleClickWindow + 0.15) * 1_000_000_000))
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(plays() == (autoPlayOnJump ? 2 : 0), "a click on the selected row plays it again")
+
+        // The second click of a double-click, and the replay that follows it, do not play it a third time.
+        model.clickEditRow(edit.id, pressedAt: Date())
+        model.replayFromDoubleClick(edit.id)
+        #expect(plays() == (autoPlayOnJump ? 2 : 1), "a double-click plays once")
+
+        // A double-click when nothing has just played still replays it.
+        try await Task.sleep(nanoseconds: UInt64((MultitrackEditorModel.doubleClickWindow + 0.15) * 1_000_000_000))
+        model.replayFromDoubleClick(edit.id)
+        #expect(plays() == (autoPlayOnJump ? 3 : 2), "a double-click replays regardless of auto-play")
+    }
+
+    /// #181 review: a recent audition that was not a click on this row must not swallow the click.
+    @Test
+    func aRecentKeyboardAuditionDoesNotSwallowAClick() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: true)          // a keyboard step: no click on the row
+        #expect(requests.withLock { $0.count } == 1)
+        model.clickEditRow(edit.id, pressedAt: Date()) // clicking the selected row right after still plays
+        #expect(requests.withLock { $0.count } == 2, "only a click on this row counts toward a double-click")
+        model.replayFromDoubleClick(edit.id)
+        #expect(requests.withLock { $0.count } == 2, "and its double-click plays once")
+
+        // A checkbox click, or a move away and back, between two clicks ends the double-click.
+        model.toggle(edit.id)
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(requests.withLock { $0.count } == 3, "a click after a checkbox toggle still plays")
+        model.select(nil, audition: false)
+        model.select(edit.id, audition: false)
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(requests.withLock { $0.count } == 4, "a click after moving away and back still plays")
+    }
+
     @Test(arguments: [false, true])
     func doubleClickingAChapterRowOrAMissingEditPlaysNothing(missing: Bool) async throws {
         let dir = try tempDir()
