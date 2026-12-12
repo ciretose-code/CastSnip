@@ -480,6 +480,24 @@ final class ChapterArtModel {
         [chosenURL(r, c), chosenURL(r, c, fit: true)] + (cropURLs["\(r.key)#\(c.rank)"].map { [$0] } ?? [])
     }
 
+    /// The visible candidate the chapter shows now (its square, fitted or hand-cropped file), if any.
+    func currentCandidate(_ r: ChapterArtRequest, isCurrent: (URL) -> Bool) -> ArtCandidate? {
+        candidates(r).first { pickedURLs(r, $0).contains(where: isCurrent) }
+    }
+
+    /// Hides the chapter's visible candidate and returns it with the next visible candidate in strip order,
+    /// wrapping to the first. `next` is nil when no visible candidate is left.
+    /// Returns nil when the chapter's picture does not match a visible candidate.
+    func hideCurrent(_ r: ChapterArtRequest, isCurrent: (URL) -> Bool) -> (hidden: ArtCandidate, next: ArtCandidate?)? {
+        guard let current = currentCandidate(r, isCurrent: isCurrent) else { return nil }
+        let all = candidates(r, includeHidden: true)
+        guard let index = all.firstIndex(where: { $0.rank == current.rank }) else { return nil }
+        hide(current, for: r)
+        let visible = Set(candidates(r).map(\.rank))
+        let next = (all[(index + 1)...] + all[..<index]).first { visible.contains($0.rank) }
+        return (current, next)
+    }
+
     func hide(_ c: ArtCandidate, for r: ChapterArtRequest) {
         setHidden(c, for: r, hidden: true)
         label(.hide, r, picked: c)

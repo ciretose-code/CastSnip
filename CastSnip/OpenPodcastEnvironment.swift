@@ -57,4 +57,6 @@ struct EditorCommands {
 
 extension FocusedValues {
     @Entry var editorCommands: EditorCommands?
+    /// Chapter ▸ Hide This Art is available when an enabled Art strip shows a visible candidate as current.
+    @Entry var hideCurrentChapterArt: (() -> Void)?
 }

@@ -6,6 +6,7 @@
 //  inspector and the multitrack editor's chapter panel. Click a square to use it; the
 //  context menu fits the whole image instead, opens the crop sheet (a hand-placed square),
 //  hides it, or opens its page. "Page" squares are snapshots of the linked page itself.
+//  Chapter ▸ Hide This Art (⇧⌘H) hides the square the chapter shows and uses the next one.
 //
 
 #if os(macOS)
@@ -26,6 +27,9 @@ struct ChapterArtStrip: View {
     let isCurrent: (URL) -> Bool
     /// The picked image (already kept on disk at `url`) for the chapter.
     let onPick: (ArtCandidate, URL, PlatformImage) -> Void
+    /// Clear the chapter's picture (undoable), when Hide This Art leaves no visible candidate.
+    let onClear: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
 
     static let thumb: CGFloat = 64
     @State private var showHidden = false
@@ -94,6 +98,7 @@ struct ChapterArtStrip: View {
         }
         .onAppear { model.load(request) }
         .onChange(of: request.key) { model.load(request) }
+        .focusedSceneValue(\.hideCurrentChapterArt, hideCurrentAction)
         .imagePlaygroundSheet(isPresented: $showPlayground,
                               concepts: model.playgroundConcepts(for: request).map { ImagePlaygroundConcept.text($0) },
                               onCompletion: { url in addPlayground(url) })
@@ -161,6 +166,17 @@ struct ChapterArtStrip: View {
 
     private func use(_ c: ArtCandidate, fit: Bool) {
         if let (url, image) = model.pick(c, for: request, fit: fit) { onPick(c, url, image) }
+    }
+
+    /// Hide This Art for the Chapter menu, available when the strip is enabled and shows a visible candidate as current.
+    private var hideCurrentAction: (() -> Void)? {
+        guard isEnabled, model.currentCandidate(request, isCurrent: isCurrent) != nil else { return nil }
+        return { hideCurrent() }
+    }
+
+    private func hideCurrent() {
+        guard let result = model.hideCurrent(request, isCurrent: isCurrent) else { return }
+        if let next = result.next { use(next, fit: false) } else { onClear() }
     }
 
     /// A dropped or pasted image: joins the strip as "Yours" and becomes the chapter's art (undoable via onPick).
@@ -263,6 +279,8 @@ struct ChapterArtSection: View {
                 return p.image === image && p.url == url
             }, onPick: { c, url, image in
                 set(image, url: url)
+            }, onClear: {
+                Self.setArt(ArtState(image: nil, pick: nil), for: chapter, in: audioFile, model: model, undoManager: undoManager)
             })
         }
     }
@@ -325,6 +343,8 @@ struct ChapterArtEditorSection: View {
                 mark.artPath == url.path
             }, onPick: { c, url, _ in
                 model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
+            }, onClear: {
+                model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil)
             })
         }
     }

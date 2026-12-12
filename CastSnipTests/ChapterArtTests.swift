@@ -195,6 +195,93 @@ struct ChapterArtTests {
         #expect(file.hasUnsavedChanges)
     }
 
+    // MARK: Hide This Art
+
+    @Test(.timeLimit(.minutes(1))) func hideThisArtWalksTheStripWrapsAndEndsWithNoPicture() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let m = model(dir, web: web())
+        let r = request()
+        m.load(r)
+        await m.work()
+        let all = m.candidates(r)
+        try #require(all.count == 3)
+        var current: URL?
+        let isCurrent: (URL) -> Bool = { $0 == current }
+
+        // Hiding the middle square offers the next one in strip order.
+        current = try #require(m.pick(all[1], for: r)).url
+        #expect(m.currentCandidate(r, isCurrent: isCurrent)?.rank == all[1].rank)
+        let first = try #require(m.hideCurrent(r, isCurrent: isCurrent))
+        #expect(first.hidden.rank == all[1].rank && first.next?.rank == all[2].rank)
+        #expect(!m.candidates(r).contains { $0.rank == all[1].rank } && m.hiddenCount(r) == 1)
+
+        // Hiding the last square wraps to the first.
+        let last = try #require(first.next)
+        current = try #require(m.pick(last, for: r)).url
+        let second = try #require(m.hideCurrent(r, isCurrent: isCurrent))
+        #expect(second.hidden.rank == all[2].rank && second.next?.rank == all[0].rank)
+
+        // Hiding the only visible square leaves nothing to use.
+        let remaining = try #require(second.next)
+        current = try #require(m.pick(remaining, for: r)).url
+        let third = try #require(m.hideCurrent(r, isCurrent: isCurrent))
+        #expect(third.hidden.rank == all[0].rank && third.next == nil)
+        #expect(m.candidates(r).isEmpty && m.hiddenCount(r) == 3)
+
+        let files = try FileManager.default.contentsOfDirectory(at: m.labelsDirectory, includingPropertiesForKeys: nil)
+        let labels = try ChapterArtLabel.read(try #require(files.first))
+        #expect(labels.filter { $0.action == .hide }.map { $0.picked?.rank } == [all[1].rank, all[2].rank, all[0].rank])
+
+        m.unhideAll(r)
+        #expect(m.candidates(r).map { $0.rank } == all.map { $0.rank })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideThisArtSkipsHiddenSquaresAndCountsFittedAndCroppedPicks() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let m = model(dir, web: web())
+        let r = request()
+        m.load(r)
+        await m.work()
+        let all = m.candidates(r)
+        try #require(all.count == 3)
+        m.hide(all[1], for: r)
+        let fitted = try #require(m.pick(all[0], for: r, fit: true)).url
+        let result = try #require(m.hideCurrent(r, isCurrent: { $0 == fitted }))
+        #expect(result.hidden.rank == all[0].rank && result.next?.rank == all[2].rank)
+
+        let region = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let cropped = try #require(m.pickCrop(all[2], for: r, region: region)).url
+        #expect(m.currentCandidate(r, isCurrent: { $0 == cropped })?.rank == all[2].rank)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideThisArtDoesNothingWhenThePictureIsNotAVisibleCandidate() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let m = model(dir, web: web())
+        let r = request()
+        m.load(r)
+        await m.work()
+        let all = m.candidates(r)
+        try #require(all.count == 3)
+
+        // No picture.
+        #expect(m.hideCurrent(r, isCurrent: { _ in false })?.hidden.rank == nil)
+        // A file chosen elsewhere.
+        let mine = dir.appendingPathComponent("mine.jpg")
+        #expect(m.currentCandidate(r, isCurrent: { $0 == mine }) == nil)
+        #expect(m.hideCurrent(r, isCurrent: { $0 == mine })?.hidden.rank == nil)
+        // A candidate that is already hidden.
+        let hiddenPick = try #require(m.pick(all[0], for: r)).url
+        m.hide(all[0], for: r)
+        #expect(m.hideCurrent(r, isCurrent: { $0 == hiddenPick })?.hidden.rank == nil)
+        #expect(m.hiddenCount(r) == 1)
+        let files = try FileManager.default.contentsOfDirectory(at: m.labelsDirectory, includingPropertiesForKeys: nil)
+        let labels = try ChapterArtLabel.read(try #require(files.first))
+        #expect(labels.filter { $0.action == .hide }.count == 1)
+    }
+
     // MARK: Editor
 
     private func loadedEditor(_ dir: URL) async throws -> (MultitrackEditorModel, UndoManager) {
