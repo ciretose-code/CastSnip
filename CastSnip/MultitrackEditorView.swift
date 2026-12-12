@@ -316,25 +316,19 @@ struct MultitrackEditorView: View {
 
     private var footer: some View {
         HStack {
-            // Auto Edit's progress and its counts live on the card, not in this bar.
-            if model.autoEditRun == nil {
-                switch model.status {
-                case .busy(let label):
-                    ProgressView().controlSize(.small)
-                    Text(label)
-                case .failed(let message):
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
-                    Text(message).foregroundStyle(.red).lineLimit(2)
-                default:
-                    Text(model.summary).foregroundStyle(.secondary)
-                }
+            if model.plan != nil {
+                timeReadout("Total time", model.duration, help: "Length of the raw tracks")
+                timeReadout("Edited time", model.editedDuration, help: "Length after removed pauses and cuts")
+                    .padding(.trailing, 12)
+            }
+            if let caption = model.pointerCaption {
+                Text(caption).foregroundStyle(.secondary).monospacedDigit()
+            } else if case .failed(let message) = model.status {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
+                Text(message).foregroundStyle(.red).lineLimit(2)
             }
             ForEach([model.playbackError, model.reviewSaveError].compactMap { $0 }, id: \.self) { message in
                 Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(2)
-            }
-            if model.backgroundTranscribing, !model.isBusy {
-                Text("· Transcribing in the background…").foregroundStyle(.tertiary)
-                    .help("Both tracks are being transcribed on this Mac for False Starts, Repeats and Chapters. Keep editing; those passes wait only if it isn't done yet.")
             }
             Spacer()
             if model.plan != nil {
@@ -345,6 +339,15 @@ struct MultitrackEditorView: View {
         }
         .font(.callout)
         .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func timeReadout(_ title: String, _ seconds: Double, help: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title + ":").foregroundStyle(.secondary)
+            Text(MultitrackEditorModel.clock(seconds)).monospacedDigit()
+        }
+        .help(help)
+        .fixedSize()
     }
 
     private var emptyState: some View {

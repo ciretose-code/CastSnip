@@ -442,6 +442,35 @@ final class MultitrackEditorModel {
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
 
+    /// The footer names only what the pointer is doing: a drag, then the type of the edit it lands on.
+    var pointerCaption: String? {
+        if let ghost = moveGhost {
+            return Self.selectionCaption(from: ghost.start, to: ghost.end, verb: "moving")
+        }
+        if let sel = rangeSelection {
+            let start = displayTime(min(sel.start, sel.end))
+            let end = displayTime(max(sel.start, sel.end))
+            guard abs(end - start) > 0.02 else { return nil }
+            return Self.selectionCaption(from: start, to: end, verb: "selecting")
+        }
+        return selectedEdit?.kind.title
+    }
+
+    /// "selecting 3:34-3:43, 9 seconds". Times are on the timeline the ruler is showing.
+    static func selectionCaption(from start: Double, to end: Double, verb: String) -> String {
+        let a = min(start, end), b = max(start, end)
+        return "\(verb) \(clock(a))-\(clock(b)), \(durationPhrase(b - a))"
+    }
+
+    /// A whole number of seconds when the span is that close, otherwise one decimal.
+    static func durationPhrase(_ seconds: Double) -> String {
+        let whole = Int(seconds.rounded())
+        if seconds >= 0.95, abs(seconds - Double(whole)) < 0.05 {
+            return "\(whole) second\(whole == 1 ? "" : "s")"
+        }
+        return String(format: "%.1f seconds", seconds)
+    }
+
     var summary: String {
         guard let plan else { return "" }
         var parts = ["Raw \(Self.clock(duration)) → edited \(Self.clock(editedDuration))"]
