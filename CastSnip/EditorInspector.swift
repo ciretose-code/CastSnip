@@ -61,6 +61,7 @@ struct EditorInspector: View {
 private struct ChapterInspector: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(Workspace.self) private var workspace
+    @Environment(ChapterArtModel.self) private var chapterArt
     @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
     let onRetime: (Chapter, UInt32) -> UInt32
@@ -87,7 +88,7 @@ private struct ChapterInspector: View {
                         prompt: "Select a chapter image"
                     ) { image in
                         ChapterArtSection.setArt(.init(image: image, pick: nil), for: chapter, in: audioFile,
-                                                 model: .shared, undoManager: undoManager)
+                                                 model: chapterArt, undoManager: undoManager)
                     }
                     Spacer()
                 }

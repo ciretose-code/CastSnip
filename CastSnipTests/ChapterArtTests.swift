@@ -258,3 +258,34 @@ struct ChapterArtTests {
         #expect(chapters[0].image == nil && chapters[1].image != nil)
     }
 }
+
+@MainActor
+struct ChapterArtWindowFinderTests {
+    @Test func eachWindowHasItsOwnStripsAndSnapshotter() async throws {
+        let first = ChapterArtModel.windowFinder()
+        let second = ChapterArtModel.windowFinder()
+        #expect(first !== second)
+        let snapA = try #require(first.snapshotter as? WebPageSnapshotter)
+        let snapB = try #require(second.snapshotter as? WebPageSnapshotter)
+        #expect(snapA !== snapB)
+
+        let request = ChapterArtRequest(
+            primary: nil, secondary: [], chapterTitle: "Window A only",
+            topicHeading: nil, window: "metadata", episode: "a"
+        )
+        first.load(request)
+        await first.work()
+        #expect(first.entry(request) != nil)
+        #expect(second.entry(request) == nil)
+    }
+
+    @Test func windowFindersReadTheSameSettings() {
+        let suite = "CastSnip.ChapterArtWindow.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let first = ChapterArtModel(directory: FileManager.default.temporaryDirectory, defaults: defaults)
+        let second = ChapterArtModel(directory: FileManager.default.temporaryDirectory, defaults: defaults)
+        first.provider = .openai
+        #expect(second.provider == .openai)
+    }
+}

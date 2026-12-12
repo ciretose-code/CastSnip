@@ -10,10 +10,12 @@ enum KeyboardShortcutsHelp {
     File
     ⌘O     Open
            Open Recent
+           New Window
     ⌘S     Save
     ⌘⇧S    Save As
            Include ID3 tags
-    ⌘W     Close
+    ⌘W     Close window
+           Close Episode
 
     View
     ⌘=     Zoom in

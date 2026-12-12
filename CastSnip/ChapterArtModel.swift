@@ -2,9 +2,11 @@
 //  ChapterArtModel.swift
 //  CastSnip
 //
-//  Chapter art candidates for both windows (the metadata window's chapter inspector and the
-//  multitrack editor's chapter panel): the same finder (AutoEditChapterArt), cache, picks and
-//  labels, keyed by the chapter's links.
+//  Chapter art candidates for the metadata inspector and the multitrack chapter panel.
+//  On the Mac, each episode window has its own finder (`windowFinder`) and its own page
+//  snapshotter, so two windows can snapshot at once. The iPad app and Settings → Chapter Art
+//  use `shared`. The cache, chosen files, labels, and settings defaults stay app-wide, keyed
+//  by the chapter's links.
 //
 //  - Candidates: the chapter's link first, then its notes topic's other links. Found in the
 //    background (never blocks the UI) and cached in Application Support/AutoEdit/ChapterArt/Cache.
@@ -76,6 +78,14 @@ final class ChapterArtModel {
         return m
     }()
 
+    /// A Mac episode window's finder. In-memory strips and the page snapshotter belong to the
+    /// window. Cache, labels, and Settings → Chapter Art stay on the shared defaults and folder.
+    static func windowFinder() -> ChapterArtModel {
+        let m = ChapterArtModel()
+        m.snapshotter = WebPageSnapshotter()
+        return m
+    }
+
     struct Entry {
         var manifest: ChapterArtCache.Manifest?
         var loading = false
@@ -91,7 +101,7 @@ final class ChapterArtModel {
     @ObservationIgnored var pickedImages: [UUID: (url: URL, image: PlatformImage)] = [:]
     /// Settings → Chapter Art.
     var provider: ArtProvider {
-        get { access(keyPath: \.provider); return ArtProvider(rawValue: defaults.string(forKey: "chapterArt.provider") ?? "") ?? .gemini }
+        get { noteSettings(); access(keyPath: \.provider); return ArtProvider(rawValue: defaults.string(forKey: "chapterArt.provider") ?? "") ?? .gemini }
         set { withMutation(keyPath: \.provider) { defaults.set(newValue.rawValue, forKey: "chapterArt.provider") } }
     }
 
@@ -99,7 +109,7 @@ final class ChapterArtModel {
     @ObservationIgnored var fetcher: any HTTPFetching = PoliteFetcher()
     @ObservationIgnored var makeGenerator: (ArtProvider, String?) throws -> any ChapterArtGenerator = { try ArtAPIKeys.generator($0, model: $1) }
     @ObservationIgnored var limit = 6
-    /// Page snapshots (nil: none; the shared model uses a WKWebView, tests a fake).
+    /// Page snapshots (nil: none; a window finder uses its own WKWebView, tests a fake).
     @ObservationIgnored var snapshotter: (any PageSnapshotting)?
     /// Chapters whose page snapshot was tried this session (a failed snapshot isn't retried until Find Again).
     @ObservationIgnored private var snapshotTried: Set<String> = []
@@ -108,10 +118,28 @@ final class ChapterArtModel {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    /// Bumped when chapter-art defaults change, including a write from another finder, so a
+    /// window's strip refreshes after Settings → Chapter Art.
+    private(set) var settingsRevision = 0
+    @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
 
     init(directory: URL? = nil, defaults: UserDefaults = .standard) {
         self.directory = directory
         self.defaults = defaults
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.settingsRevision += 1 }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+    }
+
+    /// Subscribe the caller to settings writes, whichever finder performed them.
+    private func noteSettings() {
+        access(keyPath: \.settingsRevision)
     }
 
     private var base: URL { (directory ?? TitleSuggestionModel.baseDirectory) }
@@ -145,6 +173,7 @@ final class ChapterArtModel {
     /// otherwise the chosen API provider.
     var source: Source {
         get {
+            noteSettings()
             access(keyPath: \.source)
             if let s = defaults.string(forKey: "chapterArt.source").flatMap(Source.init(rawValue:)) { return s }
             return playgroundAvailable() ? .imagePlayground : .api(provider)
@@ -164,7 +193,7 @@ final class ChapterArtModel {
 
     /// The Image Playground style the sheet opens with (Illustration: flat and graphic, nearest the house style).
     var playgroundStyleID: String {
-        get { access(keyPath: \.playgroundStyleID); return defaults.string(forKey: "chapterArt.playgroundStyle") ?? "illustration" }
+        get { noteSettings(); access(keyPath: \.playgroundStyleID); return defaults.string(forKey: "chapterArt.playgroundStyle") ?? "illustration" }
         set { withMutation(keyPath: \.playgroundStyleID) { defaults.set(newValue, forKey: "chapterArt.playgroundStyle") } }
     }
 
@@ -179,7 +208,7 @@ final class ChapterArtModel {
 
     /// The full style used by Gemini, OpenAI and Copy Prompt.
     var styleText: String {
-        get { access(keyPath: \.styleText); return defaults.string(forKey: "chapterArt.style") ?? ArtPrompt.houseStyle }
+        get { noteSettings(); access(keyPath: \.styleText); return defaults.string(forKey: "chapterArt.style") ?? ArtPrompt.houseStyle }
         set {
             withMutation(keyPath: \.styleText) {
                 let t = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,6 +224,7 @@ final class ChapterArtModel {
     /// Defaults to the house style's first sentence.
     var playgroundPromptText: String {
         get {
+            noteSettings()
             access(keyPath: \.playgroundPromptText)
             return defaults.string(forKey: "chapterArt.playgroundPrompt") ?? ArtPrompt.housePlaygroundPrompt
         }
@@ -235,6 +265,7 @@ final class ChapterArtModel {
     /// Whether a key was saved here (or is in the environment). Never reads the Keychain, which
     /// can ask for permission: that happens only when generating.
     func hasKey(_ p: ArtProvider) -> Bool {
+        noteSettings()
         access(keyPath: \.provider)
         #if os(macOS)   // the environment route is Mac-only; iPad keys live in its own Keychain
         if let k = ProcessInfo.processInfo.environment[p.environmentKey], !k.isEmpty { return true }
