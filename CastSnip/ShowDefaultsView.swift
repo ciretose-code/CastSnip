@@ -11,6 +11,8 @@ import UniformTypeIdentifiers
 struct ShowDefaultsView: View {
     @Bindable var store: ShowDefaultsStore
     @State private var isDropTarget = false
+    @State private var feedURLDraft = FeedURLDraft()
+    @FocusState private var feedURLFocused: Bool
 
     init(store: ShowDefaultsStore = .shared) { self.store = store }
 
@@ -77,7 +79,15 @@ struct ShowDefaultsView: View {
                 Text("The mix is named from this prefix and the episode number in the original tracks' names. Files named like this are recognised as this show's episodes, and the episode number comes from the name.")
             }
             Section {
-                TextField("Feed URL", text: $store.feedURL, prompt: Text("https://example.com/feed.xml"))
+                let feedURL = Binding(get: { feedURLDraft.displayedText(in: store) },
+                                      set: { feedURLDraft.text = $0 })
+                TextField("Feed URL", text: feedURL, prompt: Text("https://example.com/feed.xml"))
+                    .focused($feedURLFocused)
+                    .onSubmit(commitFeedURL)
+                    .onChange(of: feedURLFocused) { _, focused in
+                        if !focused { commitFeedURL() }
+                    }
+                    .onDisappear(perform: commitFeedURL)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
@@ -103,6 +113,26 @@ struct ShowDefaultsView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? store.setArtwork(from: url)
         #endif
+    }
+
+    private func commitFeedURL() {
+        feedURLDraft.commit(to: store)
+    }
+
+    /// The Feed URL as typed. The store, which the Episode tab reads, changes only on commit.
+    struct FeedURLDraft {
+        /// Nil displays the saved address. An empty string is an edit until committed.
+        var text: String?
+
+        func displayedText(in store: ShowDefaultsStore) -> String {
+            text ?? store.feedURL
+        }
+
+        mutating func commit(to store: ShowDefaultsStore) {
+            guard let text else { return }
+            if store.feedURL != text { store.feedURL = text }
+            self.text = nil
+        }
     }
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {

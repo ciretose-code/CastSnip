@@ -222,12 +222,8 @@ enum EpisodePermalink {
         /// The whole episode number, using the title only when neither tag supplies a number.
         var number: Int? {
             if let itunesEpisode, let number = Int(itunesEpisode) { return number }
-            if let podcastEpisode,
-               let match = podcastEpisode.wholeMatch(of: /([+-]?[0-9]+)(?:\.([0-9]*))?|[+-]?\.([0-9]+)/) {
-                // A nonzero fractional part rules out a match with any whole episode.
-                let fraction = match.2 ?? match.3
-                guard fraction?.contains(where: { $0 != "0" }) != true else { return nil }
-                return Int(match.1 ?? "0")
+            if let podcastEpisode, let token = EpisodePermalink.numberToken(podcastEpisode, atStart: false) {
+                return token.wholeNumber
             }
             return EpisodePermalink.leadingNumber(title)
         }
@@ -238,7 +234,7 @@ enum EpisodePermalink {
         case failed(String)
 
         init(data: Data) {
-            if let items = EpisodePermalink.items(inFeed: data), !items.isEmpty {
+            if let items = EpisodePermalink.items(inFeed: data) {
                 self = .loaded(items)
             } else {
                 self = .failed(EpisodePermalink.noEpisodesMessage)
@@ -289,14 +285,33 @@ enum EpisodePermalink {
         return url
     }
 
+    /// A number such as "470", "470.0", "+470" or "470.5".
+    private struct NumberToken {
+        /// Nil when the fractional part is nonzero or the whole number is out of range.
+        var wholeNumber: Int?
+    }
+
+    /// Reads a number from the whole of `text`, or with `atStart` from its start after any
+    /// spaces. Nil when there is none there.
+    private static func numberToken(_ text: String, atStart: Bool) -> NumberToken? {
+        let pattern = /\s*(?:([+-]?[0-9]+)(?:\.([0-9]*))?|[+-]?\.([0-9]+))/
+        guard let match = atStart ? text.prefixMatch(of: pattern) : text.wholeMatch(of: pattern) else { return nil }
+        // A nonzero fractional part rules out a match with any whole episode.
+        let fraction = match.2 ?? match.3
+        guard fraction?.contains(where: { $0 != "0" }) != true else { return NumberToken(wholeNumber: nil) }
+        return NumberToken(wholeNumber: Int(match.1 ?? "0"))
+    }
+
+    /// The whole number a title starts with ("470: …"), or nil for a nonzero fractional
+    /// part ("470.5: …") or a title without a leading number.
     static func leadingNumber(_ text: String) -> Int? {
-        guard let match = text.prefixMatch(of: /\s*(\d+)/) else { return nil }
-        return Int(match.1)
+        numberToken(text, atStart: true)?.wholeNumber
     }
 
     /// Uses the title first, then the digits after the show's file prefix, then the last run of digits.
+    /// A title that starts with a number decides, even one that names no whole episode ("470.5: …").
     static func episodeNumber(title: String, fileURL: URL?, filePrefix: String) -> Int? {
-        if let number = leadingNumber(title) { return number }
+        if let token = numberToken(title, atStart: true) { return token.wholeNumber }
         guard let fileURL else { return nil }
         let name = fileURL.deletingPathExtension().lastPathComponent.lowercased()
         let prefix = filePrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -307,12 +322,13 @@ enum EpisodePermalink {
         return ShowDefaultsStore.episodeNumber(fromTracks: [fileURL]).flatMap { Int($0) }
     }
 
+    /// The items of an RSS 2.0 feed, possibly none. A no-namespace `<channel>` identifies the feed.
     static func items(inFeed data: Data) -> [FeedItem]? {
         let reader = FeedItemReader()
         let parser = XMLParser(data: data)
         parser.delegate = reader
         parser.shouldProcessNamespaces = true
-        return parser.parse() ? reader.items : nil
+        return parser.parse() && reader.sawChannel ? reader.items : nil
     }
 
     /// Reloads the feed and parses the response off the main actor.
@@ -339,6 +355,8 @@ enum EpisodePermalink {
 /// Reads the direct children of each RSS item, including any CDATA text.
 private final class FeedItemReader: NSObject, XMLParserDelegate {
     private(set) var items: [EpisodePermalink.FeedItem] = []
+    /// Whether an RSS `<channel>` was read, so a feed with no items still counts as a feed.
+    private(set) var sawChannel = false
     private var item: EpisodePermalink.FeedItem?
     private var depth = 0
     private var itemDepth = 0
@@ -348,6 +366,7 @@ private final class FeedItemReader: NSObject, XMLParserDelegate {
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         depth += 1
         text = ""
+        if elementName == "channel", (namespaceURI ?? "").isEmpty { sawChannel = true }
         if item == nil, elementName == "item", (namespaceURI ?? "").isEmpty {
             item = EpisodePermalink.FeedItem()
             itemDepth = depth
@@ -375,7 +394,9 @@ private final class FeedItemReader: NSObject, XMLParserDelegate {
         case ("", "title"): self.item?.title = value
         case ("", "link"): self.item?.link = value
         case ("http://www.itunes.com/dtds/podcast-1.0.dtd", "episode"): self.item?.itunesEpisode = value
-        case ("https://podcastindex.org/namespace/1.0", "episode"): self.item?.podcastEpisode = value
+        case ("https://podcastindex.org/namespace/1.0", "episode"),
+             ("https://github.com/Podcastindex-org/podcast-namespace/blob/main/docs/1.0.md", "episode"):
+            self.item?.podcastEpisode = value
         default: break
         }
     }
