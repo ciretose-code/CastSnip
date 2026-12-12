@@ -63,6 +63,13 @@ struct MultitrackEditorView: View {
             EditListView(model: model)
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
         }
+        .overlay {
+            if let run = model.autoEditRun {
+                AutoEditOverlayCard(run: run, dismiss: { model.dismissAutoEditOverlay() })
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil)
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
             showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
@@ -97,16 +104,16 @@ struct MultitrackEditorView: View {
                 .help("Close this edit and return to the start screen (asks first if not exported)")
             Button { importTracks() } label: { Label("Import Tracks", systemImage: "square.and.arrow.down.on.square") }
                 .help("Import Tracks: open both hosts' raw tracks (A, then B). They open unedited.")
-                .disabled(model.isBusy)
+                .disabled(passesLocked)
             Button { model.togglePlay() } label: {
                 Label(model.isPlaying ? "Pause" : "Play", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }
             .help(model.isPlaying ? "Pause (Space)" : "Play the edited result from the playhead (Space)")
-            .disabled(model.plan == nil)
+            .disabled(model.plan == nil || model.autoEditRun != nil)
         }
         ToolbarItemGroup {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
-                .disabled(model.plan == nil || model.isBusy)
+                .disabled(model.plan == nil || passesLocked)
                 .help("Auto Edit: Remove Silence, Remove Fillers, then Tighten, in one step (your Ferrite order)")
             cleanUpMenu
             findMenu
@@ -121,7 +128,7 @@ struct MultitrackEditorView: View {
             primaryAction: { perform(EditorExportAction.primary) }
             .help("Mix & Finish: mixes the edit and opens it in CastSnip for titles, chapters and art. "
                   + "The arrow also exports the two edited tracks for Ferrite.")
-            .disabled(model.plan == nil || model.isBusy)
+            .disabled(model.plan == nil || passesLocked)
             Button { showsEditList.toggle() } label: { Label("Edit List", systemImage: "sidebar.trailing") }
                 .help(showsEditList ? "Hide the edit list (⌥⌘I)" : "Show the edit list (⌥⌘I)")
         }
@@ -180,7 +187,7 @@ struct MultitrackEditorView: View {
         } label: {
             Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "scissors")
         }
-        .disabled(model.plan == nil || model.isBusy)
+        .disabled(model.plan == nil || passesLocked)
         .help("Clean Up: Remove Silence, Remove Fillers and Tighten, each with Run and Clear."
               + (total > 0 ? " \(total) applied." : "")
               + (kept > 0 ? " \(kept) pause\(kept == 1 ? "" : "s") kept." : ""))
@@ -239,7 +246,7 @@ struct MultitrackEditorView: View {
         } label: {
             Label(total > 0 ? "Find (\(total))" : "Find", systemImage: "magnifyingglass")
         }
-        .disabled(model.plan == nil || model.isBusy)
+        .disabled(model.plan == nil || passesLocked)
         .help("Find includes False Starts, Repeats, Flagged Words and Content from the on-device transcript, and Clicks from the audio, each with Run and Clear. Run All uses one transcript to run the four transcript passes; run Clicks on its own."
               + (total > 0 ? " \(total) found." : ""))
     }
@@ -258,7 +265,7 @@ struct MultitrackEditorView: View {
         } label: {
             Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
         } primaryAction: { model.detectChapters() }
-        .disabled(model.plan == nil || model.isBusy)
+        .disabled(model.plan == nil || passesLocked)
         .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Finish shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
@@ -304,17 +311,25 @@ struct MultitrackEditorView: View {
         .onChange(of: solo.wrappedValue) { model.updateSolo() }
     }
 
+    /// True while a pass runs, or while the Auto Edit card is still up.
+    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil }
+
     private var footer: some View {
         HStack {
-            switch model.status {
-            case .busy(let label):
+            if model.plan != nil {
+                timeReadout("Total time", model.duration, help: "Length of the raw tracks")
+                timeReadout("Edited time", model.editedDuration, help: "Length after removed pauses and cuts")
+                    .padding(.trailing, 12)
+            }
+            if case .busy(let label) = model.status, model.autoEditRun == nil {
                 ProgressView().controlSize(.small)
                 Text(label)
-            case .failed(let message):
+            } else if case .failed(let message) = model.status {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(.red)
                 Text(message).foregroundStyle(.red).lineLimit(2)
-            default:
-                Text(model.summary).foregroundStyle(.secondary)
+            }
+            if let caption = model.pointerCaption {
+                Text(caption).foregroundStyle(.secondary).monospacedDigit()
             }
             ForEach([model.playbackError, model.reviewSaveError].compactMap { $0 }, id: \.self) { message in
                 Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(2)
@@ -332,6 +347,15 @@ struct MultitrackEditorView: View {
         }
         .font(.callout)
         .padding(.horizontal, 12).padding(.vertical, 6)
+    }
+
+    private func timeReadout(_ title: String, _ seconds: Double, help: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title + ":").foregroundStyle(.secondary)
+            Text(MultitrackEditorModel.clock(seconds)).monospacedDigit()
+        }
+        .help(help)
+        .fixedSize()
     }
 
     private var emptyState: some View {
@@ -401,6 +425,15 @@ struct MultitrackEditorView: View {
     private func handleKey(_ event: NSEvent) -> Bool {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
+        if let run = model.autoEditRun {
+            // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus.
+            if event.modifierFlags.contains(.command) { return false }
+            if case .working = run.phase { return true }
+            if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
+                model.dismissAutoEditOverlay()
+            }
+            return true
+        }
         // Leave typing in editor text fields to AppKit.
         if window.firstResponder is NSText { return false }
         if handleChapterKey(event) { return true }
