@@ -22,6 +22,9 @@ struct AutoEditOverlayCard: View {
             card
                 .frame(width: 600)
         }
+        // Take the overlay's proposed size. Without this, the first layout sizes the
+        // scrim to the card and the editor behind it stays undimmed.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
     }
@@ -222,10 +225,12 @@ struct AutoEditOverlayCard: View {
                 ProgressView(value: fraction)
                     .progressViewStyle(.linear)
                     .tint(color(stage))
+                    .frame(maxWidth: .infinity, maxHeight: 20)
             } else {
                 ProgressView()
                     .progressViewStyle(.linear)
                     .tint(color(stage))
+                    .frame(maxWidth: .infinity, maxHeight: 20)
             }
         }
     }
@@ -310,6 +315,9 @@ struct ChapterFindOverlayCard: View {
             card
                 .frame(width: 600)
         }
+        // Take the overlay's proposed size. Without this, the first layout sizes the
+        // scrim to the card and the editor behind it stays undimmed.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
     }
@@ -319,9 +327,12 @@ struct ChapterFindOverlayCard: View {
             header
             switch run.phase {
             case .working:
+                // An unframed bar takes the window width as its height on the first layout
+                // and the column collapses around it until the next Find Chapters.
                 ProgressView()
                     .progressViewStyle(.linear)
                     .tint(EditPalette.chapter)
+                    .frame(maxWidth: .infinity, maxHeight: 20)
             case .failed(let message):
                 Text(message)
                     .font(.callout)

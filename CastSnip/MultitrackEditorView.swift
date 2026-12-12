@@ -42,6 +42,7 @@ struct MultitrackEditorView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+                .layoutPriority(1)
             Divider()
             if model.plan == nil {
                 emptyState
@@ -52,9 +53,11 @@ struct MultitrackEditorView: View {
                     .frame(height: 40)
                     .padding(.horizontal, 4)
                     .background(Color(nsColor: .windowBackgroundColor))
+                    .layoutPriority(1)
             }
             Divider()
             footer
+                .layoutPriority(1)
         }
         .frame(minWidth: 640, minHeight: 520)
         // A real inspector column: it starts below the toolbar (an HSplitView's divider ran up
@@ -63,16 +66,23 @@ struct MultitrackEditorView: View {
             EditListView(model: model)
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
         }
+        // Fade the card only. The same animation on this column animates every frame in it:
+        // the first time a card appears, the header, overview and footer collapse and the
+        // scrim misses the editor, and that layout stays until the next pass.
         .overlay {
-            if let run = model.autoEditRun {
-                AutoEditOverlayCard(run: run, dismiss: { model.dismissAutoEditOverlay() })
-                    .transition(.opacity)
-            } else if let run = model.chapterFindRun {
-                ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
-                    .transition(.opacity)
+            ZStack {
+                if let run = model.autoEditRun {
+                    AutoEditOverlayCard(run: run, dismiss: { model.dismissAutoEditOverlay() })
+                        .transition(.opacity)
+                } else if let run = model.chapterFindRun {
+                    ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
+                        .transition(.opacity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil)
+            .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
         }
-        .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
             showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
@@ -771,8 +781,11 @@ struct EditListView: View {
                 }
                 .scrollPosition(id: $followedEditScroll, anchor: UnitPoint(x: 0.5, y: 0.22))
                 .onChange(of: model.playbackRevealID, initial: true) { _, id in
+                    // A timeline click while playing also changes this id. Easing
+                    // across the rows in between collapses the editor chrome.
+                    let jump = model.consumeTimelineSeekJump()
                     guard let id, model.visibleEdits.contains(where: { $0.id == id }) else { return }
-                    scrollEdit(id, slowly: true) { model.playbackRevealID == id }
+                    scrollEdit(id, slowly: !jump) { model.playbackRevealID == id }
                 }
                 .onChange(of: model.editRevealRevision) { _, revision in
                     guard let id = model.selectedEditID else { return }
