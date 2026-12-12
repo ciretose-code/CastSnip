@@ -679,9 +679,10 @@ struct ClickPassEditorTests {
         let during = try #require(model.plan).edits
         #expect(during.count == (redo ? 1 : 0))
 
-        undo.beginUndoGrouping()
+        // Closing an empty undo group clears Redo, so wait for the dropped scan with registration off.
+        undo.disableUndoRegistration()
         do {
-            defer { undo.endUndoGrouping() }
+            defer { undo.enableUndoRegistration() }
             try await waitReady(model)
         }
         // The Undo or Redo stands and the scan's clicks are dropped.
