@@ -21,6 +21,16 @@ struct EditListFollowTests {
         MultitrackEditorModel.editToFollow(in: edits, at: frame, audition: audition)
     }
 
+    @Test func pausedRevealStaysOnTheSelectedOverlap() {
+        let earlier = edit(100, 500), later = edit(200, 400)
+        let list = [earlier, later]
+        #expect(follow(list, at: 300) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: later.id) == later.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: earlier.id) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 450, selected: later.id) == earlier.id)
+        #expect(MultitrackEditorModel.pausedEditToReveal(in: list, at: 300, selected: nil) == earlier.id)
+    }
+
     @Test func followsTheEditAtOrNearestThePlayhead() {
         let a = edit(100, 200), b = edit(400, 500), c = edit(450, 900)
         let list = [a, b, c]
@@ -169,6 +179,16 @@ struct EditListFollowTests {
         model.step(1)
         #expect(model.selectedEditID == cut)
         #expect(model.editRevealRevision != beforeStepping)
+
+        // A paused click inside an overlap keeps the edit that click selected.
+        // The nearer-start follower would scroll to the earlier filler instead.
+        model.rangeSelection = .init(track: 0, start: 2.2, end: 2.8)
+        model.addManual(cut: true)
+        let overlap = try #require(model.selectedEditID)
+        #expect(overlap != filler)
+        model.seek(to: 2.5)
+        #expect(model.selectedEditID == overlap)
+        #expect(model.playheadEditID == overlap)
     }
 
     @Test(.timeLimit(.minutes(1))) func chapterAuditionKeepsTheChapterAsThePlaybackTarget() async throws {

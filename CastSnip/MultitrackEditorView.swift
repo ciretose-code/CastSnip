@@ -715,7 +715,7 @@ struct EditListView: View {
                     guard let id else { return }
                     scrollIntoView(id, proxy) { model.selectedChapterID == id }
                 }
-                .onChange(of: model.playbackRevealID) { _, id in
+                .onChange(of: model.playbackRevealID, initial: true) { _, id in
                     guard let id, model.visibleChapters.contains(where: { $0.id == id }) else { return }
                     scrollIntoView(id, proxy) { model.playbackRevealID == id }
                 }
@@ -755,7 +755,7 @@ struct EditListView: View {
                     }
                 }
                 .scrollPosition(id: $followedEditScroll, anchor: UnitPoint(x: 0.5, y: 0.22))
-                .onChange(of: model.playbackRevealID) { _, id in
+                .onChange(of: model.playbackRevealID, initial: true) { _, id in
                     guard let id, model.visibleEdits.contains(where: { $0.id == id }) else { return }
                     scrollEdit(id, slowly: true) { model.playbackRevealID == id }
                 }
@@ -763,9 +763,12 @@ struct EditListView: View {
                     guard let id = model.selectedEditID else { return }
                     scrollEdit(id, slowly: false) { model.editRevealRevision == revision && model.selectedEditID == id }
                 }
-                .onChange(of: model.pausedPlayheadRevision) { _, revision in
+                .onChange(of: model.pausedPlayheadRevision, initial: true) { _, revision in
+                    // While audio plays, the playback target above owns the scroll.
+                    // This initial pass only matters when the list is recreated paused.
+                    guard !model.isPlaying else { return }
                     guard let id = model.playheadEditID, model.visibleEdits.contains(where: { $0.id == id }) else { return }
-                    scrollEdit(id, slowly: false) { model.pausedPlayheadRevision == revision && model.playheadEditID == id }
+                    scrollEdit(id, slowly: false) { model.pausedPlayheadRevision == revision && model.playheadEditID == id && !model.isPlaying }
                 }
             }
         }

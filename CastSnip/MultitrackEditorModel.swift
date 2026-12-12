@@ -2103,6 +2103,15 @@ final class MultitrackEditorModel {
         return edits.min { (distance($0), $0.startFrame) < (distance($1), $1.startFrame) }?.id
     }
 
+    /// The row a paused playhead should show. A click inside the selected edit stays
+    /// on that row when another edit overlaps it. Otherwise follow the nearest edit.
+    static func pausedEditToReveal(in edits: [ReviewEdit], at frame: Int64, selected: UUID?) -> UUID? {
+        if let selected, edits.contains(where: { $0.id == selected && frame >= $0.startFrame && frame < $0.endFrame }) {
+            return selected
+        }
+        return editToFollow(in: edits, at: frame)
+    }
+
     /// The followed edit, once the playhead has reached its timestamp. The end
     /// frame is excluded: the playhead has left that edit. Nil while still in the
     /// gap before it, or when the followed edit is not in the list.
@@ -2422,9 +2431,9 @@ final class MultitrackEditorModel {
             return
         }
         // Paused: a click on the ruler or an empty stretch still brings the edit
-        // at that time into the list. Clicking an edit also seeks, and lands on
-        // the same row the click selected.
-        let id = Self.editToFollow(in: visibleEdits, at: frame(playhead))
+        // at that time into the list. A click inside the selected edit stays on
+        // that row when another edit overlaps it.
+        let id = Self.pausedEditToReveal(in: visibleEdits, at: frame(playhead), selected: selectedEditID)
         if id != playheadEditID { playheadEditID = id }
         if passingEditID != nil { passingEditID = nil }
         pausedPlayheadRevision &+= 1
