@@ -364,6 +364,18 @@ struct EpisodePermalinkTests {
         #expect(EpisodePermalink.Feed(data: page).status(forEpisode: 470) == .failed(EpisodePermalink.noEpisodesMessage))
     }
 
+    @Test(arguments: [
+        #"<tv><channel id="station"><display-name>Station</display-name></channel></tv>"#,
+        #"<rss version="2.0"><wrapper><channel/></wrapper></rss>"#,
+        #"<other:rss xmlns:other="urn:other"><channel/></other:rss>"#,
+        #"<rss xmlns:other="urn:other"><other:channel/></rss>"#,
+    ])
+    func rejectsXMLWithoutAnRSSChannel(xml: String) {
+        let data = Data(xml.utf8)
+        #expect(EpisodePermalink.items(inFeed: data) == nil)
+        #expect(EpisodePermalink.Feed(data: data).status(forEpisode: 470) == .failed(EpisodePermalink.noEpisodesMessage))
+    }
+
     @Test func feedWithNoItemsIsLoadedAndEmpty() throws {
         let empty = Data("<rss version=\"2.0\"><channel><title>A Show</title></channel></rss>".utf8)
         let items = try #require(EpisodePermalink.items(inFeed: empty))

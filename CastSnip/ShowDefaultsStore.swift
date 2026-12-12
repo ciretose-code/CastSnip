@@ -322,7 +322,8 @@ enum EpisodePermalink {
         return ShowDefaultsStore.episodeNumber(fromTracks: [fileURL]).flatMap { Int($0) }
     }
 
-    /// The items of an RSS 2.0 feed, possibly none. A no-namespace `<channel>` identifies the feed.
+    /// The items of an RSS 2.0 feed, possibly none. The feed has an unnamespaced
+    /// `<channel>` directly under an unnamespaced `<rss>` root.
     static func items(inFeed data: Data) -> [FeedItem]? {
         let reader = FeedItemReader()
         let parser = XMLParser(data: data)
@@ -355,8 +356,9 @@ enum EpisodePermalink {
 /// Reads the direct children of each RSS item, including any CDATA text.
 private final class FeedItemReader: NSObject, XMLParserDelegate {
     private(set) var items: [EpisodePermalink.FeedItem] = []
-    /// Whether an RSS `<channel>` was read, so a feed with no items still counts as a feed.
+    /// Whether the RSS root had a direct `<channel>` child.
     private(set) var sawChannel = false
+    private var hasRSSRoot = false
     private var item: EpisodePermalink.FeedItem?
     private var depth = 0
     private var itemDepth = 0
@@ -366,8 +368,13 @@ private final class FeedItemReader: NSObject, XMLParserDelegate {
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         depth += 1
         text = ""
-        if elementName == "channel", (namespaceURI ?? "").isEmpty { sawChannel = true }
-        if item == nil, elementName == "item", (namespaceURI ?? "").isEmpty {
+        let isUnnamespaced = (namespaceURI ?? "").isEmpty
+        if depth == 1 {
+            hasRSSRoot = elementName == "rss" && isUnnamespaced
+        } else if depth == 2, hasRSSRoot, elementName == "channel", isUnnamespaced {
+            sawChannel = true
+        }
+        if item == nil, elementName == "item", isUnnamespaced {
             item = EpisodePermalink.FeedItem()
             itemDepth = depth
         }
