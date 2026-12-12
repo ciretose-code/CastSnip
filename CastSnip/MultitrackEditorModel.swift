@@ -252,8 +252,9 @@ final class MultitrackEditorModel {
         return displayTime(playhead)
     }
     private(set) var isPlaying = false
-    /// The listed edit at or nearest the playhead during playback, and after a
-    /// click that places the playhead while paused. Changes only when that edit
+    /// The listed edit at or nearest the playhead during playback, after a
+    /// paused click that places the playhead, and after a paused selection or
+    /// step that moves the playhead onto an edit. Changes only when that edit
     /// changes, and clears when playback stops.
     private(set) var playheadEditID: UUID?
     /// Bumps on each paused playhead placement so the edits list scrolls there
@@ -2231,6 +2232,9 @@ final class MultitrackEditorModel {
             viewStart = max(0, (s + t) / 2 - viewDuration / 2)
         }
         playhead = max(0, seconds(e.startFrame) - ctx)
+        // A paused selection or step lands here. Remember this row so a recreated
+        // list does not scroll back to an earlier timeline click.
+        if !isPlaying { playheadEditID = e.id }
     }
 
     /// The user played this edit (saved with the review).

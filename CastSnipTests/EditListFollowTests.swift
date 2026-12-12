@@ -189,6 +189,20 @@ struct EditListFollowTests {
         model.seek(to: 2.5)
         #expect(model.selectedEditID == overlap)
         #expect(model.playheadEditID == overlap)
+
+        // Selecting or stepping replaces that paused target. A recreated list
+        // scrolls to playheadEditID, so it has to be the row just chosen.
+        model.seek(to: 4.5)
+        #expect(model.playheadEditID == cut)
+        model.select(filler, audition: false)
+        #expect(model.selectedEditID == filler)
+        #expect(model.playheadEditID == filler)
+        let stepped = model.neighbour(of: filler, offset: 1)
+        model.settings.autoPlayOnJump = false
+        model.step(1)
+        #expect(model.selectedEditID == stepped)
+        #expect(stepped != filler)
+        #expect(model.playheadEditID == stepped)
     }
 
     @Test(.timeLimit(.minutes(1))) func chapterAuditionKeepsTheChapterAsThePlaybackTarget() async throws {
