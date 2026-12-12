@@ -338,6 +338,11 @@
 		FD8D9F0E02A34CCC5A92269D /* EditorCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E9303006C41B1800468D0D9 /* EditorCopy.swift */; };
 		FE7AF18196D0C02E353B10AF /* SummarySuggestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C9150F5DBDC182C8319628F /* SummarySuggestions.swift */; };
 		FEED1A58B9FC3CFEE2A9FFEE /* FocusedValueChainTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DB4581DFF6C6AEDFC88366A /* FocusedValueChainTests.swift */; };
+		B7E1C0DE01A74F0E8B2C2101 /* MacEpisodeRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE01A74F0E8B2C1101 /* MacEpisodeRouting.swift */; };
+		B7E1C0DE01A74F0E8B2C2102 /* MacEpisodeRouting.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE01A74F0E8B2C1101 /* MacEpisodeRouting.swift */; };
+		B7E1C0DE01A74F0E8B2C2103 /* MacEpisodeWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE01A74F0E8B2C1102 /* MacEpisodeWindow.swift */; };
+		B7E1C0DE01A74F0E8B2C2104 /* MacEpisodeRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE01A74F0E8B2C1103 /* MacEpisodeRoutingTests.swift */; };
+		B7E1C0DE01A74F0E8B2C2105 /* MacEpisodeRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C0DE01A74F0E8B2C1103 /* MacEpisodeRoutingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -540,6 +545,9 @@
 		FB30C3E081B3FA509868A3A7 /* SilenceDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SilenceDetector.swift; sourceTree = "<group>"; };
 		FD4FBADB2BAB6D030BA33FA8 /* CastSnipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastSnipTests.swift; sourceTree = "<group>"; };
 		FE1B448DD6C9BA8123B33A9D /* WaveformDetailSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformDetailSurface.swift; sourceTree = "<group>"; };
+		A7E1C0DE01A74F0E8B2C1101 /* MacEpisodeRouting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacEpisodeRouting.swift; sourceTree = "<group>"; };
+		A7E1C0DE01A74F0E8B2C1102 /* MacEpisodeWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacEpisodeWindow.swift; sourceTree = "<group>"; };
+		A7E1C0DE01A74F0E8B2C1103 /* MacEpisodeRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacEpisodeRoutingTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -625,6 +633,7 @@
 			isa = PBXGroup;
 			children = (
 				C4A1E80F11B24D6A9E7C3101 /* AutoEditOverlay.swift */,
+				A7E1C0DE01A74F0E8B2C1102 /* MacEpisodeWindow.swift */,
 				9CA7D03F670870CABF2F91B7 /* ReleaseChannel.swift */,
 				665DB30C7A47437557758450 /* ReleaseCheckManager.swift */,
 				25F13E0A01F4DB98596685AF /* SavePanelAccessories.swift */,
@@ -711,6 +720,7 @@
 				3F4270A891EFA4735D66A16F /* InspectorWidthStore.swift */,
 				43656D087A77518CB80E192A /* KeyboardShortcutsHelp.swift */,
 				D4914BD1C84B6481FF34874D /* LameEncoder.swift */,
+				A7E1C0DE01A74F0E8B2C1101 /* MacEpisodeRouting.swift */,
 				E5E3E6E8F6FA8B91521DDC58 /* MetadataUndo.swift */,
 				3E414F713D13DE591FB44570 /* MixOrigin.swift */,
 				D8483A7FF8511D2E2174F650 /* MultitrackEditorModel.swift */,
@@ -828,6 +838,7 @@
 				3E13F5859E28165EEDCF09F6 /* ImportedFilesStoreTests.swift */,
 				1BAB1FA6827099B886038C4D /* InspectorWidthStoreTests.swift */,
 				02ABA74BB36027E47056C883 /* LameEncoderTests.swift */,
+				A7E1C0DE01A74F0E8B2C1103 /* MacEpisodeRoutingTests.swift */,
 				57EC2E26184AA4AB2F7E5383 /* MetadataUndoTests.swift */,
 				EA715D9835AD34331AC8B073 /* MixOriginTests.swift */,
 				9D08AE1AC488A8E069AE6409 /* MultitrackChapterTests.swift */,
@@ -1126,6 +1137,7 @@
 				16389176C52B4686ED0AD78B /* InspectorWidthStore.swift in Sources */,
 				9DD07B119F96A19F4A7EF77A /* KeyboardShortcutsHelp.swift in Sources */,
 				144093FFD871017AE7E5041C /* LameEncoder.swift in Sources */,
+				B7E1C0DE01A74F0E8B2C2101 /* MacEpisodeRouting.swift in Sources */,
 				92161938A082CD6CCA403E67 /* MetadataUndo.swift in Sources */,
 				9D64A3B18C34ECC060D57104 /* MixOrigin.swift in Sources */,
 				01F41959838690CCD57D918B /* MultitrackEditorModel.swift in Sources */,
@@ -1144,6 +1156,7 @@
 				87A093E83C9054743C0EF070 /* PodcastEncoder.swift in Sources */,
 				68AB736D1F6A127E601B5FCE /* RecentFilesStore.swift in Sources */,
 				D4A1E80F11B24D6A9E7C3201 /* AutoEditOverlay.swift in Sources */,
+				B7E1C0DE01A74F0E8B2C2103 /* MacEpisodeWindow.swift in Sources */,
 				FCB4618619EEA0732484116A /* ReleaseChannel.swift in Sources */,
 				D0B0FD75D48E3D1B08DBCED0 /* ReleaseCheckManager.swift in Sources */,
 				52099CC35DE21CAC91CDDA03 /* SavePanelAccessories.swift in Sources */,
@@ -1209,6 +1222,7 @@
 				B270D2E20F0644E7B842461D /* ImportedFilesStoreTests.swift in Sources */,
 				1CFC19D71DD32B336E9084E4 /* InspectorWidthStoreTests.swift in Sources */,
 				02D9142231B8579121406ED7 /* LameEncoderTests.swift in Sources */,
+				B7E1C0DE01A74F0E8B2C2104 /* MacEpisodeRoutingTests.swift in Sources */,
 				987E47AE08F1A16B5D880BDB /* MetadataUndoTests.swift in Sources */,
 				4CAC43052C8748EF94C72433 /* MixOriginTests.swift in Sources */,
 				AD573D15FBA210F2FBBDA9D2 /* MultitrackChapterTests.swift in Sources */,
@@ -1293,6 +1307,7 @@
 				0FFAC9ADB91CEC8CA790E5DD /* InspectorWidthStore.swift in Sources */,
 				DD66BA2DA79808390C2A1476 /* KeyboardShortcutsHelp.swift in Sources */,
 				6CBA74D0E9611A8305DF2D97 /* LameEncoder.swift in Sources */,
+				B7E1C0DE01A74F0E8B2C2102 /* MacEpisodeRouting.swift in Sources */,
 				492700B0780A2237C46B3717 /* MetadataUndo.swift in Sources */,
 				518C1BACD51ED73F06422C73 /* MixOrigin.swift in Sources */,
 				8EE1D1882A75A09CD24CD925 /* MultitrackEditorModel.swift in Sources */,
@@ -1368,6 +1383,7 @@
 				83FAF9EEFF9EB034EE177D12 /* ImportedFilesStoreTests.swift in Sources */,
 				78EC21EDBBB3B3D0C3EC8C06 /* InspectorWidthStoreTests.swift in Sources */,
 				986C1CD0DDAAC269F3AF8697 /* LameEncoderTests.swift in Sources */,
+				B7E1C0DE01A74F0E8B2C2105 /* MacEpisodeRoutingTests.swift in Sources */,
 				F8E46AD0B064D42D65B27AA3 /* MetadataUndoTests.swift in Sources */,
 				DA95F7D6794F5807EF9821DA /* MixOriginTests.swift in Sources */,
 				B6052BCB4C8DDFD5BD8BC8A1 /* MultitrackChapterTests.swift in Sources */,
