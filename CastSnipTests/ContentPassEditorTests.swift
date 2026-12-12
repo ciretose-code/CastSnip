@@ -1377,6 +1377,15 @@ struct ContentPassEditorTests {
         #expect(requests.withLock { $0.count } == 2, "only a click on this row counts toward a double-click")
         model.replayFromDoubleClick(edit.id)
         #expect(requests.withLock { $0.count } == 2, "and its double-click plays once")
+
+        // A checkbox click, or a move away and back, between two clicks ends the double-click.
+        model.toggle(edit.id)
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(requests.withLock { $0.count } == 3, "a click after a checkbox toggle still plays")
+        model.select(nil, audition: false)
+        model.select(edit.id, audition: false)
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(requests.withLock { $0.count } == 4, "a click after moving away and back still plays")
     }
 
     @Test(arguments: [false, true])

@@ -1801,6 +1801,7 @@ final class MultitrackEditorModel {
     // MARK: Individual edits
 
     func toggle(_ id: UUID) {
+        lastRowClick = nil   // a checkbox click between two row clicks is not part of a double-click
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled.toggle()
         p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
@@ -2100,6 +2101,8 @@ final class MultitrackEditorModel {
     }
 
     func select(_ id: UUID?, audition: Bool) {
+        // Moving to another edit ends any double-click in progress on this one.
+        if lastRowClick?.id != id { lastRowClick = nil }
         let reselecting = id != nil && id == selectedEditID
         selectedEditID = id
         if reselecting { editRevealRevision &+= 1 }
