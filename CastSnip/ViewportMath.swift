@@ -233,6 +233,35 @@ enum ViewportMath {
         clampViewportStart(time - viewportDuration / 2, audioDuration: audioDuration, viewportDuration: viewportDuration)
     }
 
+    /// Window start that shows an edit, with `context` seconds either side, without changing the zoom.
+    ///
+    /// The window stays where it is when the edit and its context fit and are already in view, or,
+    /// for an edit (with context) longer than the window, when the edit's start is in view. Otherwise
+    /// an edit that fits is centered, and a longer one is shown from its start less the context (its
+    /// start centered when the window is narrower than twice the context). Clamped to the file.
+    static func startShowingEdit(
+        start: TimeInterval,
+        end: TimeInterval,
+        context: TimeInterval,
+        currentStart: TimeInterval,
+        viewportDuration: TimeInterval,
+        audioDuration: TimeInterval
+    ) -> TimeInterval {
+        guard viewportDuration > 0 else { return currentStart }
+        let lower = max(0, start - context)
+        let upper = max(lower, min(end + context, audioDuration))
+        let windowEnd = currentStart + viewportDuration
+        let target: TimeInterval
+        if upper - lower <= viewportDuration {
+            if lower >= currentStart && upper <= windowEnd { return currentStart }
+            target = (lower + upper) / 2 - viewportDuration / 2
+        } else {
+            if start >= currentStart && start <= windowEnd { return currentStart }
+            target = max(lower, start - viewportDuration / 2)
+        }
+        return clampViewportStart(target, audioDuration: audioDuration, viewportDuration: viewportDuration)
+    }
+
     /// Whether throttled transport UI (chapter list, time readout) should refresh.
     /// Seeks while paused always publish; during play, updates are capped to
     /// `transportPublishInterval`.

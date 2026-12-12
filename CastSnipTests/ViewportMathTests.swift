@@ -256,6 +256,31 @@ final class ViewportMathTests: XCTestCase {
         XCTAssertEqual(ViewportMath.centeredStart(on: 119, audioDuration: 120, viewportDuration: 20), 100)
     }
 
+    func testStartShowingEdit_KeepsWindowWhenEditAndContextAreInView() {
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, context: 1, currentStart: 8,
+                                                     viewportDuration: 5, audioDuration: 100), 8)
+    }
+
+    func testStartShowingEdit_CentersAnEditThatFitsWithoutZooming() {
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, context: 1, currentStart: 50,
+                                                     viewportDuration: 5, audioDuration: 100), 8, accuracy: 1e-9)
+        // Near the end of the file, show the last full window.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 18.5, end: 19.5, context: 1, currentStart: 0,
+                                                     viewportDuration: 4, audioDuration: 20), 16, accuracy: 1e-9)
+    }
+
+    func testStartShowingEdit_LongEditShowsItsStartWithContext() {
+        // The start is off screen, so show it with lead-in context.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, context: 3, currentStart: 25,
+                                                     viewportDuration: 8, audioDuration: 100), 7, accuracy: 1e-9)
+        // The start is already in view, so keep the window in place.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, context: 3, currentStart: 9,
+                                                     viewportDuration: 8, audioDuration: 100), 9)
+        // When the window is narrower than twice the context, center the start.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, context: 3, currentStart: 0,
+                                                     viewportDuration: 2, audioDuration: 100), 9, accuracy: 1e-9)
+    }
+
     func testFollowedStart_WhenSnapRequested_SnapsEvenIfPaused() {
         let next = ViewportMath.followedStart(
             currentStart: 0,

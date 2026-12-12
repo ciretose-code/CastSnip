@@ -328,6 +328,96 @@ struct EditListFollowTests {
         }
     }
 
+    /// A loaded model with one second of audition context, auto-play off, and two mutes: a short
+    /// one at 2–3 s on track 0 and a long one at 6–16 s on track 1.
+    private func modelWithShortAndLongEdit(_ dir: URL, defaults: UserDefaults) async throws
+        -> (model: MultitrackEditorModel, short: UUID, long: UUID) {
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        model.settings.auditionSeconds = 1
+        model.settings.autoPlayOnJump = false
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        model.addManual(cut: false)
+        let short = try #require(model.selectedEditID)
+        model.rangeSelection = .init(track: 1, start: 6, end: 16)
+        model.addManual(cut: false)
+        let long = try #require(model.selectedEditID)
+        #expect(model.visibleEdits.map { $0.id } == [short, long])
+        return (model, short, long)
+    }
+
+    private func view(_ model: MultitrackEditorModel, is start: Double, _ duration: Double) -> Bool {
+        abs(model.viewStart - start) < 1e-6 && abs(model.viewDuration - duration) < 1e-6
+    }
+
+    @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, short, long) = try await modelWithShortAndLongEdit(dir, defaults: defaults)
+        defer { model.stop() }
+
+        // Zoomed in on the long edit's end edge, a timeline click keeps the view in place.
+        model.selectedEditID = short
+        model.viewStart = 15
+        model.viewDuration = 2
+        model.select(long, audition: false, keepsView: true)
+        #expect(model.selectedEditID == long)
+        #expect(view(model, is: 15, 2))
+        #expect(abs(model.playhead - 5) < 1e-6)
+
+        // From the list, the same zoom scrolls to the long edit's start, less the context.
+        model.selectedEditID = short
+        model.viewStart = 15
+        model.viewDuration = 2
+        model.select(long, audition: false)
+        #expect(view(model, is: 5, 2))
+
+        // ↑ / ↓ keep the zoom too. The short edit with its context is wider than this view.
+        model.viewStart = 15
+        model.step(-1)
+        #expect(model.selectedEditID == short)
+        #expect(view(model, is: 1, 2))
+        model.step(1)
+        #expect(model.selectedEditID == long)
+        #expect(view(model, is: 5, 2))
+
+        // With the long edit's start already visible, clicking its selected row keeps the view in place.
+        model.viewStart = 5.5
+        model.clickEditRow(long, pressedAt: Date())
+        #expect(view(model, is: 5.5, 2))
+
+        // Center the offscreen short edit at the current zoom, clamped to the start of the file.
+        model.viewStart = 7
+        model.viewDuration = 13
+        model.select(short, audition: false)
+        #expect(view(model, is: 0, 13))
+        // Already in view.
+        model.select(short, audition: false)
+        #expect(view(model, is: 0, 13))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func zoomToEditStillFitsTheWholeEdit() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, _, long) = try await modelWithShortAndLongEdit(dir, defaults: defaults)
+        defer { model.stop() }
+
+        model.viewStart = 15
+        model.viewDuration = 2
+        model.select(long, audition: false)
+        let e = try #require(model.selectedEdit)
+        model.reveal(e)   // Z
+        #expect(model.viewDuration >= 12)
+        #expect(model.viewStart <= 5)
+        #expect(model.viewStart + model.viewDuration >= 17)
+    }
+
     @Test(.timeLimit(.minutes(1))) func visibleEditsRefreshAfterPlanAndFilterChanges() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

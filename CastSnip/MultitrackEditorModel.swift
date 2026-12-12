@@ -2354,14 +2354,17 @@ final class MultitrackEditorModel {
         if passing != passingEditID { passingEditID = passing }
     }
 
-    func select(_ id: UUID?, audition: Bool) {
+    /// Select an edit and park the playhead before it at the current zoom. The view can scroll
+    /// to show the edit and its audition context. Set `keepsView` for clicks on the timeline.
+    func select(_ id: UUID?, audition: Bool, keepsView: Bool = false) {
         // Moving to another edit ends any double-click in progress on this one.
         if lastRowClick?.id != id { lastRowClick = nil }
         let reselecting = id != nil && id == selectedEditID
         selectedEditID = id
         if reselecting { editRevealRevision &+= 1 }
         guard let e = selectedEdit else { return }
-        reveal(e)
+        if !keepsView { scrollToShow(e) }
+        playhead = max(0, seconds(e.startFrame) - auditionContext)
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
         if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false) }
     }
@@ -2426,6 +2429,15 @@ final class MultitrackEditorModel {
         let context = settings.auditionSeconds
         guard context.isFinite, context >= 0 else { return 0 }
         return min(context, duration)
+    }
+
+    /// Scroll to show the edit at the current zoom.
+    private func scrollToShow(_ e: ReviewEdit) {
+        let start = ViewportMath.startShowingEdit(
+            start: displayTime(seconds(e.startFrame)), end: displayTime(seconds(e.endFrame)),
+            context: auditionContext, currentStart: viewStart, viewportDuration: viewDuration,
+            audioDuration: displayDuration)
+        if start != viewStart { viewStart = start }
     }
 
     /// Zoom so the edit and the audition context are visible.

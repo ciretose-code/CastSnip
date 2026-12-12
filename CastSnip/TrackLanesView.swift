@@ -619,7 +619,7 @@ private struct LaneInteraction: NSViewRepresentable {
                    if case .track(let tr) = e.scope { return tr == l }
                    return true
                }) {
-                model.select(hit.id, audition: event.clickCount >= 2)
+                model.select(hit.id, audition: event.clickCount >= 2, keepsView: true)
                 if event.clickCount < 2 { model.seek(to: t) }
             } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
                       let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
