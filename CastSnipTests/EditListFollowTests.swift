@@ -198,6 +198,11 @@ struct EditListFollowTests {
         #expect(model.selectedEditID == filler)
         #expect(model.playheadEditID == filler)
         let stepped = model.neighbour(of: filler, offset: 1)
+        // A private suite, so turning autoplay off does not write the shared preference.
+        let suite = "edit-follow-step-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.settings = AutoEditSettingsStore(defaults: defaults)
         model.settings.autoPlayOnJump = false
         model.step(1)
         #expect(model.selectedEditID == stepped)
