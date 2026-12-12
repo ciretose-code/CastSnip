@@ -21,16 +21,17 @@ import UniformTypeIdentifiers
 
 /// The Auto Edit card: which pass is running, then the same counts the footer summarizes.
 struct AutoEditRun: Equatable {
-    /// Shown when Silence and Tighten finish and no filler model is installed.
-    static let fillerModelNote = "Silence and tighten done. Install a filler model in Settings → Auto Edit for fillers."
+    /// Shown on the finished card when no filler model is installed.
+    static let fillerModelNote = "Remove Fillers was skipped. Install a filler model in Settings → Auto Edit for fillers."
 
     enum Stage: String, Equatable, Hashable, CaseIterable, Sendable {
-        case silence, fillers, tighten
+        case silence, fillers, find, tighten
 
         var title: String {
             switch self {
             case .silence: "Remove Silence"
             case .fillers: "Remove Fillers"
+            case .find: "Find"
             case .tighten: "Tighten"
             }
         }
@@ -40,6 +41,7 @@ struct AutoEditRun: Equatable {
             switch self {
             case .silence: "speaker.slash"
             case .fillers: "waveform.badge.minus"
+            case .find: "magnifyingglass"
             case .tighten: "arrow.right.and.line.vertical.and.arrow.left"
             }
         }
@@ -48,6 +50,7 @@ struct AutoEditRun: Equatable {
             switch self {
             case .silence: "Muting quiet stretches"
             case .fillers: "Finding ums and uhs"
+            case .find: "Listening for false starts, repeats and more (about a minute the first time)"
             case .tighten: "Closing long pauses"
             }
         }
@@ -67,24 +70,36 @@ struct AutoEditRun: Equatable {
         var fillersRemoved: Int
         var fillersFound: Int
         var pausesTightened: Int
+        /// False starts, repeats, content and flagged words the Find passes applied, and those left for review.
+        var findApplied: Int
+        var findToReview: Int
         var silenceStat: String
         var fillerStat: String
+        var findStat: String
         var tightenStat: String
+        /// Everything applied across the passes, and what still waits for the editor.
+        var totalStat: String
         var durationStat: String
         var elapsedStat: String
 
         @MainActor
         static func make(silenceCount: Int, fillersRemoved: Int, fillersFound: Int, pausesTightened: Int,
+                         findApplied: Int = 0, findToReview: Int = 0, fillersToReview: Int = 0,
                          rawSeconds: Double, editedSeconds: Double, elapsed: TimeInterval) -> Report {
-            Report(
+            let applied = silenceCount + fillersRemoved + pausesTightened + findApplied
+            return Report(
                 elapsed: elapsed,
                 silenceCount: silenceCount,
                 fillersRemoved: fillersRemoved,
                 fillersFound: fillersFound,
                 pausesTightened: pausesTightened,
+                findApplied: findApplied,
+                findToReview: findToReview,
                 silenceStat: "\(silenceCount) silences",
                 fillerStat: "\(fillersRemoved)/\(fillersFound) fillers removed",
+                findStat: "\(findApplied) applied, \(findToReview) to review",
                 tightenStat: "\(pausesTightened) pauses tightened",
+                totalStat: "Applied \(applied) · \(findToReview + fillersToReview) to review",
                 durationStat: "Raw \(MultitrackEditorModel.clock(rawSeconds)) → edited \(MultitrackEditorModel.clock(editedSeconds))",
                 elapsedStat: String(format: "Auto Edit took %.1f s", elapsed))
         }
@@ -97,6 +112,8 @@ struct AutoEditRun: Equatable {
     var phase: Phase
     /// Remove Fillers is on the rail but not run (no model installed).
     var fillersSkipped: Bool
+    /// Why Find was skipped (for example, on-device speech is unavailable). The other passes still ran.
+    var findFailure: String? = nil
 }
 
 @MainActor
@@ -155,6 +172,9 @@ final class MultitrackEditorModel {
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
     private(set) var autoEditRun: AutoEditRun?
     @ObservationIgnored private var autoEditStarted: Date?
+    /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
+    @ObservationIgnored private var autoEditFindKinds: [ReviewEdit.Kind] = []
+    @ObservationIgnored private var autoEditPriorEnabled: Set<String> = []
     /// Set once the user exports; untouched confident edits then count as weak accepts.
     private(set) var exported = false
     private(set) var reviewLogURL: URL?
@@ -841,10 +861,16 @@ final class MultitrackEditorModel {
         }
     }
 
-    /// The manual Ferrite order in one step: remove silence → remove fillers → tighten.
+    /// The wand: remove silence → remove fillers → every Find pass → tighten, in one undo step.
+    /// Only what is already confident is applied (silence, fillers, Tighten, clear repeats).
+    /// False starts, content and flagged words are listed for review.
     /// `fillerModelURL` defaults to the installed model. Tests pass nil to skip fillers.
     func autoEditAll(fillerModelURL: URL? = AutoEditModelStore.shared.currentURL) {
         let modelURL = fillerModelURL
+        let content = contentPass.anythingOn ? contentPass.options : nil
+        let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
+        autoEditFindKinds = [.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds) + (flagging == nil ? [] : [.flaggedWord])
+        autoEditPriorEnabled = Set((plan?.edits ?? []).filter { $0.proposal != nil && $0.isEnabled }.map(Self.findKey))
         run("Auto editing…", actionName: "Auto Edit", autoEdit: AutoEditRun.Start(fillersSkipped: modelURL == nil)) { session, plan in
             await self.noteAutoEditStage(.silence)
             var p = session.removeSilence(plan)
@@ -854,14 +880,88 @@ final class MultitrackEditorModel {
                     Task { @MainActor in self.noteAutoEditFraction(.fillers, fraction) }
                 })
             }
+            await self.noteAutoEditStage(.find)
+            do {
+                let t = try await self.ensureTranscript(session: session, sources: p.sources)
+                p = Self.findAll(session: session, p, transcript: t, content: content, flagging: flagging)
+                Self.settleRestarts(&p, keeping: plan.edits, deleted: plan.deletedEdits)
+            } catch {
+                // No speech, no Find. Silence, fillers and Tighten still go ahead.
+                await self.noteAutoEditFindFailure("\(error)")
+            }
             await self.noteAutoEditStage(.tighten)
             return session.tighten(p)
         } after: { model in
             model.markTightened()
             model.kindFilter.insert(.filler)
+            model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
+            if flagging != nil { model.kindFilter.insert(.flaggedWord) }
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
             model.finishAutoEditOverlay()
         }
+    }
+
+    /// A detected edit is the same suggestion when the detector proposed the same span, even if the editor
+    /// has since moved its edges.
+    nonisolated private static func findKey(_ e: ReviewEdit) -> String {
+        let start = e.proposal?.startFrame ?? e.startFrame, end = e.proposal?.endFrame ?? e.endFrame
+        // The same span can be suggested on either host's track.
+        let track = e.proposal?.flags.first { $0.hasPrefix("track") } ?? ""
+        // The detector's own kind: the Type picker can retag the edit without changing what was suggested.
+        return "\(e.proposal?.kind ?? e.kind.rawValue):\(start):\(end):\(track)"
+    }
+
+    /// A false start or repeat the restart detector suggested, whatever the editor has retagged it as.
+    nonisolated private static func isRestartSuggestion(_ e: ReviewEdit) -> Bool {
+        guard let proposal = e.proposal, proposal.modelID == RestartDetector.modelID else { return false }
+        return proposal.kind == ReviewEdit.Kind.falseStart.rawValue || proposal.kind == ReviewEdit.Kind.repeatPhrase.rawValue
+    }
+
+    /// The editor has a verdict on it, retagged it, or moved its edges.
+    nonisolated private static func isTouched(_ e: ReviewEdit) -> Bool {
+        guard let proposal = e.proposal else { return false }
+        return e.decision != nil || e.kind.rawValue != proposal.kind
+            || e.startFrame != proposal.startFrame || e.endFrame != proposal.endFrame
+    }
+
+    /// After the restart detectors ran again: put back the verdicts the editor already gave the same
+    /// spans, and switch on the clear repeats nobody has judged. False starts stay off for review.
+    nonisolated static func settleRestarts(_ p: inout EditPlan, keeping old: [ReviewEdit], deleted: [ReviewEdit] = []) {
+        let touched = Dictionary(old.filter { isRestartSuggestion($0) && isTouched($0) }
+                                    .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        // A suggestion the editor deleted stays deleted: the detector forgets those, so put them back.
+        let gone = Dictionary(deleted.filter { isRestartSuggestion($0) }
+                                 .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        if !gone.isEmpty {
+            p.edits.removeAll { isRestartSuggestion($0) && gone[findKey($0)] != nil }
+            // A retagged deletion is still on the list: add only what is missing.
+            p.deletedEdits += gone.values.filter { record in !p.deletedEdits.contains { $0.id == record.id } }
+        }
+        // The detector leaves an edit alone when the editor retagged it to another kind; it is still in the plan.
+        let present = Set(p.edits.map(\.id))
+        var settled: [ReviewEdit] = []
+        for var e in p.edits {
+            if isRestartSuggestion(e) {
+                if let before = touched[findKey(e)] {
+                    if before.id != e.id && present.contains(before.id) { continue }   // drop the fresh copy
+                    e = before   // keeps the verdict, a retag and any moved edges
+                } else if e.kind == .repeatPhrase, e.confident, e.decision == nil {
+                    e.isEnabled = true
+                }
+            }
+            settled.append(e)
+        }
+        p.edits = settled
+        // Nesting notes were written for the fresh suggestions; write them for what is left.
+        p.linkFlaggedWords()
+        p.linkContentEdits()
+        p.updateSegments()
+    }
+
+    private func noteAutoEditFindFailure(_ message: String) {
+        guard var run = autoEditRun else { return }
+        run.findFailure = message
+        autoEditRun = run
     }
 
     /// Move the Auto Edit card to a pass. Ignored once the card is gone or already showing results.
@@ -888,11 +988,17 @@ final class MultitrackEditorModel {
         }
         let elapsed = autoEditStarted.map { Date().timeIntervalSince($0) } ?? 0
         let fillers = plan.edits.filter { $0.kind == .filler }
+        // Only the passes this run asked for, and only edits it switched on.
+        let found = run.findFailure != nil ? [] : plan.edits.filter { autoEditFindKinds.contains($0.kind) && $0.proposal != nil }
+        let prior = autoEditPriorEnabled
         let report = AutoEditRun.Report.make(
             silenceCount: plan.silenceMutes.count,
             fillersRemoved: fillers.filter(\.isEnabled).count,
             fillersFound: fillers.count,
             pausesTightened: plan.tightenCuts.count,
+            findApplied: found.filter { $0.isEnabled && !prior.contains(Self.findKey($0)) }.count,
+            findToReview: found.filter { !$0.isEnabled && $0.decision == nil }.count,
+            fillersToReview: fillers.filter { !$0.isEnabled && $0.decision == nil }.count,
             rawSeconds: duration,
             editedSeconds: editedDuration,
             elapsed: elapsed)
@@ -952,17 +1058,25 @@ final class MultitrackEditorModel {
         let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
         run(label, actionName: "Find All") { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
-            if let content { p = session.detectContent(p, transcript: t, options: content) }
-            if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
-            p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
-            return p
+            return Self.findAll(session: session, plan, transcript: t, content: content, flagging: flagging)
         } after: { model in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.afterFlagging(announceNone: false) }
             model.lastAction = model.findCount == 0 ? "Nothing found" : "\(model.findCount) found to review"
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
         }
+    }
+
+    /// False starts, repeats, content and flagged words from one transcript. Find ▸ Run All and Auto Edit share it.
+    /// Every suggestion starts off; Auto Edit switches on the clear repeats afterwards. Runs off the main actor.
+    nonisolated private static func findAll(session: AutoEditSession, _ plan: EditPlan, transcript t: Transcript,
+                                            content: ContentPassOptions?,
+                                            flagging: (terms: [FlaggedTerm], swears: Bool)?) -> EditPlan {
+        var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
+        if let content { p = session.detectContent(p, transcript: t, options: content) }
+        if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+        p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
+        return p
     }
 
     /// Clear the detector's false starts or repeats (edits of that kind you added stay).

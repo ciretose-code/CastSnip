@@ -16,8 +16,8 @@ import AutoEditKit
 struct AutoEditOverlayTests {
     @Test func stageOrderMatchesCleanUp() {
         let stages = AutoEditRun.Stage.allCases
-        #expect(stages.map(\.title) == ["Remove Silence", "Remove Fillers", "Tighten"])
-        #expect(stages.map(\.symbolName) == ["speaker.slash", "waveform.badge.minus", "arrow.right.and.line.vertical.and.arrow.left"])
+        #expect(stages.map(\.title) == ["Remove Silence", "Remove Fillers", "Find", "Tighten"])
+        #expect(stages.map(\.symbolName) == ["speaker.slash", "waveform.badge.minus", "magnifyingglass", "arrow.right.and.line.vertical.and.arrow.left"])
     }
 
     @Test func finishedCardUsesTheFooterWords() {
@@ -28,7 +28,110 @@ struct AutoEditOverlayTests {
         #expect(report.fillerStat == "2/5 fillers removed")
         #expect(report.tightenStat == "3 pauses tightened")
         #expect(report.elapsedStat == "Auto Edit took 1.2 s")
+        #expect(report.findStat == "0 applied, 0 to review")
+        #expect(report.totalStat == "Applied 9 · 0 to review")
         #expect(report.durationStat == "Raw \(MultitrackEditorModel.clock(62)) → edited \(MultitrackEditorModel.clock(48.5))")
+    }
+
+    @Test func findPassesCountInTheTotal() {
+        let report = AutoEditRun.Report.make(
+            silenceCount: 4, fillersRemoved: 2, fillersFound: 5, pausesTightened: 3,
+            findApplied: 1, findToReview: 9,
+            rawSeconds: 62, editedSeconds: 48.5, elapsed: 1.24)
+        #expect(report.findStat == "1 applied, 9 to review")
+        #expect(report.totalStat == "Applied 10 · 9 to review")
+        let withFillers = AutoEditRun.Report.make(
+            silenceCount: 0, fillersRemoved: 0, fillersFound: 3, pausesTightened: 0,
+            findApplied: 0, findToReview: 1, fillersToReview: 3,
+            rawSeconds: 10, editedSeconds: 10, elapsed: 0.5)
+        #expect(withFillers.totalStat == "Applied 0 · 4 to review", "fillers left off wait for review too")
+    }
+
+    /// A restart or repeat as the detector leaves it: off, with a proposal behind it.
+    private func detected(_ kind: ReviewEdit.Kind, _ start: Int64, confident: Bool, track: Int = 0) throws -> ReviewEdit {
+        var e = ReviewEdit(kind: kind, scope: .both, startFrame: start, endFrame: start + 800, fadeFrames: 10, isEnabled: false)
+        e.confident = confident
+        let json = #"{"modelID":"restarts-v1","kind":"\#(kind.rawValue)","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":["track\#(track)"]}"#
+        e.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
+        return e
+    }
+
+    @Test func wandSwitchesOnClearRepeatsAndKeepsEarlierVerdicts() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-settle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+
+        var skipped = try detected(.repeatPhrase, 1000, confident: true)
+        skipped.decision = .rejected                       // the editor skipped this one last time
+        var adjusted = try detected(.falseStart, 20000, confident: true)
+        adjusted.startFrame += 120                          // the editor moved its edge
+        adjusted.isEnabled = true
+        adjusted.decision = .adjusted
+        let before = [skipped, adjusted]
+        let removed = try detected(.repeatPhrase, 30000, confident: true)   // the editor deleted this one
+        let clear = try detected(.repeatPhrase, 5000, confident: true)
+        let unsure = try detected(.repeatPhrase, 9000, confident: false)
+        let restart = try detected(.falseStart, 13000, confident: true)
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true), clear, unsure, restart,
+                      try detected(.falseStart, 20000, confident: true), try detected(.repeatPhrase, 30000, confident: true)]
+        plan.deletedEdits = []
+        MultitrackEditorModel.settleRestarts(&plan, keeping: before, deleted: [removed])
+
+        func edit(_ start: Int64) -> ReviewEdit? { plan.edits.first { $0.startFrame == start } }
+        #expect(edit(1000)?.isEnabled == false && edit(1000)?.decision == .rejected, "an earlier skip survives the rerun")
+        #expect(edit(5000)?.isEnabled == true, "a clear repeat is applied")
+        #expect(edit(9000)?.isEnabled == false, "a doubtful repeat waits for review")
+        #expect(edit(13000)?.isEnabled == false, "a false start waits for review")
+        #expect(edit(20120)?.isEnabled == true && edit(20120)?.decision == .adjusted, "a moved edge and its verdict survive")
+        #expect(edit(20000) == nil)
+        #expect(plan.edits.contains { $0.startFrame == 30000 } == false, "a deleted suggestion does not come back")
+        #expect(plan.deletedEdits.contains { $0.startFrame == 30000 }, "and stays recorded as deleted")
+    }
+
+    @Test func aRetaggedSuggestionIsNotRecreated() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-retag-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        var retagged = try detected(.repeatPhrase, 1000, confident: true)
+        retagged.kind = .noise                              // the editor changed its Type
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true)]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged])
+        #expect(plan.edits.count == 1)
+        #expect(plan.edits.first?.kind == .noise, "the retag stays and the original suggestion is not applied")
+        #expect(plan.edits.first?.isEnabled == false)
+
+        // A rerun leaves the retagged edit in the plan next to the fresh suggestion: one edit, not two.
+        plan.edits = [retagged, try detected(.repeatPhrase, 1000, confident: true)]
+        plan.deletedEdits = [retagged]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged], deleted: [retagged])
+        #expect(plan.edits.isEmpty, "the retagged edit was deleted, so neither copy stays")
+        #expect(plan.deletedEdits.count == 1, "and its deletion is recorded once")
+
+        plan.edits = [retagged, try detected(.repeatPhrase, 1000, confident: true)]
+        plan.deletedEdits = []
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [retagged])
+        #expect(plan.edits.map(\.id) == [retagged.id], "one edit, with one id")
+    }
+
+    @Test func theSameSpanOnTheOtherHostIsADifferentSuggestion() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-tracks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        var skippedOnA = try detected(.repeatPhrase, 1000, confident: true, track: 0)
+        skippedOnA.decision = .rejected
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true, track: 0),
+                      try detected(.repeatPhrase, 1000, confident: true, track: 1)]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [skippedOnA])
+        let onA = plan.edits.first { $0.proposal?.flags.contains("track0") == true }
+        let onB = plan.edits.first { $0.proposal?.flags.contains("track1") == true }
+        #expect(onA?.isEnabled == false && onA?.decision == .rejected, "host A's skip stays on host A")
+        #expect(onB?.isEnabled == true, "host B's clear repeat is still applied")
     }
 
     @Test func autoEditKeepsTheCardUntilDismissed() async throws {
@@ -55,6 +158,7 @@ struct AutoEditOverlayTests {
         #expect(report.pausesTightened == plan.tightenCuts.count)
         #expect(report.pausesTightened > 0)
         #expect(report.fillersFound == 0)
+        #expect(report.findApplied == 0 && report.findToReview == 0, "an empty transcript finds nothing")
         #expect(model.summary.contains(report.silenceStat))
         #expect(model.summary.contains(report.tightenStat))
         #expect(model.summary.contains(report.durationStat))
@@ -89,6 +193,8 @@ struct AutoEditOverlayTests {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         try #require(model.status == .ready)
+        // Find reads this instead of transcribing the tones.
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
         return model
     }
 

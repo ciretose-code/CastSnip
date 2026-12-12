@@ -18,7 +18,7 @@ struct AutoEditOverlayCard: View {
         ZStack {
             Color.black.opacity(0.34)
             card
-                .frame(width: 520)
+                .frame(width: 600)
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
@@ -38,6 +38,18 @@ struct AutoEditOverlayCard: View {
                 rail
                 if case .working(let stage, let fraction) = run.phase {
                     progress(stage: stage, fraction: fraction)
+                }
+                if case .finished(let report) = run.phase {
+                    Text(report.totalStat)
+                        .font(.headline)
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                if case .finished = run.phase, let failure = run.findFailure {
+                    Text("Find was skipped: \(failure)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if case .finished = run.phase, run.fillersSkipped {
                     Text(AutoEditRun.fillerModelNote)
@@ -128,10 +140,11 @@ struct AutoEditOverlayCard: View {
         VStack(spacing: 8) {
             GeometryReader { geo in
                 HStack(spacing: 0) {
-                    link(filled: passed(.silence))
-                    link(filled: passed(.fillers))
+                    ForEach(AutoEditRun.Stage.allCases.dropLast(), id: \.self) { stage in
+                        link(filled: passed(stage))
+                    }
                 }
-                .padding(.horizontal, geo.size.width / 6)
+                .padding(.horizontal, geo.size.width / CGFloat(AutoEditRun.Stage.allCases.count * 2))
                 .frame(maxHeight: .infinity, alignment: .center)
             }
             .frame(height: 58)
@@ -219,6 +232,7 @@ struct AutoEditOverlayCard: View {
         switch stage {
         case .silence: EditPalette.silence
         case .fillers: EditPalette.filler.color
+        case .find: EditPalette.falseStart.color
         case .tighten: EditPalette.cut
         }
     }
@@ -227,6 +241,7 @@ struct AutoEditOverlayCard: View {
 
     private func node(_ stage: AutoEditRun.Stage) -> Node {
         if stage == .fillers && run.fillersSkipped { return .skipped }
+        if stage == .find && run.findFailure != nil { return .skipped }
         switch run.phase {
         case .working(let current, _):
             let here = index(of: stage), now = index(of: current)
@@ -255,7 +270,7 @@ struct AutoEditOverlayCard: View {
 
     private func caption(_ stage: AutoEditRun.Stage) -> String {
         switch node(stage) {
-        case .skipped: return "No model"
+        case .skipped: return stage == .find ? "Skipped" : "No model"
         case .waiting: return "Next"
         case .active:
             if case .working(_, let fraction) = run.phase, let fraction {
@@ -267,6 +282,7 @@ struct AutoEditOverlayCard: View {
             switch stage {
             case .silence: return report.silenceStat
             case .fillers: return report.fillerStat
+            case .find: return report.findStat
             case .tighten: return report.tightenStat
             }
         }
