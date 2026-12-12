@@ -219,12 +219,44 @@ enum EpisodePermalink {
         var itunesEpisode: String?
         var podcastEpisode: String?
 
-        /// The first integer episode tag in priority order, falling back to the title.
+        /// The whole episode number, using the title only when neither tag supplies a number.
         var number: Int? {
-            for tag in [itunesEpisode, podcastEpisode] {
-                if let number = tag.flatMap({ Int($0) }) { return number }
+            if let itunesEpisode, let number = Int(itunesEpisode) { return number }
+            if let podcastEpisode,
+               let match = podcastEpisode.wholeMatch(of: /([+-]?[0-9]+)(?:\.([0-9]*))?|[+-]?\.([0-9]+)/) {
+                // A nonzero fractional part rules out a match with any whole episode.
+                let fraction = match.2 ?? match.3
+                guard fraction?.contains(where: { $0 != "0" }) != true else { return nil }
+                return Int(match.1 ?? "0")
             }
             return EpisodePermalink.leadingNumber(title)
+        }
+    }
+
+    enum Feed {
+        case loaded([FeedItem])
+        case failed(String)
+
+        init(data: Data) {
+            if let items = EpisodePermalink.items(inFeed: data), !items.isEmpty {
+                self = .loaded(items)
+            } else {
+                self = .failed(EpisodePermalink.noEpisodesMessage)
+            }
+        }
+
+        func status(forEpisode number: Int) -> Status {
+            switch self {
+            case .loaded(let items):
+                var hasMatch = false
+                for item in items where item.number == number {
+                    if !item.link.isEmpty { return .found(item.link) }
+                    hasMatch = true
+                }
+                return hasMatch ? .missingPermalink(number) : .notInFeed(number)
+            case .failed(let message):
+                return .failed(message)
+            }
         }
     }
 
@@ -232,6 +264,7 @@ enum EpisodePermalink {
         case checking
         case found(String)
         case notInFeed(Int)
+        case missingPermalink(Int)
         case noNumber
         case failed(String)
 
@@ -240,6 +273,7 @@ enum EpisodePermalink {
             case .checking, .found: nil
             case .noNumber: "No episode number in the episode title or the file name."
             case .notInFeed(let number): "Episode \(number) isn't in the feed yet."
+            case .missingPermalink(let number): "Episode \(number) has no permalink in the feed."
             case .failed(let message): message
             }
         }
@@ -277,27 +311,13 @@ enum EpisodePermalink {
         let reader = FeedItemReader()
         let parser = XMLParser(data: data)
         parser.delegate = reader
+        parser.shouldProcessNamespaces = true
         return parser.parse() ? reader.items : nil
     }
 
-    static func link(forEpisode number: Int, in items: [FeedItem]) -> String? {
-        items.first { $0.number == number && !$0.link.isEmpty }?.link
-    }
-
-    static func status(feed data: Data, episode number: Int) -> Status {
-        guard let items = items(inFeed: data), !items.isEmpty else { return .failed(noEpisodesMessage) }
-        return link(forEpisode: number, in: items).map(Status.found) ?? .notInFeed(number)
-    }
-
-    static func check(feedText: String, number: Int?, session: URLSession = .shared) async -> Status {
-        guard let feed = feedURL(from: feedText) else { return .failed(badFeedURLMessage) }
-        guard let number else { return .noNumber }
-        return await check(feed: feed, episode: number, session: session)
-    }
-
     /// Reloads the feed and parses the response off the main actor.
-    static func check(feed: URL, episode number: Int, session: URLSession = .shared) async -> Status {
-        let request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    static func fetch(from url: URL, session: URLSession = .shared) async -> Feed {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         let data: Data
         do {
             let (responseData, response) = try await session.data(for: request)
@@ -308,7 +328,7 @@ enum EpisodePermalink {
         } catch {
             return .failed("Couldn't read the feed: \(error.localizedDescription)")
         }
-        return await Task.detached(priority: .utility) { status(feed: data, episode: number) }.value
+        return await Task.detached(priority: .utility) { Feed(data: data) }.value
     }
 
     static func copy(_ link: String, to pasteboard: PlatformPasteboard = .general) {
@@ -320,14 +340,18 @@ enum EpisodePermalink {
 private final class FeedItemReader: NSObject, XMLParserDelegate {
     private(set) var items: [EpisodePermalink.FeedItem] = []
     private var item: EpisodePermalink.FeedItem?
-    private var path: [String] = []
+    private var depth = 0
+    private var itemDepth = 0
     private var text = ""
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
                 qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
-        path.append(elementName)
+        depth += 1
         text = ""
-        if elementName == "item" { item = EpisodePermalink.FeedItem() }
+        if item == nil, elementName == "item", (namespaceURI ?? "").isEmpty {
+            item = EpisodePermalink.FeedItem()
+            itemDepth = depth
+        }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
@@ -336,21 +360,22 @@ private final class FeedItemReader: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
         defer {
-            path.removeLast()
+            depth -= 1
             text = ""
         }
-        if elementName == "item" {
-            if let item { items.append(item) }
-            item = nil
+        guard let item else { return }
+        if depth == itemDepth {
+            items.append(item)
+            self.item = nil
             return
         }
-        guard item != nil, path.dropLast().last == "item" else { return }
+        guard depth == itemDepth + 1 else { return }
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch elementName {
-        case "title": item?.title = value
-        case "link": item?.link = value
-        case "itunes:episode": item?.itunesEpisode = value
-        case "podcast:episode": item?.podcastEpisode = value
+        switch (namespaceURI ?? "", elementName) {
+        case ("", "title"): self.item?.title = value
+        case ("", "link"): self.item?.link = value
+        case ("http://www.itunes.com/dtds/podcast-1.0.dtd", "episode"): self.item?.itunesEpisode = value
+        case ("https://podcastindex.org/namespace/1.0", "episode"): self.item?.podcastEpisode = value
         default: break
         }
     }
