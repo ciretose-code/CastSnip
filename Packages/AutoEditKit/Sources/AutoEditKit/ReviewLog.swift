@@ -75,6 +75,8 @@ public struct ReviewLog: Codable, Sendable {
     public var notes: EpisodeNotes?
     /// The user's per-track gain offsets in dB, applied after leveling. Older files default to 0 dB on both tracks.
     public var trackOffsetDB: [Double]?
+    /// How many frames after timeline zero each raw track starts. Nil in older files (both start at 0).
+    public var trackShiftFrames: [Int64]?
 
     /// One chapter mark as a label. `label`:
     /// - `accepted`: a real chapter start (where the user left it; `moved` = timing corrected)
@@ -155,6 +157,7 @@ public struct ReviewLog: Codable, Sendable {
         gaps = plan.gaps
         moves = plan.moves
         trackOffsetDB = plan.trackOffsetDB
+        trackShiftFrames = plan.hasTrackShift ? (0..<2).map { plan.shiftFrames($0) } : nil
         chapters = plan.sortedChapters.map { m in
             let out = Double(plan.outputFrame(of: m)) / plan.sampleRate
             let proposed = plan.proposedOutputFrame(of: m).map { Double($0) / plan.sampleRate }
