@@ -411,4 +411,102 @@ struct MultitrackChapterTests {
         let model = try ChapterModel.bundled()
         #expect(model.weights.count == ChapterFeatures.denseCount + model.hashBuckets)
     }
+
+    @Test func chapterFindCardUsesThePassSentence() {
+        let message = "2 chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
+        let report = ChapterFindRun.Report.make(pendingCount: 2, message: message, elapsed: 1.24)
+        #expect(report.headline == "2 to review")
+        #expect(report.message == message)
+        #expect(report.elapsedStat == "Find Chapters took 1.2 s")
+        let none = ChapterFindRun.Report.make(pendingCount: 0, message: "No new chapters found", elapsed: 0.4)
+        #expect(none.headline == "No new chapters")
+        #expect(none.elapsedStat == "Find Chapters took 0.4 s")
+    }
+
+    /// Find Chapters puts its progress on its own card, distinct from Auto Edit and from a bare
+    /// busy footer. Finishing clears busy and keeps the plan, including chapters already accepted.
+    @Test(.timeLimit(.minutes(1))) func findChaptersKeepsThePlanUnderItsCard() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        model.matchesTopicsAutomatically = false
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
+        model.playhead = 4
+        model.addChapterAtPlayhead()
+        let kept = model.chapters.map(\.id)
+        try #require(!kept.isEmpty)
+
+        model.detectChapters()
+        let running = try #require(model.chapterFindRun)
+        if case .working(let label) = running.phase {
+            #expect(label == "Finding chapters…")
+        } else {
+            Issue.record("Find Chapters should open on the working card")
+        }
+        #expect(model.isBusy)
+        #expect(model.plan != nil)
+        #expect(model.autoEditRun == nil, "chapter finding is not an Auto Edit run")
+        model.dismissChapterFindOverlay()
+        #expect(model.chapterFindRun != nil, "the card stays up while chapters are being found")
+        model.detectChapters()
+        #expect(model.isBusy, "a second Find Chapters waits for this card")
+
+        for _ in 0..<400 {
+            if case .finished = model.chapterFindRun?.phase { break }
+            if case .failed(let message) = model.chapterFindRun?.phase {
+                Issue.record("Find Chapters failed: \(message)")
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(model.status == .ready)
+        #expect(!model.isBusy)
+        #expect(model.plan != nil)
+        #expect(model.chapters.map(\.id) == kept, "an accepted chapter stays, and an empty transcript adds none")
+        if case .finished(let report) = model.chapterFindRun?.phase {
+            #expect(report.pendingCount == 0)
+            #expect(report.message == "No new chapters found")
+            #expect(report.headline == "No new chapters")
+            #expect(model.lastAction == report.message)
+        } else {
+            Issue.record("the card shows the result")
+        }
+        model.dismissChapterFindOverlay()
+        #expect(model.chapterFindRun == nil)
+        #expect(model.plan != nil)
+        #expect(model.chapters.map(\.id) == kept)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedChapterFindClearsBusyAndKeepsThePlan() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        let before = try encoded(model)
+        struct Boom: Error, CustomStringConvertible, Sendable {
+            var description: String { "The chapter model could not load." }
+        }
+        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in
+            throw Boom()
+        }
+        #expect(model.isBusy)
+        try #require(model.chapterFindRun != nil)
+        #expect(model.plan != nil)
+        model.dismissChapterFindOverlay()
+        #expect(model.chapterFindRun != nil, "the card stays up while the pass runs")
+
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(model.status != .busy("Finding chapters…"))
+        #expect(!model.isBusy)
+        #expect(try encoded(model) == before)
+        if case .failed(let message) = model.chapterFindRun?.phase {
+            #expect(message.contains("could not load"))
+        } else {
+            Issue.record("the card shows the failure")
+        }
+        model.dismissChapterFindOverlay()
+        #expect(model.chapterFindRun == nil)
+        #expect(try encoded(model) == before)
+    }
 }

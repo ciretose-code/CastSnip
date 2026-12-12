@@ -116,6 +116,38 @@ struct AutoEditRun: Equatable {
     var findFailure: String? = nil
 }
 
+/// The Find Chapters card. One step (transcript, then the chapter model), then the same
+/// sentence the pass used to leave in the footer.
+struct ChapterFindRun: Equatable {
+    enum Phase: Equatable, Sendable {
+        /// `label` is the busy line: transcribing, waiting on the background transcript, or scoring.
+        case working(String)
+        case finished(Report)
+        case failed(String)
+    }
+
+    struct Report: Equatable, Sendable {
+        var pendingCount: Int
+        /// The sentence `detectChapters` stores as `lastAction`.
+        var message: String
+        var elapsed: TimeInterval
+        var elapsedStat: String
+        /// Short count for the middle of the card. "No new chapters" when nothing was added.
+        var headline: String
+
+        static func make(pendingCount: Int, message: String, elapsed: TimeInterval) -> Report {
+            Report(
+                pendingCount: pendingCount,
+                message: message,
+                elapsed: elapsed,
+                elapsedStat: String(format: "Find Chapters took %.1f s", elapsed),
+                headline: pendingCount == 0 ? "No new chapters" : "\(pendingCount) to review")
+        }
+    }
+
+    var phase: Phase
+}
+
 @MainActor
 @Observable
 final class MultitrackEditorModel {
@@ -171,7 +203,10 @@ final class MultitrackEditorModel {
     var lastAction: String?
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
     private(set) var autoEditRun: AutoEditRun?
+    /// The Find Chapters card. Nil once it is dismissed, and while any other pass runs.
+    private(set) var chapterFindRun: ChapterFindRun?
     @ObservationIgnored private var autoEditStarted: Date?
+    @ObservationIgnored private var chapterFindStarted: Date?
     /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
     @ObservationIgnored private var autoEditFindKinds: [ReviewEdit.Kind] = []
     @ObservationIgnored private var autoEditPriorEnabled: Set<String> = []
@@ -664,6 +699,7 @@ final class MultitrackEditorModel {
         if passRunning { restoredDuringPass = true }
         // Undo changes the plan the results card describes, so the card closes first.
         dismissAutoEditOverlay()
+        dismissChapterFindOverlay()
         let current = plan
         let currentTighten = self.tightenActive
         let currentSnapshot = self.lastTighten
@@ -699,10 +735,11 @@ final class MultitrackEditorModel {
     // MARK: Passes
 
     func run(_ label: String, actionName: String, autoEdit start: AutoEditRun.Start? = nil,
+             chapterFind: Bool = false,
              _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
              after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
         // A results card is still up. Another pass would replace the plan under it.
-        guard autoEditRun == nil else { return }
+        guard autoEditRun == nil, chapterFindRun == nil else { return }
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
             || plan.settings.levelTargetDB != settings.settings.levelTargetDB
@@ -713,6 +750,9 @@ final class MultitrackEditorModel {
         if let start {
             autoEditStarted = Date()
             autoEditRun = AutoEditRun(phase: .working(.silence, fraction: nil), fillersSkipped: start.fillersSkipped)
+        } else if chapterFind {
+            chapterFindStarted = Date()
+            chapterFindRun = ChapterFindRun(phase: .working(label))
         }
         let input = plan
         runPass(label, actionName: actionName, work: { try await work(session, input) }, apply: { current, result in
@@ -757,6 +797,10 @@ final class MultitrackEditorModel {
                         run.phase = .failed(message)
                         self.autoEditRun = run
                     }
+                    if var run = self.chapterFindRun {
+                        run.phase = .failed(message)
+                        self.chapterFindRun = run
+                    }
                 }
             }
         }
@@ -772,6 +816,8 @@ final class MultitrackEditorModel {
         lastAction = "\(actionName) canceled by Undo"
         autoEditRun = nil
         autoEditStarted = nil
+        chapterFindRun = nil
+        chapterFindStarted = nil
         autoFlagIfNeeded()
         return true
     }
@@ -1018,6 +1064,34 @@ final class MultitrackEditorModel {
         autoEditStarted = nil
     }
 
+    /// Move the Find Chapters card from "transcribing" to scoring. Ignored once the card is gone.
+    private func noteChapterFindLabel(_ label: String) {
+        guard var run = chapterFindRun, case .working(let current) = run.phase, current != label else { return }
+        run.phase = .working(label)
+        chapterFindRun = run
+    }
+
+    /// Fill the card with the sentence the pass just recorded, and keep it up.
+    private func finishChapterFindOverlay(pendingCount: Int, message: String) {
+        guard var run = chapterFindRun else { return }
+        guard plan != nil else {
+            run.phase = .failed("Find Chapters stopped before it could finish.")
+            chapterFindRun = run
+            return
+        }
+        let elapsed = chapterFindStarted.map { Date().timeIntervalSince($0) } ?? 0
+        run.phase = .finished(ChapterFindRun.Report.make(pendingCount: pendingCount, message: message, elapsed: elapsed))
+        chapterFindRun = run
+    }
+
+    /// Close the Find Chapters card. Ignored while the transcript or chapter model is still running.
+    func dismissChapterFindOverlay() {
+        guard let run = chapterFindRun else { return }
+        if case .working = run.phase { return }
+        chapterFindRun = nil
+        chapterFindStarted = nil
+    }
+
     /// Applied edits in the Clean Up menu (silence, fillers, tighten), for its toolbar label.
     var cleanUpCount: Int {
         guard let plan else { return 0 }
@@ -1099,7 +1173,7 @@ final class MultitrackEditorModel {
     /// Running again refreshes the pass's undecided Pop edits.
     /// The message gives the clicks this run found and how many it newly muted.
     func detectClicks() {
-        guard autoEditRun == nil, !isBusy, let session, plan != nil else { return }
+        guard autoEditRun == nil, chapterFindRun == nil, !isBusy, let session, plan != nil else { return }
         runPass("Finding clicks…", actionName: "Find Clicks", work: { session.clickProposals() }) { current, proposals in
             current.applyingClicks(proposals)
         } after: { model, proposals in
@@ -1288,19 +1362,23 @@ final class MultitrackEditorModel {
     func detectChapters() {
         guard let plan else { return }
         let label = transcriptLabel("Finding chapters…", sources: plan.sources)
-        run(label, actionName: "Find Chapters") { session, plan in
+        run(label, actionName: "Find Chapters", chapterFind: true) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            await self.noteChapterFindLabel("Finding chapters…")
             let found = try ChapterSuggester(model: try ChapterModel.bundled()).suggestMarks(transcript: t, plan: plan)
             return Self.merging(found, into: plan)
         } after: { model in
             model.showChapters = true
             let pending = model.chapters.filter { $0.status == .pending }
+            let message: String
             if pending.isEmpty {
-                model.lastAction = "No new chapters found"
+                message = "No new chapters found"
             } else {
-                model.lastAction = "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
+                message = "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
                 if model.selectedChapterID == nil { model.selectChapter(pending[0].id, audition: false) }
             }
+            model.lastAction = message
+            model.finishChapterFindOverlay(pendingCount: pending.count, message: message)
         }
     }
 
@@ -2289,7 +2367,7 @@ final class MultitrackEditorModel {
 
     /// Apply changed level settings now (Settings → Auto Edit → Levels).
     func applyLevelSettings() {
-        guard !isBusy, autoEditRun == nil, let session, var p = plan else { return }
+        guard !isBusy, autoEditRun == nil, chapterFindRun == nil, let session, var p = plan else { return }
         let s = settings.settings
         guard p.settings.levelTracks != s.levelTracks || p.settings.levelTargetDB != s.levelTargetDB
                 || p.settings.levelMaxBoostDB != s.levelMaxBoostDB else { return }
@@ -2310,7 +2388,7 @@ final class MultitrackEditorModel {
 
     /// Set a track's offset in whole dB as one undo step. Wait for any running pass to finish first.
     func setTrackGain(_ track: Int, dB: Double) {
-        guard !isBusy, autoEditRun == nil else { return }
+        guard !isBusy, autoEditRun == nil, chapterFindRun == nil else { return }
         applyTrackOffset(track, dB.rounded())
     }
 
@@ -2335,7 +2413,7 @@ final class MultitrackEditorModel {
 
     /// Raw tracks can slide until the first edit. A running pass has to finish first.
     var canNudgeTracks: Bool {
-        guard let plan, !isBusy, autoEditRun == nil else { return false }
+        guard let plan, !isBusy, autoEditRun == nil, chapterFindRun == nil else { return false }
         return plan.allowsTrackNudge
     }
 
