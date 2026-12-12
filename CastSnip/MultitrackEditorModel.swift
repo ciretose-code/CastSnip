@@ -2367,6 +2367,9 @@ final class MultitrackEditorModel {
         guard let e = selectedEdit else { return }
         if !keepsView { scrollToShow(e) }
         playhead = max(0, seconds(e.startFrame) - auditionContext)
+        // A paused selection or step lands on this row. Remember it so a recreated
+        // list does not scroll back to an earlier timeline click.
+        if !isPlaying { playheadEditID = e.id }
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
         if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false, keepsView: keepsView) }
     }
