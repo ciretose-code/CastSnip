@@ -104,3 +104,41 @@ struct AutoEditOverlayTests {
         return try #require(nil as AutoEditRun.Report?)
     }
 }
+
+/// #164: Undo and Redo wait while a pass runs, and the step is still there afterwards.
+@MainActor
+struct PassLockUndoManagerTests {
+    private final class Counter { var value = 0 }
+
+    @Test func refusedUndoStaysAvailableAfterThePass() {
+        let undo = PassLockUndoManager()
+        undo.groupsByEvent = false
+        let counter = Counter()
+        counter.value = 1
+        undo.beginUndoGrouping()
+        undo.registerUndo(withTarget: counter) { [unowned undo] c in
+            c.value = 0
+            undo.registerUndo(withTarget: c) { $0.value = 1 }   // what Undo leaves for Redo
+        }
+        undo.endUndoGrouping()
+
+        var running = true
+        undo.isLocked = { running }
+        #expect(!undo.canUndo, "the menu item is off while a pass runs")
+        undo.undo()
+        #expect(counter.value == 1, "an undo during the pass changes nothing")
+
+        running = false
+        #expect(undo.canUndo, "the refused step is still on the stack")
+        undo.undo()
+        #expect(counter.value == 0)
+        #expect(undo.canRedo)
+
+        running = true
+        #expect(!undo.canRedo)
+        undo.redo()
+        #expect(counter.value == 0, "redo waits too")
+        running = false
+        #expect(undo.canRedo)
+    }
+}

@@ -433,6 +433,7 @@ struct PadRoot<Content: View>: View {
     @Bindable var pad: PadAppState
     let silenceSettings: SilenceSettingsStore
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
     let encode: (PadAppState.EncodeOptions) -> Void
     /// Back to the start screen (shown while an episode is open).
     let showEpisodes: (() -> Void)?
@@ -455,7 +456,7 @@ struct PadRoot<Content: View>: View {
                     ToolbarItemGroup(placement: .topBarLeading) {
                         Button { pad.showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                         UndoRedoButtons()
-                            .disabled(audioFile.readOnlyReason != nil)
+                            .disabled(audioFile.readOnlyReason != nil || (workspace.multitrack?.isBusy ?? false))
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)

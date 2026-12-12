@@ -2424,3 +2424,24 @@ final class MultitrackEditorModel {
         }
     }
 }
+
+
+/// An undo manager that refuses Undo and Redo while `isLocked` says a pass is running.
+/// A pass installs the plan it started from, so an undo made meanwhile would be put back.
+/// The refused step stays on its stack and works once the pass is done.
+final class PassLockUndoManager: UndoManager {
+    var isLocked: () -> Bool = { false }
+
+    override var canUndo: Bool { !isLocked() && super.canUndo }
+    override var canRedo: Bool { !isLocked() && super.canRedo }
+
+    override func undo() {
+        guard !isLocked() else { return }
+        super.undo()
+    }
+
+    override func redo() {
+        guard !isLocked() else { return }
+        super.redo()
+    }
+}
