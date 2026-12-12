@@ -639,8 +639,6 @@ final class MultitrackEditorModel {
     @ObservationIgnored private var restoredDuringPass = false
 
     private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
-        // Import, export and the other busy states hold a plan of their own. Undo waits them out.
-        if isBusy && !passRunning { return }
         if passRunning { restoredDuringPass = true }
         // Undo changes the plan the results card describes, so the card closes first.
         dismissAutoEditOverlay()
