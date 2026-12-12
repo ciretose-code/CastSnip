@@ -2111,6 +2111,38 @@ final class MultitrackEditorModel {
 
     /// Jump to an edit and play it with context from the current plan, regardless of auto-play.
     /// Ignore IDs that belong to chapter rows or are missing from the plan.
+    /// When the Edits list's selection binding last fired, and when an edit last started playing.
+    @ObservationIgnored private var listSelectionAt = Date.distantPast
+    @ObservationIgnored private var auditionStartedAt = Date.distantPast
+    /// Two clicks this close together are a double-click.
+    private static let doubleClickWindow: TimeInterval = 0.4
+
+    private var auditionStartedRecently: Bool {
+        Date().timeIntervalSince(auditionStartedAt) < Self.doubleClickWindow
+    }
+
+    /// The Edits list calls this when its selection binding fires, so that click is not also read as
+    /// a click on a row that was already selected.
+    func noteListSelection() { listSelectionAt = Date() }
+
+    /// A click on an edit row. The list's selection binding stays silent for the row that is already
+    /// selected, so a click there jumps and plays here, as clicking another row does. Auto-play on
+    /// jump still decides whether it plays.
+    func clickEditRow(_ id: UUID, pressedAt: Date) {
+        guard id == selectedEditID, plan?.edits.contains(where: { $0.id == id }) == true else { return }
+        // This click selected the row and the binding already handled it.
+        if listSelectionAt >= pressedAt.addingTimeInterval(-0.05) { return }
+        // The second click of a double-click: the first already played, and the double-click replays once.
+        if auditionStartedRecently { return }
+        select(id, audition: true)
+    }
+
+    /// A double-click on a row replays it once, unless the click that began it has just played it.
+    func replayFromDoubleClick(_ id: UUID) {
+        if auditionStartedRecently { return }
+        replay(id)
+    }
+
     func replay(_ id: UUID) {
         guard plan?.edits.contains(where: { $0.id == id }) == true else { return }
         select(id, audition: false)
@@ -2163,6 +2195,7 @@ final class MultitrackEditorModel {
     /// so the committed plan plays.
     private func playSelectedInPlan(original: Bool) {
         guard let e = selectedEdit else { return }
+        auditionStartedAt = Date()
         markAuditioned(e.id)
         stop()
         let context = auditionContext

@@ -1317,6 +1317,45 @@ struct ContentPassEditorTests {
         #expect(!played.isEnabled, "the unchecked edit stays unchecked")
     }
 
+    /// #181: a click on the row that is already selected jumps to it and plays it.
+    @Test(arguments: [true, false])
+    func clickingTheSelectedEditPlaysIt(autoPlayOnJump: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = autoPlayOnJump
+        model.settings = settings
+        model.detectContent()
+        try await waitReady(model)
+        let edit = try #require(content(model).first)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        func plays() -> Int { requests.withLock { $0.count } }
+
+        // Clicking another row: the list's binding selects it and plays it. The click is not counted twice.
+        model.noteListSelection()
+        model.select(edit.id, audition: true)
+        model.clickEditRow(edit.id, pressedAt: Date().addingTimeInterval(-0.01))
+        #expect(plays() == (autoPlayOnJump ? 1 : 0), "the click that selected the row plays once")
+
+        // A pass left the first edit selected without playing it, or the editor wants to hear it again:
+        // a later click on the selected row plays it.
+        try await Task.sleep(nanoseconds: 600_000_000)
+        model.clickEditRow(edit.id, pressedAt: Date())
+        #expect(plays() == (autoPlayOnJump ? 2 : 0), "a click on the selected row plays it again")
+
+        // The second click of a double-click, and the replay that follows it, do not play it a third time.
+        model.clickEditRow(edit.id, pressedAt: Date())
+        model.replayFromDoubleClick(edit.id)
+        #expect(plays() == (autoPlayOnJump ? 2 : 1), "a double-click plays once")
+
+        // A double-click when nothing has just played still replays it.
+        try await Task.sleep(nanoseconds: 600_000_000)
+        model.replayFromDoubleClick(edit.id)
+        #expect(plays() == (autoPlayOnJump ? 3 : 2), "a double-click replays regardless of auto-play")
+    }
+
     @Test(arguments: [false, true])
     func doubleClickingAChapterRowOrAMissingEditPlaysNothing(missing: Bool) async throws {
         let dir = try tempDir()
