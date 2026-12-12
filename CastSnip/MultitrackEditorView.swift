@@ -790,7 +790,8 @@ struct EditListView: View {
     }
 
     private func editScrollRow(_ edit: ReviewEdit) -> some View {
-        EditRow(edit: edit, model: model)
+        let warningHelp = MultitrackEditorModel.joinWarningHelp(edit)
+        return EditRow(edit: edit, model: model, warningHelp: warningHelp)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -803,7 +804,7 @@ struct EditListView: View {
                 // replays once, unless that first click already played it.
                 HStack(spacing: 0) {
                     Color.clear.frame(width: 36).allowsHitTesting(false)
-                    Color.clear
+                    let clickArea = Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) { model.replayFromDoubleClick(edit.id) }
                         .simultaneousGesture(TapGesture().onEnded {
@@ -815,6 +816,11 @@ struct EditListView: View {
                                 model.noteListSelection(edit.id)
                             }
                         })
+                    if let warningHelp {
+                        clickArea.help(warningHelp)
+                    } else {
+                        clickArea
+                    }
                 }
             }
     }
@@ -1221,6 +1227,7 @@ private struct ChipWrap: Layout {
 private struct EditRow: View {
     let edit: ReviewEdit
     let model: MultitrackEditorModel
+    let warningHelp: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Kind-colored wash. Rises as the playhead enters this edit, then fades.
     @State private var flash = 0.0
@@ -1262,10 +1269,9 @@ private struct EditRow: View {
                 Image(systemName: "flag.fill").foregroundStyle(EditPalette.color(.flaggedWord))
                     .help(edit.kind == .flaggedWord ? "Flagged word: check this spot" : "Contains a flagged word")
             }
-            if let warning = MultitrackEditorModel.joinWarningHelp(edit) {
+            if let warningHelp {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    .help(warning)
-                    .accessibilityLabel(warning)
+                    .accessibilityLabel(warningHelp)
             }
             if let d = edit.decision {
                 Image(systemName: d == .rejected ? "xmark.circle.fill" : "checkmark.circle.fill")
