@@ -587,7 +587,8 @@ final class MultitrackEditorModel {
                             || saved.log.silenceApplied == true || saved.log.tightenApplied == true
                             || !(saved.log.tightenOverrides ?? []).isEmpty
                             || saved.log.notes != nil
-                            || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 }) else { return false }
+                            || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 })
+                            || (saved.log.trackShiftFrames ?? []).contains(where: { $0 != 0 }) else { return false }
                     return restore ?? Self.askToContinue(saved.log)
                 }
                 if let saved {
@@ -717,6 +718,7 @@ final class MultitrackEditorModel {
             // Gain undo and redo can change the offsets while the pass runs.
             var result = result
             result.trackOffsetDB = current.trackOffsetDB
+            result.adoptShift(from: current)
             return result
         }, after: { model, _ in after(model) })
     }
@@ -2278,6 +2280,36 @@ final class MultitrackEditorModel {
         scheduleReviewSave()
     }
 
+    /// How late this raw track starts, in seconds. 0 means sample 0 is timeline zero.
+    func trackShiftSeconds(_ track: Int) -> Double {
+        guard let p = plan, p.sampleRate > 0 else { return 0 }
+        return Double(p.shiftFrames(track)) / p.sampleRate
+    }
+
+    /// Raw tracks can slide until the first edit. A running pass has to finish first.
+    var canNudgeTracks: Bool {
+        guard let plan, !isBusy, autoEditRun == nil else { return false }
+        return plan.allowsTrackNudge
+    }
+
+    /// Move a raw track later (positive) or earlier (negative) by `seconds`.
+    /// Earlier stops at the start of the file. One undo step.
+    func nudgeTrack(_ track: Int, by seconds: Double) {
+        setTrackShift(track, seconds: trackShiftSeconds(track) + seconds)
+    }
+
+    /// Put this raw track's sample 0 at `seconds` on the shared timeline.
+    func setTrackShift(_ track: Int, seconds: Double) {
+        guard canNudgeTracks, var p = plan, (0..<2).contains(track) else { return }
+        let frames = Int64((seconds * p.sampleRate).rounded())
+        let old = p.shiftFrames(track)
+        p.setTrackShift(track, frames)
+        guard p.shiftFrames(track) != old else { return }
+        let lane = track == 0 ? "A" : "B"
+        let direction = p.shiftFrames(track) < old ? "Earlier" : "Later"
+        setPlan(p, actionName: "Nudge Track \(lane) \(direction)")
+    }
+
     private func tick() {
         guard let player else { return }
         let source = seconds(player.position)
@@ -2325,9 +2357,10 @@ final class MultitrackEditorModel {
     func peaks(track: Int, columns: Int, start: Double, duration: Double) -> [Float] {
         guard let session, columns > 0 else { return [] }
         let bucket = max(1, Int(duration * rate / Double(columns)))
+        let shift = plan?.shiftFrames(track) ?? 0
         let movedFrom = (plan?.moves ?? []).filter { $0.track == track }.map { $0.startFrame..<$0.endFrame }
         guard collapsed else {
-            var out = session.peaks(track: track, startFrame: frame(start), bucketFrames: bucket, count: columns)
+            var out = session.peaks(track: track, startFrame: frame(start), bucketFrames: bucket, count: columns, shift: shift)
             if !movedFrom.isEmpty {   // audio that moved away is gone from here
                 for c in 0..<columns where movedFrom.contains(where: { $0.contains(frame(start) + Int64(c * bucket)) }) {
                     out[2 * c] = 0; out[2 * c + 1] = 0
@@ -2346,12 +2379,12 @@ final class MultitrackEditorModel {
             if plan.gapSegment(atOutput: o) == nil {
                 let s = frame(sourceTime(start + Double(c) * colDur))
                 if !movedFrom.contains(where: { $0.contains(s) }) {   // moved-away audio is blank
-                    let p = session.peaks(track: track, startFrame: s, bucketFrames: bucket, count: 1)
+                    let p = session.peaks(track: track, startFrame: s, bucketFrames: bucket, count: 1, shift: shift)
                     out[2 * c] = p[0]; out[2 * c + 1] = p[1]
                 }
             }
             for (m, dest) in clips where o >= dest && o < dest + m.lengthFrames {
-                let p = session.peaks(track: track, startFrame: m.startFrame + (o - dest), bucketFrames: bucket, count: 1)
+                let p = session.peaks(track: track, startFrame: m.startFrame + (o - dest), bucketFrames: bucket, count: 1, shift: shift)
                 out[2 * c] = min(out[2 * c], p[0]); out[2 * c + 1] = max(out[2 * c + 1], p[1])
             }
         }
@@ -2420,7 +2453,7 @@ final class MultitrackEditorModel {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
-                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || tightenActive
+                || notes != nil || plan.trackOffsetDB.contains(where: { $0 != 0 }) || plan.hasTrackShift || tightenActive
                 || !plan.tightenOverrides.isEmpty else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))

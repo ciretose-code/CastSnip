@@ -253,6 +253,22 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
                             coreStartFrame: Int64((p.coreStartSec * rate).rounded()), coreEndFrame: Int64((p.coreEndSec * rate).rounded()),
                             enabled: p.isEnabled, context: p.context, role: p.role, flags: p.flags)
     }
+
+    /// The same edit, `frames` later on the shared timeline (a raw-track start delay).
+    func delayed(by frames: Int64) -> ReviewEdit {
+        guard frames != 0 else { return self }
+        var edit = self
+        edit.startFrame += frames
+        edit.endFrame += frames
+        if var proposal = edit.proposal {
+            proposal.startFrame += frames
+            proposal.endFrame += frames
+            if let core = proposal.coreStartFrame { proposal.coreStartFrame = core + frames }
+            if let core = proposal.coreEndFrame { proposal.coreEndFrame = core + frames }
+            edit.proposal = proposal
+        }
+        return edit
+    }
 }
 
 /// The editing document: raw sources plus independent edit layers.
@@ -283,6 +299,11 @@ public struct EditPlan: Codable, Sendable {
     public var trackOffsetDB: [Double] = [0, 0]
     /// The offsets the editor offers (whole dB).
     public static let trackOffsetRangeDB: ClosedRange<Double> = -24...24
+    /// How far each file's sample 0 sits after timeline frame 0. 0 means the file starts
+    /// at the shared zero (sample 0 of each file). Positive delays that whole raw track.
+    public var trackShiftFrames: [Int64] = [0, 0]
+    /// How late a raw track may start, in seconds.
+    public static let trackShiftRangeSeconds: ClosedRange<Double> = 0...180
 
     /// Leveling gain of track `t` (a missing entry is 0 dB).
     public func levelGainDB(_ t: Int) -> Double { trackGainDB.indices.contains(t) ? trackGainDB[t] : 0 }
@@ -301,6 +322,48 @@ public struct EditPlan: Codable, Sendable {
         trackOffsetDB = offsets
     }
 
+    /// Start delay of track `t` in frames (a missing or negative entry is 0).
+    public func shiftFrames(_ t: Int) -> Int64 {
+        guard trackShiftFrames.indices.contains(t) else { return 0 }
+        return max(0, trackShiftFrames[t])
+    }
+
+    /// True when either raw track starts after timeline zero.
+    public var hasTrackShift: Bool { (0..<2).contains { shiftFrames($0) != 0 } }
+
+    /// The raw tracks can slide until the first edit, silence pass, tighten, chapter, gap, or move.
+    public var allowsTrackNudge: Bool {
+        silenceMutes.isEmpty && tightenCuts.isEmpty && tightenOverrides.isEmpty
+            && edits.isEmpty && deletedEdits.isEmpty && gaps.isEmpty && moves.isEmpty
+            && chapters.isEmpty
+    }
+
+    /// Delay track `t` so its sample 0 lands at `frames` on the shared timeline.
+    /// Grows or shrinks `totalFrames` to cover both files. Does not move existing edits.
+    public mutating func setTrackShift(_ t: Int, _ frames: Int64) {
+        guard (0..<2).contains(t), sources.count >= 2, sampleRate > 0 else { return }
+        let cap = Int64((Self.trackShiftRangeSeconds.upperBound * sampleRate).rounded())
+        var shifts = (0..<2).map { shiftFrames($0) }
+        let clamped = min(max(0, frames), cap)
+        guard clamped != shifts[t] else { return }
+        shifts[t] = clamped
+        trackShiftFrames = shifts
+        totalFrames = zip(sources.prefix(2), shifts).map { $0.0.frames + $0.1 }.max() ?? totalFrames
+        updateSegments()
+    }
+
+    /// Keep a start delay a pass might have dropped, and the timeline length that goes with it.
+    public mutating func adoptShift(from other: EditPlan) {
+        let shifts = (0..<2).map { other.shiftFrames($0) }
+        guard shifts != (0..<2).map({ shiftFrames($0) }) else { return }
+        trackShiftFrames = shifts
+        guard sources.count >= 2 else { return }
+        let span = zip(sources.prefix(2), shifts).map { $0.0.frames + $0.1 }.max() ?? totalFrames
+        guard totalFrames != span else { return }
+        totalFrames = span
+        updateSegments()
+    }
+
     public init(sources: [SourceInfo], settings: AutoEditSettings, totalFrames: Int64) {
         self.sources = sources; self.settings = settings; self.totalFrames = totalFrames
         updateSegments()
@@ -308,7 +371,7 @@ public struct EditPlan: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case sources, settings, modelID, silenceMutes, tightenCuts, tightenOverrides, edits, gaps, moves, deletedEdits, chapters,
-             segments, totalFrames, trackGainDB, trackOffsetDB
+             segments, totalFrames, trackGainDB, trackOffsetDB, trackShiftFrames
     }
 
     /// Missing offsets default to 0 dB. Decoded offsets are clamped to the track offset range.
@@ -330,6 +393,9 @@ public struct EditPlan: Codable, Sendable {
         trackGainDB = try c.decode([Double].self, forKey: .trackGainDB)
         let offsets = try c.decodeIfPresent([Double].self, forKey: .trackOffsetDB) ?? []
         for t in offsets.indices.prefix(2) { setOffsetDB(t, offsets[t]) }
+        let shifts = try c.decodeIfPresent([Int64].self, forKey: .trackShiftFrames) ?? []
+        trackShiftFrames = [0, 0]
+        for t in shifts.indices.prefix(2) { trackShiftFrames[t] = max(0, shifts[t]) }
     }
 
     public var sampleRate: Double { sources[0].sampleRate }
@@ -508,6 +574,7 @@ public final class AutoEditSession: @unchecked Sendable {
         return rawPlan(settings)
     }
 
+    /// A raw plan. Timeline frame 0 is sample 0 of each file; `totalFrames` is the longer file.
     func rawPlan(_ settings: AutoEditSettings) -> EditPlan {
         var p = EditPlan(sources: sources, settings: settings, totalFrames: Int64(audio.map(\.samples.count).max()!))
         p.trackGainDB = settings.levelTracks ? levelGainsDB(settings) : [0, 0]
@@ -525,6 +592,8 @@ public final class AutoEditSession: @unchecked Sendable {
         var p = rawPlan(settings)
         let offsets = log.trackOffsetDB ?? []
         for t in 0..<2 { p.setOffsetDB(t, offsets.indices.contains(t) ? offsets[t] : 0) }
+        let shifts = log.trackShiftFrames ?? []
+        for t in 0..<2 where shifts.indices.contains(t) { p.setTrackShift(t, shifts[t]) }
         p.modelID = log.modelID
         if log.silenceApplied ?? true { p = removeSilence(p) }
         let restored = log.restoredEdits(sampleRate: p.sampleRate)
@@ -569,7 +638,7 @@ public final class AutoEditSession: @unchecked Sendable {
     /// Remove Silence: replaces the silence layer using `plan.settings`.
     public func removeSilence(_ plan: EditPlan) -> EditPlan {
         var p = plan
-        p.silenceMutes = stripSilence(plan.settings)
+        p.silenceMutes = stripSilence(plan.settings, shifts: (0..<2).map { plan.shiftFrames($0) })
         p.updateSegments()
         return p
     }
@@ -617,8 +686,20 @@ public final class AutoEditSession: @unchecked Sendable {
         timing.detection = Date().timeIntervalSince(t0); t0 = Date()
         let rules = EditRules(edges: m.edges, tAuto: m.tiers.tAuto, speechClass: model.speechClass)
         let fillers = events.map { e in
-            rules.plan(e, samples: audio[e.track].samples, rate: audio[e.track].sampleRate,
-                       own: classes[e.track], other: classes[1 - e.track])
+            let shift = plan.shiftFrames(e.track), otherShift = plan.shiftFrames(1 - e.track)
+            let rate = audio[e.track].sampleRate
+            guard shift != 0 || otherShift != 0 else {
+                return rules.plan(e, samples: audio[e.track].samples, rate: rate,
+                                  own: classes[e.track], other: classes[1 - e.track])
+            }
+            var aligned = e
+            aligned.startSec += Double(shift) / rate
+            aligned.endSec += Double(shift) / rate
+            return rules.plan(aligned,
+                              samples: Self.pad(audio[e.track].samples, by: Int(shift)),
+                              rate: rate,
+                              own: Self.pad(classes[e.track], by: Self.classPad(shift, rate: rate)),
+                              other: Self.pad(classes[1 - e.track], by: Self.classPad(otherShift, rate: rate)))
         }
         timing.edits = Date().timeIntervalSince(t0)
         progress(1)
@@ -653,7 +734,9 @@ public final class AutoEditSession: @unchecked Sendable {
         let other = 1 - track
         let rate = plan.sampleRate
         let w = Int64(window(rate))
-        let rms = binRMS(other, mutes: plan.mutes)
+        let rms = plan.hasTrackShift
+            ? binRMS(other, mutes: plan.mutes, shift: plan.shiftFrames(other), timelineFrames: Int(plan.totalFrames))
+            : binRMS(other, mutes: plan.mutes)
         let threshold = pow(10, plan.settings.silenceThresholdDB[other] / 20)
         let quietBins = Int((0.15 * rate).rounded()) / Int(w)
         let selection = Int(start / w)..<min(rms.count, Int(end / w) + 1)
@@ -713,8 +796,26 @@ public final class AutoEditSession: @unchecked Sendable {
 
     func window(_ rate: Double) -> Int { max(1, Int((0.01 * rate).rounded())) }
 
+    /// Leading zeros so a delayed track's file samples line up with timeline time.
+    private static func pad(_ values: [Float], by count: Int) -> [Float] {
+        guard count > 0 else { return values }
+        return [Float](repeating: 0, count: count) + values
+    }
+
+    private static func pad(_ values: [UInt8], by count: Int) -> [UInt8] {
+        guard count > 0 else { return values }
+        return [UInt8](repeating: 0, count: count) + values
+    }
+
+    /// Class frames (100 fps) of silence in front of a delayed track.
+    private static func classPad(_ shift: Int64, rate: Double) -> Int {
+        guard shift > 0, rate > 0 else { return 0 }
+        return max(0, pyRound(Double(shift) / rate * Double(EditRules.fps)))
+    }
+
     /// Quiet ranges per track (RMS per 10 ms window <= threshold, >= minimum length) -> mutes.
-    func stripSilence(_ s: AutoEditSettings) -> [Mute] {
+    /// `shifts` places those file-time ranges on the shared timeline.
+    func stripSilence(_ s: AutoEditSettings, shifts: [Int64] = [0, 0]) -> [Mute] {
         var mutes: [Mute] = []
         for t in 0..<2 {
             let rate = audio[t].sampleRate
@@ -732,7 +833,8 @@ public final class AutoEditSession: @unchecked Sendable {
                     // No hold at the very start / preroll at the very end of the file.
                     let ms = a == 0 ? a : a + hold, me = end >= trackEnd ? end : end - preroll
                     if me > ms {
-                        mutes.append(Mute(track: t, startFrame: ms, endFrame: me, fadeFrames: fade, kind: "silence"))
+                        let shift = shifts.indices.contains(t) ? max(0, shifts[t]) : 0
+                        mutes.append(Mute(track: t, startFrame: ms + shift, endFrame: me + shift, fadeFrames: fade, kind: "silence"))
                     }
                 }
                 runStart = nil
@@ -747,10 +849,13 @@ public final class AutoEditSession: @unchecked Sendable {
     }
 
     /// 10 ms RMS of a track after applying `mutes` (only that track's mutes are used).
-    func binRMS(_ t: Int, mutes: [Mute], bins: Range<Int>? = nil) -> [Double] {
+    /// With `shift` / `timelineFrames`, bin 0 is timeline frame 0 and file sample 0 is at `shift`.
+    func binRMS(_ t: Int, mutes: [Mute], bins: Range<Int>? = nil, shift: Int64 = 0, timelineFrames: Int? = nil) -> [Double] {
         let x = audio[t].samples
         let w = window(audio[t].sampleRate)
-        let n = (x.count + w - 1) / w
+        let onTimeline = shift != 0 || timelineFrames != nil
+        let length = onTimeline ? (timelineFrames ?? x.count) : x.count
+        let n = (length + w - 1) / w
         let first = bins?.lowerBound ?? 0, last = min(n, bins?.upperBound ?? n)
         guard first < last else { return [] }
         let lo = Int64(first * w), hi = Int64(last * w)
@@ -758,8 +863,11 @@ public final class AutoEditSession: @unchecked Sendable {
             .sorted { $0.startFrame < $1.startFrame }
         var out = [Double](repeating: 0, count: last - first)
         var mi = 0
+        let delay = Int(shift)
         for b in first..<last {
-            let s = b * w, e = min(x.count, s + w)
+            let s = b * w
+            let e = onTimeline ? min(length, s + w) : min(x.count, s + w)
+            guard e > s else { continue }
             while mi < mine.count && mine[mi].endFrame <= Int64(s) { mi += 1 }
             var energy = 0.0  // Double, like the native scan
             if mi < mine.count && mine[mi].startFrame < Int64(e) {
@@ -767,11 +875,18 @@ public final class AutoEditSession: @unchecked Sendable {
                     var g: Float = 1
                     var j = mi
                     while j < mine.count && mine[j].startFrame <= Int64(i) { g = min(g, mine[j].gain(Int64(i))); j += 1 }
-                    let v = Double(x[i]) * Double(g)
+                    let file = i - delay
+                    let sample = (file >= 0 && file < x.count) ? Double(x[file]) : 0
+                    let v = sample * Double(g)
                     energy += v * v
                 }
             } else {
-                for i in s..<e { energy += Double(x[i]) * Double(x[i]) }
+                for i in s..<e {
+                    let file = i - delay
+                    guard file >= 0, file < x.count else { continue }
+                    let v = Double(x[file])
+                    energy += v * v
+                }
             }
             out[b - first] = (energy / Double(e - s)).squareRoot()
         }
@@ -792,7 +907,12 @@ public final class AutoEditSession: @unchecked Sendable {
 
     /// Tighten's RMS on the frame-zero grid. Samples past the end of either track are quiet.
     func tightenRMS(_ plan: EditPlan, mutes: [Mute], bins: Range<Int>) -> [[Double]] {
-        var r = (0..<2).map { binRMS($0, mutes: mutes, bins: bins) }
+        let shifted = plan.hasTrackShift
+        var r = (0..<2).map { t in
+            shifted
+                ? binRMS(t, mutes: mutes, bins: bins, shift: plan.shiftFrames(t), timelineFrames: Int(plan.totalFrames))
+                : binRMS(t, mutes: mutes, bins: bins)
+        }
         let w = Int64(window(plan.sampleRate))
         let firstFrame = Int64(bins.lowerBound) * w
         // moved clips make their destination non-silent (unless they sit in an inserted gap)
@@ -808,8 +928,8 @@ public final class AutoEditSession: @unchecked Sendable {
                 let binEnd = (Int64(b) + 1) * w - destStart
                 var e = 0.0
                 while i < min(end, binEnd) {
-                    let f = Int(m.startFrame + i)
-                    if f < x.count { let v = Double(x[f]) * Double(m.envelope(i)); e += v * v }
+                    let f = Int(m.startFrame + i) - Int(plan.shiftFrames(m.track))
+                    if f >= 0 && f < x.count { let v = Double(x[f]) * Double(m.envelope(i)); e += v * v }
                     i += 1
                 }
                 let index = b - bins.lowerBound
@@ -826,7 +946,9 @@ public final class AutoEditSession: @unchecked Sendable {
     /// Shared pause cuts where both tracks (after mutes) stay quiet long enough.
     func tightenCuts(_ plan: EditPlan) -> [Cut] {
         let w = window(plan.sampleRate)
-        let frames = max(audio[0].samples.count, audio[1].samples.count)
+        let frames = plan.hasTrackShift
+            ? Int(plan.totalFrames)
+            : max(audio[0].samples.count, audio[1].samples.count)
         let n = (frames + w - 1) / w
         let r = tightenRMS(plan, mutes: plan.mutes, bins: 0..<n)
         let threshold = pow(10, plan.settings.tightenThresholdDB / 20)
@@ -849,16 +971,19 @@ public final class AutoEditSession: @unchecked Sendable {
 
     /// Min/max envelope of a track: `count` buckets of `bucketFrames` from `startFrame`,
     /// interleaved [min0, max0, min1, max1, ...].
-    public func peaks(track: Int, startFrame: Int64, bucketFrames: Int, count: Int) -> [Float] {
+    public func peaks(track: Int, startFrame: Int64, bucketFrames: Int, count: Int, shift: Int64 = 0) -> [Float] {
         let x = audio[track].samples
         var out = [Float](repeating: 0, count: 2 * count)
+        let delay = Int(shift)
         for b in 0..<count {
-            let s = Int(startFrame) + b * bucketFrames
-            guard s >= 0, s < x.count else { continue }
+            let s = Int(startFrame) + b * bucketFrames - delay
+            guard s < x.count else { continue }
+            let from = max(0, s)
             let e = min(x.count, s + bucketFrames)
+            guard from < e else { continue }
             var lo: Float = 0, hi: Float = 0
-            let stride = max(1, (e - s) / 256)   // cap work per bucket when zoomed far out
-            var i = s
+            let stride = max(1, (e - from) / 256)   // cap work per bucket when zoomed far out
+            var i = from
             while i < e { let v = x[i]; lo = min(lo, v); hi = max(hi, v); i += stride }
             out[2 * b] = lo; out[2 * b + 1] = hi
         }
@@ -884,6 +1009,7 @@ public final class AutoEditSession: @unchecked Sendable {
         let mutes: [Mute]
         let segments: [Segment]
         let clips: [(move: Move, dest: Int64)]
+        let shift: Int64
 
         init(_ samples: [Float], track t: Int, plan: EditPlan) {
             x = samples
@@ -893,6 +1019,7 @@ public final class AutoEditSession: @unchecked Sendable {
             gain = plan.trackGains[t]
             segments = plan.segments
             clips = plan.moves.filter { $0.track == t }.map { ($0, plan.destination($0)) }
+            shift = plan.shiftFrames(t)
         }
 
         /// Writes `outRange` into `y` (`y.count == outRange.count`); every frame is written.
@@ -906,7 +1033,8 @@ public final class AutoEditSession: @unchecked Sendable {
                 mi = 0
                 for o in from..<to {
                     let f = s.sourceStart + (o - s.outputStart)
-                    var v: Float = f < Int64(x.count) ? x[Int(f)] * gain : 0
+                    let file = f - shift
+                    var v: Float = (file >= 0 && file < Int64(x.count)) ? x[Int(file)] * gain : 0
                     while mi < mutes.count && mutes[mi].endFrame <= f { mi += 1 }
                     var j = mi
                     var g: Float = 1
@@ -926,7 +1054,9 @@ public final class AutoEditSession: @unchecked Sendable {
                 let a = max(dest, outRange.lowerBound), b = min(dest + m.lengthFrames, outRange.upperBound)
                 guard b > a else { continue }
                 for o in a..<b {
-                    let i = o - dest, f = Int(m.startFrame + i)
+                    let i = o - dest, file = m.startFrame + i - shift
+                    guard file >= 0 else { continue }
+                    let f = Int(file)
                     guard f < x.count else { break }
                     y[Int(o - outRange.lowerBound)] += x[f] * gain * m.envelope(i)
                 }

@@ -20,6 +20,7 @@ struct TrackLanesView: View {
 
     private let gutterWidth: CGFloat = 46
     @State private var gainPopoverTrack: Int?
+    @State private var shiftPopoverTrack: Int?
 
     var body: some View {
         GeometryReader { geo in
@@ -79,6 +80,17 @@ struct TrackLanesView: View {
                     .popover(isPresented: Binding(get: { gainPopoverTrack == t },
                                                   set: { if !$0 { gainPopoverTrack = nil } }),
                              arrowEdge: .trailing) { gainPopover(t) }
+                    let shift = model.trackShiftSeconds(t)
+                    Button { shiftPopoverTrack = t } label: {
+                        Text(Self.shiftLabel(shift)).font(.system(size: 9)).monospacedDigit()
+                            .foregroundStyle(shift == 0 ? Color.secondary : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.plan == nil || model.isBusy)
+                    .help(shiftHelp(t, seconds: shift))
+                    .popover(isPresented: Binding(get: { shiftPopoverTrack == t },
+                                                  set: { if !$0 { shiftPopoverTrack = nil } }),
+                             arrowEdge: .trailing) { shiftPopover(t) }
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: laneHeight)
@@ -115,6 +127,48 @@ struct TrackLanesView: View {
         .disabled(model.plan == nil || model.isBusy)
         .padding(12)
         .frame(width: 250)
+    }
+
+    /// Compact gutter label for a track's start delay.
+    static func shiftLabel(_ seconds: Double) -> String {
+        abs(seconds) < 0.05 ? "0s" : String(format: "%+.1fs", seconds)
+    }
+
+    private func shiftHelp(_ t: Int, seconds: Double) -> String {
+        let where_ = seconds == 0 ? "at the start of its file" : "\(Self.shiftLabel(seconds)) after the start of its file"
+        return "Track \(laneLabels[t]) starts \(where_). Slide the raw track so a clap lines up. Only before any edits."
+    }
+
+    /// Slide one raw track earlier or later so the two recordings share a clap.
+    private func shiftPopover(_ t: Int) -> some View {
+        let seconds = model.trackShiftSeconds(t)
+        let can = model.canNudgeTracks
+        let atStart = seconds < 0.05
+        let atCap = seconds >= EditPlan.trackShiftRangeSeconds.upperBound - 0.05
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Track \(laneLabels[t]) start").font(.headline)
+            Text(atStart ? "Starts with the file" : "Starts \(Self.shiftLabel(seconds)) later")
+                .monospacedDigit()
+            HStack {
+                Button("Earlier 1 s") { model.nudgeTrack(t, by: -1) }
+                    .disabled(!can || seconds < 1)
+                Button("Earlier 0.1 s") { model.nudgeTrack(t, by: -0.1) }
+                    .disabled(!can || atStart)
+                Button("Later 0.1 s") { model.nudgeTrack(t, by: 0.1) }
+                    .disabled(!can || atCap)
+                Button("Later 1 s") { model.nudgeTrack(t, by: 1) }
+                    .disabled(!can || seconds > EditPlan.trackShiftRangeSeconds.upperBound - 1)
+            }
+            .controlSize(.small)
+            Button("Reset to the file start") { model.setTrackShift(t, seconds: 0) }
+                .disabled(!can || atStart)
+            Text(can
+                 ? "Later moves this whole raw track right, so its clap can meet the other host. Earlier moves it left and stops at the start of the file. To bring the other host forward, nudge that track later. Heard in playback and in the export. Available until the first edit."
+                 : "This start was set on the raw tracks. Clear the edits before sliding a track again.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(width: 280)
     }
 
     private func x(_ t: Double, _ width: CGFloat) -> CGFloat {
