@@ -126,6 +126,7 @@ struct CastSnipApp: App {
             rootView
                 .environment(podcastAudioFile)
                 .environment(workspace)
+                .environment(ChapterArtModel.shared)
                 .environment(\.openPodcast, requestOpen(url:))
                 .environment(\.openPodcastPanel, requestOpenFromPanel)
                 .environment(\.documentActions, documentActions)

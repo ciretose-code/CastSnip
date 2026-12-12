@@ -21,7 +21,7 @@ import UniformTypeIdentifiers
 
 struct ChapterArtStrip: View {
     let request: ChapterArtRequest
-    var model: ChapterArtModel = .shared
+    @Environment(ChapterArtModel.self) private var model
     /// Whether the chapter's picture now is this kept file (a candidate's square, fitted or hand-cropped JPEG).
     let isCurrent: (URL) -> Bool
     /// The picked image (already kept on disk at `url`) for the chapter.
@@ -243,10 +243,10 @@ struct ChapterArtStrip: View {
 /// topic's links. Picking sets the chapter image (undoable), as choosing a file does.
 struct ChapterArtSection: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(ChapterArtModel.self) private var model
     @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
     let titles: ChapterTitlesModel
-    var model: ChapterArtModel = .shared
 
     private var request: ChapterArtRequest {
         let ranges = ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
@@ -258,7 +258,7 @@ struct ChapterArtSection: View {
 
     var body: some View {
         Section {
-            ChapterArtStrip(request: request, model: model, isCurrent: { url in
+            ChapterArtStrip(request: request, isCurrent: { url in
                 guard let p = model.pickedImages[chapter.id], let image = chapter.image else { return false }
                 return p.image === image && p.url == url
             }, onPick: { c, url, image in
@@ -296,7 +296,7 @@ struct ChapterArtEditorSection: View {
     let model: MultitrackEditorModel
     /// The title as typed so far (for prompts and labels).
     let title: String
-    var art: ChapterArtModel = .shared
+    @Environment(ChapterArtModel.self) private var art
 
     private var request: ChapterArtRequest {
         let topic = model.topic(for: mark)
@@ -321,7 +321,7 @@ struct ChapterArtEditorSection: View {
                     .padding(.top, 18)
                     .help("This chapter's art (goes into the mix)")
             }
-            ChapterArtStrip(request: request, model: art, isCurrent: { url in
+            ChapterArtStrip(request: request, isCurrent: { url in
                 mark.artPath == url.path
             }, onPick: { c, url, _ in
                 model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)

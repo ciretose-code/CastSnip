@@ -119,6 +119,8 @@ final class EditorSession {
     var showAutofillBrowser = false
     /// Read by the menus so they refresh when the episode changes.
     var menuToken = 0
+    /// This window's chapter-art strips and page snapshotter. Cache and settings stay app-wide.
+    @ObservationIgnored let chapterArt = ChapterArtModel.windowFinder()
 
     @ObservationIgnored weak var window: NSWindow?
     @ObservationIgnored var closeGate: WindowCloseGate?
@@ -562,6 +564,7 @@ struct MacEpisodeWindow: View {
         ContentView()
             .environment(session.audioFile)
             .environment(session.workspace)
+            .environment(session.chapterArt)
             .environment(\.openPodcast, { MacWindowHub.shared.open($0, in: session) })
             .environment(\.openPodcastPanel, { session.requestOpenFromPanel() })
             .environment(\.documentActions, session.documentActions)
