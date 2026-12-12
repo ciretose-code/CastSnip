@@ -632,7 +632,23 @@ final class MultitrackEditorModel {
         scheduleTopicMatch()
     }
 
+    /// Undo or Redo that arrived while a pass was running. The pass installs the plan it started
+    /// from, so applying these now would be overwritten; they run once the pass is done.
+    private var deferredRestores: [(plan: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?)] = []
+
+    /// Apply the Undo or Redo steps that waited for a pass, in the order they were asked.
+    func applyDeferredRestores() {
+        guard !isBusy, !deferredRestores.isEmpty else { return }
+        let waiting = deferredRestores
+        deferredRestores = []
+        for step in waiting { restore(step.plan, tightenActive: step.tightenActive, lastTighten: step.lastTighten) }
+    }
+
     private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
+        if isBusy {
+            deferredRestores.append((old, tightenActive, lastTighten))
+            return
+        }
         // Undo changes the plan the results card describes, so the card closes first.
         dismissAutoEditOverlay()
         let current = plan
@@ -714,11 +730,13 @@ final class MultitrackEditorModel {
                     // Flag words before `after` snapshots the plan for the Auto Edit card.
                     self.autoFlagIfNeeded()
                     after(self, result)
+                    self.applyDeferredRestores()
                 }
             } catch {
                 await MainActor.run {
                     let message = "\(error)"
                     self.status = .failed(message)
+                    self.applyDeferredRestores()
                     if var run = self.autoEditRun {
                         run.phase = .failed(message)
                         self.autoEditRun = run
@@ -2422,26 +2440,5 @@ final class MultitrackEditorModel {
                 await MainActor.run { self.status = .failed("\(error)") }
             }
         }
-    }
-}
-
-
-/// An undo manager that refuses Undo and Redo while `isLocked` says a pass is running.
-/// A pass installs the plan it started from, so an undo made meanwhile would be put back.
-/// The refused step stays on its stack and works once the pass is done.
-final class PassLockUndoManager: UndoManager {
-    var isLocked: () -> Bool = { false }
-
-    override var canUndo: Bool { !isLocked() && super.canUndo }
-    override var canRedo: Bool { !isLocked() && super.canRedo }
-
-    override func undo() {
-        guard !isLocked() else { return }
-        super.undo()
-    }
-
-    override func redo() {
-        guard !isLocked() else { return }
-        super.redo()
     }
 }

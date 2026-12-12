@@ -124,12 +124,6 @@ final class EditorSession {
 
     @ObservationIgnored weak var window: NSWindow?
     @ObservationIgnored var closeGate: WindowCloseGate?
-    /// This window's undo manager. It refuses Undo and Redo while an editor pass runs.
-    @ObservationIgnored lazy var undoLock: PassLockUndoManager = {
-        let manager = PassLockUndoManager()
-        manager.isLocked = { [weak self] in self?.workspace.multitrack?.isBusy ?? false }
-        return manager
-    }()
     @ObservationIgnored private let logger = Logger(subsystem: "com.castsnip", category: "App")
 
     var isOccupied: Bool {
@@ -517,10 +511,6 @@ final class WindowCloseGate: NSObject, NSWindowDelegate {
         self.forward = forward
     }
 
-    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
-        session?.undoLock
-    }
-
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard session?.allowWindowToClose() ?? true else { return false }
         if let forward, forward.responds(to: #selector(NSWindowDelegate.windowShouldClose(_:))) {
@@ -589,8 +579,6 @@ struct MacEpisodeWindow: View {
                     let gate = WindowCloseGate(session: session, forward: window.delegate)
                     session.closeGate = gate
                     window.delegate = gate
-                    // An editor opened before the gate took over registers on the new manager too.
-                    session.workspace.multitrack?.undoManager = window.undoManager
                 }
                 guard session.window !== window else { return }
                 session.window = window

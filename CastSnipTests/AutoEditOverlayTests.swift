@@ -105,40 +105,47 @@ struct AutoEditOverlayTests {
     }
 }
 
-/// #164: Undo and Redo wait while a pass runs, and the step is still there afterwards.
+/// #164: an Undo that arrives while a pass runs waits for the pass instead of being overwritten.
 @MainActor
-struct PassLockUndoManagerTests {
-    private final class Counter { var value = 0 }
+struct UndoDuringPassTests {
+    @Test func undoWaitsForTheRunningPass() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("undo-pass-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 8)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone, rate: rate, to: b)
+        let model = MultitrackEditorModel()
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        model.matchesTopicsAutomatically = false
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<400 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready)
 
-    @Test func refusedUndoStaysAvailableAfterThePass() {
-        let undo = PassLockUndoManager()
+        let undo = UndoManager()
         undo.groupsByEvent = false
-        let counter = Counter()
-        counter.value = 1
+        model.undoManager = undo
+        let before = try #require(model.plan)
+        var edited = before
+        edited.silenceMutes = [Mute(track: 0, startFrame: 1000, endFrame: 4000, fadeFrames: 0, kind: "silence")]
         undo.beginUndoGrouping()
-        undo.registerUndo(withTarget: counter) { [unowned undo] c in
-            c.value = 0
-            undo.registerUndo(withTarget: c) { $0.value = 1 }   // what Undo leaves for Redo
-        }
+        model.editsChanged(edited, actionName: "Test Edit")
         undo.endUndoGrouping()
+        #expect(model.plan?.silenceMutes.count == 1)
 
-        var running = true
-        undo.isLocked = { running }
-        #expect(!undo.canUndo, "the menu item is off while a pass runs")
+        model.status = .busy("A pass is running…")
         undo.undo()
-        #expect(counter.value == 1, "an undo during the pass changes nothing")
+        #expect(model.plan?.silenceMutes.count == 1, "the undo does not touch the plan under a running pass")
 
-        running = false
-        #expect(undo.canUndo, "the refused step is still on the stack")
-        undo.undo()
-        #expect(counter.value == 0)
-        #expect(undo.canRedo)
-
-        running = true
-        #expect(!undo.canRedo)
-        undo.redo()
-        #expect(counter.value == 0, "redo waits too")
-        running = false
-        #expect(undo.canRedo)
+        model.status = .ready
+        undo.beginUndoGrouping()
+        model.applyDeferredRestores()
+        undo.endUndoGrouping()
+        #expect(model.plan?.silenceMutes.isEmpty == true, "the undo runs when the pass is done")
     }
 }
