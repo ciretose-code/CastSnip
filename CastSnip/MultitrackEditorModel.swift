@@ -639,6 +639,8 @@ final class MultitrackEditorModel {
     @ObservationIgnored private var restoredDuringPass = false
 
     private func restore(_ old: EditPlan, tightenActive: Bool, lastTighten: TightenInputs?) {
+        // Import, export and the other busy states hold a plan of their own. Undo waits them out.
+        if isBusy && !passRunning { return }
         if passRunning { restoredDuringPass = true }
         // Undo changes the plan the results card describes, so the card closes first.
         dismissAutoEditOverlay()
@@ -715,16 +717,7 @@ final class MultitrackEditorModel {
             do {
                 let result = try await work()
                 await MainActor.run {
-                    self.passRunning = false
-                    if self.restoredDuringPass {
-                        // The editor undid or redid while this ran. The Undo stands; the pass is dropped.
-                        self.restoredDuringPass = false
-                        self.status = .ready
-                        self.lastAction = "\(actionName) canceled by Undo"
-                        self.autoEditRun = nil
-                        self.autoEditStarted = nil
-                        return
-                    }
+                    if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
                         self.setPlan(apply(current, result), actionName: actionName)
                     }
@@ -736,8 +729,7 @@ final class MultitrackEditorModel {
                 }
             } catch {
                 await MainActor.run {
-                    self.passRunning = false
-                    self.restoredDuringPass = false
+                    if self.dropPassForUndo(actionName) { return }
                     let message = "\(error)"
                     self.status = .failed(message)
                     if var run = self.autoEditRun {
@@ -747,6 +739,20 @@ final class MultitrackEditorModel {
                 }
             }
         }
+    }
+
+    /// The pass is over. If the editor undid or redid while it ran, the Undo stands and the pass is
+    /// dropped, whether it finished or failed. Returns true when it was dropped.
+    private func dropPassForUndo(_ actionName: String) -> Bool {
+        passRunning = false
+        guard restoredDuringPass else { return false }
+        restoredDuringPass = false
+        status = .ready
+        lastAction = "\(actionName) canceled by Undo"
+        autoEditRun = nil
+        autoEditStarted = nil
+        autoFlagIfNeeded()
+        return true
     }
 
     func removeSilence() {
