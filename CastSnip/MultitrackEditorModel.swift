@@ -149,9 +149,17 @@ final class MultitrackEditorModel {
         return displayTime(playhead)
     }
     private(set) var isPlaying = false
-    /// The listed edit at or nearest the playhead during playback. Changes only when
-    /// that edit changes and clears when playback stops.
+    /// The listed edit at or nearest the playhead during playback, and after a
+    /// click that places the playhead while paused. Changes only when that edit
+    /// changes, and clears when playback stops.
     private(set) var playheadEditID: UUID?
+    /// Bumps on each paused playhead placement so the edits list scrolls there
+    /// again even when the nearest edit did not change.
+    private(set) var pausedPlayheadRevision = 0
+    /// The followed edit once the playhead is inside its range. Nil in the gap
+    /// before that timestamp, during a chapter audition, and after playback stops.
+    /// Changes when the playhead enters or leaves that edit so the row can flash.
+    private(set) var passingEditID: UUID?
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
     private var playbackAudition: PlaybackAudition?
@@ -1768,12 +1776,39 @@ final class MultitrackEditorModel {
         return edits.min { (distance($0), $0.startFrame) < (distance($1), $1.startFrame) }?.id
     }
 
+    /// The followed edit, once the playhead has reached its timestamp. The end
+    /// frame is excluded: the playhead has left that edit. Nil while still in the
+    /// gap before it, or when the followed edit is not in the list.
+    static func editUnderPlayhead(in edits: [ReviewEdit], at frame: Int64, following: UUID?) -> UUID? {
+        guard let following, let edit = edits.first(where: { $0.id == following }),
+              frame >= edit.startFrame && frame < edit.endFrame else { return nil }
+        return following
+    }
+
     /// Assign only when the followed edit changes so the list scrolls once per edit.
     func updatePlayheadEdit() {
         guard isPlaying else { return }
-        if case .chapter = playbackAudition { return }
+        if case .chapter = playbackAudition {
+            refreshPassingEdit()
+            return
+        }
         let id = Self.editToFollow(in: visibleEdits, at: frame(playhead), audition: playbackAudition)
         if id != playheadEditID { playheadEditID = id }
+        refreshPassingEdit()
+    }
+
+    /// The flash target, checked every playback tick so a short edit still lights
+    /// up when the playhead enters it. The row to keep in view stays on the slower
+    /// `playheadEditID` cadence.
+    private func refreshPassingEdit() {
+        guard isPlaying else { return }
+        let passing: UUID?
+        if case .chapter = playbackAudition {
+            passing = nil
+        } else {
+            passing = Self.editUnderPlayhead(in: visibleEdits, at: frame(playhead), following: playheadEditID)
+        }
+        if passing != passingEditID { passingEditID = passing }
     }
 
     func select(_ id: UUID?, audition: Bool) {
@@ -1885,6 +1920,7 @@ final class MultitrackEditorModel {
         playbackAudition = audition
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
+        if passingEditID != nil { passingEditID = nil }
         isPlaying = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -1905,6 +1941,7 @@ final class MultitrackEditorModel {
         playbackAudition = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
+        if passingEditID != nil { passingEditID = nil }
     }
 
     /// Solo wins over mute (as in a DAW): solo A plays only A, even if A is muted.
@@ -1965,8 +2002,10 @@ final class MultitrackEditorModel {
         let d = displayPlayhead
         viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: d, viewportDuration: viewDuration)
         // Check which edit to keep in view about four times per second.
+        // The flash updates every tick, so it starts as the playhead enters the row.
         if playheadEditCountdown > 0 {
             playheadEditCountdown -= 1
+            refreshPassingEdit()
         } else {
             playheadEditCountdown = 7
             updatePlayheadEdit()
@@ -1975,7 +2014,18 @@ final class MultitrackEditorModel {
 
     func seek(to t: Double) {
         playhead = min(max(0, t), duration)
-        if isPlaying { player?.seek(to: frame(playhead)) }
+        if isPlaying {
+            player?.seek(to: frame(playhead))
+            updatePlayheadEdit()
+            return
+        }
+        // Paused: a click on the ruler or an empty stretch still brings the edit
+        // at that time into the list. Clicking an edit also seeks, and lands on
+        // the same row the click selected.
+        let id = Self.editToFollow(in: visibleEdits, at: frame(playhead))
+        if id != playheadEditID { playheadEditID = id }
+        if passingEditID != nil { passingEditID = nil }
+        pausedPlayheadRevision &+= 1
     }
 
     // MARK: Viewport
