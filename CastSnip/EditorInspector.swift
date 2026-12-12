@@ -178,6 +178,7 @@ private struct ChapterTimeField: View {
 private struct EpisodeInspector: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(Workspace.self) private var workspace
+    @State private var show = ShowDefaultsStore.shared
 
     var body: some View {
         Form {
@@ -226,9 +227,66 @@ private struct EpisodeInspector: View {
                 LabeledContent("Size") {
                     Text(audioFile.podcast.getFileSizeFormatted()).textSelection(.enabled)
                 }
+                if !show.feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    EpisodePermalinkRow(
+                        feedText: show.feedURL,
+                        number: EpisodePermalink.episodeNumber(title: audioFile.podcast.episode,
+                                                               fileURL: audioFile.podcast.url,
+                                                               filePrefix: show.filePrefix))
+                }
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// Shows the published episode's link or the reason it is unavailable.
+private struct EpisodePermalinkRow: View {
+    let feedText: String
+    let number: Int?
+    @State private var status: EpisodePermalink.Status = .checking
+    @State private var attempt = 0
+
+    private struct CheckKey: Equatable {
+        var feedText: String
+        var number: Int?
+        var attempt: Int
+    }
+
+    var body: some View {
+        LabeledContent("Permalink") {
+            switch status {
+            case .checking:
+                ProgressView().controlSize(.small)
+            case .found(let link):
+                HStack(spacing: 6) {
+                    Text(link)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(link)
+                    Button("Copy") { EpisodePermalink.copy(link) }
+                        .help("Copy this episode's link from the show's feed")
+                }
+            default:
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(status.message ?? "")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Check Again") { attempt += 1 }
+                }
+            }
+        }
+        .task(id: CheckKey(feedText: feedText, number: number, attempt: attempt)) {
+            status = .checking
+            // Lets typing in the title or the feed URL settle before fetching.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            let result = await EpisodePermalink.check(feedText: feedText, number: number)
+            guard !Task.isCancelled else { return }
+            status = result
+        }
     }
 }
 

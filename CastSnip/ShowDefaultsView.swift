@@ -76,6 +76,16 @@ struct ShowDefaultsView: View {
             } footer: {
                 Text("The mix is named from this prefix and the episode number in the original tracks' names. Files named like this are recognised as this show's episodes, and the episode number comes from the name.")
             }
+            Section {
+                TextField("Feed URL", text: $store.feedURL, prompt: Text("https://example.com/feed.xml"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+            } footer: {
+                Text("The show's RSS feed (optional). When set, the Episode tab finds the published episode in it by episode number, to copy its link.")
+            }
         }
         .formStyle(.grouped)
         .padding()

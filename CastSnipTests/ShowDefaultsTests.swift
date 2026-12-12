@@ -71,6 +71,7 @@ struct ShowDefaultsTests {
         #expect(show.showName == "My Podcast")
         #expect(show.authors.isEmpty)
         #expect(show.filePrefix.isEmpty)
+        #expect(show.feedURL.isEmpty, "no feed until one is typed: no permalink row")
         // the encode format is not a show value: it stays 96 kbps mono 44.1 kHz
         #expect(show.encodeFormat == EncodeFormat(bitrate: .kbps96, channels: .mono, sampleRate: .hz44100))
     }
@@ -114,8 +115,10 @@ struct ShowDefaultsTests {
         let art = FileManager.default.temporaryDirectory.appendingPathComponent("ShowArtwork-\(UUID().uuidString).jpg")
         let first = ShowDefaultsStore(defaults: defaults, artworkURL: art, buildDefaults: .neutral)
         first.showName = "Typed Show"; first.authors = "Typed Hosts"; first.filePrefix = "typed"
+        first.feedURL = "https://example.com/feed.xml"
         let later = ShowDefaultsStore(defaults: defaults, artworkURL: art, buildDefaults: Self.aShow)
         #expect(later.showName == "Typed Show" && later.authors == "Typed Hosts" && later.filePrefix == "typed")
+        #expect(later.feedURL == "https://example.com/feed.xml")
     }
 
     @Test func showEncodeFormatPersistsAndWinsForShowFiles() {
@@ -190,5 +193,157 @@ struct NoFakeMP3Tests {
         let dest = dir.appendingPathComponent("mostlysecurity468.mp3")
         #expect(throws: AudioFileSaveError.self) { try file.save(to: dest) }
         #expect(!FileManager.default.fileExists(atPath: dest.path))
+    }
+}
+
+struct EpisodePermalinkTests {
+    private static let feed = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+        <title>A Show</title>
+        <link>https://show.example/</link>
+        <atom:link href="https://show.example/feed.xml" rel="self" type="application/rss+xml"/>
+        <image><title>A Show</title><link>https://show.example/</link><url>https://show.example/art.jpg</url></image>
+        <item>
+          <title>471: Next Week</title>
+          <link><![CDATA[https://show.example/episodes/?e=471]]></link>
+          <itunes:episode>471</itunes:episode>
+        </item>
+        <item>
+          <title>Miniature Thrusters</title>
+          <atom:link href="https://show.example/wrong" rel="alternate"/>
+          <link>https://show.example/episodes/?e=470</link>
+          <itunes:episode>470</itunes:episode>
+        </item>
+        <item>
+          <title><![CDATA[469: Title & More]]></title>
+          <link>https://show.example/episodes/?e=469&amp;x=1</link>
+        </item>
+        <item>
+          <title>12: Tagged Otherwise</title>
+          <link>https://show.example/episodes/?e=468</link>
+          <podcast:episode>468</podcast:episode>
+        </item>
+        <item>
+          <title>467: No Link Yet</title>
+          <image><link>https://show.example/</link></image>
+        </item>
+        </channel>
+        </rss>
+        """
+
+    private var data: Data { Data(Self.feed.utf8) }
+
+    @Test func readsEachItemsTitleLinkAndEpisode() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        try #require(items.count == 5)
+        #expect(items[0] == .init(title: "471: Next Week", link: "https://show.example/episodes/?e=471", itunesEpisode: "471"))
+        #expect(items[1].link == "https://show.example/episodes/?e=470")
+        #expect(items[2].title == "469: Title & More" && items[2].link == "https://show.example/episodes/?e=469&x=1")
+        #expect(!items.contains { $0.link == "https://show.example/" })
+    }
+
+    @Test func findsByItunesEpisode() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        #expect(EpisodePermalink.link(forEpisode: 470, in: items) == "https://show.example/episodes/?e=470")
+        let tagged = EpisodePermalink.FeedItem(title: "12: Tagged Otherwise", itunesEpisode: "470", podcastEpisode: "468")
+        #expect(tagged.number == 470)
+    }
+
+    @Test func findsByTitlePrefixOnly() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        #expect(EpisodePermalink.link(forEpisode: 469, in: items) == "https://show.example/episodes/?e=469&x=1")
+        let tagged = EpisodePermalink.FeedItem(title: "470: Miniature Thrusters", itunesEpisode: "unknown", podcastEpisode: "470.5")
+        #expect(tagged.number == 470)
+    }
+
+    @Test func linkInCDATA() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        #expect(EpisodePermalink.link(forEpisode: 471, in: items) == "https://show.example/episodes/?e=471")
+    }
+
+    @Test func podcastEpisodeTagBeatsTheTitle() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        #expect(EpisodePermalink.link(forEpisode: 468, in: items) == "https://show.example/episodes/?e=468")
+        #expect(EpisodePermalink.link(forEpisode: 12, in: items) == nil)
+    }
+
+    @Test func notFound() throws {
+        let items = try #require(EpisodePermalink.items(inFeed: data))
+        #expect(EpisodePermalink.link(forEpisode: 472, in: items) == nil)
+        #expect(EpisodePermalink.link(forEpisode: 467, in: items) == nil)
+        #expect(EpisodePermalink.status(feed: data, episode: 472) == .notInFeed(472))
+        #expect(EpisodePermalink.Status.notInFeed(472).message == "Episode 472 isn't in the feed yet.")
+        #expect(EpisodePermalink.status(feed: data, episode: 470) == .found("https://show.example/episodes/?e=470"))
+    }
+
+    @Test func notAFeed() {
+        let malformed = Data("<html><body>".utf8)
+        #expect(EpisodePermalink.items(inFeed: malformed) == nil)
+        #expect(EpisodePermalink.status(feed: malformed, episode: 470) == .failed(EpisodePermalink.noEpisodesMessage))
+        let empty = Data("<rss><channel></channel></rss>".utf8)
+        #expect(EpisodePermalink.status(feed: empty, episode: 470) == .failed(EpisodePermalink.noEpisodesMessage))
+    }
+
+    @Test func episodeNumberFromTitleThenFileName() {
+        func file(_ path: String) -> URL { URL(fileURLWithPath: path) }
+
+        #expect(EpisodePermalink.episodeNumber(title: "470: Miniature Thrusters", fileURL: file("/x/other_999.wav"), filePrefix: "") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "468", fileURL: nil, filePrefix: "") == 468)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/host_episode_470-mix.wav"), filePrefix: "") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "Miniature Thrusters", fileURL: file("/x/mostlysecurity470.mp3"), filePrefix: "") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/mostlysecurity470.mp3"), filePrefix: " MostlySecurity ") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/mostlysecurity470-edit2.mp3"), filePrefix: "mostlysecurity") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/mostlysecurity-470-edit2.mp3"), filePrefix: "mostlysecurity") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/mostlysecurity_470-edit2.mp3"), filePrefix: "mostlysecurity") == 470)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: file("/x/mostlysecurity470-edit2.mp3"), filePrefix: "") == 2)
+        #expect(EpisodePermalink.episodeNumber(title: "Episode Notes", fileURL: file("/x/episode.wav"), filePrefix: "") == nil)
+        #expect(EpisodePermalink.episodeNumber(title: "", fileURL: nil, filePrefix: "x") == nil)
+    }
+
+    @Test func leadingNumber() {
+        #expect(EpisodePermalink.leadingNumber("470: Miniature Thrusters") == 470)
+        #expect(EpisodePermalink.leadingNumber("  470 - x") == 470)
+        #expect(EpisodePermalink.leadingNumber("4700: x") == 4700)
+        #expect(EpisodePermalink.leadingNumber("Episode 470") == nil)
+        #expect(EpisodePermalink.leadingNumber("#470") == nil)
+        #expect(EpisodePermalink.leadingNumber("") == nil)
+    }
+
+    @Test func feedURLMustBeAWebAddress() {
+        #expect(EpisodePermalink.feedURL(from: "  https://show.example/feed.xml ")?.absoluteString == "https://show.example/feed.xml")
+        #expect(EpisodePermalink.feedURL(from: "http://show.example/rss") != nil)
+        #expect(EpisodePermalink.feedURL(from: "") == nil)
+        #expect(EpisodePermalink.feedURL(from: "show.example/feed.xml") == nil)
+        #expect(EpisodePermalink.feedURL(from: "file:///tmp/feed.xml") == nil)
+        #expect(EpisodePermalink.feedURL(from: "https://") == nil)
+    }
+
+    @Test func checkSaysWhyWithoutFetching() async {
+        #expect(await EpisodePermalink.check(feedText: "not a url", number: 470) == .failed(EpisodePermalink.badFeedURLMessage))
+        #expect(await EpisodePermalink.check(feedText: "https://show.example/feed.xml", number: nil) == .noNumber)
+    }
+
+    @Test func checkReadsAFeedFile() async throws {
+        let directory = FileManager.default.temporaryDirectory
+        let file = directory.appendingPathComponent("feed-\(UUID().uuidString).xml")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try data.write(to: file)
+        #expect(await EpisodePermalink.check(feed: file, episode: 470) == .found("https://show.example/episodes/?e=470"))
+        #expect(await EpisodePermalink.check(feed: file, episode: 472) == .notInFeed(472))
+
+        let missingFile = directory.appendingPathComponent("feed-\(UUID().uuidString).xml")
+        if case .failed = await EpisodePermalink.check(feed: missingFile, episode: 470) {} else {
+            Issue.record("a missing feed is a failure")
+        }
+    }
+
+    @MainActor
+    @Test func copyPutsTheLinkOnThePasteboard() {
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        EpisodePermalink.copy("https://show.example/episodes/?e=470", to: board)
+        #expect(board.string == "https://show.example/episodes/?e=470")
     }
 }

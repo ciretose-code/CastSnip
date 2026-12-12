@@ -2,8 +2,8 @@
 //  ShowDefaultsStore.swift
 //  CastSnip
 //
-//  Settings → Show: the show name, authors and file prefix used to fill a new
-//  episode's metadata, and to name the mix the multitrack editor makes.
+//  Settings → Show: defaults for episode metadata and mix names, and the RSS feed
+//  address used to find published episodes.
 //
 //  Nothing about a particular show is committed. Until values are saved in
 //  Settings → Show, the store starts from `ShowBuildDefaults`: a placeholder name,
@@ -58,6 +58,7 @@ final class ShowDefaultsStore {
     static let encodeBitrateKey = "showDefaultsEncodeBitrate"
     static let encodeChannelsKey = "showDefaultsEncodeChannels"
     static let encodeSampleRateKey = "showDefaultsEncodeSampleRate"
+    static let feedURLKey = "showDefaultsFeedURL"
 
     private let defaults: UserDefaults
 
@@ -67,6 +68,8 @@ final class ShowDefaultsStore {
     var authors: String { didSet { defaults.set(authors, forKey: Self.authorsKey) } }
     /// File name prefix: the mix of episode 468 is `<prefix>468`.
     var filePrefix: String { didSet { defaults.set(filePrefix, forKey: Self.prefixKey) } }
+    /// The show's RSS feed. The Episode tab shows a permalink row when set.
+    var feedURL: String { didSet { defaults.set(feedURL, forKey: Self.feedURLKey) } }
 
     /// Encode to MP3 format for this show's episodes (default: the published 96 kbps mono 44.1 kHz).
     var encodeFormat: EncodeFormat {
@@ -94,6 +97,7 @@ final class ShowDefaultsStore {
         showName = defaults.string(forKey: Self.showNameKey) ?? buildDefaults.showName
         authors = defaults.string(forKey: Self.authorsKey) ?? buildDefaults.authors
         filePrefix = defaults.string(forKey: Self.prefixKey) ?? buildDefaults.filePrefix
+        feedURL = defaults.string(forKey: Self.feedURLKey) ?? ""
         let d = EncodeFormat.showDefault
         encodeFormat = EncodeFormat(
             bitrate: defaults.object(forKey: Self.encodeBitrateKey) == nil ? d.bitrate
@@ -203,6 +207,151 @@ enum MixCache {
             || f.lastPathComponent.hasSuffix(".transcript.json") {
             let date = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? now
             if now.timeIntervalSince(date) > keepDays * 86_400 { try? fm.removeItem(at: f) }
+        }
+    }
+}
+
+/// Finds the permalink for a published episode in the show's RSS feed by episode number.
+enum EpisodePermalink {
+    struct FeedItem: Equatable {
+        var title = ""
+        var link = ""
+        var itunesEpisode: String?
+        var podcastEpisode: String?
+
+        /// The first integer episode tag in priority order, falling back to the title.
+        var number: Int? {
+            for tag in [itunesEpisode, podcastEpisode] {
+                if let number = tag.flatMap({ Int($0) }) { return number }
+            }
+            return EpisodePermalink.leadingNumber(title)
+        }
+    }
+
+    enum Status: Equatable {
+        case checking
+        case found(String)
+        case notInFeed(Int)
+        case noNumber
+        case failed(String)
+
+        var message: String? {
+            switch self {
+            case .checking, .found: nil
+            case .noNumber: "No episode number in the episode title or the file name."
+            case .notInFeed(let number): "Episode \(number) isn't in the feed yet."
+            case .failed(let message): message
+            }
+        }
+    }
+
+    static let badFeedURLMessage = "The feed URL in Settings → Show isn't a web address (https://…)."
+    static let noEpisodesMessage = "No episodes were found at the feed URL."
+
+    static func feedURL(from text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host?.isEmpty == false else { return nil }
+        return url
+    }
+
+    static func leadingNumber(_ text: String) -> Int? {
+        guard let match = text.prefixMatch(of: /\s*(\d+)/) else { return nil }
+        return Int(match.1)
+    }
+
+    /// Uses the title first, then the digits after the show's file prefix, then the last run of digits.
+    static func episodeNumber(title: String, fileURL: URL?, filePrefix: String) -> Int? {
+        if let number = leadingNumber(title) { return number }
+        guard let fileURL else { return nil }
+        let name = fileURL.deletingPathExtension().lastPathComponent.lowercased()
+        let prefix = filePrefix.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !prefix.isEmpty, name.hasPrefix(prefix),
+           let match = name.dropFirst(prefix.count).prefixMatch(of: /[-_]?(\d+)/), let number = Int(match.1) {
+            return number
+        }
+        return ShowDefaultsStore.episodeNumber(fromTracks: [fileURL]).flatMap { Int($0) }
+    }
+
+    static func items(inFeed data: Data) -> [FeedItem]? {
+        let reader = FeedItemReader()
+        let parser = XMLParser(data: data)
+        parser.delegate = reader
+        return parser.parse() ? reader.items : nil
+    }
+
+    static func link(forEpisode number: Int, in items: [FeedItem]) -> String? {
+        items.first { $0.number == number && !$0.link.isEmpty }?.link
+    }
+
+    static func status(feed data: Data, episode number: Int) -> Status {
+        guard let items = items(inFeed: data), !items.isEmpty else { return .failed(noEpisodesMessage) }
+        return link(forEpisode: number, in: items).map(Status.found) ?? .notInFeed(number)
+    }
+
+    static func check(feedText: String, number: Int?, session: URLSession = .shared) async -> Status {
+        guard let feed = feedURL(from: feedText) else { return .failed(badFeedURLMessage) }
+        guard let number else { return .noNumber }
+        return await check(feed: feed, episode: number, session: session)
+    }
+
+    /// Reloads the feed and parses the response off the main actor.
+    static func check(feed: URL, episode number: Int, session: URLSession = .shared) async -> Status {
+        let request = URLRequest(url: feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        let data: Data
+        do {
+            let (responseData, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                return .failed("Couldn't read the feed (HTTP \(http.statusCode)).")
+            }
+            data = responseData
+        } catch {
+            return .failed("Couldn't read the feed: \(error.localizedDescription)")
+        }
+        return await Task.detached(priority: .utility) { status(feed: data, episode: number) }.value
+    }
+
+    static func copy(_ link: String, to pasteboard: PlatformPasteboard = .general) {
+        pasteboard.setString(link)
+    }
+}
+
+/// Reads the direct children of each RSS item, including any CDATA text.
+private final class FeedItemReader: NSObject, XMLParserDelegate {
+    private(set) var items: [EpisodePermalink.FeedItem] = []
+    private var item: EpisodePermalink.FeedItem?
+    private var path: [String] = []
+    private var text = ""
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+        path.append(elementName)
+        text = ""
+        if elementName == "item" { item = EpisodePermalink.FeedItem() }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) { text += String(decoding: CDATABlock, as: UTF8.self) }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        defer {
+            path.removeLast()
+            text = ""
+        }
+        if elementName == "item" {
+            if let item { items.append(item) }
+            item = nil
+            return
+        }
+        guard item != nil, path.dropLast().last == "item" else { return }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch elementName {
+        case "title": item?.title = value
+        case "link": item?.link = value
+        case "itunes:episode": item?.itunesEpisode = value
+        case "podcast:episode": item?.podcastEpisode = value
+        default: break
         }
     }
 }
