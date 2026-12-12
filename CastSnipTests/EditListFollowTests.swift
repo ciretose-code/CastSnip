@@ -121,13 +121,13 @@ struct EditListFollowTests {
     }
 
     /// Load two 20-second tone tracks with review saving and playback disabled.
-    private func loadedModel(_ dir: URL) async throws -> MultitrackEditorModel {
+    private func loadedModel(_ dir: URL, listDefaults: UserDefaults? = nil) async throws -> MultitrackEditorModel {
         let rate = 8000.0
         let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
-        let model = MultitrackEditorModel()
+        let model = MultitrackEditorModel(listDefaults: listDefaults)
         model.savesReviews = false
         model.transcribesInBackground = false
         model.playsAudio = false
@@ -141,6 +141,14 @@ struct EditListFollowTests {
         }
         try #require(model.status == .ready)
         return model
+    }
+
+    private func listed(_ model: MultitrackEditorModel, at start: Double, enabled: Bool = true,
+                        decision: ReviewEdit.Decision? = nil) -> ReviewEdit {
+        var edit = ReviewEdit(kind: .filler, scope: .track(0), startFrame: model.frame(start),
+                              endFrame: model.frame(start + 0.5), fadeFrames: 0, isEnabled: enabled)
+        edit.decision = decision
+        return edit
     }
 
     @Test(.timeLimit(.minutes(1))) func playheadEditFollowsListedEditsAndClearsOnStop() async throws {
@@ -387,5 +395,178 @@ struct EditListFollowTests {
         #expect(MultitrackEditorModel.joinWarningHelp(last)
                 == "Needs a listen: " + [JoinCheck.Warning.clipsWord.text, JoinCheck.Warning.levelJump.text].joined(separator: "; "))
         #expect(listed.filter { $0.joinWarnings.isEmpty }.allSatisfy { MultitrackEditorModel.joinWarningHelp($0) == nil })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideReviewedListsOnlyUndecidedEditsAndKeepsTheSelectedOne() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let a = listed(model, at: 1)
+        let b = listed(model, at: 3, decision: .accepted)
+        let c = listed(model, at: 5, enabled: false)
+        let d = listed(model, at: 7, enabled: false, decision: .rejected)
+        let e = listed(model, at: 9, decision: .adjusted)
+        plan.edits = [a, b, c, d, e]
+        model.editsChanged(plan, actionName: "Add Edits")
+        model.selectedEditID = nil
+
+        #expect(!model.hideReviewed)
+        #expect(model.visibleEdits.map { $0.id } == [a.id, b.id, c.id, d.id, e.id])
+        #expect(model.listReviewProgress.reviewed == 3)
+        #expect(model.listReviewProgress.left == 2)
+
+        model.hideReviewed = true
+        #expect(model.visibleEdits.map { $0.id } == [a.id, c.id])
+        model.showDisabled = false
+        #expect(model.visibleEdits.map { $0.id } == [a.id])
+        #expect(model.listReviewProgress.reviewed == 3)
+        #expect(model.listReviewProgress.left == 1)
+        model.showDisabled = true
+
+        model.select(b.id, audition: false)
+        #expect(model.visibleEdits.map { $0.id } == [a.id, b.id, c.id])
+        #expect(model.listReviewProgress.left == 2)
+        model.select(a.id, audition: false)
+        #expect(model.visibleEdits.map { $0.id } == [a.id, c.id])
+
+        model.select(d.id, audition: false)
+        #expect(model.visibleEdits.map { $0.id } == [a.id, c.id, d.id])
+        model.selectedEditID = nil
+        #expect(model.visibleEdits.map { $0.id } == [a.id, c.id])
+
+        model.kindFilter.remove(.filler)
+        #expect(model.listReviewProgress.reviewed == 0)
+        #expect(model.listReviewProgress.left == 0)
+        model.kindFilter.insert(.filler)
+        #expect(model.showsEdit(b))
+
+        model.hideReviewed = false
+        #expect(model.visibleEdits.count == 5)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func judgingWithHideReviewedMovesToTheNextUndecidedEditAndDropsItsRow() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let a = listed(model, at: 1)
+        let b = listed(model, at: 3, decision: .accepted)
+        let c = listed(model, at: 5)
+        let f = listed(model, at: 7)
+        plan.edits = [a, b, c, f]
+        model.editsChanged(plan, actionName: "Add Edits")
+
+        model.hideReviewed = true
+        model.select(a.id, audition: false)
+        model.playhead = 6
+        model.judge(a.id, isFiller: true)
+        #expect(model.plan?.edits.first { $0.id == a.id }?.decision == .accepted)
+        #expect(model.selectedEditID == c.id)
+        #expect(model.visibleEdits.map { $0.id } == [c.id, f.id])
+        #expect(model.listReviewProgress.left == 2)
+
+        model.judge(c.id, isFiller: false)
+        #expect(model.plan?.edits.first { $0.id == c.id }?.decision == .rejected)
+        #expect(model.selectedEditID == f.id)
+        #expect(model.visibleEdits.map { $0.id } == [f.id])
+
+        model.judge(f.id, isFiller: true)
+        #expect(model.selectedEditID == nil)
+        #expect(model.visibleEdits.isEmpty)
+        #expect(model.listReviewProgress.left == 0)
+
+        model.hideReviewed = false
+        #expect(model.visibleEdits.map { $0.id } == [a.id, b.id, c.id, f.id])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideReviewedKeepsTheSelectedSkippedEditUntilSelectionMoves() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let first = listed(model, at: 1)
+        let second = listed(model, at: 3)
+        let third = listed(model, at: 5)
+        plan.edits = [first, second, third]
+        model.editsChanged(plan, actionName: "Add Edits")
+
+        model.hideReviewed = true
+        model.showDisabled = false
+        model.select(first.id, audition: false)
+        model.playhead = 4
+        model.judge(first.id, isFiller: false)
+        #expect(model.selectedEditID == second.id)
+        #expect(model.visibleEdits.map { $0.id } == [second.id, third.id])
+        #expect(model.listReviewProgress.reviewed == 1)
+
+        model.toggle(second.id)
+        #expect(model.selectedEditID == second.id)
+        #expect(model.visibleEdits.map { $0.id } == [second.id, third.id])
+        #expect(model.listReviewProgress.reviewed == 2)
+        #expect(model.listReviewProgress.left == 1)
+
+        model.select(third.id, audition: false)
+        #expect(model.visibleEdits.map { $0.id } == [third.id])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func rejectedEditsCountAsReviewedWithSkippedHidden() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let open = listed(model, at: 1)
+        var silent = ReviewEdit(FillerProposal(track: 0, score: 0.9, detectedStartSec: 2, detectedEndSec: 3,
+                                               coreStartSec: 2, coreEndSec: 3, startSec: 2, endSec: 3,
+                                               startFrame: model.frame(2), endFrame: model.frame(3), fadeFrames: 0,
+                                               sampleRate: model.rate, context: "isolated", role: "speaker",
+                                               otherSpeechFraction: 0, flags: [], tier: .review, isEnabled: false))
+        silent.decision = .rejected
+        let skipped = listed(model, at: 5, enabled: false, decision: .rejected)
+        plan.edits = [open, silent, skipped]
+        plan.silenceMutes = [Mute(track: 0, startFrame: silent.startFrame, endFrame: silent.endFrame,
+                                  fadeFrames: 0, kind: "silence")]
+        model.editsChanged(plan, actionName: "Add Edits")
+
+        model.showDisabled = false
+        #expect(model.listReviewProgress.reviewed == 1)
+        #expect(model.listReviewProgress.left == 1)
+        model.showAlreadySilent = true
+        #expect(model.listReviewProgress.reviewed == 2)
+        model.kindFilter.remove(.filler)
+        #expect(model.listReviewProgress.reviewed == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hideReviewedIsRememberedForTheNextModelInTheWindow() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-list-hide-reviewed-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let first = try await loadedModel(dir, listDefaults: defaults)
+        #expect(!first.hideReviewed)
+        first.hideReviewed = true
+        #expect(defaults.bool(forKey: MultitrackEditorModel.hideReviewedKey))
+
+        let second = try await loadedModel(dir, listDefaults: defaults)
+        #expect(second.hideReviewed)
+        var plan = try #require(second.plan)
+        let open = listed(second, at: 1)
+        let reviewed = listed(second, at: 3, decision: .accepted)
+        let later = listed(second, at: 5)
+        plan.edits = [open, reviewed, later]
+        second.editsChanged(plan, actionName: "Add Edits")
+        second.selectedEditID = nil
+        #expect(second.visibleEdits.map { $0.id } == [open.id, later.id])
+
+        second.select(open.id, audition: false)
+        second.judge(open.id, isFiller: true)
+        #expect(second.selectedEditID == later.id)
+
+        second.hideReviewed = false
+        #expect(!defaults.bool(forKey: MultitrackEditorModel.hideReviewedKey))
+        #expect(!MultitrackEditorModel(listDefaults: defaults).hideReviewed)
+        #expect(!MultitrackEditorModel().hideReviewed)
     }
 }

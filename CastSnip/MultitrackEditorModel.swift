@@ -486,8 +486,10 @@ final class MultitrackEditorModel {
 
     @ObservationIgnored var settings: AutoEditSettingsStore
 
-    init(settings: AutoEditSettingsStore = .shared) {
+    init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil) {
         self.settings = settings
+        self.listDefaults = listDefaults
+        hideReviewed = listDefaults?.bool(forKey: Self.hideReviewedKey) ?? false
     }
 
     // MARK: Derived
@@ -504,6 +506,19 @@ final class MultitrackEditorModel {
     var showAlreadySilent = false {
         didSet { if showAlreadySilent != oldValue { cachedVisibleEdits = nil } }
     }
+
+    /// Leave edits with a decision (accepted, rejected or adjusted) out of the list. The selected
+    /// edit stays listed until the selection moves off it.
+    var hideReviewed = false {
+        didSet {
+            guard hideReviewed != oldValue else { return }
+            cachedVisibleEdits = nil
+            listDefaults?.set(hideReviewed, forKey: Self.hideReviewedKey)
+        }
+    }
+    static let hideReviewedKey = "editListHideReviewed"
+    /// Where list options are remembered between sessions. Nil keeps them for this model only.
+    private let listDefaults: UserDefaults?
 
     @ObservationIgnored private var cachedAlreadySilentIDs: Set<UUID>?
     @ObservationIgnored private var cachedVisibleEdits: [ReviewEdit]?
@@ -525,12 +540,13 @@ final class MultitrackEditorModel {
         // Read the inputs before using the cache so observers still track changes to them.
         let plan = plan
         let kindFilter = kindFilter, showDisabled = showDisabled, showAlreadySilent = showAlreadySilent
-        let selectedEditID = selectedEditID
+        let selectedEditID = selectedEditID, hideReviewed = hideReviewed
         if let cachedVisibleEdits { return cachedVisibleEdits }
         let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
         let edits = (plan?.edits ?? []).filter {
             $0.id == selectedEditID
-                || (kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id))
+                || (kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
+                    && (!hideReviewed || $0.decision == nil))
         }
         // Keep edits in time order. Rows mark edits that need a listen.
         .sorted { $0.startFrame < $1.startFrame }
@@ -541,11 +557,24 @@ final class MultitrackEditorModel {
     /// The edit's type chip is on, or the edit is selected and stays in view dimmed.
     func showsEdit(_ e: ReviewEdit) -> Bool { kindFilter.contains(e.kind) || e.id == selectedEditID }
 
-    /// The edit passes the type chips, Show Skipped and the already-silent filter.
+    /// The edit passes the type chips, Show Skipped, the already-silent filter and Hide Reviewed.
     /// Checks these filters independently of the selected edit's exception in `visibleEdits`.
     func passesFilters(_ e: ReviewEdit) -> Bool {
         kindFilter.contains(e.kind) && (showDisabled || e.isEnabled)
             && (showAlreadySilent || !alreadySilentIDs.contains(e.id))
+            && (!hideReviewed || e.decision == nil)
+    }
+
+    /// Both counts follow the type chips and the already-silent filter. Show Skipped affects only
+    /// the undecided count, so rejected edits still count as reviewed.
+    var listReviewProgress: (reviewed: Int, left: Int) {
+        let kinds = kindFilter, showDisabled = showDisabled
+        let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
+        var reviewed = 0, left = 0
+        for e in plan?.edits ?? [] where kinds.contains(e.kind) && !silentIDs.contains(e.id) {
+            if e.decision != nil { reviewed += 1 } else if showDisabled || e.isEnabled { left += 1 }
+        }
+        return (reviewed, left)
     }
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }

@@ -696,13 +696,16 @@ struct EditListView: View {
             // width and the chips stay on one row that runs off the right edge.
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
-            HStack {
+            ChipWrap(spacing: 10, lineSpacing: 4) {
                 Toggle("Show skipped", isOn: $model.showDisabled)
                 if model.alreadySilentCount > 0 {
                     Toggle("Show already silent (\(model.alreadySilentCount))", isOn: $model.showAlreadySilent)
                         .help("Detections that Remove Silence already mutes (at least 90% inside a silence). Hidden because they change nothing you can hear.")
                 }
+                Toggle("Hide reviewed (\(model.listReviewProgress.reviewed))", isOn: $model.hideReviewed)
+                    .help("Hide edits you have already accepted, skipped or adjusted (the ✓ and ✗ rows). The selected edit stays until you move off it. This filter applies only to the Edits list.")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .controlSize(.small).padding(.horizontal, 8)
             Divider().padding(.top, 6)
             GeometryReader { geo in
@@ -798,10 +801,16 @@ struct EditListView: View {
     /// up so its timestamp stays in view.
     private var editPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Edits")
-                .font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8).padding(.top, 4)
+            HStack {
+                Text("Edits")
+                Spacer(minLength: 4)
+                if model.hideReviewed {
+                    Text("\(model.listReviewProgress.left) left to review").monospacedDigit()
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8).padding(.top, 4)
             GeometryReader { geo in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
