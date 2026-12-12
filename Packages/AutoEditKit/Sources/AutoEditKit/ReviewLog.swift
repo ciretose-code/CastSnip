@@ -10,9 +10,10 @@ import Foundation
 /// - `positive`: the user explicitly applied or resized it (resized edges are the
 ///   corrected boundaries)
 /// - `negative`: the user skipped or deleted it
-/// - `implicit_positive`: a confident edit left on and exported, never touched
-///   (weak; the importer keeps it separate)
-/// - `unreviewed`: left off and never touched, or never exported (no label)
+/// - `implicit_positive`: a confident, uncovered edit left on and exported without an explicit verdict
+///   (a weak label the importer keeps separate)
+/// - `unreviewed`: left off and never touched, never exported, or untouched inside an
+///   applied content edit (no label)
 /// - `user_mute` / `user_cut`: the user added it; `kind` says what it is
 ///   (a user-added `filler` mute is a filler the model missed)
 /// - `retagged`: a detector edit the user retagged to another kind (`kind`): not what
@@ -127,6 +128,7 @@ public struct ReviewLog: Codable, Sendable {
     public init(plan: EditPlan, app: String, exported: Bool, now: Date = Date()) {
         self.app = app; self.updated = now; self.exported = exported
         sources = plan.sources; sampleRate = plan.sampleRate; modelID = plan.modelID; settings = plan.settings
+        let covered = plan.coveredEditIDs
         func record(_ e: ReviewEdit, deleted: Bool) -> Record {
             let track: Int? = { if case .track(let t) = e.scope { return t } else { return nil } }()
             let label: String
@@ -138,7 +140,7 @@ public struct ReviewLog: Codable, Sendable {
                 label = "negative"
             } else if e.decision == .accepted || e.decision == .adjusted {
                 label = "positive"
-            } else if e.isEnabled && e.confident && exported {
+            } else if e.isEnabled && e.confident && exported && !covered.contains(e.id) {
                 label = "implicit_positive"
             } else {
                 label = "unreviewed"

@@ -521,6 +521,12 @@ final class MultitrackEditorModel {
     /// True when Remove Silence already mutes at least 90% of this detected edit (it's hidden by default).
     func isAlreadySilent(_ e: ReviewEdit) -> Bool { alreadySilentIDs.contains(e.id) }
 
+    /// Names the applied content edit that removes this short edit's audio and gives its start time.
+    func coveredNote(_ e: ReviewEdit) -> String? {
+        guard let c = plan?.coveringContentEdit(of: e) else { return nil }
+        return "covered by the \(c.kind.title.lowercased()) at \(Self.clock(displayTime(seconds(c.startFrame)), tenths: true))"
+    }
+
     var visibleEdits: [ReviewEdit] {
         // Read the inputs before using the cache so observers still track changes to them.
         let plan = plan
@@ -599,11 +605,12 @@ final class MultitrackEditorModel {
         if exportTightensPauses { parts.append("Pauses will be tightened on export (Settings → Auto Edit)") }
         let fillers = plan.edits.filter { $0.kind == .filler }
         if !fillers.isEmpty { parts.append("\(fillers.filter(\.isEnabled).count)/\(fillers.count) fillers removed") }
+        let covered = plan.coveredEditIDs
         for kind in [ReviewEdit.Kind.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim] {
             let found = plan.edits.filter { $0.kind == kind && $0.proposal != nil }
             if !found.isEmpty {
                 parts.append(kind == .flaggedWord
-                             ? "\(found.count) flagged word\(found.count == 1 ? "" : "s") (\(found.filter { $0.decision == nil }.count) to review)"
+                             ? "\(found.count) flagged word\(found.count == 1 ? "" : "s") (\(found.filter { $0.decision == nil && !covered.contains($0.id) }.count) to review)"
                              : "\(found.filter(\.isEnabled).count)/\(found.count) \(kind.plural.lowercased()) removed")
             }
         }
@@ -1093,14 +1100,15 @@ final class MultitrackEditorModel {
         // Only the passes this run asked for, and only edits it switched on.
         let found = run.findFailure != nil ? [] : plan.edits.filter { autoEditFindKinds.contains($0.kind) && $0.proposal != nil }
         let prior = autoEditPriorEnabled
+        let covered = plan.coveredEditIDs
         let report = AutoEditRun.Report.make(
             silenceCount: plan.silenceMutes.count,
             fillersRemoved: fillers.filter(\.isEnabled).count,
             fillersFound: fillers.count,
             pausesTightened: plan.tightenCuts.count,
             findApplied: found.filter { $0.isEnabled && !prior.contains(Self.findKey($0)) }.count,
-            findToReview: found.filter { !$0.isEnabled && $0.decision == nil }.count,
-            fillersToReview: fillers.filter { !$0.isEnabled && $0.decision == nil }.count,
+            findToReview: found.filter { !$0.isEnabled && $0.decision == nil && !covered.contains($0.id) }.count,
+            fillersToReview: fillers.filter { !$0.isEnabled && $0.decision == nil && !covered.contains($0.id) }.count,
             rawSeconds: duration,
             editedSeconds: editedDuration,
             elapsed: elapsed)
@@ -2395,7 +2403,8 @@ final class MultitrackEditorModel {
             if original { auditionRemoved(e.id) } else { auditionAcrossCut(e.id) }
             return
         }
-        playSelectedInPlan(original: original)
+        // An applied content edit already removes the covered audio, so P plays it with original context.
+        playSelectedInPlan(original: original || plan?.coveringContentEdit(of: e) != nil)
     }
 
     /// Play the selected edit with context before and after, as the current plan has it

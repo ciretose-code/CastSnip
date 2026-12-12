@@ -174,6 +174,47 @@ struct AutoEditOverlayTests {
         #expect(model.autoEditRun == nil)
     }
 
+    /// A short edit as a detector leaves it, with a proposal and no verdict.
+    private func suggestion(_ kind: ReviewEdit.Kind, _ start: Int64, _ end: Int64) throws -> ReviewEdit {
+        var e = ReviewEdit(kind: kind, scope: .track(0), startFrame: start, endFrame: end, fadeFrames: 10, isEnabled: false)
+        let json = #"{"kind":"\#(kind.rawValue)","startFrame":\#(start),"endFrame":\#(end),"enabled":false,"flags":[]}"#
+        e.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
+        return e
+    }
+
+    @Test func coveredEditsAreNotLeftToReviewInTheFooter() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("covered-footer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        let restart = ReviewEdit(kind: .restart, scope: .muteBoth, startFrame: 80_000, endFrame: 96_000, fadeFrames: 80, isEnabled: true)
+        let flagged = try suggestion(.flaggedWord, 84_000, 86_000)
+        plan.edits = [restart, flagged]
+        model.editsChanged(plan, actionName: "test")
+        #expect(model.summary.contains("1 flagged word (0 to review)"), "the applied restart removes it")
+        model.toggle(restart.id)
+        #expect(model.summary.contains("1 flagged word (1 to review)"), "back to normal review")
+    }
+
+    @Test func autoEditDoesNotCountCoveredEditsAsLeftToReview() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("covered-card-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        let restart = ReviewEdit(kind: .restart, scope: .muteBoth, startFrame: 80_000, endFrame: 96_000, fadeFrames: 80, isEnabled: true)
+        let filler = try suggestion(.filler, 84_000, 86_000)
+        plan.edits = [restart, filler]
+        model.editsChanged(plan, actionName: "test")
+
+        model.autoEditAll(fillerModelURL: nil)
+        let report = try await finishedReport(model)
+        let after = try #require(model.plan?.edits.first { $0.id == filler.id })
+        try #require(!after.isEnabled && after.decision == nil, "the filler is still off and unjudged")
+        #expect(report.totalStat.hasSuffix("· 0 to review"), "the restart covers it, so nothing waits")
+    }
+
     private func loaded(_ dir: URL) async throws -> MultitrackEditorModel {
         let rate = 8000.0
         var tone = (0..<Int(rate * 16)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
