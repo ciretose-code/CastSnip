@@ -112,6 +112,8 @@ struct AutoEditRun: Equatable {
     var phase: Phase
     /// Remove Fillers is on the rail but not run (no model installed).
     var fillersSkipped: Bool
+    /// Why Find was skipped (for example, on-device speech is unavailable). The other passes still ran.
+    var findFailure: String? = nil
 }
 
 @MainActor
@@ -879,8 +881,13 @@ final class MultitrackEditorModel {
                 })
             }
             await self.noteAutoEditStage(.find)
-            p = try await self.findAll(session: session, p, content: content, flagging: flagging)
-            Self.settleRestarts(&p, keeping: plan.edits)
+            do {
+                p = try await self.findAll(session: session, p, content: content, flagging: flagging)
+                Self.settleRestarts(&p, keeping: plan.edits, deleted: plan.deletedEdits)
+            } catch {
+                // No speech, no Find. Silence, fillers and Tighten still go ahead.
+                await self.noteAutoEditFindFailure("\(error)")
+            }
             await self.noteAutoEditStage(.tighten)
             return session.tighten(p)
         } after: { model in
@@ -893,23 +900,40 @@ final class MultitrackEditorModel {
         }
     }
 
-    nonisolated private static func findKey(_ e: ReviewEdit) -> String { "\(e.kind.rawValue):\(e.startFrame):\(e.endFrame)" }
+    /// A detected edit is the same suggestion when the detector proposed the same span, even if the editor
+    /// has since moved its edges.
+    nonisolated private static func findKey(_ e: ReviewEdit) -> String {
+        let start = e.proposal?.startFrame ?? e.startFrame, end = e.proposal?.endFrame ?? e.endFrame
+        return "\(e.kind.rawValue):\(start):\(end)"
+    }
 
     /// After the restart detectors ran again: put back the verdicts the editor already gave the same
     /// spans, and switch on the clear repeats nobody has judged. False starts stay off for review.
-    nonisolated static func settleRestarts(_ p: inout EditPlan, keeping old: [ReviewEdit]) {
+    nonisolated static func settleRestarts(_ p: inout EditPlan, keeping old: [ReviewEdit], deleted: [ReviewEdit] = []) {
         let kinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase]
         let decided = Dictionary(old.filter { kinds.contains($0.kind) && $0.proposal != nil && $0.decision != nil }
                                     .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        // A suggestion the editor deleted stays deleted: the detector forgets those, so put them back.
+        let gone = Dictionary(deleted.filter { kinds.contains($0.kind) && $0.proposal != nil }
+                                 .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        if !gone.isEmpty {
+            p.edits.removeAll { $0.proposal != nil && gone[findKey($0)] != nil }
+            p.deletedEdits += gone.values
+        }
         for i in p.edits.indices where kinds.contains(p.edits[i].kind) && p.edits[i].proposal != nil {
             if let before = decided[findKey(p.edits[i])] {
-                p.edits[i].isEnabled = before.isEnabled
-                p.edits[i].decision = before.decision
+                p.edits[i] = before   // keeps the verdict and any moved edges
             } else if p.edits[i].kind == .repeatPhrase, p.edits[i].confident, p.edits[i].decision == nil {
                 p.edits[i].isEnabled = true
             }
         }
         p.updateSegments()
+    }
+
+    private func noteAutoEditFindFailure(_ message: String) {
+        guard var run = autoEditRun else { return }
+        run.findFailure = message
+        autoEditRun = run
     }
 
     /// Move the Auto Edit card to a pass. Ignored once the card is gone or already showing results.
@@ -937,7 +961,7 @@ final class MultitrackEditorModel {
         let elapsed = autoEditStarted.map { Date().timeIntervalSince($0) } ?? 0
         let fillers = plan.edits.filter { $0.kind == .filler }
         // Only the passes this run asked for, and only edits it switched on.
-        let found = plan.edits.filter { autoEditFindKinds.contains($0.kind) && $0.proposal != nil }
+        let found = run.findFailure != nil ? [] : plan.edits.filter { autoEditFindKinds.contains($0.kind) && $0.proposal != nil }
         let prior = autoEditPriorEnabled
         let report = AutoEditRun.Report.make(
             silenceCount: plan.silenceMutes.count,

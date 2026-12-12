@@ -45,6 +45,12 @@ struct AutoEditOverlayCard: View {
                         .monospacedDigit()
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
+                if case .finished = run.phase, let failure = run.findFailure {
+                    Text("Find was skipped: \(failure)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if case .finished = run.phase, run.fillersSkipped {
                     Text(AutoEditRun.fillerModelNote)
                         .font(.callout)
@@ -235,6 +241,7 @@ struct AutoEditOverlayCard: View {
 
     private func node(_ stage: AutoEditRun.Stage) -> Node {
         if stage == .fillers && run.fillersSkipped { return .skipped }
+        if stage == .find && run.findFailure != nil { return .skipped }
         switch run.phase {
         case .working(let current, _):
             let here = index(of: stage), now = index(of: current)
@@ -263,7 +270,7 @@ struct AutoEditOverlayCard: View {
 
     private func caption(_ stage: AutoEditRun.Stage) -> String {
         switch node(stage) {
-        case .skipped: return "No model"
+        case .skipped: return stage == .find ? "Skipped" : "No model"
         case .waiting: return "Next"
         case .active:
             if case .working(_, let fraction) = run.phase, let fraction {

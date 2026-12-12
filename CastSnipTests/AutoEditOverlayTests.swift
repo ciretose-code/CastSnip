@@ -65,18 +65,29 @@ struct AutoEditOverlayTests {
 
         var skipped = try detected(.repeatPhrase, 1000, confident: true)
         skipped.decision = .rejected                       // the editor skipped this one last time
-        let before = [skipped]
+        var adjusted = try detected(.falseStart, 20000, confident: true)
+        adjusted.startFrame += 120                          // the editor moved its edge
+        adjusted.isEnabled = true
+        adjusted.decision = .adjusted
+        let before = [skipped, adjusted]
+        let removed = try detected(.repeatPhrase, 30000, confident: true)   // the editor deleted this one
         let clear = try detected(.repeatPhrase, 5000, confident: true)
         let unsure = try detected(.repeatPhrase, 9000, confident: false)
         let restart = try detected(.falseStart, 13000, confident: true)
-        plan.edits = [try detected(.repeatPhrase, 1000, confident: true), clear, unsure, restart]
-        MultitrackEditorModel.settleRestarts(&plan, keeping: before)
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true), clear, unsure, restart,
+                      try detected(.falseStart, 20000, confident: true), try detected(.repeatPhrase, 30000, confident: true)]
+        plan.deletedEdits = []
+        MultitrackEditorModel.settleRestarts(&plan, keeping: before, deleted: [removed])
 
         func edit(_ start: Int64) -> ReviewEdit? { plan.edits.first { $0.startFrame == start } }
         #expect(edit(1000)?.isEnabled == false && edit(1000)?.decision == .rejected, "an earlier skip survives the rerun")
         #expect(edit(5000)?.isEnabled == true, "a clear repeat is applied")
         #expect(edit(9000)?.isEnabled == false, "a doubtful repeat waits for review")
         #expect(edit(13000)?.isEnabled == false, "a false start waits for review")
+        #expect(edit(20120)?.isEnabled == true && edit(20120)?.decision == .adjusted, "a moved edge and its verdict survive")
+        #expect(edit(20000) == nil)
+        #expect(plan.edits.contains { $0.startFrame == 30000 } == false, "a deleted suggestion does not come back")
+        #expect(plan.deletedEdits.contains { $0.startFrame == 30000 }, "and stays recorded as deleted")
     }
 
     @Test func autoEditKeepsTheCardUntilDismissed() async throws {
