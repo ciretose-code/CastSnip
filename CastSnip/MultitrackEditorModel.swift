@@ -21,8 +21,8 @@ import UniformTypeIdentifiers
 
 /// The Auto Edit card: which pass is running, then the same counts the footer summarizes.
 struct AutoEditRun: Equatable {
-    /// Shown when Silence and Tighten finish and no filler model is installed.
-    static let fillerModelNote = "Silence and tighten done. Install a filler model in Settings → Auto Edit for fillers."
+    /// Shown on the finished card when no filler model is installed.
+    static let fillerModelNote = "Remove Fillers was skipped. Install a filler model in Settings → Auto Edit for fillers."
 
     enum Stage: String, Equatable, Hashable, CaseIterable, Sendable {
         case silence, fillers, find, tighten
@@ -84,7 +84,7 @@ struct AutoEditRun: Equatable {
 
         @MainActor
         static func make(silenceCount: Int, fillersRemoved: Int, fillersFound: Int, pausesTightened: Int,
-                         findApplied: Int = 0, findToReview: Int = 0,
+                         findApplied: Int = 0, findToReview: Int = 0, fillersToReview: Int = 0,
                          rawSeconds: Double, editedSeconds: Double, elapsed: TimeInterval) -> Report {
             let applied = silenceCount + fillersRemoved + pausesTightened + findApplied
             return Report(
@@ -99,7 +99,7 @@ struct AutoEditRun: Equatable {
                 fillerStat: "\(fillersRemoved)/\(fillersFound) fillers removed",
                 findStat: "\(findApplied) applied, \(findToReview) to review",
                 tightenStat: "\(pausesTightened) pauses tightened",
-                totalStat: "Applied \(applied) · \(findToReview) to review",
+                totalStat: "Applied \(applied) · \(findToReview + fillersToReview) to review",
                 durationStat: "Raw \(MultitrackEditorModel.clock(rawSeconds)) → edited \(MultitrackEditorModel.clock(editedSeconds))",
                 elapsedStat: String(format: "Auto Edit took %.1f s", elapsed))
         }
@@ -170,6 +170,9 @@ final class MultitrackEditorModel {
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
     private(set) var autoEditRun: AutoEditRun?
     @ObservationIgnored private var autoEditStarted: Date?
+    /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
+    @ObservationIgnored private var autoEditFindKinds: [ReviewEdit.Kind] = []
+    @ObservationIgnored private var autoEditPriorEnabled: Set<String> = []
     /// Set once the user exports; untouched confident edits then count as weak accepts.
     private(set) var exported = false
     private(set) var reviewLogURL: URL?
@@ -864,6 +867,8 @@ final class MultitrackEditorModel {
         let modelURL = fillerModelURL
         let content = contentPass.anythingOn ? contentPass.options : nil
         let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
+        autoEditFindKinds = [.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds) + (flagging == nil ? [] : [.flaggedWord])
+        autoEditPriorEnabled = Set((plan?.edits ?? []).filter { $0.proposal != nil && $0.isEnabled }.map(Self.findKey))
         run("Auto editing…", actionName: "Auto Edit", autoEdit: AutoEditRun.Start(fillersSkipped: modelURL == nil)) { session, plan in
             await self.noteAutoEditStage(.silence)
             var p = session.removeSilence(plan)
@@ -875,6 +880,7 @@ final class MultitrackEditorModel {
             }
             await self.noteAutoEditStage(.find)
             p = try await self.findAll(session: session, p, content: content, flagging: flagging)
+            Self.settleRestarts(&p, keeping: plan.edits)
             await self.noteAutoEditStage(.tighten)
             return session.tighten(p)
         } after: { model in
@@ -885,6 +891,25 @@ final class MultitrackEditorModel {
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
             model.finishAutoEditOverlay()
         }
+    }
+
+    nonisolated private static func findKey(_ e: ReviewEdit) -> String { "\(e.kind.rawValue):\(e.startFrame):\(e.endFrame)" }
+
+    /// After the restart detectors ran again: put back the verdicts the editor already gave the same
+    /// spans, and switch on the clear repeats nobody has judged. False starts stay off for review.
+    nonisolated static func settleRestarts(_ p: inout EditPlan, keeping old: [ReviewEdit]) {
+        let kinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase]
+        let decided = Dictionary(old.filter { kinds.contains($0.kind) && $0.proposal != nil && $0.decision != nil }
+                                    .map { (findKey($0), $0) }, uniquingKeysWith: { first, _ in first })
+        for i in p.edits.indices where kinds.contains(p.edits[i].kind) && p.edits[i].proposal != nil {
+            if let before = decided[findKey(p.edits[i])] {
+                p.edits[i].isEnabled = before.isEnabled
+                p.edits[i].decision = before.decision
+            } else if p.edits[i].kind == .repeatPhrase, p.edits[i].confident, p.edits[i].decision == nil {
+                p.edits[i].isEnabled = true
+            }
+        }
+        p.updateSegments()
     }
 
     /// Move the Auto Edit card to a pass. Ignored once the card is gone or already showing results.
@@ -911,15 +936,17 @@ final class MultitrackEditorModel {
         }
         let elapsed = autoEditStarted.map { Date().timeIntervalSince($0) } ?? 0
         let fillers = plan.edits.filter { $0.kind == .filler }
-        let findKinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase, .flaggedWord] + Self.contentKinds
-        let found = plan.edits.filter { findKinds.contains($0.kind) && $0.proposal != nil }
+        // Only the passes this run asked for, and only edits it switched on.
+        let found = plan.edits.filter { autoEditFindKinds.contains($0.kind) && $0.proposal != nil }
+        let prior = autoEditPriorEnabled
         let report = AutoEditRun.Report.make(
             silenceCount: plan.silenceMutes.count,
             fillersRemoved: fillers.filter(\.isEnabled).count,
             fillersFound: fillers.count,
             pausesTightened: plan.tightenCuts.count,
-            findApplied: found.filter(\.isEnabled).count,
-            findToReview: found.filter { !$0.isEnabled }.count,
+            findApplied: found.filter { $0.isEnabled && !prior.contains(Self.findKey($0)) }.count,
+            findToReview: found.filter { !$0.isEnabled && $0.decision == nil }.count,
+            fillersToReview: fillers.filter { !$0.isEnabled && $0.decision == nil }.count,
             rawSeconds: duration,
             editedSeconds: editedDuration,
             elapsed: elapsed)

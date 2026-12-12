@@ -40,6 +40,43 @@ struct AutoEditOverlayTests {
             rawSeconds: 62, editedSeconds: 48.5, elapsed: 1.24)
         #expect(report.findStat == "1 applied, 9 to review")
         #expect(report.totalStat == "Applied 10 · 9 to review")
+        let withFillers = AutoEditRun.Report.make(
+            silenceCount: 0, fillersRemoved: 0, fillersFound: 3, pausesTightened: 0,
+            findApplied: 0, findToReview: 1, fillersToReview: 3,
+            rawSeconds: 10, editedSeconds: 10, elapsed: 0.5)
+        #expect(withFillers.totalStat == "Applied 0 · 4 to review", "fillers left off wait for review too")
+    }
+
+    /// A restart or repeat as the detector leaves it: off, with a proposal behind it.
+    private func detected(_ kind: ReviewEdit.Kind, _ start: Int64, confident: Bool) throws -> ReviewEdit {
+        var e = ReviewEdit(kind: kind, scope: .both, startFrame: start, endFrame: start + 800, fadeFrames: 10, isEnabled: false)
+        e.confident = confident
+        let json = #"{"modelID":"restarts-v1","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":[]}"#
+        e.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
+        return e
+    }
+
+    @Test func wandSwitchesOnClearRepeatsAndKeepsEarlierVerdicts() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-settle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+
+        var skipped = try detected(.repeatPhrase, 1000, confident: true)
+        skipped.decision = .rejected                       // the editor skipped this one last time
+        let before = [skipped]
+        let clear = try detected(.repeatPhrase, 5000, confident: true)
+        let unsure = try detected(.repeatPhrase, 9000, confident: false)
+        let restart = try detected(.falseStart, 13000, confident: true)
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true), clear, unsure, restart]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: before)
+
+        func edit(_ start: Int64) -> ReviewEdit? { plan.edits.first { $0.startFrame == start } }
+        #expect(edit(1000)?.isEnabled == false && edit(1000)?.decision == .rejected, "an earlier skip survives the rerun")
+        #expect(edit(5000)?.isEnabled == true, "a clear repeat is applied")
+        #expect(edit(9000)?.isEnabled == false, "a doubtful repeat waits for review")
+        #expect(edit(13000)?.isEnabled == false, "a false start waits for review")
     }
 
     @Test func autoEditKeepsTheCardUntilDismissed() async throws {
