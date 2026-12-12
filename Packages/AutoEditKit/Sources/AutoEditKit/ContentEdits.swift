@@ -108,13 +108,13 @@ extension EditPlan {
         }
     }
 
-    /// The first applied content edit that fully contains `e`, if `e` is a short edit.
+    /// The first applied content edit that spans the full range and all tracks of short edit `e`.
     public func coveringContentEdit(of e: ReviewEdit) -> ReviewEdit? {
         guard ContentEdits.nestable.contains(e.kind) else { return nil }
         return edits.first { c in c.isEnabled && Self.holds(c, e) }
     }
 
-    /// IDs of short edits fully contained by an applied content edit.
+    /// IDs of short edits covered by an applied content edit.
     public var coveredEditIDs: Set<UUID> {
         let applied = edits.filter { $0.isEnabled && ContentEdits.kinds.contains($0.kind) }
         guard !applied.isEmpty else { return [] }
@@ -123,9 +123,13 @@ extension EditPlan {
         }.map(\.id))
     }
 
-    /// Content edit `c` spans short edit `e`.
+    /// Content edit `c` spans the full range and all tracks of short edit `e`.
     private static func holds(_ c: ReviewEdit, _ e: ReviewEdit) -> Bool {
-        ContentEdits.kinds.contains(c.kind) && c.id != e.id && c.startFrame <= e.startFrame && e.endFrame <= c.endFrame
+        guard ContentEdits.kinds.contains(c.kind), c.id != e.id, c.startFrame <= e.startFrame, e.endFrame <= c.endFrame else {
+            return false
+        }
+        if case .track = c.scope { return c.scope == e.scope }
+        return true
     }
 
     /// Rewrite nesting notes: a short edit inside a content edit says so; the content edit

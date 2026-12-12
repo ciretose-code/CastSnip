@@ -1199,8 +1199,9 @@ final class MultitrackEditorModel {
             return Self.findAll(session: session, plan, transcript: t, content: content, flagging: flagging)
         } after: { model in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
-            if flagging != nil { model.afterFlagging(announceNone: false) }
-            model.lastAction = model.findCount == 0 ? "Nothing found" : "\(model.findCount) found to review"
+            if flagging != nil { model.kindFilter.insert(.flaggedWord) }
+            let found = model.findCount
+            model.lastAction = found == 0 ? "Nothing found" : "\(found) found"
             if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
         }
     }
@@ -1307,8 +1308,9 @@ final class MultitrackEditorModel {
         if found.isEmpty {
             if announceNone { lastAction = "No flagged words found" }
         } else {
-            let open = found.filter { $0.decision == nil }.count
-            lastAction = "\(found.count) flagged word\(found.count == 1 ? "" : "s") to check" + (open < found.count ? " (\(open) not yet reviewed)" : "")
+            let covered = plan?.coveredEditIDs ?? []
+            let open = found.filter { $0.decision == nil && !covered.contains($0.id) }.count
+            lastAction = "\(found.count) flagged word\(found.count == 1 ? "" : "s") found" + (open < found.count ? " (\(open) to review)" : "")
         }
     }
 

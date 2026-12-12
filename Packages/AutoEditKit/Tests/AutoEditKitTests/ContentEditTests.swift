@@ -296,6 +296,28 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(p.coveredEditIDs, [inside.id])
     }
 
+    func testSingleTrackContentEditOnlyCoversShortEditsOnThatTrack() {
+        var p = plan()
+        let restart = ReviewEdit(kind: .restart, scope: .track(0), startFrame: 2000, endFrame: 8000,
+                                 fadeFrames: 10, isEnabled: true)
+        let sameTrack = ReviewEdit(kind: .flaggedWord, scope: .track(0), startFrame: 3000, endFrame: 3300,
+                                   fadeFrames: 0, isEnabled: false)
+        let otherTrack = ReviewEdit(kind: .flaggedWord, scope: .track(1), startFrame: 4000, endFrame: 4300,
+                                    fadeFrames: 0, isEnabled: false)
+        let bothTracks = ReviewEdit(kind: .repeatPhrase, scope: .both, startFrame: 5000, endFrame: 5300,
+                                    fadeFrames: 10, isEnabled: false)
+        p.edits = [restart, sameTrack, otherTrack, bothTracks]
+
+        XCTAssertEqual(p.coveringContentEdit(of: sameTrack)?.id, restart.id)
+        XCTAssertNil(p.coveringContentEdit(of: otherTrack))
+        XCTAssertNil(p.coveringContentEdit(of: bothTracks))
+        XCTAssertEqual(p.coveredEditIDs, [sameTrack.id])
+
+        p.edits[0].scope = .both
+        XCTAssertEqual(p.coveringContentEdit(of: otherTrack)?.id, restart.id)
+        XCTAssertEqual(p.coveredEditIDs, [sameTrack.id, otherTrack.id, bothTracks.id])
+    }
+
     func testCoveredEditsAreUnreviewedUntilJudged() {
         var p = plan()
         var long = ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 8, score: 1, reason: "restart · 6 s"), rate: 1000)
