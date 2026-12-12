@@ -218,6 +218,7 @@ struct MuteSelectionGuidanceTests {
         model.undoManager = nil   // these actions are not wrapped in undo groups
         model.kindFilter.remove(.filler)
         model.kindFilter.remove(.cough)
+        model.showDisabled = false
         let chips = model.kindFilter
 
         // F with Fillers hidden: the chip stays off and the new filler is listed while selected.
@@ -235,6 +236,11 @@ struct MuteSelectionGuidanceTests {
         #expect(cough.id == filler.id && cough.kind == .cough)
         #expect(model.kindFilter == chips)
         #expect(!model.kindFilter.contains(.filler) && !model.kindFilter.contains(.cough))
+        #expect(model.visibleEdits.contains { $0.id == cough.id })
+
+        model.toggle(cough.id)
+        #expect(model.selectedEdit?.id == cough.id)
+        #expect(model.selectedEdit?.isEnabled == false)
         #expect(model.visibleEdits.contains { $0.id == cough.id })
 
         // A chip that was on stays on, and moving the selection to another edit hides the cough again.
@@ -257,6 +263,33 @@ struct MuteSelectionGuidanceTests {
         // Deselecting the cough removes it from the cached list.
         model.selectedEditID = nil
         #expect(!model.visibleEdits.contains { $0.id == cough.id })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func selectedDetectionStaysListedWhenAlreadySilentEditsAreHidden() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.undoManager = nil
+        var plan = try #require(model.plan)
+        let detection = ReviewEdit(FillerProposal(track: 0, score: 0.9, detectedStartSec: 1, detectedEndSec: 2,
+                                                  coreStartSec: 1, coreEndSec: 2, startSec: 1, endSec: 2,
+                                                  startFrame: model.frame(1), endFrame: model.frame(2), fadeFrames: 0,
+                                                  sampleRate: model.rate, context: "isolated", role: "speaker",
+                                                  otherSpeechFraction: 0, flags: [], tier: .review, isEnabled: true))
+        plan.edits = [detection]
+        plan.silenceMutes = [Mute(track: 0, startFrame: detection.startFrame, endFrame: detection.endFrame,
+                                  fadeFrames: 0, kind: "silence")]
+        model.editsChanged(plan, actionName: "Add Detection")
+        #expect(model.isAlreadySilent(detection))
+
+        model.showAlreadySilent = true
+        #expect(model.visibleEdits.contains { $0.id == detection.id })
+        model.selectedEditID = detection.id
+        model.showAlreadySilent = false
+        #expect(model.visibleEdits.contains { $0.id == detection.id })
+
+        model.selectedEditID = nil
+        #expect(!model.visibleEdits.contains { $0.id == detection.id })
     }
 
     @Test func footerNamesTheDragThenTheType() async throws {

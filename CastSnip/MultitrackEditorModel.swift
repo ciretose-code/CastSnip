@@ -311,7 +311,7 @@ final class MultitrackEditorModel {
     private(set) var editRevealRevision = 0
     var selectedEditID: UUID? {
         didSet {
-            // The selected edit is listed even when its type is filtered out.
+            // The selected edit stays listed even when a filter would hide it.
             if selectedEditID != oldValue { cachedVisibleEdits = nil }
             guard selectedEditID != nil else { return }
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
@@ -499,8 +499,8 @@ final class MultitrackEditorModel {
         if let cachedVisibleEdits { return cachedVisibleEdits }
         let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
         let edits = (plan?.edits ?? []).filter {
-            (kindFilter.contains($0.kind) || $0.id == selectedEditID)
-                && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
+            $0.id == selectedEditID
+                || (kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id))
         }
         // content edits whose join check warns come first (they need a listen)
         .sorted { ($0.joinWarnings.isEmpty ? 1 : 0, $0.startFrame) < ($1.joinWarnings.isEmpty ? 1 : 0, $1.startFrame) }
