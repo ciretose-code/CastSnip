@@ -48,10 +48,10 @@ struct AutoEditOverlayTests {
     }
 
     /// A restart or repeat as the detector leaves it: off, with a proposal behind it.
-    private func detected(_ kind: ReviewEdit.Kind, _ start: Int64, confident: Bool) throws -> ReviewEdit {
+    private func detected(_ kind: ReviewEdit.Kind, _ start: Int64, confident: Bool, track: Int = 0) throws -> ReviewEdit {
         var e = ReviewEdit(kind: kind, scope: .both, startFrame: start, endFrame: start + 800, fadeFrames: 10, isEnabled: false)
         e.confident = confident
-        let json = #"{"modelID":"restarts-v1","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":[]}"#
+        let json = #"{"modelID":"restarts-v1","startFrame":\#(start),"endFrame":\#(start + 800),"enabled":false,"flags":["track\#(track)"]}"#
         e.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
         return e
     }
@@ -88,6 +88,23 @@ struct AutoEditOverlayTests {
         #expect(edit(20000) == nil)
         #expect(plan.edits.contains { $0.startFrame == 30000 } == false, "a deleted suggestion does not come back")
         #expect(plan.deletedEdits.contains { $0.startFrame == 30000 }, "and stays recorded as deleted")
+    }
+
+    @Test func theSameSpanOnTheOtherHostIsADifferentSuggestion() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-tracks-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        var plan = try #require(model.plan)
+        var skippedOnA = try detected(.repeatPhrase, 1000, confident: true, track: 0)
+        skippedOnA.decision = .rejected
+        plan.edits = [try detected(.repeatPhrase, 1000, confident: true, track: 0),
+                      try detected(.repeatPhrase, 1000, confident: true, track: 1)]
+        MultitrackEditorModel.settleRestarts(&plan, keeping: [skippedOnA])
+        let onA = plan.edits.first { $0.proposal?.flags.contains("track0") == true }
+        let onB = plan.edits.first { $0.proposal?.flags.contains("track1") == true }
+        #expect(onA?.isEnabled == false && onA?.decision == .rejected, "host A's skip stays on host A")
+        #expect(onB?.isEnabled == true, "host B's clear repeat is still applied")
     }
 
     @Test func autoEditKeepsTheCardUntilDismissed() async throws {

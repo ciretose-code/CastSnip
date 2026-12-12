@@ -882,7 +882,8 @@ final class MultitrackEditorModel {
             }
             await self.noteAutoEditStage(.find)
             do {
-                p = try await self.findAll(session: session, p, content: content, flagging: flagging)
+                let t = try await self.ensureTranscript(session: session, sources: p.sources)
+                p = Self.findAll(session: session, p, transcript: t, content: content, flagging: flagging)
                 Self.settleRestarts(&p, keeping: plan.edits, deleted: plan.deletedEdits)
             } catch {
                 // No speech, no Find. Silence, fillers and Tighten still go ahead.
@@ -904,7 +905,9 @@ final class MultitrackEditorModel {
     /// has since moved its edges.
     nonisolated private static func findKey(_ e: ReviewEdit) -> String {
         let start = e.proposal?.startFrame ?? e.startFrame, end = e.proposal?.endFrame ?? e.endFrame
-        return "\(e.kind.rawValue):\(start):\(end)"
+        // The same span can be suggested on either host's track.
+        let track = e.proposal?.flags.first { $0.hasPrefix("track") } ?? ""
+        return "\(e.kind.rawValue):\(start):\(end):\(track)"
     }
 
     /// After the restart detectors ran again: put back the verdicts the editor already gave the same
@@ -1029,7 +1032,8 @@ final class MultitrackEditorModel {
         let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
         let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
         run(label, actionName: "Find All") { session, plan in
-            try await self.findAll(session: session, plan, content: content, flagging: flagging)
+            let t = try await self.ensureTranscript(session: session, sources: plan.sources)
+            return Self.findAll(session: session, plan, transcript: t, content: content, flagging: flagging)
         } after: { model in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.afterFlagging(announceNone: false) }
@@ -1039,10 +1043,10 @@ final class MultitrackEditorModel {
     }
 
     /// False starts, repeats, content and flagged words from one transcript. Find ▸ Run All and Auto Edit share it.
-    /// Repeats that are clear stumbles are applied; everything else is listed for review.
-    private func findAll(session: AutoEditSession, _ plan: EditPlan, content: ContentPassOptions?,
-                         flagging: (terms: [FlaggedTerm], swears: Bool)?) async throws -> EditPlan {
-        let t = try await ensureTranscript(session: session, sources: plan.sources)
+    /// Every suggestion starts off; Auto Edit switches on the clear repeats afterwards. Runs off the main actor.
+    nonisolated private static func findAll(session: AutoEditSession, _ plan: EditPlan, transcript t: Transcript,
+                                            content: ContentPassOptions?,
+                                            flagging: (terms: [FlaggedTerm], swears: Bool)?) -> EditPlan {
         var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
         if let content { p = session.detectContent(p, transcript: t, options: content) }
         if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
