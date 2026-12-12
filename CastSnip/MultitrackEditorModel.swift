@@ -598,11 +598,12 @@ final class MultitrackEditorModel {
                     }
                 }
                 let tightened = resume && (saved?.log.tightenApplied ?? true)
+                let loadedPlan = plan
                 await MainActor.run {
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
-                    self.setPlan(plan, undoable: false)
+                    self.setPlan(loadedPlan, undoable: false)
                     if tightened { self.markTightened() }
                     if resume {
                         self.reviewLogURL = saved?.url
@@ -613,7 +614,7 @@ final class MultitrackEditorModel {
                             self.viewDuration = max(0.5, min(v.duration, max(1, self.displayDuration)))
                             self.viewStart = max(0, min(v.start, max(0, self.displayDuration - self.viewDuration)))
                             self.playhead = min(max(0, v.playhead), self.duration)
-                            self.selectedEditID = v.selectedEdit.flatMap { id in plan.edits.contains { $0.id == id } ? id : nil }
+                            self.selectedEditID = v.selectedEdit.flatMap { id in loadedPlan.edits.contains { $0.id == id } ? id : nil }
                             self.restoredView = true
                         } else {
                             self.selectedEditID = self.visibleEdits.first?.id

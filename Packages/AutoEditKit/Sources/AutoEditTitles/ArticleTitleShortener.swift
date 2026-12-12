@@ -499,7 +499,7 @@ public enum ArticleTitleSummarizer {
         prompt += "Answer with only the chapter title."
         var answers: [String] = []
         for _ in 0..<max(1, attempts) {
-            let response = try await session.respond(to: prompt, options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 24))
+            let response = try await session.respond(to: prompt, options: GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 24))
             let line = response.content.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
             let answer = line.replacingOccurrences(of: #"^\s*(?:chapter\s+title\s*:|title\s*:|->)\s*"#, with: "",
                                                    options: [.regularExpression, .caseInsensitive])

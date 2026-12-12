@@ -118,9 +118,10 @@ final class TitleSuggestionModel {
                 var transcript = shared?.transcript ?? TitleTranscriptCache.load(app: "CastSnip", audioSHA256: sha, in: transcripts)
                 if transcript == nil {
                     self?.phase = .transcribing(0)
+                    let owner = self
                     let t = try await transcriber(url) { fraction in
-                        Task { @MainActor [weak self] in
-                            if case .transcribing = self?.phase { self?.phase = .transcribing(fraction) }
+                        Task { @MainActor in
+                            if case .transcribing = owner?.phase { owner?.phase = .transcribing(fraction) }
                         }
                     }
                     try? TitleTranscriptCache.store(t, app: "CastSnip", audioSHA256: sha, in: transcripts)
@@ -193,7 +194,7 @@ final class TitleSuggestionModel {
 
     private func saveLog() {
         try? FileManager.default.createDirectory(at: labelsDirectory, withIntermediateDirectories: true)
-        try? log?.save(in: labelsDirectory)
+        _ = try? log?.save(in: labelsDirectory)
     }
 
     /// Where the label file for `audioSHA256` is written.
