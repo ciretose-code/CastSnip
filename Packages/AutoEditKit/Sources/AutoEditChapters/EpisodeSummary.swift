@@ -279,7 +279,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
             let (words, _) = ChapterTitleOptions.words(in: transcript, from: 0, to: transcript.duration)
             evidence.append(ChapterText.join(words.map(\.text)))
         }
-        evidence.removeAll { $0.isEmpty }
+        evidence.removeAll { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !evidence.isEmpty {
             let casing = CasingEvidence(evidence)
             for i in topics.indices { topics[i].proseTitle = casing.sentenceCase(topics[i].chapterTitle) }
