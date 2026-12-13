@@ -548,6 +548,11 @@ struct MacWindowAnchor: NSViewRepresentable {
     }
 }
 
+extension EnvironmentValues {
+    /// The width of the window hosting a view; 0 until the window is attached.
+    @Entry var hostWindowWidth: () -> CGFloat = { 0 }
+}
+
 /// The Mac editor. A `WindowGroup` creates one of these per window, and the `@State` session
 /// belongs to that window.
 struct MacEpisodeWindow: View {
@@ -568,6 +573,7 @@ struct MacEpisodeWindow: View {
             .environment(\.openPodcast, { MacWindowHub.shared.open($0, in: session) })
             .environment(\.openPodcastPanel, { session.requestOpenFromPanel() })
             .environment(\.documentActions, session.documentActions)
+            .environment(\.hostWindowWidth, { session.window?.frame.width ?? 0 })
             .frame(minWidth: 900, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
             .navigationTitle(session.windowTitle)
             .dialogHost()

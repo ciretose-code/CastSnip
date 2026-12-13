@@ -39,9 +39,18 @@ struct MultitrackEditorView: View {
     /// The edit list side panel (right), hidden with the toolbar button or ⌥⌘I.
     @AppStorage("multitrackShowsEditList") private var showsEditList = true
     /// Read once: the inspector takes its ideal width only when it first appears.
-    @State private var editListWidth = Self.editListOpeningWidth(windowWidth: NSApp.keyWindow?.frame.width ?? 0)
+    @State private var editListWidth: CGFloat
 
     static let editorMinimumWidth: CGFloat = 640
+
+    /// `windowWidth` is the width of the window showing this editor, which may not be the key window.
+    init(model: MultitrackEditorModel, windowWidth: CGFloat,
+         openInEditor: @escaping (URL, ChapterSidecar?) -> Void, close: @escaping () -> Void) {
+        self.model = model
+        self.openInEditor = openInEditor
+        self.close = close
+        _editListWidth = State(initialValue: Self.editListOpeningWidth(windowWidth: windowWidth))
+    }
 
     /// A little over half of the window, but never so wide that the window has to grow to
     /// keep the editor's minimum width.
