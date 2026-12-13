@@ -349,7 +349,7 @@ extension ChapterArtGenerator {
         guard let cg = ArtImage.decode(art.data) else { throw ArtGenerationError.badResponse(provider, "undecodable image") }
         var c = cropper
         c.minimumSourceSide = 1
-        let (jpeg, plan) = try c.square(cg, mode: .crop)
+        let (jpeg, plan) = try await c.square(cg, mode: .crop)
         return ArtCandidate(rank: rank, origin: .generated, pageURL: nil, imageURL: nil, source: nil, alt: nil,
                             width: cg.width, height: cg.height, originalExtension: ArtImage.fileExtension(art.data), plan: plan,
                             original: art.data, square: jpeg, generator: "\(provider.rawValue):\(art.model)", prompt: prompt.text)
