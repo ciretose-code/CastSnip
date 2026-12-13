@@ -172,6 +172,8 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         public var said: String?
         /// In the show's "For fun" part (the notes' segment, else the last two of four or more).
         public var forFun: Bool
+        /// The chapter title as it reads mid-sentence (nil: use the chapter title).
+        public var proseTitle: String?
 
         public init(chapterTitle: String, start: Double, url: String? = nil, notesHeading: String? = nil, notesBody: String? = nil,
                     articleTitle: String? = nil, articleDescription: String? = nil, said: String? = nil, forFun: Bool = false) {
@@ -254,6 +256,17 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         if !funFromNotes, topics.count >= 4 {
             for i in topics.indices.suffix(2) { topics[i].forFun = true }
         }
+        // the episode's own text (every notes topic and the whole transcript) decides which title words are ordinary words
+        var evidence = notes?.topics.map { $0.detail ?? $0.body } ?? []
+        if let transcript {
+            let (words, _) = ChapterTitleOptions.words(in: transcript, from: 0, to: transcript.duration)
+            evidence.append(ChapterText.join(words.map(\.text)))
+        }
+        evidence.removeAll { $0.isEmpty }
+        if !evidence.isEmpty {
+            let casing = CasingEvidence(evidence)
+            for i in topics.indices { topics[i].proseTitle = casing.sentenceCase(topics[i].chapterTitle) }
+        }
         return EpisodeSummaryInputs(episodeTitle: episodeTitle, chapters: sorted, topics: topics, hostsNote: hostsNote,
                                     examples: examples, transcriptSource: transcript == nil ? nil : transcriptSource,
                                     notesFile: notes?.fileName)
@@ -273,6 +286,48 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         guard t.count > n else { return t }
         let cut = t.prefix(n)
         return (cut.range(of: " ", options: .backwards).map { String(cut[..<$0.lowerBound]) } ?? String(cut)) + "…"
+    }
+
+    /// The episode's spelling of its words: those it writes in lowercase, and those it
+    /// capitalizes mid-sentence (by lowercased word, so any capitalized spelling counts).
+    struct CasingEvidence {
+        private static let edge = CharacterSet.punctuationCharacters.union(.symbols)
+        private var lower = Set<String>()
+        private var named = Set<String>()
+
+        init(_ evidence: [String]) {
+            for line in evidence.flatMap({ $0.split(whereSeparator: \.isNewline) }) {
+                var start = true
+                for token in line.split(whereSeparator: \.isWhitespace) {
+                    let word = token.trimmingCharacters(in: Self.edge)
+                    let key = word.lowercased()
+                    if word == key { lower.insert(key) }
+                    else if !start, word.first?.isUppercase == true { named.insert(key) }
+                    start = token.reversed().prefix { !$0.isLetter && !$0.isNumber }.contains { ".!?".contains($0) }
+                }
+            }
+        }
+
+        /// Lowercases a title word only when the evidence writes it in lowercase and never
+        /// capitalizes it mid-sentence. Keeps inner capitals, digits, punctuation and the title's whitespace.
+        func sentenceCase(_ title: String) -> String {
+            var result = ""
+            var end = title.startIndex
+            for token in title.split(whereSeparator: \.isWhitespace) {
+                result += title[end..<token.startIndex]
+                end = token.endIndex
+                let word = token.trimmingCharacters(in: Self.edge)
+                let key = word.lowercased()
+                if word.first?.isUppercase == true, !word.dropFirst().contains(where: \.isUppercase), !word.contains(where: \.isNumber),
+                   lower.contains(key), !named.contains(key) {
+                    result += token.lowercased()
+                } else {
+                    result += token
+                }
+            }
+            result += title[end...]
+            return result
+        }
     }
 
     /// Everything the paragraph may draw names from.
@@ -513,8 +568,8 @@ public enum EpisodeSummaryDrafter {
 
     /// The fallback paragraph from the chapter titles (security, then "For fun").
     public static func template(_ inputs: EpisodeSummaryInputs) -> String {
-        let main = inputs.topics.filter { !$0.forFun }.map(\.chapterTitle).filter { !$0.isEmpty }
-        let fun = inputs.topics.filter(\.forFun).map(\.chapterTitle).filter { !$0.isEmpty }
+        let main = inputs.topics.filter { !$0.forFun }.map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
+        let fun = inputs.topics.filter(\.forFun).map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
         var parts = [hostsPlaceholder]
         if !main.isEmpty { parts.append("This week: \(series(main)).") }
         if !fun.isEmpty { parts.append("For fun: \(series(fun)).") }

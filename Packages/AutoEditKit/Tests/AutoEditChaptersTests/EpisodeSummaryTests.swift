@@ -129,6 +129,89 @@ struct EpisodeSummaryTests {
         #expect(!EpisodeSummaryStyle.examples(count: 6, excluding: [464]).contains(EpisodeSummaryStyle.library[0].topics))
     }
 
+    @Test func sentenceCaseLowersOnlyWordsTheEpisodeWritesInLowercase() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we use chrome at work. Chrome has a bug, and the Chrome team fixed the bug.", "Patch now.\nBug fixes ship",
+            "a big patch", "ios p-256 nasa zebra",
+        ])
+        // "Chrome" is capitalized mid-sentence, while "Bug" is capitalized only at a line start.
+        #expect(evidence.sentenceCase("Chrome Bug Fixes") == "Chrome bug fixes")
+        #expect(evidence.sentenceCase("(Big) Patch!") == "(big) patch!")
+        #expect(evidence.sentenceCase("iOS P-256 NASA Quokka Zebra") == "iOS P-256 NASA Quokka zebra")
+        #expect(EpisodeSummaryInputs.CasingEvidence([]).sentenceCase("Form Data") == "Form Data")
+    }
+
+    @Test func sentenceCaseKeysCapitalsByWordAndSplitsOnAnyWhitespace() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we use chrome at work", "the new CHROME build ships\u{00A0}fixes", "a\u{00A0}big\tpatch",
+        ])
+        // "CHROME" mid-sentence protects "Chrome", though "chrome" is also written in lowercase.
+        #expect(evidence.sentenceCase("Chrome Fixes") == "Chrome fixes")
+        // A tab and a non-breaking space separate words and are kept in the title.
+        #expect(evidence.sentenceCase("Big\tPatch\u{00A0}Ships") == "big\tpatch\u{00A0}ships")
+        #expect(evidence.sentenceCase(" Big  Patch ") == " big  patch ")
+    }
+
+    @Test func templateTopicsAreInSentenceCase() {
+        func phrase(_ text: String, _ start: Double) -> ChapterTranscript.Phrase {
+            .init(words: text.split(separator: " ").enumerated().map { i, w in
+                .init(text: " " + w, start: start + Double(i) * 0.3, end: start + Double(i) * 0.3 + 0.25)
+            })
+        }
+        let chapters = [EpisodeSummaryChapter(start: 0, title: "Intro"), EpisodeSummaryChapter(start: 100, title: "Form Data Collection"),
+                        EpisodeSummaryChapter(start: 200, title: "Chrome P-256 Certificates"), EpisodeSummaryChapter(start: 300, title: "NemesIIS Attack"),
+                        EpisodeSummaryChapter(start: 400, title: "Space Thrusters Return"), EpisodeSummaryChapter(start: 500, title: "Roman's View")]
+        let transcript = ChapterTranscript(audioSHA256: "t", duration: 600, recognizer: "test", locale: "en-US", phrases: [
+            phrase("sites collect form data before you submit and that data collection is quiet", 101),
+            phrase("Chrome will trust these certificates soon", 201),
+            phrase("the module is loaded in IIS", 301),
+            phrase("the probe fires its engines again", 401),
+            phrase("the view from a Roman fort on the wall suggests how they survived the attack", 501),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript)
+        #expect(inputs.topics.map { $0.proseTitle } == ["form data collection", "Chrome P-256 certificates", "NemesIIS attack",
+                                                      "Space Thrusters Return", "Roman's view"])
+        #expect(inputs.topics.map { $0.chapterTitle } == ["Form Data Collection", "Chrome P-256 Certificates", "NemesIIS Attack",
+                                                        "Space Thrusters Return", "Roman's View"])
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder
+                + " This week: form data collection, Chrome P-256 certificates and NemesIIS attack. For fun: Space Thrusters Return and Roman's view.")
+        #expect(EpisodeSummaryHTML.chapterList(inputs.chapters).contains("<li>1:40 - Form Data Collection</li>"), "the list keeps the titles")
+        #expect(EpisodeSummaryHTML.chapterList(inputs.chapters) == EpisodeSummaryHTML.chapterList(chapters))
+    }
+
+    @Test func notesEvidenceIsEveryTopicsTextIncludingTheIntro() {
+        let notes = EpisodeNotes.parse(markdown: Self.notesText, fileName: "notes.md", sha256: "n")
+        let chapters = [EpisodeSummaryChapter(start: 0, title: "Intro"), EpisodeSummaryChapter(start: 100, title: "Repainted Porch"),
+                        EpisodeSummaryChapter(start: 200, title: "Serious Bug"), EpisodeSummaryChapter(start: 300, title: "Seattle Train")]
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, notes: notes)
+        // Without a transcript no chapter is matched to a notes topic, and every topic's text is still evidence.
+        #expect(inputs.topics.allSatisfy { $0.notesHeading == nil })
+        #expect(inputs.topics.map { $0.proseTitle } == ["repainted porch", "serious bug", "Seattle train"])
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder
+                + " This week: repainted porch, serious bug and Seattle train.")
+    }
+
+    @Test func withoutNotesOrTranscriptTheTemplateUsesTheTitlesAsWritten() {
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters)
+        #expect(inputs.topics.allSatisfy { $0.proseTitle == nil })
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder
+                + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
+    }
+
+    @Test func inputsSavedWithoutProseTitleDecode() throws {
+        let json = """
+            {"chapters":[{"start":0,"title":"Intro"},{"start":391,"title":"Vandalizing Wikipedia"}],
+             "topics":[{"chapterTitle":"Vandalizing Wikipedia","start":391,"forFun":false}],"examples":[]}
+            """
+        let old = try JSONDecoder().decode(EpisodeSummaryInputs.self, from: Data(json.utf8))
+        #expect(old.topics.map { $0.proseTitle } == [nil])
+        #expect(EpisodeSummaryDrafter.template(old) == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Vandalizing Wikipedia.")
+        // A filled-in prose title survives a round trip.
+        let made = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript())
+        #expect(made.topics.allSatisfy { $0.proseTitle != nil })
+        #expect(try JSONDecoder().decode(EpisodeSummaryInputs.self, from: JSONEncoder().encode(made)) == made)
+    }
+
     // MARK: Grounding
 
     @Test func namesMustBeInTheInputs() {
