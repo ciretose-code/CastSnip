@@ -256,7 +256,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         if !funFromNotes, topics.count >= 4 {
             for i in topics.indices.suffix(2) { topics[i].forFun = true }
         }
-        // the episode's own text (every notes topic and the whole transcript) decides which title words are ordinary words
+        // the episode's own text (every notes topic and the whole transcript) decides which title words are names
         var evidence = notes?.topics.map { $0.detail ?? $0.body } ?? []
         if let transcript {
             let (words, _) = ChapterTitleOptions.words(in: transcript, from: 0, to: transcript.duration)
@@ -288,37 +288,52 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         return (cut.range(of: " ", options: .backwards).map { String(cut[..<$0.lowerBound]) } ?? String(cut)) + "…"
     }
 
-    /// The episode's spelling of its words: those it writes in lowercase, and those it
-    /// capitalizes mid-sentence (by lowercased word, so any capitalized spelling counts).
+    /// The words the episode capitalizes on their own mid-sentence, by lowercased word (a capital
+    /// anywhere counts, as in "eBay"). Two or more capitalized words in a row mid-sentence are a
+    /// name of several words, and none of them counts. A colon ends a sentence, like . ! and ?
     struct CasingEvidence {
         private static let edge = CharacterSet.punctuationCharacters.union(.symbols)
-        private static let abbreviatedTitles: Set<String> = ["dr", "jr", "mr", "mrs", "ms", "prof", "rev", "sr", "st"]
-        private var lower = Set<String>()
+        private static let abbreviatedTitles: Set<String> = ["capt", "col", "dr", "gen", "gov", "jr", "lt", "mr", "mrs", "ms",
+                                                             "prof", "rep", "rev", "sen", "sgt", "sr", "st"]
         private var named = Set<String>()
 
         init(_ evidence: [String]) {
             for line in evidence.flatMap({ $0.split(whereSeparator: \.isNewline) }) {
                 var start = true
+                var run: [String] = []
                 for token in line.split(whereSeparator: \.isWhitespace) {
                     let word = token.trimmingCharacters(in: Self.edge)
-                    let ending = token.reversed().prefix { !$0.isLetter && !$0.isNumber }.lazy.filter { ".!?".contains($0) }
+                    let ending = token.reversed().prefix { !$0.isLetter && !$0.isNumber }.lazy.filter { ".!?:".contains($0) }
                     if word.isEmpty {
                         start = start || !ending.isEmpty
-                        continue
+                    } else {
+                        let key = Self.key(word)
+                        if !start, word.contains(where: \.isUppercase) { run.append(key) } else { endRun(&run) }
+                        // A single period can belong to a title, an initial, or an abbreviation like e.g.
+                        let abbreviation = ending.elementsEqual(".")
+                            && (Self.abbreviatedTitles.contains(key) || word.wholeMatch(of: /\p{L}(?:\.\p{L})*/) != nil)
+                        start = !ending.isEmpty && !abbreviation
                     }
-                    let key = word.lowercased()
-                    if word == key { lower.insert(key) }
-                    else if !start, word.first?.isUppercase == true { named.insert(key) }
-                    // A single period can belong to a title, an initial, or an abbreviation like e.g.
-                    let abbreviation = ending.elementsEqual(".")
-                        && (Self.abbreviatedTitles.contains(key) || word.wholeMatch(of: /\p{L}(?:\.\p{L})*/) != nil)
-                    start = !ending.isEmpty && !abbreviation
+                    if start { endRun(&run) }
                 }
+                endRun(&run)
             }
         }
 
-        /// Lowercases a title word only when the evidence writes it in lowercase and never
-        /// capitalizes it mid-sentence. Keeps inner capitals, digits, punctuation and the title's whitespace.
+        /// Ends a run of capitalized words and records it if it contains a single word.
+        private mutating func endRun(_ run: inout [String]) {
+            if run.count == 1 { named.insert(run[0]) }
+            run.removeAll()
+        }
+
+        /// Lowercases a word for lookup and drops a trailing possessive 's.
+        private static func key(_ word: String) -> String {
+            let lowered = word.lowercased()
+            return lowered.hasSuffix("'s") || lowered.hasSuffix("\u{2019}s") ? String(lowered.dropLast(2)) : lowered
+        }
+
+        /// Lowercases a capitalized title word unless the evidence capitalizes it on its own
+        /// mid-sentence. Keeps inner capitals, digits, punctuation and the title's whitespace.
         func sentenceCase(_ title: String) -> String {
             var result = ""
             var end = title.startIndex
@@ -326,9 +341,8 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
                 result += title[end..<token.startIndex]
                 end = token.endIndex
                 let word = token.trimmingCharacters(in: Self.edge)
-                let key = word.lowercased()
                 if word.first?.isUppercase == true, !word.dropFirst().contains(where: \.isUppercase), !word.contains(where: \.isNumber),
-                   lower.contains(key), !named.contains(key) {
+                   !named.contains(Self.key(word)) {
                     result += token.lowercased()
                 } else {
                     result += token
