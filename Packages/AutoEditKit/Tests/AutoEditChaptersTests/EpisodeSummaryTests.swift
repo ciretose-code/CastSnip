@@ -136,7 +136,7 @@ struct EpisodeSummaryTests {
         // "Zentrix" is capitalized on its own mid-sentence. "Bug" and "Patch" are capitalized at line starts.
         #expect(evidence.sentenceCase("Zentrix Bug Fixes") == "Zentrix bug fixes")
         #expect(evidence.sentenceCase("(Big) Patch!") == "(big) patch!")
-        #expect(evidence.sentenceCase("iOS P-256 NASA Quokka Zebra") == "iOS P-256 NASA quokka zebra")
+        #expect(evidence.sentenceCase("iOS P-256 NASA D Quokka Zebra") == "iOS P-256 NASA D quokka zebra")
         #expect(EpisodeSummaryInputs.CasingEvidence([]).sentenceCase("Form Data") == "form data")
     }
 
@@ -166,6 +166,15 @@ struct EpisodeSummaryTests {
         #expect(evidence.sentenceCase("Ekettle Sale") == "Ekettle sale")
         // A sentence-opening abbreviated title lets the following name count mid-sentence.
         #expect(evidence.sentenceCase("Hook Line") == "Hook line")
+    }
+
+    @Test(arguments: ["'", "’"])
+    func sentenceCaseUsesWholePossessiveWords(_ apostrophe: String) {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we repaired Will\(apostrophe)s boat", "The deciding vote was the rep\(apostrophe)s. Remote ballots arrived later.",
+        ])
+        #expect(evidence.sentenceCase("Will It Float") == "will it float")
+        #expect(evidence.sentenceCase("Remote Access") == "remote access")
     }
 
     // The title or initial opens the sentence. Mid-sentence it would form a run with the name.
@@ -205,10 +214,10 @@ struct EpisodeSummaryTests {
             phrase("then Zentrix will rotate these keys soon", 201),
             phrase("the update reaches every device tonight", 301),
             phrase("the lanterns are lit again", 401),
-            phrase("the view from a Tolvan fort on the wall shows how they held out", 501),
+            phrase("the view from Tolvan's fort on the wall shows how they held out", 501),
         ])
         let inputs = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript)
-        // "Moon" and "Return" never appear. A possessive shares its name's key.
+        // "Moon" and "Return" never appear. "Tolvan's" appears on its own mid-sentence.
         #expect(inputs.topics.map { $0.proseTitle } == ["garden hose inventory", "Zentrix P-256 keys", "KelpOS update",
                                                       "moon lanterns return", "Tolvan's view"])
         #expect(inputs.topics.map { $0.chapterTitle } == ["Garden Hose Inventory", "Zentrix P-256 Keys", "KelpOS Update",

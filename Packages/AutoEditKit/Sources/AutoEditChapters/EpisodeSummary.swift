@@ -307,7 +307,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
                     if word.isEmpty {
                         start = start || !ending.isEmpty
                     } else {
-                        let key = Self.key(word)
+                        let key = word.lowercased()
                         if !start, word.contains(where: \.isUppercase) { run.append(key) } else { endRun(&run) }
                         // A single period can belong to a title, an initial, or an abbreviation like e.g.
                         let abbreviation = ending.elementsEqual(".")
@@ -326,14 +326,8 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
             run.removeAll()
         }
 
-        /// Lowercases a word for lookup and drops a trailing possessive 's.
-        private static func key(_ word: String) -> String {
-            let lowered = word.lowercased()
-            return lowered.hasSuffix("'s") || lowered.hasSuffix("\u{2019}s") ? String(lowered.dropLast(2)) : lowered
-        }
-
         /// Lowercases a capitalized title word unless the evidence capitalizes it on its own
-        /// mid-sentence. Keeps inner capitals, digits, punctuation and the title's whitespace.
+        /// mid-sentence. Keeps all-capital words, inner capitals, digits, punctuation and the title's whitespace.
         func sentenceCase(_ title: String) -> String {
             var result = ""
             var end = title.startIndex
@@ -342,7 +336,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
                 end = token.endIndex
                 let word = token.trimmingCharacters(in: Self.edge)
                 if word.first?.isUppercase == true, !word.dropFirst().contains(where: \.isUppercase), !word.contains(where: \.isNumber),
-                   !named.contains(Self.key(word)) {
+                   word != word.uppercased(), !named.contains(word.lowercased()) {
                     result += token.lowercased()
                 } else {
                     result += token
