@@ -177,6 +177,10 @@ struct EpisodeSummaryTests {
         #expect(EpisodeSummaryGrounding.mentionsHosts("then ada reads.", hosts: ["Ada", "Lin"]))
         #expect(EpisodeSummaryGrounding.mentionsHosts("LIN paints.", hosts: ["Ada", "Lin"]))
         #expect(!EpisodeSummaryGrounding.mentionsHosts("Adams reads about Linux.", hosts: ["Ada", "Lin"]))
+        let punctuatedHosts = EpisodeSummaryInputs.hosts(fromAuthors: "A.J. Smith")
+        #expect(EpisodeSummaryGrounding.mentionsHosts("A.J. reads.", hosts: punctuatedHosts))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("A.J.Smith reads.", hosts: punctuatedHosts))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("AXJX reads.", hosts: punctuatedHosts))
         #expect(!EpisodeSummaryGrounding.mentionsHosts("Ada reads.", hosts: []))
     }
 

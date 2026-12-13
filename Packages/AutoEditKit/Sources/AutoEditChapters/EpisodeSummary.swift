@@ -393,11 +393,12 @@ public enum EpisodeSummaryGrounding {
         }
     }
 
-    /// Whether the text names one of the hosts (whole word, any case).
+    /// Matches host names in any case, with no adjacent word characters.
     public static func mentionsHosts(_ text: String, hosts: [String]) -> Bool {
         let names = hosts.filter { !$0.isEmpty }.map(NSRegularExpression.escapedPattern(for:))
         guard !names.isEmpty else { return false }
-        return text.range(of: #"\b("# + names.joined(separator: "|") + #")\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let pattern = #"(?<!\w)(?:"# + names.joined(separator: "|") + #")(?!\w)"#
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Per topic, whether the paragraph mentions it: shares a content word with the chapter
