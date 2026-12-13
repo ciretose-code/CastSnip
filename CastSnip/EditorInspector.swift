@@ -106,9 +106,9 @@ private struct ChapterInspector: View {
                 Toggle("Show in podcast players", isOn: audioFile.visibleBinding(for: chapter))
             }
 
-            ChapterTitleOptionsSection(chapter: chapter, model: workspace.chapterTitles)
-
             ChapterArtSection(chapter: chapter, titles: workspace.chapterTitles)
+
+            ChapterTitleOptionsSection(chapter: chapter, model: workspace.chapterTitles)
 
             Section {
                 LabeledContent("Start") {
