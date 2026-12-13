@@ -299,6 +299,10 @@ final class MultitrackEditorModel {
     /// before that timestamp, during a chapter audition, and after playback stops.
     /// Changes when the playhead enters or leaves that edit so the row can flash.
     private(set) var passingEditID: UUID?
+    /// A timeline click while playing moved the followed edit. The list jumps
+    /// to that row. Easing across the rows in between collapses the header,
+    /// overview, and sidebar chrome until something else lays the window out.
+    private(set) var timelineSeekJumpsList = false
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
     private var playbackAudition: PlaybackAudition?
@@ -2200,6 +2204,13 @@ final class MultitrackEditorModel {
         return following
     }
 
+    /// The edits list reads this once when a playing seek changes the followed row.
+    func consumeTimelineSeekJump() -> Bool {
+        let jump = timelineSeekJumpsList
+        timelineSeekJumpsList = false
+        return jump
+    }
+
     /// Assign only when the followed edit changes so the list scrolls once per edit.
     func updatePlayheadEdit() {
         guard isPlaying else { return }
@@ -2509,7 +2520,9 @@ final class MultitrackEditorModel {
         playhead = min(max(0, t), duration)
         if isPlaying {
             player?.seek(to: frame(playhead))
+            let before = playheadEditID
             updatePlayheadEdit()
+            timelineSeekJumpsList = playheadEditID != before
             return
         }
         // Paused: a click on the ruler or an empty stretch still brings the edit

@@ -124,6 +124,20 @@ struct EditListFollowTests {
         #expect(model.playbackRevealID == filler)
         #expect(model.selectedEditID == cut)
 
+        // A click while playing moves the followed row. The list must jump
+        // there; easing across the rows in between collapses the editor.
+        model.seek(to: 4.5)
+        #expect(model.isPlaying)
+        #expect(model.playheadEditID == cut)
+        #expect(model.timelineSeekJumpsList)
+        model.seek(to: 4.6)
+        #expect(model.playheadEditID == cut)
+        #expect(!model.timelineSeekJumpsList)
+        model.seek(to: 2.5)
+        #expect(model.playheadEditID == filler)
+        #expect(model.consumeTimelineSeekJump())
+        #expect(!model.timelineSeekJumpsList)
+
         model.playbackDidStart(audition: .edit(cut, sourceFrames: model.frame(1)...model.frame(8)))
         model.updatePlayheadEdit()
         #expect(model.playbackRevealID == cut)
