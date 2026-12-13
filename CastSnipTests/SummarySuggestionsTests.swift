@@ -35,7 +35,8 @@ struct SummarySuggestionsTests {
     private func models(
         _ dir: URL,
         generate: EpisodeSummaryDrafter.Generate?,
-        checkLanguageModelAvailability: @escaping () -> FeatureAvailability = { .available }
+        checkLanguageModelAvailability: @escaping () -> FeatureAvailability = { .available },
+        showAuthors: @escaping () -> String = { "" }
     ) -> (ChapterTitlesModel, SummarySuggestionModel) {
         let support = dir.appendingPathComponent("AppSupport", isDirectory: true)
         let titles = ChapterTitlesModel(directory: support)
@@ -52,7 +53,8 @@ struct SummarySuggestionsTests {
             return TitleTranscript(engine: "fake", duration: 20, words: words(lamps, from: 1.1, segment: 0) + words(ovens, from: 10.6, segment: 1))
         }
         let summary = SummarySuggestionModel(
-            titles: titles, directory: support, checkLanguageModelAvailability: checkLanguageModelAvailability
+            titles: titles, directory: support, checkLanguageModelAvailability: checkLanguageModelAvailability,
+            showAuthors: showAuthors
         )
         summary.generate = generate
         return (titles, summary)
@@ -95,9 +97,9 @@ struct SummarySuggestionsTests {
         await summary.work()
         let draft = try #require(summary.draft)
         #expect(draft.source == .model)
-        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " " + Self.paragraph)
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder([]) + " " + Self.paragraph)
         let inputs = try #require(summary.inputs)
-        #expect(inputs.topics.map(\.notesHeading) == ["Lighthouse keepers adopt solar lamps", "Bakery ovens reach the cloud"])
+        #expect(inputs.topics.map { $0.notesHeading } == ["Lighthouse keepers adopt solar lamps", "Bakery ovens reach the cloud"])
         #expect(inputs.topics[0].said?.contains("lighthouse keepers") == true)
         #expect(inputs.transcriptSource == "transcribed" && inputs.notesFile == "notes.md")
         #expect(prompts.all.first?.contains("Notes: Lighthouse keepers adopt solar lamps") == true)
@@ -112,7 +114,7 @@ struct SummarySuggestionsTests {
         #expect(file.podcast.summary == draft.paragraph)
         #expect(!SummarySuggestionModel.looksLikeHTML(file.podcast.summary))
         #expect(file.hasUnsavedChanges)
-        let edited = draft.paragraph.replacingOccurrences(of: "Eric [what Eric is up to]", with: "Eric sails")
+        let edited = draft.paragraph.replacingOccurrences(of: "[what the hosts are up to]", with: "The hosts sail")
         file.podcast.summary = edited
         summary.summaryChanged(to: edited)
         summary.fileSaved(summary: edited)
@@ -132,9 +134,31 @@ struct SummarySuggestionsTests {
         summary.suggest(for: file)
         await summary.work()
         #expect(summary.draft?.source == .template)
-        #expect(summary.draft?.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Solar Lamps and Cloud Ovens.")
+        #expect(summary.draft?.paragraph == EpisodeSummaryDrafter.hostsPlaceholder([]) + " This week: Solar Lamps and Cloud Ovens.")
         #expect(titles.transcript == nil, "never transcribes on its own")
         #expect(summary.inputs?.transcriptSource == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hostsComeFromTheArtistElseTheShowAuthors() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var authors = "Mei Tan & Raj Iyer"
+        let (titles, summary) = models(dir, generate: nil, showAuthors: { authors })
+        let file = try episode(dir)
+        file.podcast.artist = "  Ada Lovelace and Lin Chen "
+        #expect(summary.makeInputs(for: file.podcast).hosts == ["Ada", "Lin"], "the episode's Artist first")
+        file.podcast.artist = ""
+        #expect(summary.makeInputs(for: file.podcast).hosts == ["Mei", "Raj"], "else the show's authors")
+        file.podcast.artist = " \n "
+        #expect(summary.makeInputs(for: file.podcast).hosts == ["Mei", "Raj"], "a blank Artist counts as empty")
+        authors = ""
+        #expect(summary.makeInputs(for: file.podcast).hosts.isEmpty)
+
+        file.podcast.artist = "Ada Lovelace and Lin Chen"
+        titles.open(url: file.podcast.url, duration: 20)
+        summary.suggest(for: file)
+        await summary.work()
+        #expect(summary.draft?.paragraph == "Ada [what Ada is up to] and Lin [what Lin is up to]. This week: Solar Lamps and Cloud Ovens.")
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [UnavailableReason.appleIntelligenceNotEnabled, .modelNotReady])
@@ -157,7 +181,7 @@ struct SummarySuggestionsTests {
         #expect(summary.languageModelAvailability == .unavailable(reason))
         #expect(draft.source == .template)
         #expect(draft.note == "no language model")
-        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Solar Lamps and Cloud Ovens.")
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder([]) + " This week: Solar Lamps and Cloud Ovens.")
         #expect(draft.chapterList.contains(">Solar Lamps</a></li>") && draft.chapterList.contains(">Cloud Ovens</a></li>"))
         #expect(prompts.all.isEmpty, "the unavailable model is not asked")
         #expect(summary.phase == .ready)
