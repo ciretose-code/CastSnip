@@ -136,8 +136,8 @@ struct EpisodeSummaryTests {
         #expect(EpisodeSummaryGrounding.ungrounded("Agents vandalize Wikipedia and Chrome needs a patch. For fun, Mimic ads.", sources: sources).isEmpty)
         #expect(EpisodeSummaryGrounding.ungrounded("Wikipedia agents strike, and Microsoft patches 42 bugs in iOS.", sources: sources)
                 == ["Microsoft", "42", "iOS"])
-        #expect(EpisodeSummaryGrounding.mentionsHosts("Eric reads."))
-        #expect(!EpisodeSummaryGrounding.mentionsHosts("Jonathan the tortoise."))
+        #expect(EpisodeSummaryGrounding.mentionsHosts("Ada reads.", hosts: ["Ada", "Lin"]))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("Adamant the tortoise.", hosts: ["Ada", "Lin"]))
         #expect(EpisodeSummaryGrounding.repeatsItself("Wendy's emo album drops, DNS brings doom. For fun Wendy's emo album drops."))
         #expect(!EpisodeSummaryGrounding.repeatsItself(Self.good))
     }
@@ -145,6 +145,103 @@ struct EpisodeSummaryTests {
     @Test func coverageCountsTopicsMentioned() {
         let topics = EpisodeSummaryInputs.make(chapters: chapters).topics
         #expect(EpisodeSummaryGrounding.coverage("Wikipedia gets vandalized and Chrome has a bug.", topics: topics) == [true, true, false, false])
+    }
+
+    // MARK: Hosts
+
+    @Test func hostsAreTheFirstWordOfEachAuthor() {
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "Ada Lovelace and Lin Chen") == ["Ada", "Lin"])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "Ada Lovelace AND Lin Chen") == ["Ada", "Lin"])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "Ada, Lin & Mei") == ["Ada", "Lin", "Mei"])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "Ada Lovelace") == ["Ada"])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "") == [])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "  Ada   Lovelace ,, Lin  Chen  &  ") == ["Ada", "Lin"])
+        #expect(EpisodeSummaryInputs.hosts(fromAuthors: "Andrew Lee and Sandy Ng") == ["Andrew", "Sandy"], "only the whole word and")
+    }
+
+    @Test func placeholderNamesEachHostAndIsFound() {
+        let cases: [([String], String)] = [
+            ([], "[what the hosts are up to]."),
+            (["Ada"], "Ada [what Ada is up to]."),
+            (["Ada", "Lin"], "Ada [what Ada is up to] and Lin [what Lin is up to]."),
+            (["Ada", "Lin", "Mei"], "Ada [what Ada is up to], Lin [what Lin is up to] and Mei [what Mei is up to]."),
+        ]
+        for (hosts, expected) in cases {
+            #expect(EpisodeSummaryDrafter.hostsPlaceholder(hosts) == expected)
+            #expect(EpisodeSummaryDrafter.hasPlaceholder("<p>" + expected + " Agents.</p>"))
+        }
+        #expect(!EpisodeSummaryDrafter.hasPlaceholder("Ada sails and Lin paints. Agents."))
+    }
+
+    @Test func mentionsHostsMatchesWholeNamesInAnyCase() {
+        #expect(EpisodeSummaryGrounding.mentionsHosts("then ada reads.", hosts: ["Ada", "Lin"]))
+        #expect(EpisodeSummaryGrounding.mentionsHosts("LIN paints.", hosts: ["Ada", "Lin"]))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("Adams reads about Linux.", hosts: ["Ada", "Lin"]))
+        let punctuatedHosts = EpisodeSummaryInputs.hosts(fromAuthors: "A.J. Smith")
+        #expect(EpisodeSummaryGrounding.mentionsHosts("A.J. reads.", hosts: punctuatedHosts))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("A.J.Smith reads.", hosts: punctuatedHosts))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("AXJX reads.", hosts: punctuatedHosts))
+        #expect(!EpisodeSummaryGrounding.mentionsHosts("Ada reads.", hosts: []))
+    }
+
+    @Test func requestsNameTheConfiguredHostsOrSayTheHosts() {
+        var inputs = EpisodeSummaryInputs.make(chapters: chapters, examples: [])
+        let none = EpisodeSummaryDrafter.instructions(inputs)
+        #expect(none.contains("security podcast. Write") && !none.contains("hosted by"))
+        #expect(none.hasSuffix(" Don't mention the hosts: their line is added separately."))
+        inputs.hosts = ["Ada", "Lin", "Mei"]
+        let three = EpisodeSummaryDrafter.instructions(inputs)
+        #expect(three.contains("security podcast hosted by Ada, Lin and Mei. Write"))
+        #expect(three.hasSuffix(" Don't mention Ada, Lin, Mei or the hosts: their line is added separately."))
+        inputs.hostsNote = "Took the train to the coast and repainted a porch."
+        #expect(EpisodeSummaryDrafter.instructions(inputs).contains("about what Ada, Lin and Mei are up to,"))
+        #expect(EpisodeSummaryDrafter.prompt(inputs).hasPrefix("The hosts' note (what Ada, Lin and Mei are up to): Took the train"))
+        inputs.hosts = []
+        #expect(EpisodeSummaryDrafter.prompt(inputs).hasPrefix("The hosts' note (what the hosts are up to): Took the train"))
+        #expect(EpisodeSummaryDrafter.instructions(inputs).contains("about what the hosts are up to,"))
+    }
+
+    @Test func hostsNoteAllowsTheConfiguredNames() {
+        var inputs = EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin"])
+        inputs.hostsNote = "Took the train to the coast and repainted a porch."
+        let answer = "A train trip for Ada and a porch for Lin. " + Self.good
+        #expect(EpisodeSummaryDrafter.check(answer, inputs: inputs).isEmpty)
+        inputs.hosts = []
+        #expect(EpisodeSummaryDrafter.check(answer, inputs: inputs).contains { $0.contains("\"Ada\"") && $0.contains("\"Lin\"") })
+    }
+
+    @Test func inputsSavedWithoutHostsStillDecode() throws {
+        let old = #"{"episodeTitle":"Old","chapters":[{"start":0,"title":"Intro"}],"topics":[],"examples":["x"]}"#
+        let decoded = try JSONDecoder().decode(EpisodeSummaryInputs.self, from: Data(old.utf8))
+        #expect(decoded.hosts == [])
+        #expect(decoded.episodeTitle == "Old" && decoded.chapters.count == 1 && decoded.examples == ["x"])
+        let named = EpisodeSummaryInputs(chapters: [], topics: [], examples: [], hosts: ["Ada", "Lin"])
+        #expect(try JSONDecoder().decode(EpisodeSummaryInputs.self, from: JSONEncoder().encode(named)) == named)
+    }
+
+    /// With the two names that were built in, the model gets exactly the requests it got before.
+    @Test func builtInHostNamesReproduceTodaysRequests() {
+        var inputs = EpisodeSummaryInputs(chapters: [EpisodeSummaryChapter(start: 60, title: "Solar Lamps")],
+                                          topics: [.init(chapterTitle: "Solar Lamps", start: 60)], examples: [], hosts: ["Eric", "Jon"])
+        let body = """
+            You write the episode description for a casual tech and security podcast hosted by Eric and Jon. \
+            Write one short paragraph of 2 to 4 sentences, 35 to 60 words in all, in the show's style: casual and wry, \
+            with the odd aside, question mark or parenthetical. Give each topic one short clause, in order: the security \
+            topics first, then the topics marked "for fun" together in the last sentence, which starts "For fun". \
+            Name each topic by its subject (a company, product or thing from its information). Mention every topic, and only the listed \
+            topics. Use only facts and names (people, companies, products, places, numbers) given in the topic information; \
+            don't add any. Don't use the chapter titles' wordplay as facts. Plain text only: no heading, list, links, \
+            markdown or quotes around the answer.
+            """
+        let topics = "Topics in this episode, in order:\n1. Chapter title: Solar Lamps\n\nWrite the paragraph."
+        #expect(EpisodeSummaryDrafter.instructions(inputs) == body + " Don't mention Eric, Jon or the hosts: their line is added separately.")
+        #expect(EpisodeSummaryDrafter.prompt(inputs) == topics)
+        #expect(EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts) == "Eric [what Eric is up to] and Jon [what Jon is up to].")
+        #expect(EpisodeSummaryDrafter.check("Eric reads.", inputs: inputs).contains("it mentions Eric or Jon; leave the hosts out"))
+        inputs.hostsNote = "Both went sailing on the weekend."
+        #expect(EpisodeSummaryDrafter.instructions(inputs)
+                == body + " Open with one short sentence about what Eric and Jon are up to, using only what the hosts' note says.")
+        #expect(EpisodeSummaryDrafter.prompt(inputs) == "The hosts' note (what Eric and Jon are up to): Both went sailing on the weekend.\n\n" + topics)
     }
 
     // MARK: Drafting
@@ -158,17 +255,18 @@ struct EpisodeSummaryTests {
 
     @Test(.timeLimit(.minutes(1))) func goodDraftGetsTheHostsPlaceholder() async {
         let calls = Calls()
-        let draft = await EpisodeSummaryDrafter.draft(EpisodeSummaryInputs.make(chapters: chapters), generate: { r in
+        let draft = await EpisodeSummaryDrafter.draft(EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin"]), generate: { r in
             _ = await calls.add(r); return "Paragraph: \"" + Self.good + "\""
         })
         #expect(draft.source == .model)
-        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder + " " + Self.good)
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder(["Ada", "Lin"]) + " " + Self.good)
         #expect(draft.hasHostsPlaceholder && EpisodeSummaryDrafter.hasPlaceholder(draft.html))
-        #expect(draft.html.hasPrefix("<p>Eric [what Eric is up to] and Jon [what Jon is up to]. Agents"))
+        #expect(draft.html.hasPrefix("<p>Ada [what Ada is up to] and Lin [what Lin is up to]. Agents"))
         #expect(draft.html.hasSuffix("<li>20:02 - Sound Experience</li> </ul>"))
         let requests = await calls.requests
         #expect(requests.count == 1)
-        #expect(requests[0].instructions.contains("Don't mention Eric, Jon"))
+        #expect(requests[0].instructions.contains("Don't mention Ada, Lin or the hosts"))
+        #expect(requests[0].instructions.contains("security podcast hosted by Ada and Lin. Write"))
         #expect(requests[0].prompt.contains("4. Chapter title: Sound Experience (for fun)"))
     }
 
@@ -183,18 +281,18 @@ struct EpisodeSummaryTests {
         #expect(draft.attempts.count == 2)
         #expect(draft.attempts[0].problems.contains { $0.contains("\"Microsoft\"") })
         #expect(await calls.requests[1].prompt.contains("A first draft went wrong"))
-        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder([])
                 + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
     }
 
     @Test(.timeLimit(.minutes(1))) func retryCanFixADraft() async {
         let calls = Calls()
-        let draft = await EpisodeSummaryDrafter.draft(EpisodeSummaryInputs.make(chapters: chapters), generate: { r in
-            await calls.add(r) == 1 ? "Eric and Jon talk Wikipedia, Chrome, Mimic Systems and the Sound Experience, as Eric reads." : Self.good
+        let draft = await EpisodeSummaryDrafter.draft(EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin"]), generate: { r in
+            await calls.add(r) == 1 ? "Ada and Lin talk Wikipedia, Chrome, Mimic Systems and the Sound Experience, as Ada reads." : Self.good
         })
         #expect(draft.source == .model)
         #expect(draft.attempts.count == 2)
-        #expect(draft.attempts[0].problems.contains { $0.contains("Eric or Jon") })
+        #expect(draft.attempts[0].problems.contains { $0.contains("it mentions Ada or Lin; leave the hosts out") })
     }
 
     @Test(.timeLimit(.minutes(1))) func hostsNoteLetsTheModelWriteTheHostsLine() async {
@@ -228,7 +326,7 @@ struct EpisodeSummaryTests {
         #expect(log.entries[0].outcome == "shown")
         log.used(id, summary: draft.html)
         #expect(log.entries[0].outcome == "used")
-        let edited = draft.html.replacingOccurrences(of: "[what Eric is up to]", with: "sails")
+        let edited = draft.html.replacingOccurrences(of: "[what the hosts are up to]", with: "The hosts sail")
         log.summaryChanged(to: edited)
         log.saved(summary: edited)
         #expect(log.entries[0].outcome == "used_edited")

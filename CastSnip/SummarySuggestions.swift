@@ -56,6 +56,8 @@ final class SummarySuggestionModel {
     @ObservationIgnored let titles: ChapterTitlesModel
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private let checkLanguageModelAvailability: () -> FeatureAvailability
+    /// Settings → Show → Authors, for episodes whose Artist is blank.
+    @ObservationIgnored private let showAuthors: () -> String
     @ObservationIgnored private var labels: EpisodeSummaryLabelLog?
     @ObservationIgnored private var entry: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -65,10 +67,12 @@ final class SummarySuggestionModel {
     /// `titles`: the window's chapter title model (its transcript, notes and articles).
     /// `directory`: where labels go (default Application Support/AutoEdit).
     init(titles: ChapterTitlesModel, directory: URL? = nil,
-         checkLanguageModelAvailability: @escaping () -> FeatureAvailability = Capabilities.languageModel) {
+         checkLanguageModelAvailability: @escaping () -> FeatureAvailability = Capabilities.languageModel,
+         showAuthors: @escaping () -> String = { ShowDefaultsStore.shared.authors }) {
         self.titles = titles
         self.directory = directory
         self.checkLanguageModelAvailability = checkLanguageModelAvailability
+        self.showAuthors = showAuthors
         self.languageModelAvailability = checkLanguageModelAvailability()
     }
 
@@ -114,9 +118,11 @@ final class SummarySuggestionModel {
             EpisodeSummaryChapter(start: r.start, title: podcast.chapters.first { $0.id == r.id }?.title ?? "", url: r.url.isEmpty ? nil : r.url)
         }
         let topics: [UUID?] = visible.map { titles.topic(for: $0)?.topic.id }
+        let artist = podcast.artist.trimmingCharacters(in: .whitespacesAndNewlines)
         return EpisodeSummaryInputs.make(chapters: chapters, episodeTitle: podcast.episode.isEmpty ? nil : podcast.episode,
                                          notes: titles.notes, chapterTopics: topics, articles: titles.articles,
-                                         transcript: titles.transcript, transcriptSource: titles.transcriptSource)
+                                         transcript: titles.transcript, transcriptSource: titles.transcriptSource,
+                                         hosts: EpisodeSummaryInputs.hosts(fromAuthors: artist.isEmpty ? showAuthors() : artist))
     }
 
     /// Draft a summary, using a different sample when regenerating.
@@ -317,7 +323,7 @@ struct SummarySuggestionsView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(draft.paragraph).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if draft.hasHostsPlaceholder {
-                Label("Fill in what Eric and Jon are up to (the bracketed part).", systemImage: "pencil")
+                Label("Fill in what the hosts are up to (the bracketed part).", systemImage: "pencil")
                     .font(.caption).foregroundStyle(.orange)
             }
             VStack(alignment: .leading, spacing: 2) {
