@@ -218,10 +218,10 @@ struct MuteSelectionGuidanceTests {
 
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let (model, _) = try await loadedModel(dir)
+        let (model, undo) = try await loadedModel(dir)
         model.rangeSelection = .init(track: 0, start: 4, end: 13)
         #expect(model.pointerCaption == "selecting 0:04-0:13, 9 seconds")
-        model.typeSelection(as: .contentTrim)
+        step(undo) { model.typeSelection(as: .contentTrim) }
         #expect(model.rangeSelection == nil)
         #expect(model.pointerCaption == "Content trim")
     }
@@ -679,16 +679,33 @@ struct ClickPassEditorTests {
         let during = try #require(model.plan).edits
         #expect(during.count == (redo ? 1 : 0))
 
-        undo.beginUndoGrouping()
+        // Closing an empty undo group clears Redo, so wait for the dropped scan with registration off.
+        undo.disableUndoRegistration()
         do {
-            defer { undo.endUndoGrouping() }
+            defer { undo.enableUndoRegistration() }
             try await waitReady(model)
         }
+        // The Undo or Redo stands and the scan's clicks are dropped.
         let after = try #require(model.plan).edits
-        #expect(after.filter { !$0.isDetectedClick } == during)
-        #expect(after.filter { $0.isDetectedClick }.count == 1)
+        #expect(after == during)
+        #expect(!after.contains { $0.isDetectedClick })
+        #expect(model.lastAction == "Find Clicks canceled by Undo")
+        if !redo {
+            // The mute undone during the scan can still be redone.
+            #expect(undo.canRedo)
+            undo.redo()
+        }
+        let kept = try #require(model.plan).edits
+        #expect(kept.count == 1)
+
+        // Run again so one Undo can remove the clicks added by the new scan.
+        try await runClicks(model, undo)
+        let found = try #require(model.plan).edits
+        #expect(found.filter { !$0.isDetectedClick } == kept)
+        #expect(found.filter { $0.isDetectedClick }.count == 1)
+        #expect(undo.undoActionName == "Find Clicks")
         undo.undo()
-        #expect(model.plan?.edits == during)
+        #expect(model.plan?.edits == kept)
     }
 
     @Test(.timeLimit(.minutes(1))) func resizingShortClickMutesStaysInsideTheirTrack() async throws {
