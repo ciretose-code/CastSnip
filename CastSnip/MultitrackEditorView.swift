@@ -657,10 +657,19 @@ struct EditListView: View {
             ChipWrap(spacing: 6, lineSpacing: 6) {
                 chip("Chapters", color: EditPalette.chapter, on: model.showChapters) { model.showChapters.toggle() }
                     .help("Show chapter marks on the tracks and in this list")
+                chip("All", color: .gray, on: model.showsAllKinds) { model.showAllKinds() }
+                    .help("Show every kind of edit (chapters have their own chip)")
                 ForEach(ReviewEdit.Kind.allCases, id: \.self) { kind in
                     let on = model.kindFilter.contains(kind)
+                    let name = kind.plural.lowercased()
                     chip(kind.plural, color: EditPalette.color(kind), on: on) {
-                        if on { model.kindFilter.remove(kind) } else { model.kindFilter.insert(kind) }
+                        model.clickKindChip(kind, solo: NSEvent.modifierFlags.contains(.option))
+                    }
+                    .help("Show or hide \(name). Option-click to show only \(name). Option-click again to show every kind.")
+                    .contextMenu {
+                        Button("Show Only \(kind.plural)") { model.showOnlyKind(kind) }
+                        Button("Show All") { model.showAllKinds() }
+                            .disabled(model.showsAllKinds)
                     }
                 }
             }

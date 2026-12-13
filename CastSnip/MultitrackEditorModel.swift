@@ -397,6 +397,29 @@ final class MultitrackEditorModel {
     var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases) {
         didSet { if kindFilter != oldValue { cachedVisibleEdits = nil } }
     }
+
+    /// True when every edit kind is shown (the "All" chip is lit).
+    var showsAllKinds: Bool { kindFilter.isSuperset(of: ReviewEdit.Kind.allCases) }
+
+    /// A plain click toggles the kind. Option-click shows only that kind,
+    /// or restores every kind when it is already the only one shown.
+    static func kindFilter(_ filter: Set<ReviewEdit.Kind>, clicking kind: ReviewEdit.Kind,
+                           solo: Bool) -> Set<ReviewEdit.Kind> {
+        guard solo else { return filter.symmetricDifference([kind]) }
+        return filter == [kind] ? Set(ReviewEdit.Kind.allCases) : [kind]
+    }
+
+    /// Apply a kind chip click without changing chapter visibility.
+    func clickKindChip(_ kind: ReviewEdit.Kind, solo: Bool) {
+        kindFilter = Self.kindFilter(kindFilter, clicking: kind, solo: solo)
+    }
+
+    /// Show only edits of this kind in the list and on the tracks.
+    func showOnlyKind(_ kind: ReviewEdit.Kind) { kindFilter = [kind] }
+
+    /// Restore every edit kind.
+    func showAllKinds() { kindFilter = Set(ReviewEdit.Kind.allCases) }
+
     var showDisabled = true {
         didSet { if showDisabled != oldValue { cachedVisibleEdits = nil } }
     }
