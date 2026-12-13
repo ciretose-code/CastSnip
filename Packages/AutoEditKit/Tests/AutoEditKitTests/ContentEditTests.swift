@@ -264,6 +264,98 @@ final class ContentEditTests: XCTestCase {
         XCTAssertEqual(p.edits[1].note, "word said twice, inside a suggested content edit")
     }
 
+    func testAnAppliedContentEditCoversTheShortEditsInside() {
+        var p = plan()
+        let long = ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 8, score: 1, reason: "restart · 6 s"), rate: 1000)
+        let inside = ReviewEdit(kind: .repeatPhrase, scope: .both, startFrame: 3000, endFrame: 3500, fadeFrames: 10, isEnabled: false)
+        let outside = ReviewEdit(kind: .filler, scope: .track(0), startFrame: 9000, endFrame: 9300, fadeFrames: 10, isEnabled: true)
+        p.edits = [long, inside, outside]
+        XCTAssertNil(p.coveringContentEdit(of: inside), "a suggestion left off covers nothing")
+        XCTAssertEqual(p.coveredEditIDs, [])
+
+        p.edits[0].isEnabled = true
+        XCTAssertEqual(p.coveringContentEdit(of: inside)?.id, long.id)
+        XCTAssertNil(p.coveringContentEdit(of: outside))
+        XCTAssertNil(p.coveringContentEdit(of: p.edits[0]), "a content edit does not cover itself")
+        XCTAssertEqual(p.coveredEditIDs, [inside.id])
+
+        p.edits[0].endFrame = 3200
+        XCTAssertNil(p.coveringContentEdit(of: inside), "shortening the content edit ends coverage")
+        XCTAssertEqual(p.coveredEditIDs, [])
+
+        p.edits[0].endFrame = 8000
+        p.edits[0].isEnabled = false
+        XCTAssertNil(p.coveringContentEdit(of: inside), "skipping the content edit ends coverage")
+
+        let offSection = ReviewEdit(content: ContentProposal(kind: .contentTrim, track: nil, start: 1, end: 9, score: 1, reason: "crosstalk"), rate: 1000)
+        var applied = long
+        applied.isEnabled = true
+        p.edits = [offSection, applied, inside]
+        XCTAssertEqual(p.contentParent(of: inside)?.id, offSection.id)
+        XCTAssertEqual(p.coveringContentEdit(of: inside)?.id, applied.id, "coverage skips the earlier unapplied suggestion")
+        XCTAssertEqual(p.coveredEditIDs, [inside.id])
+    }
+
+    func testSingleTrackContentEditOnlyCoversShortEditsOnThatTrack() {
+        var p = plan()
+        let restart = ReviewEdit(kind: .restart, scope: .track(0), startFrame: 2000, endFrame: 8000,
+                                 fadeFrames: 10, isEnabled: true)
+        let sameTrack = ReviewEdit(kind: .flaggedWord, scope: .track(0), startFrame: 3000, endFrame: 3300,
+                                   fadeFrames: 0, isEnabled: false)
+        let otherTrack = ReviewEdit(kind: .flaggedWord, scope: .track(1), startFrame: 4000, endFrame: 4300,
+                                    fadeFrames: 0, isEnabled: false)
+        let bothTracks = ReviewEdit(kind: .repeatPhrase, scope: .both, startFrame: 5000, endFrame: 5300,
+                                    fadeFrames: 10, isEnabled: false)
+        p.edits = [restart, sameTrack, otherTrack, bothTracks]
+
+        XCTAssertEqual(p.coveringContentEdit(of: sameTrack)?.id, restart.id)
+        XCTAssertNil(p.coveringContentEdit(of: otherTrack))
+        XCTAssertNil(p.coveringContentEdit(of: bothTracks))
+        XCTAssertEqual(p.coveredEditIDs, [sameTrack.id])
+
+        p.edits[0].scope = .both
+        XCTAssertEqual(p.coveringContentEdit(of: otherTrack)?.id, restart.id)
+        XCTAssertEqual(p.coveredEditIDs, [sameTrack.id, otherTrack.id, bothTracks.id])
+    }
+
+    func testCoveredEditsAreUnreviewedUntilJudged() {
+        var p = plan()
+        var long = ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 8, score: 1, reason: "restart · 6 s"), rate: 1000)
+        long.isEnabled = true
+        long.decision = .accepted
+        func detected(_ kind: ReviewEdit.Kind, _ start: Int64, on: Bool) -> ReviewEdit {
+            var e = ReviewEdit(kind: kind, scope: .track(0), startFrame: start, endFrame: start + 300, fadeFrames: 10,
+                               isEnabled: on, score: 0.9, confident: true)
+            e.proposal = .init(modelID: "m", startFrame: start, endFrame: start + 300, coreStartFrame: nil, coreEndFrame: nil,
+                               enabled: on, context: nil, role: nil, flags: [], kind: kind.rawValue)
+            return e
+        }
+        let leftOn = detected(.filler, 3000, on: true)
+        let leftOff = detected(.repeatPhrase, 4000, on: false)
+        var yes = detected(.filler, 5000, on: true)
+        yes.decision = .accepted
+        var no = detected(.falseStart, 6000, on: false)
+        no.decision = .rejected
+        let outside = detected(.filler, 9000, on: true)
+        p.edits = [long, leftOn, leftOff, yes, no, outside]
+
+        func label(_ plan: EditPlan, _ e: ReviewEdit) -> String? {
+            ReviewLog(plan: plan, app: "test", exported: true).records.first { $0.id == e.id }?.label
+        }
+        XCTAssertEqual(label(p, leftOn), "unreviewed", "the applied restart already removes the audio")
+        XCTAssertEqual(label(p, leftOff), "unreviewed")
+        XCTAssertEqual(label(p, yes), "positive", "accepting a covered edit is still an explicit verdict")
+        XCTAssertEqual(label(p, no), "negative", "rejecting a covered edit is still an explicit verdict")
+        XCTAssertEqual(label(p, outside), "implicit_positive")
+
+        var gone = p
+        gone.deletedEdits = [gone.edits.remove(at: 2)]
+        XCTAssertEqual(label(gone, leftOff), "negative", "deleting a covered edit is still an explicit verdict")
+
+        p.edits[0].isEnabled = false
+        XCTAssertEqual(label(p, leftOn), "implicit_positive", "the untouched confident filler is a weak accept again")
+    }
+
     func testApplyingContentKeepsDecisionsAndDeletions() {
         let a = ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: 2, end: 5, score: 1, reason: "r"), rate: 1000)
         let b = ReviewEdit(content: ContentProposal(kind: .restart, track: 1, start: 9, end: 12, score: 1, reason: "r"), rate: 1000)

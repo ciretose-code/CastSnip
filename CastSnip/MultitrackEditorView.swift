@@ -1139,6 +1139,7 @@ struct EditListView: View {
             } else {
                 HStack {
                     Button("Play Edit (P)") { model.auditionSelected(original: false) }
+                        .help(model.coveredNote(e).map { "This edit is \($0): P plays the original audio around it, as O does" } ?? "")
                     Button("Play Original (O)") { model.auditionSelected(original: true) }
                 }
             }
@@ -1309,8 +1310,9 @@ private struct EditRow: View {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
                 .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
             rowContent
+                .help(coveredHelp ?? "")
         }
-        .opacity((edit.isEnabled ? 1 : 0.6) * (isKindVisible ? 1 : 0.5))
+        .opacity((model.coveredNote(edit) != nil ? 0.4 : (edit.isEnabled ? 1 : 0.6)) * (isKindVisible ? 1 : 0.5))
         .help(isKindVisible ? "" : "\(edit.kind.plural) are hidden. This edit is listed while it is selected.")
         .overlay {
             RoundedRectangle(cornerRadius: 6)
@@ -1334,7 +1336,7 @@ private struct EditRow: View {
                         Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
                     }
                 }
-                Text(edit.note.isEmpty ? (edit.confident ? "confident" : edit.kind.title) : edit.note)
+                Text(model.coveredNote(edit) ?? (edit.note.isEmpty ? (edit.confident ? "confident" : edit.kind.title) : edit.note))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -1375,6 +1377,13 @@ private struct EditRow: View {
         case .muteBoth:
             if let f = edit.proposal?.flags, f.contains("track0") { "A (mute both)" } else if let f = edit.proposal?.flags, f.contains("track1") { "B (mute both)" } else { "A+B (mute both)" }
         case .track(let t): t == 0 ? "A" : "B"
+        }
+    }
+
+    /// Tooltip for a row whose audio an applied content edit already removes.
+    private var coveredHelp: String? {
+        model.coveredNote(edit).map {
+            "This \(edit.kind.title.lowercased()) is \($0), which removes its audio: nothing to do here. P plays the original audio around it, as O does. Y or N still saves your verdict."
         }
     }
 

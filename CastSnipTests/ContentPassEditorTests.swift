@@ -398,6 +398,53 @@ struct ContentPassEditorTests {
         #expect(model.plan?.edits.first { $0.id == cue.id }?.note.contains("covers 1 shorter edit") == true)
     }
 
+    @Test func aShortEditInsideAnAppliedContentEditIsCoveredAndPPlaysTheOriginal() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, cues: ["let me start over"], settings: settings)
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        var p = try #require(model.plan)
+        var inside = ReviewEdit(kind: .repeatPhrase, scope: .both, startFrame: cue.startFrame + 800, endFrame: cue.startFrame + 2400,
+                                fadeFrames: 10, isEnabled: false, note: "word said twice")
+        let json = #"{"kind":"\#(inside.kind.rawValue)","startFrame":\#(inside.startFrame),"endFrame":\#(inside.endFrame),"enabled":false,"flags":[]}"#
+        inside.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
+        p.edits.append(inside)
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        model.editsChanged(p, actionName: "test")
+        #expect(model.coveredNote(inside) == nil, "a suggestion left off covers nothing")
+
+        model.toggle(cue.id)
+        let at = MultitrackEditorModel.clock(model.displayTime(model.seconds(cue.startFrame)), tenths: true)
+        #expect(model.coveredNote(inside) == "covered by the edit cue at \(at)")
+
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.select(inside.id, audition: false)
+        model.auditionSelected(original: false)
+        let played = try #require(requests.withLock { $0.last })
+        #expect(played.original, "P on a covered edit plays the original audio")
+        #expect(played.startFrame < inside.startFrame && (played.endFrame ?? 0) > inside.endFrame, "with context either side")
+        model.auditionSelected(original: true)
+        let original = try #require(requests.withLock { $0.last })
+        #expect(original.original && original.startFrame == played.startFrame && original.endFrame == played.endFrame,
+                "P plays what O plays")
+
+        model.replay(inside.id)
+        #expect(requests.withLock { $0.last }?.original == false, "replaying still plays the plan")
+
+        let log = ReviewLog(plan: try #require(model.plan), app: "test", exported: true)
+        #expect(log.records.first { $0.id == inside.id }?.label == "unreviewed")
+
+        model.setBounds(cue.id, end: model.seconds(inside.endFrame) - 0.05, commit: true)
+        #expect(model.coveredNote(inside) == nil)
+        model.select(inside.id, audition: false)
+        model.auditionSelected(original: false)
+        #expect(requests.withLock { $0.last }?.original == false, "P plays the plan when coverage ends")
+    }
+
     @Test func rerunDoesNotAddARestartBesideOneGivenAnotherType() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
