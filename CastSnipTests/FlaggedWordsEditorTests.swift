@@ -142,6 +142,35 @@ struct FlaggedWordsEditorTests {
         #expect(flags(model).first { $0.id == first.id }?.decision == .rejected)
     }
 
+    @Test func findStatusesCountCoveredFlagsAsDetections() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [FlaggedTerm(term: "Zorblax")])
+        model.contentPassStore = ContentPassStore(url: dir.appendingPathComponent("EditCues.json"), defaults: freshDefaults())
+        var plan = try #require(model.plan)
+        let restart = ReviewEdit(kind: .restart, scope: .muteBoth, startFrame: model.frame(4), endFrame: model.frame(6),
+                                 fadeFrames: 10, isEnabled: true)
+        plan.edits = [restart]
+        model.editsChanged(plan, actionName: "test")
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], words("Zorblax", from: 5)]))
+
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        #expect(model.lastAction == "1 flagged word found (0 to review)")
+        #expect(model.summary.contains("1 flagged word (0 to review)"))
+
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        #expect(model.lastAction == "1 found")
+        #expect(model.summary.contains("1 flagged word (0 to review)"))
+
+        model.toggle(restart.id)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        #expect(model.lastAction == "1 flagged word found")
+        #expect(model.summary.contains("1 flagged word (1 to review)"))
+    }
+
     @Test func swearWordsOnlyWhenTurnedOn() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

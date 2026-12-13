@@ -696,13 +696,16 @@ struct EditListView: View {
             // width and the chips stay on one row that runs off the right edge.
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8)
-            HStack {
+            ChipWrap(spacing: 10, lineSpacing: 4) {
                 Toggle("Show skipped", isOn: $model.showDisabled)
                 if model.alreadySilentCount > 0 {
                     Toggle("Show already silent (\(model.alreadySilentCount))", isOn: $model.showAlreadySilent)
                         .help("Detections that Remove Silence already mutes (at least 90% inside a silence). Hidden because they change nothing you can hear.")
                 }
+                Toggle("Hide reviewed (\(model.listReviewProgress.reviewed))", isOn: $model.hideReviewed)
+                    .help("Hide edits you have already accepted, skipped or adjusted (the ✓ and ✗ rows). The selected edit stays until you move off it. This filter applies only to the Edits list.")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .controlSize(.small).padding(.horizontal, 8)
             Divider().padding(.top, 6)
             GeometryReader { geo in
@@ -798,10 +801,16 @@ struct EditListView: View {
     /// up so its timestamp stays in view.
     private var editPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Edits")
-                .font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8).padding(.top, 4)
+            HStack {
+                Text("Edits")
+                Spacer(minLength: 4)
+                if model.hideReviewed {
+                    Text("\(model.listReviewProgress.left) left to review").monospacedDigit()
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8).padding(.top, 4)
             GeometryReader { geo in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -1130,6 +1139,7 @@ struct EditListView: View {
             } else {
                 HStack {
                     Button("Play Edit (P)") { model.auditionSelected(original: false) }
+                        .help(model.coveredNote(e).map { "This edit is \($0): P plays the original audio around it, as O does" } ?? "")
                     Button("Play Original (O)") { model.auditionSelected(original: true) }
                 }
             }
@@ -1300,8 +1310,9 @@ private struct EditRow: View {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
                 .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
             rowContent
+                .help(coveredHelp ?? "")
         }
-        .opacity((edit.isEnabled ? 1 : 0.6) * (isKindVisible ? 1 : 0.5))
+        .opacity((model.coveredNote(edit) != nil ? 0.4 : (edit.isEnabled ? 1 : 0.6)) * (isKindVisible ? 1 : 0.5))
         .help(isKindVisible ? "" : "\(edit.kind.plural) are hidden. This edit is listed while it is selected.")
         .overlay {
             RoundedRectangle(cornerRadius: 6)
@@ -1325,7 +1336,7 @@ private struct EditRow: View {
                         Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
                     }
                 }
-                Text(edit.note.isEmpty ? (edit.confident ? "confident" : edit.kind.title) : edit.note)
+                Text(model.coveredNote(edit) ?? (edit.note.isEmpty ? (edit.confident ? "confident" : edit.kind.title) : edit.note))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
@@ -1366,6 +1377,13 @@ private struct EditRow: View {
         case .muteBoth:
             if let f = edit.proposal?.flags, f.contains("track0") { "A (mute both)" } else if let f = edit.proposal?.flags, f.contains("track1") { "B (mute both)" } else { "A+B (mute both)" }
         case .track(let t): t == 0 ? "A" : "B"
+        }
+    }
+
+    /// Tooltip for a row whose audio an applied content edit already removes.
+    private var coveredHelp: String? {
+        model.coveredNote(edit).map {
+            "This \(edit.kind.title.lowercased()) is \($0), which removes its audio: nothing to do here. P plays the original audio around it, as O does. Y or N still saves your verdict."
         }
     }
 

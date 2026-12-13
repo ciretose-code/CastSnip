@@ -35,7 +35,7 @@ final class Workspace {
     func openHostTracks(_ urls: [URL], restore: Bool? = nil) {
         guard urls.count == 2 else { return }
         multitrack?.stop()
-        let model = MultitrackEditorModel()
+        let model = MultitrackEditorModel(listDefaults: .standard)
         model.importTracks(urls, restore: restore)
         multitrack = model
         savedEditCache = [:]

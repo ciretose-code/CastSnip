@@ -115,6 +115,9 @@ final class ChapterArtModel {
     @ObservationIgnored private var snapshotTried: Set<String> = []
     /// The last hand crop kept per chapter and candidate ("<key>#<rank>").
     @ObservationIgnored private(set) var cropURLs: [String: URL] = [:]
+    /// Files this finder kept for each request key since its candidates were last found. Find Images Again can
+    /// give a rank to another image, so it discards the record when it replaces the candidates.
+    @ObservationIgnored private var keptFiles: [String: Set<URL>] = [:]
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
@@ -381,6 +384,7 @@ final class ChapterArtModel {
         if candidates.isEmpty {
             e.message = manifest.errors.first.map { "No images found (\($0))." } ?? "No usable images on the linked pages."
         }
+        keptFiles[key] = nil
         entries[key] = e
         snapshotPage(r, key: key)
     }
@@ -438,6 +442,7 @@ final class ChapterArtModel {
             entries[r.key, default: Entry()].message = "Couldn't keep the image: \(error.localizedDescription)"
             return nil
         }
+        keptFiles[r.key, default: []].insert(url)
         entries[r.key]?.notice = nil
         label(.pick, r, picked: c)
         return (url, image)
@@ -471,6 +476,7 @@ final class ChapterArtModel {
             return nil
         }
         cropURLs["\(r.key)#\(c.rank)"] = url
+        keptFiles[r.key, default: []].insert(url)
         label(.pick, r, picked: c, crop: region.integral)
         return (url, image)
     }
@@ -478,6 +484,35 @@ final class ChapterArtModel {
     /// Every file a candidate may have become (square, fitted, last hand crop), to tell which one a chapter shows.
     func pickedURLs(_ r: ChapterArtRequest, _ c: ArtCandidate) -> [URL] {
         [chosenURL(r, c), chosenURL(r, c, fit: true)] + (cropURLs["\(r.key)#\(c.rank)"].map { [$0] } ?? [])
+    }
+
+    /// The visible candidate the chapter shows now (its square, fitted or hand-cropped file kept by this finder
+    /// since the candidates were last found), if any.
+    func currentCandidate(_ r: ChapterArtRequest, isCurrent: (URL) -> Bool) -> ArtCandidate? {
+        guard let kept = keptFiles[r.key] else { return nil }
+        return candidates(r).first { c in pickedURLs(r, c).contains { kept.contains($0) && isCurrent($0) } }
+    }
+
+    /// Keeps the next visible candidate in strip order (wrapping to the first) as a square, then hides the
+    /// candidate the chapter shows and hands the new picture to `onPick`. With no other visible candidate,
+    /// hides the shown one and calls `onClear`. Returns the hidden candidate, or nil if the picture doesn't
+    /// match a visible candidate or `pick` couldn't keep the replacement.
+    @discardableResult
+    func hideCurrent(_ r: ChapterArtRequest, isCurrent: (URL) -> Bool,
+                     onPick: (ArtCandidate, URL, PlatformImage) -> Void, onClear: () -> Void) -> ArtCandidate? {
+        guard let current = currentCandidate(r, isCurrent: isCurrent) else { return nil }
+        let all = candidates(r, includeHidden: true)
+        guard let index = all.firstIndex(where: { $0.rank == current.rank }) else { return nil }
+        let visible = Set(candidates(r).map(\.rank))
+        guard let next = (all[(index + 1)...] + all[..<index]).first(where: { visible.contains($0.rank) }) else {
+            hide(current, for: r)
+            onClear()
+            return current
+        }
+        guard let (url, image) = pick(next, for: r) else { return nil }
+        hide(current, for: r)
+        onPick(next, url, image)
+        return current
     }
 
     func hide(_ c: ArtCandidate, for r: ChapterArtRequest) {

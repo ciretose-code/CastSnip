@@ -194,11 +194,27 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
     /// "editor", "suggest-titles", "transcribed" or nil (where `said` came from).
     public var transcriptSource: String?
     public var notesFile: String?
+    /// The hosts' first names (from the episode's Artist or the show's authors); empty: unnamed.
+    public var hosts: [String]
 
     public init(episodeTitle: String? = nil, chapters: [EpisodeSummaryChapter], topics: [Topic], hostsNote: String? = nil,
-                examples: [String] = EpisodeSummaryStyle.examples(), transcriptSource: String? = nil, notesFile: String? = nil) {
+                examples: [String] = EpisodeSummaryStyle.examples(), transcriptSource: String? = nil, notesFile: String? = nil,
+                hosts: [String] = []) {
         self.episodeTitle = episodeTitle; self.chapters = chapters; self.topics = topics; self.hostsNote = hostsNote
-        self.examples = examples; self.transcriptSource = transcriptSource; self.notesFile = notesFile
+        self.examples = examples; self.transcriptSource = transcriptSource; self.notesFile = notesFile; self.hosts = hosts
+    }
+
+    /// Labels saved before hosts were stored decode with no hosts.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(episodeTitle: try c.decodeIfPresent(String.self, forKey: .episodeTitle),
+                  chapters: try c.decode([EpisodeSummaryChapter].self, forKey: .chapters),
+                  topics: try c.decode([Topic].self, forKey: .topics),
+                  hostsNote: try c.decodeIfPresent(String.self, forKey: .hostsNote),
+                  examples: try c.decode([String].self, forKey: .examples),
+                  transcriptSource: try c.decodeIfPresent(String.self, forKey: .transcriptSource),
+                  notesFile: try c.decodeIfPresent(String.self, forKey: .notesFile),
+                  hosts: try c.decodeIfPresent([String].self, forKey: .hosts) ?? [])
     }
 
     /// Words of the transcript at the start of each chapter.
@@ -213,7 +229,8 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
     ///   - articles: fetched page titles and descriptions by URL.
     public static func make(chapters: [EpisodeSummaryChapter], episodeTitle: String? = nil, notes: EpisodeNotes? = nil,
                             chapterTopics: [UUID?]? = nil, articles: ChapterTitleArticles? = nil, transcript: ChapterTranscript? = nil,
-                            transcriptSource: String? = nil, examples: [String] = EpisodeSummaryStyle.examples()) -> EpisodeSummaryInputs {
+                            transcriptSource: String? = nil, examples: [String] = EpisodeSummaryStyle.examples(),
+                            hosts: [String] = []) -> EpisodeSummaryInputs {
         let sorted = chapters.sorted { $0.start < $1.start }
         var topicIDs: [UUID?] = chapterTopics ?? []
         if topicIDs.count != sorted.count {
@@ -269,12 +286,19 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         }
         return EpisodeSummaryInputs(episodeTitle: episodeTitle, chapters: sorted, topics: topics, hostsNote: hostsNote,
                                     examples: examples, transcriptSource: transcript == nil ? nil : transcriptSource,
-                                    notesFile: notes?.fileName)
+                                    notesFile: notes?.fileName, hosts: hosts)
     }
 
     static func isIntro(_ s: String) -> Bool {
         s.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
             .range(of: #"^intro(duction)?$"#, options: .regularExpression) != nil
+    }
+
+    /// Takes the first word of each author, splitting on commas, "&" and the word "and" (any case).
+    public static func hosts(fromAuthors authors: String) -> [String] {
+        authors.replacingOccurrences(of: #"\band\b|&"#, with: ",", options: [.regularExpression, .caseInsensitive])
+            .split(separator: ",")
+            .compactMap { $0.split(whereSeparator: \.isWhitespace).first.map(String.init) }
     }
 
     static func isFun(_ t: EpisodeNotes.Topic) -> Bool {
@@ -441,9 +465,12 @@ public enum EpisodeSummaryGrounding {
         }
     }
 
-    /// Whether the text names a host (Eric or Jon).
-    public static func mentionsHosts(_ text: String) -> Bool {
-        text.range(of: #"\b(Eric|Jon)\b"#, options: .regularExpression) != nil
+    /// Matches host names in any case, with no adjacent word characters.
+    public static func mentionsHosts(_ text: String, hosts: [String]) -> Bool {
+        let names = hosts.filter { !$0.isEmpty }.map(NSRegularExpression.escapedPattern(for:))
+        guard !names.isEmpty else { return false }
+        let pattern = #"(?<!\w)(?:"# + names.joined(separator: "|") + #")(?!\w)"#
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Per topic, whether the paragraph mentions it: shares a content word with the chapter
@@ -500,12 +527,14 @@ public struct EpisodeSummaryDraft: Codable, Sendable, Equatable {
 }
 
 public enum EpisodeSummaryDrafter {
-    /// What the paragraph opens with when the notes don't say what the hosts are up to.
-    public static let hostsPlaceholder = "Eric [what Eric is up to] and Jon [what Jon is up to]."
+    /// A bracketed placeholder for each host, or a shared one when there are no names.
+    public static func hostsPlaceholder(_ hosts: [String]) -> String {
+        hosts.isEmpty ? "[what the hosts are up to]." : series(hosts.map { "\($0) [what \($0) is up to]" }) + "."
+    }
 
-    /// Whether `text` still has the hosts placeholder in it.
+    /// Whether the text still has a hosts placeholder ("[what … up to]") in it.
     public static func hasPlaceholder(_ text: String) -> Bool {
-        text.contains("[what Eric is up to]") || text.contains("[what Jon is up to]")
+        text.range(of: #"\[what [^\]]+ up to\]"#, options: .regularExpression) != nil
     }
 
     /// The model's words for the paragraph (without the hosts' line) must number this many.
@@ -541,7 +570,7 @@ public enum EpisodeSummaryDrafter {
                     let missing = EpisodeSummaryGrounding.coverage(answer, topics: inputs.topics).filter { !$0 }.count
                     if problems.allSatisfy({ $0.hasPrefix(leavesOut) }),
                        missing == 0 || (attempt > 0 && missing <= max(1, inputs.topics.count / 4)) {
-                        let paragraph = inputs.hostsNote == nil ? hostsPlaceholder + " " + answer : answer
+                        let paragraph = inputs.hostsNote == nil ? hostsPlaceholder(inputs.hosts) + " " + answer : answer
                         return EpisodeSummaryDraft(paragraph: paragraph, chapterList: list, source: .model, attempts: attempts,
                                                    hasHostsPlaceholder: inputs.hostsNote == nil, note: nil)
                     }
@@ -575,8 +604,10 @@ public enum EpisodeSummaryDrafter {
         let covered = EpisodeSummaryGrounding.coverage(answer, topics: inputs.topics)
         let left = zip(inputs.topics, covered).filter { !$1 }.map { "\"\($0.0.chapterTitle)\"" }
         if !left.isEmpty { problems.append(leavesOut + left.joined(separator: ", ")) }
-        if inputs.hostsNote == nil, EpisodeSummaryGrounding.mentionsHosts(answer) { problems.append("it mentions Eric or Jon; leave the hosts out") }
-        let missing = EpisodeSummaryGrounding.ungrounded(answer, sources: inputs.sourceTexts + (inputs.hostsNote == nil ? [] : ["Eric", "Jon"]))
+        if inputs.hostsNote == nil, EpisodeSummaryGrounding.mentionsHosts(answer, hosts: inputs.hosts) {
+            problems.append("it mentions \(series(inputs.hosts, "or")); leave the hosts out")
+        }
+        let missing = EpisodeSummaryGrounding.ungrounded(answer, sources: inputs.sourceTexts + (inputs.hostsNote == nil ? [] : inputs.hosts))
         if !missing.isEmpty {
             problems.append("these names aren't in the topic information: " + missing.map { "\"\($0)\"" }.joined(separator: ", "))
         }
@@ -587,15 +618,18 @@ public enum EpisodeSummaryDrafter {
     public static func template(_ inputs: EpisodeSummaryInputs) -> String {
         let main = inputs.topics.filter { !$0.forFun }.map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
         let fun = inputs.topics.filter(\.forFun).map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
-        var parts = [hostsPlaceholder]
+        var parts = [hostsPlaceholder(inputs.hosts)]
         if !main.isEmpty { parts.append("This week: \(series(main)).") }
         if !fun.isEmpty { parts.append("For fun: \(series(fun)).") }
         return parts.joined(separator: " ")
     }
 
-    static func series(_ items: [String]) -> String {
-        items.count <= 1 ? (items.first ?? "") : items.dropLast().joined(separator: ", ") + " and " + items.last!
+    static func series(_ items: [String], _ conjunction: String = "and") -> String {
+        items.count <= 1 ? (items.first ?? "") : items.dropLast().joined(separator: ", ") + " \(conjunction) " + items.last!
     }
+
+    /// The hosts as a series, or "the hosts" with none.
+    static func names(_ hosts: [String]) -> String { hosts.isEmpty ? "the hosts" : series(hosts) }
 
     /// The model's answer as one plain paragraph.
     public static func clean(_ answer: String) -> String {
@@ -612,8 +646,9 @@ public enum EpisodeSummaryDrafter {
     }
 
     public static func instructions(_ inputs: EpisodeSummaryInputs) -> String {
+        let hostedBy = inputs.hosts.isEmpty ? "" : " hosted by " + series(inputs.hosts)
         var s = """
-            You write the episode description for a casual tech and security podcast hosted by Eric and Jon. \
+            You write the episode description for a casual tech and security podcast\(hostedBy). \
             Write one short paragraph of 2 to 4 sentences, 35 to 60 words in all, in the show's style: casual and wry, \
             with the odd aside, question mark or parenthetical. Give each topic one short clause, in order: the security \
             topics first, then the topics marked "for fun" together in the last sentence, which starts "For fun". \
@@ -623,9 +658,9 @@ public enum EpisodeSummaryDrafter {
             markdown or quotes around the answer.
             """
         if inputs.hostsNote == nil {
-            s += " Don't mention Eric, Jon or the hosts: their line is added separately."
+            s += " Don't mention \(series(inputs.hosts + ["the hosts"], "or")): their line is added separately."
         } else {
-            s += " Open with one short sentence about what Eric and Jon are up to, using only what the hosts' note says."
+            s += " Open with one short sentence about what \(names(inputs.hosts)) are up to, using only what the hosts' note says."
         }
         if !inputs.examples.isEmpty {
             s += "\n\nExamples of the style from other episodes. They show the style only: never use their topics, names or facts.\n" + inputs.examples.map { "- " + $0 }.joined(separator: "\n")
@@ -635,7 +670,7 @@ public enum EpisodeSummaryDrafter {
 
     public static func prompt(_ inputs: EpisodeSummaryInputs) -> String {
         var lines: [String] = []
-        if let h = inputs.hostsNote { lines.append("The hosts' note (what Eric and Jon are up to): \(h)\n") }
+        if let h = inputs.hostsNote { lines.append("The hosts' note (what \(names(inputs.hosts)) are up to): \(h)\n") }
         lines.append("Topics in this episode, in order:")
         for (i, t) in inputs.topics.enumerated() {
             lines.append("\(i + 1). Chapter title: \(t.chapterTitle)" + (t.forFun ? " (for fun)" : ""))
