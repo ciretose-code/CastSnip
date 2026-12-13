@@ -3,7 +3,7 @@
 //  CastSnip
 //
 //  Two waveform lanes on the raw (source) timeline with edit overlays:
-//  silence (dimmed), tightened pauses (striped across both lanes), individual
+//  silence (black waveform on the gray wash), tightened pauses (striped across both lanes), individual
 //  edits (colored boxes; drag the selected edit's edges to resize), chapter
 //  marks (dashed while suggested; drag to move), the playhead and a drag
 //  selection. Scroll to pan, pinch or ⌘-scroll to zoom.
@@ -205,24 +205,50 @@ struct TrackLanesView: View {
             let lane = CGRect(x: 0, y: top, width: width, height: laneHeight)
             ctx.fill(Path(lane), with: .color(Color(nsColor: .controlBackgroundColor)))
             ctx.stroke(Path(CGRect(x: 0, y: top, width: width, height: 0.5)), with: .color(.secondary.opacity(0.3)))
-            // waveform
+            // Waveform. Silence is out of the mix, so those columns are stroked
+            // once in black. The gray wash still marks the region.
             let columns = max(1, Int(width))
             let p = model.peaks(track: t, columns: columns, start: start, duration: dur)
             let level = CGFloat(plan.trackGains[t])          // draw at the leveled size
             let mid = top + laneHeight / 2, half = (laneHeight / 2 - 4) * level
-            var path = Path()
+            let cap = 1 / max(level, 0.001)
+            var muteRects: [CGRect] = []
+            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
+                let x0 = xs(m.startFrame)
+                muteRects.append(CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight))
+            }
+            // Merge overlapping ranges so each column is tested against one span.
+            var spans: [(CGFloat, CGFloat)] = []
+            for r in muteRects.sorted(by: { $0.minX < $1.minX }) {
+                if let last = spans.last, r.minX <= last.1 {
+                    spans[spans.count - 1].1 = max(last.1, r.maxX)
+                } else {
+                    spans.append((r.minX, r.maxX))
+                }
+            }
+            var audible = Path()
+            var muted = Path()
+            var s = 0
             for c in 0..<min(columns, p.count / 2) {
                 let lo = CGFloat(p[2 * c]), hi = CGFloat(p[2 * c + 1])
-                let cap = 1 / max(level, 0.001)
-                path.move(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - min(cap, hi) * half))
-                path.addLine(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - max(-cap, lo) * half + 0.5))
+                let x = CGFloat(c) + 0.5
+                let y0 = mid - min(cap, hi) * half
+                let y1 = mid - max(-cap, lo) * half + 0.5
+                while s < spans.count && spans[s].1 <= x { s += 1 }
+                let silenced = s < spans.count && spans[s].0 <= x
+                if silenced {
+                    muted.move(to: CGPoint(x: x, y: y0))
+                    muted.addLine(to: CGPoint(x: x, y: y1))
+                } else {
+                    audible.move(to: CGPoint(x: x, y: y0))
+                    audible.addLine(to: CGPoint(x: x, y: y1))
+                }
             }
-            ctx.stroke(path, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
-            // silence: dim the waveform
-            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
-                let r = CGRect(x: xs(m.startFrame), y: top, width: max(1, xs(m.endFrame) - xs(m.startFrame)), height: laneHeight)
+            ctx.stroke(audible, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
+            for r in muteRects {
                 ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(0.28)))
             }
+            ctx.stroke(muted, with: .color(.black), lineWidth: 1)
         }
         let lanesTop = rulerHeight, lanesBottom = rulerHeight + 2 * laneHeight
 
