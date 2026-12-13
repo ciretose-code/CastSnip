@@ -292,6 +292,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
     /// capitalizes mid-sentence (by lowercased word, so any capitalized spelling counts).
     struct CasingEvidence {
         private static let edge = CharacterSet.punctuationCharacters.union(.symbols)
+        private static let abbreviatedTitles: Set<String> = ["dr", "jr", "mr", "mrs", "ms", "prof", "rev", "sr", "st"]
         private var lower = Set<String>()
         private var named = Set<String>()
 
@@ -300,10 +301,18 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
                 var start = true
                 for token in line.split(whereSeparator: \.isWhitespace) {
                     let word = token.trimmingCharacters(in: Self.edge)
+                    let ending = token.reversed().prefix { !$0.isLetter && !$0.isNumber }.lazy.filter { ".!?".contains($0) }
+                    if word.isEmpty {
+                        start = start || !ending.isEmpty
+                        continue
+                    }
                     let key = word.lowercased()
                     if word == key { lower.insert(key) }
                     else if !start, word.first?.isUppercase == true { named.insert(key) }
-                    start = token.reversed().prefix { !$0.isLetter && !$0.isNumber }.contains { ".!?".contains($0) }
+                    // A single period can belong to a title, an initial, or an abbreviation like e.g.
+                    let abbreviation = ending.elementsEqual(".")
+                        && (Self.abbreviatedTitles.contains(key) || word.wholeMatch(of: /\p{L}(?:\.\p{L})*/) != nil)
+                    start = !ending.isEmpty && !abbreviation
                 }
             }
         }

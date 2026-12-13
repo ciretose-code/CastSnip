@@ -152,6 +152,25 @@ struct EpisodeSummaryTests {
         #expect(evidence.sentenceCase(" Big  Patch ") == " big  patch ")
     }
 
+    @Test(arguments: ["We interviewed Dr. Fox about a fox.", "We asked Prof. Fox about a fox.",
+                      "We wrote to J. Fox about a fox.", "The speakers, e.g. Fox, each presented a story about a fox."])
+    func templateKeepsNamesCapitalizedAfterAbbreviations(_ body: String) {
+        let notes = EpisodeNotes(fileName: "notes.txt", sha256: "n", sourceFormat: .text, topics: [
+            .init(heading: "Interview", body: body),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: [.init(start: 100, title: "Fox")], notes: notes)
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder + " This week: Fox.")
+    }
+
+    @Test(arguments: ["•", "— •"])
+    func templateLowercasesWordsCapitalizedOnlyAfterLeadingPunctuation(_ marker: String) {
+        let notes = EpisodeNotes(fileName: "notes.txt", sha256: "n", sourceFormat: .text, topics: [
+            .init(heading: "Roof repair", body: "\(marker) Patch the roof. \(marker) Seal it with a patch and a seal."),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: [.init(start: 100, title: "Patch Seal")], notes: notes)
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder + " This week: patch seal.")
+    }
+
     @Test func templateTopicsAreInSentenceCase() {
         func phrase(_ text: String, _ start: Double) -> ChapterTranscript.Phrase {
             .init(words: text.split(separator: " ").enumerated().map { i, w in
