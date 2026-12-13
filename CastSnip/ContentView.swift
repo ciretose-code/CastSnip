@@ -50,10 +50,15 @@ struct ContentView: View {
         podcastAudioFile.podcast.durationInMillis ?? UInt32(player.duration * 1000)
     }
 
+    #if os(macOS)
+    @Environment(\.hostWindowWidth) private var hostWindowWidth
+    #endif
+
     var body: some View {
         if let multitrack = workspace.multitrack {
             #if os(macOS)
             MultitrackEditorView(model: multitrack,
+                                 windowWidth: hostWindowWidth(),
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
             #else
