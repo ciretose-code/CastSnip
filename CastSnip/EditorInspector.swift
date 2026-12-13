@@ -178,8 +178,18 @@ private struct ChapterTimeField: View {
 private struct EpisodeInspector: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(Workspace.self) private var workspace
+    @State private var show = ShowDefaultsStore.shared
+    @State private var feedCheckAttempt = 0
+    @State private var checkedFeed: (key: FeedCheckKey, feed: EpisodePermalink.Feed)?
+
+    private struct FeedCheckKey: Equatable {
+        let url: URL?
+        let attempt: Int
+    }
 
     var body: some View {
+        let feedText = show.feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let checkKey = FeedCheckKey(url: EpisodePermalink.feedURL(from: feedText), attempt: feedCheckAttempt)
         Form {
             Section {
                 HStack {
@@ -226,9 +236,65 @@ private struct EpisodeInspector: View {
                 LabeledContent("Size") {
                     Text(audioFile.podcast.getFileSizeFormatted()).textSelection(.enabled)
                 }
+                if !feedText.isEmpty {
+                    EpisodePermalinkRow(status: permalinkStatus(for: checkKey)) { feedCheckAttempt += 1 }
+                }
             }
         }
         .formStyle(.grouped)
+        .task(id: checkKey) {
+            guard !Task.isCancelled else { return }
+            checkedFeed = nil
+            guard let url = checkKey.url else { return }
+            // Let changes to the feed URL settle before fetching.
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            let feed = await EpisodePermalink.fetch(from: url)
+            guard !Task.isCancelled else { return }
+            checkedFeed = (checkKey, feed)
+        }
+    }
+
+    private func permalinkStatus(for checkKey: FeedCheckKey) -> EpisodePermalink.Status {
+        guard checkKey.url != nil else { return .failed(EpisodePermalink.badFeedURLMessage) }
+        guard let number = EpisodePermalink.episodeNumber(title: audioFile.podcast.episode,
+                                                          fileURL: audioFile.podcast.url,
+                                                          filePrefix: show.filePrefix) else { return .noNumber }
+        guard let checkedFeed, checkedFeed.key == checkKey else { return .checking }
+        return checkedFeed.feed.status(forEpisode: number)
+    }
+}
+
+/// Shows the published episode's link or the reason it is unavailable.
+private struct EpisodePermalinkRow: View {
+    let status: EpisodePermalink.Status
+    let onCheckAgain: () -> Void
+
+    var body: some View {
+        LabeledContent("Permalink") {
+            switch status {
+            case .checking:
+                ProgressView().controlSize(.small)
+            case .found(let link):
+                HStack(spacing: 6) {
+                    Text(link)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(link)
+                    Button("Copy") { EpisodePermalink.copy(link) }
+                        .help("Copy this episode's link from the show's feed")
+                }
+            default:
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(status.message ?? "")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Check Again", action: onCheckAgain)
+                }
+            }
+        }
     }
 }
 
