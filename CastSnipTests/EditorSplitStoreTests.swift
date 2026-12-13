@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import SwiftUI
 @testable import CastSnip
 
 struct EditorSplitStoreTests {
@@ -65,5 +66,24 @@ struct EditListWidthTests {
     @Test func smallOrUnknownWindowKeepsTheDefault() {
         #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 700) == 300)
         #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 0) == 300)
+    }
+}
+
+@MainActor
+struct ChipWrapTests {
+    private var chips: NSHostingController<some View> {
+        NSHostingController(rootView: ChipWrap {
+            ForEach(0..<8, id: \.self) { _ in Color.clear.frame(width: 100, height: 20) }
+        })
+    }
+
+    @Test func narrowestWidthIsOneChipNotOneRow() {
+        #expect(chips.sizeThatFits(in: CGSize(width: 0, height: 0)).width == 100)
+    }
+
+    @Test func chipsWrapInsideTheColumn() {
+        let size = chips.sizeThatFits(in: CGSize(width: 320, height: 1000))
+        #expect(size.width == 320)
+        #expect(size.height > 20)
     }
 }

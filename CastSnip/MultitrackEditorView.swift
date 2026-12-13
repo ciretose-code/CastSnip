@@ -1190,7 +1190,7 @@ struct EditListView: View {
 }
 
 /// Left to right, then onto the next row. The filter chips used to scroll off the right edge.
-private struct ChipWrap: Layout {
+struct ChipWrap: Layout {
     var spacing: CGFloat = 6
     var lineSpacing: CGFloat = 6
 
@@ -1201,13 +1201,16 @@ private struct ChipWrap: Layout {
         return CGSize(width: width, height: height)
     }
 
-    /// A finite proposed width is the sidebar column, so chips wrap inside it.
-    /// An unspecified or infinite proposal has no column yet; one row is the ideal
-    /// width, and the frame above is what turns the next pass into a real column.
+    /// A finite proposed width is the sidebar column, so chips wrap inside it. An infinite
+    /// proposal asks for one row. A zero or unspecified proposal asks how narrow the chips
+    /// can go: answering with one row there forced the whole column that wide.
     private func containerWidth(_ proposal: ProposedViewSize, subviews: Subviews) -> CGFloat {
         if let width = proposal.width, width.isFinite, width > 0 { return width }
-        let sum = subviews.reduce(CGFloat(0)) { $0 + $1.sizeThatFits(.unspecified).width + spacing }
-        return max(sum, 1)
+        let widths = subviews.map { $0.sizeThatFits(.unspecified).width }
+        if proposal.width == .infinity {
+            return max(widths.reduce(0, +) + spacing * CGFloat(max(0, widths.count - 1)), 1)
+        }
+        return max(widths.max() ?? 0, 1)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
