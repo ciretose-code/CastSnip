@@ -688,6 +688,24 @@ struct EditListView: View {
                 }
             }
             Divider()
+            // #202: the detail panel scrolls inside a bounded height. Unbounded, a tall panel
+            // (a chapter with notes attached) set the inspector's minimum height above the
+            // window's, which pushed the editor out of the window and crashed on sidebar toggle.
+            ScrollView(.vertical) {
+                detailPanel.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: Self.detailPanelMaxHeight)
+            .fixedSize(horizontal: false, vertical: true)   // short panels keep their own height
+        }
+    }
+
+    /// Tallest the selection detail panel gets before it scrolls.
+    static let detailPanelMaxHeight: CGFloat = 320
+
+    /// Details for the current selection (range, move, gap, pause, edit or chapter).
+    @ViewBuilder private var detailPanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
             if let sel = model.rangeSelection {
                 selectionPanel(sel)
             } else if let m = model.selectedMove {
