@@ -502,8 +502,8 @@ final class MultitrackEditorModel {
         let edits = (plan?.edits ?? []).filter {
             kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
         }
-        // content edits whose join check warns come first (they need a listen)
-        .sorted { ($0.joinWarnings.isEmpty ? 1 : 0, $0.startFrame) < ($1.joinWarnings.isEmpty ? 1 : 0, $1.startFrame) }
+        // Keep edits in time order. Rows mark edits that need a listen.
+        .sorted { $0.startFrame < $1.startFrame }
         cachedVisibleEdits = edits
         return edits
     }

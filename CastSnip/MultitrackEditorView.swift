@@ -245,7 +245,7 @@ struct MultitrackEditorView: View {
                       about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
                       doneWord: "found")
             passItems("Content", "text.badge.minus", count: model.contentCount, run: model.detectContent, clear: model.clearContent,
-                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Join warnings are listed first.",
+                      about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Edits with join warnings show a warning triangle in the list.",
                       doneWord: "found")
             Divider()
             Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
@@ -821,7 +821,8 @@ struct EditListView: View {
     }
 
     private func editScrollRow(_ edit: ReviewEdit) -> some View {
-        EditRow(edit: edit, model: model)
+        let warningHelp = MultitrackEditorModel.joinWarningHelp(edit)
+        return EditRow(edit: edit, model: model, warningHelp: warningHelp)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -834,7 +835,7 @@ struct EditListView: View {
                 // replays once, unless that first click already played it.
                 HStack(spacing: 0) {
                     Color.clear.frame(width: 36).allowsHitTesting(false)
-                    Color.clear
+                    let clickArea = Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) { model.replayFromDoubleClick(edit.id) }
                         .simultaneousGesture(TapGesture().onEnded {
@@ -846,6 +847,11 @@ struct EditListView: View {
                                 model.noteListSelection(edit.id)
                             }
                         })
+                    if let warningHelp {
+                        clickArea.help(warningHelp)
+                    } else {
+                        clickArea
+                    }
                 }
             }
     }
@@ -1252,6 +1258,7 @@ private struct ChipWrap: Layout {
 private struct EditRow: View {
     let edit: ReviewEdit
     let model: MultitrackEditorModel
+    let warningHelp: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Kind-colored wash. Rises as the playhead enters this edit, then fades.
     @State private var flash = 0.0
@@ -1292,6 +1299,10 @@ private struct EditRow: View {
             if edit.kind == .flaggedWord || !(model.plan?.flaggedLinks(edit).isEmpty ?? true) {
                 Image(systemName: "flag.fill").foregroundStyle(EditPalette.color(.flaggedWord))
                     .help(edit.kind == .flaggedWord ? "Flagged word: check this spot" : "Contains a flagged word")
+            }
+            if let warningHelp {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    .accessibilityLabel(warningHelp)
             }
             if let d = edit.decision {
                 Image(systemName: d == .rejected ? "xmark.circle.fill" : "checkmark.circle.fill")
