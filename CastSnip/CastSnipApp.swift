@@ -600,6 +600,8 @@ struct EditorMenuCommands: Commands {
     let audioFile: AudioFile
     #endif
     @FocusedValue(\.editorCommands) private var editorCommands
+    /// The selected chapter's Art strip: hide the square it shows and use the next one.
+    @FocusedValue(\.hideCurrentChapterArt) private var hideCurrentChapterArt
     #if os(macOS)
     /// The key window's episode. A focused value stored on `CastSnipApp` rebuilt the hover crash.
     @FocusedValue(\.editorSession) private var editorSession
@@ -658,6 +660,12 @@ struct EditorMenuCommands: Commands {
             }
             .keyboardShortcut("]", modifiers: .command)
             .disabled(chapterAudio?.podcast.chapters.isEmpty ?? true)
+            Divider()
+            Button("Hide This Art") {
+                hideCurrentChapterArt?()
+            }
+            .keyboardShortcut("h", modifiers: [.command, .shift])
+            .disabled(hideCurrentChapterArt == nil)
         }
 
         #if os(macOS)
