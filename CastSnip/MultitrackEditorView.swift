@@ -38,6 +38,16 @@ struct MultitrackEditorView: View {
     @State private var notesDropTargeted = false
     /// The edit list side panel (right), hidden with the toolbar button or ⌥⌘I.
     @AppStorage("multitrackShowsEditList") private var showsEditList = true
+    /// Read once: the inspector takes its ideal width only when it first appears.
+    @State private var editListWidth = Self.editListOpeningWidth(windowWidth: NSApp.keyWindow?.frame.width ?? 0)
+
+    static let editorMinimumWidth: CGFloat = 640
+
+    /// A little over half of the window, but never so wide that the window has to grow to
+    /// keep the editor's minimum width.
+    static func editListOpeningWidth(windowWidth: CGFloat) -> CGFloat {
+        max(300, min(windowWidth * 0.55, windowWidth - editorMinimumWidth))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -59,12 +69,12 @@ struct MultitrackEditorView: View {
             footer
                 .layoutPriority(1)
         }
-        .frame(minWidth: 640, minHeight: 520)
+        .frame(minWidth: Self.editorMinimumWidth, minHeight: 520)
         // A real inspector column: it starts below the toolbar (an HSplitView's divider ran up
         // through it), and it keeps the drag-to-resize divider.
         .inspector(isPresented: $showsEditList) {
             EditListView(model: model)
-                .inspectorColumnWidth(min: 260, ideal: 300, max: 420)
+                .inspectorColumnWidth(min: 260, ideal: editListWidth)
         }
         // Fade the card only. The same animation on this column animates every frame in it:
         // the first time a card appears, the header, overview and footer collapse and the

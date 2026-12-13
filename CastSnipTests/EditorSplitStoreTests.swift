@@ -52,3 +52,18 @@ struct EditorSplitStoreTests {
         return defaults
     }
 }
+
+struct EditListWidthTests {
+    @Test func wideWindowOpensALittleOverHalf() {
+        #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 1600) == 1600 * 0.55)
+    }
+
+    @Test func narrowerWindowLeavesTheEditorItsMinimum() {
+        #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 1100) == 460)
+    }
+
+    @Test func smallOrUnknownWindowKeepsTheDefault() {
+        #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 700) == 300)
+        #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 0) == 300)
+    }
+}
