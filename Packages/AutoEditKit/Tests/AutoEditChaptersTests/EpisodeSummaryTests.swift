@@ -129,6 +129,147 @@ struct EpisodeSummaryTests {
         #expect(!EpisodeSummaryStyle.examples(count: 6, excluding: [464]).contains(EpisodeSummaryStyle.library[0].topics))
     }
 
+    @Test func sentenceCaseLowersWordsTheEpisodeNeverCapitalizesOnTheirOwn() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we use zentrix at work. Zentrix has a bug, and the Zentrix team fixed the bug.", "Patch now.\nBug fixes ship",
+        ])
+        // "Zentrix" is capitalized on its own mid-sentence. "Bug" and "Patch" are capitalized at line starts.
+        #expect(evidence.sentenceCase("Zentrix Bug Fixes") == "Zentrix bug fixes")
+        #expect(evidence.sentenceCase("(Big) Patch!") == "(big) patch!")
+        #expect(evidence.sentenceCase("iOS P-256 NASA D Quokka Zebra") == "iOS P-256 NASA D quokka zebra")
+        #expect(EpisodeSummaryInputs.CasingEvidence([]).sentenceCase("Form Data") == "form data")
+    }
+
+    @Test func sentenceCaseKeysCapitalsByWordAndSplitsOnAnyWhitespace() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we use chrome at work", "the new CHROME build ships\u{00A0}fixes", "a\u{00A0}big\tpatch",
+        ])
+        // "CHROME" mid-sentence protects "Chrome", though "chrome" is also written in lowercase.
+        #expect(evidence.sentenceCase("Chrome Fixes") == "Chrome fixes")
+        // A tab and a non-breaking space separate words and are kept in the title.
+        #expect(evidence.sentenceCase("Big\tPatch\u{00A0}Ships") == "big\tpatch\u{00A0}ships")
+        #expect(evidence.sentenceCase(" Big  Patch ") == " big  patch ")
+    }
+
+    @Test func sentenceCaseCountsOnlyCapitalsOnTheirOwnMidSentence() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "they said the Northwind Space Agency would launch soon", "we switched to Quillo last week",
+            "Note: Remote access stays off", "we sold the old kettle on eKettle for a song", "Capt. Hook steers the boat",
+        ])
+        // A multi-word name contributes no casing evidence.
+        #expect(evidence.sentenceCase("Space Lasers") == "space lasers")
+        // A lone capital between lowercase words counts.
+        #expect(evidence.sentenceCase("Quillo Outage") == "Quillo outage")
+        // A colon ends a sentence, so the capital after it is not mid-sentence.
+        #expect(evidence.sentenceCase("Remote Access") == "remote access")
+        // A capital anywhere in a word counts, keyed by the lowercased word.
+        #expect(evidence.sentenceCase("Ekettle Sale") == "Ekettle sale")
+        // A sentence-opening abbreviated title lets the following name count mid-sentence.
+        #expect(evidence.sentenceCase("Hook Line") == "Hook line")
+    }
+
+    @Test(arguments: ["'", "’"])
+    func sentenceCaseUsesWholePossessiveWords(_ apostrophe: String) {
+        let evidence = EpisodeSummaryInputs.CasingEvidence([
+            "we repaired Will\(apostrophe)s boat", "The deciding vote was the rep\(apostrophe)s. Remote ballots arrived later.",
+        ])
+        #expect(evidence.sentenceCase("Will It Float") == "will it float")
+        #expect(evidence.sentenceCase("Remote Access") == "remote access")
+    }
+
+    // The title or initial opens the sentence. Mid-sentence it would form a run with the name.
+    @Test(arguments: ["Dr. Fox spoke to us about a fox.", "Prof. Fox spoke to us about a fox.", "J. Fox spoke to us about a fox.",
+                      "The speakers, e.g. Fox, each presented a story about a fox.",
+                      "Capt. Fox spoke to us about a fox.", "Col. Fox spoke to us about a fox.", "Gen. Fox spoke to us about a fox.",
+                      "Gov. Fox spoke to us about a fox.", "Lt. Fox spoke to us about a fox.", "Sen. Fox spoke to us about a fox.",
+                      "Rep. Fox spoke to us about a fox.", "Sgt. Fox spoke to us about a fox."])
+    func templateKeepsNamesCapitalizedAfterAbbreviations(_ body: String) {
+        let notes = EpisodeNotes(fileName: "notes.txt", sha256: "n", sourceFormat: .text, topics: [
+            .init(heading: "Interview", body: body),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: [.init(start: 100, title: "Fox")], notes: notes)
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts) + " This week: Fox.")
+    }
+
+    @Test(arguments: ["•", "— •"])
+    func templateLowercasesWordsCapitalizedOnlyAfterLeadingPunctuation(_ marker: String) {
+        let notes = EpisodeNotes(fileName: "notes.txt", sha256: "n", sourceFormat: .text, topics: [
+            .init(heading: "Roof repair", body: "\(marker) Patch the roof. \(marker) Seal it with a patch and a seal."),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: [.init(start: 100, title: "Patch Seal")], notes: notes)
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts) + " This week: patch seal.")
+    }
+
+    @Test func templateTopicsAreInSentenceCase() {
+        func phrase(_ text: String, _ start: Double) -> ChapterTranscript.Phrase {
+            .init(words: text.split(separator: " ").enumerated().map { i, w in
+                .init(text: " " + w, start: start + Double(i) * 0.3, end: start + Double(i) * 0.3 + 0.25)
+            })
+        }
+        let chapters = [EpisodeSummaryChapter(start: 0, title: "Intro"), EpisodeSummaryChapter(start: 100, title: "Garden Hose Inventory"),
+                        EpisodeSummaryChapter(start: 200, title: "Zentrix P-256 Keys"), EpisodeSummaryChapter(start: 300, title: "KelpOS Update"),
+                        EpisodeSummaryChapter(start: 400, title: "Moon Lanterns Return"), EpisodeSummaryChapter(start: 500, title: "Tolvan's View")]
+        let transcript = ChapterTranscript(audioSHA256: "t", duration: 600, recognizer: "test", locale: "en-US", phrases: [
+            phrase("crews count every garden hose before spring and that inventory is slow", 101),
+            phrase("then Zentrix will rotate these keys soon", 201),
+            phrase("the update reaches every device tonight", 301),
+            phrase("the lanterns are lit again", 401),
+            phrase("the view from Tolvan's fort on the wall shows how they held out", 501),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript)
+        // "Moon" and "Return" never appear. "Tolvan's" appears on its own mid-sentence.
+        #expect(inputs.topics.map { $0.proseTitle } == ["garden hose inventory", "Zentrix P-256 keys", "KelpOS update",
+                                                      "moon lanterns return", "Tolvan's view"])
+        #expect(inputs.topics.map { $0.chapterTitle } == ["Garden Hose Inventory", "Zentrix P-256 Keys", "KelpOS Update",
+                                                        "Moon Lanterns Return", "Tolvan's View"])
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts)
+                + " This week: garden hose inventory, Zentrix P-256 keys and KelpOS update. For fun: moon lanterns return and Tolvan's view.")
+        #expect(EpisodeSummaryHTML.chapterList(inputs.chapters).contains("<li>1:40 - Garden Hose Inventory</li>"), "the list keeps the titles")
+        #expect(EpisodeSummaryHTML.chapterList(inputs.chapters) == EpisodeSummaryHTML.chapterList(chapters))
+    }
+
+    @Test func notesEvidenceIsEveryTopicsTextIncludingTheIntro() {
+        let notes = EpisodeNotes.parse(markdown: """
+            Intro
+            ## This week
+            One of us fired a pot in the Brindlecote kiln and the other mended a fence.
+
+            Topics
+            ## Kiln wiring
+            The old kiln trips the breaker, so we asked Ossery about the wiring. [Story](https://kilns.example.org/wiring)
+            """, fileName: "notes.md", sha256: "n")
+        let chapters = [EpisodeSummaryChapter(start: 0, title: "Intro"), EpisodeSummaryChapter(start: 100, title: "Brindlecote Kiln"),
+                        EpisodeSummaryChapter(start: 200, title: "Ossery Wiring"), EpisodeSummaryChapter(start: 300, title: "Mended Gate")]
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, notes: notes)
+        // Without a transcript no chapter is matched to a notes topic, and every topic's text is still evidence.
+        #expect(notes.topics.map { $0.segment } == ["Intro", "Topics"])
+        #expect(inputs.topics.allSatisfy { $0.notesHeading == nil })
+        #expect(inputs.topics.map { $0.proseTitle } == ["Brindlecote kiln", "Ossery wiring", "mended gate"])
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts)
+                + " This week: Brindlecote kiln, Ossery wiring and mended gate.")
+    }
+
+    @Test func withoutNotesOrTranscriptTheTemplateUsesTheTitlesAsWritten() {
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters)
+        #expect(inputs.topics.allSatisfy { $0.proseTitle == nil })
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts)
+                + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
+    }
+
+    @Test func inputsSavedWithoutProseTitleDecode() throws {
+        let json = """
+            {"chapters":[{"start":0,"title":"Intro"},{"start":391,"title":"Vandalizing Wikipedia"}],
+             "topics":[{"chapterTitle":"Vandalizing Wikipedia","start":391,"forFun":false}],"examples":[]}
+            """
+        let old = try JSONDecoder().decode(EpisodeSummaryInputs.self, from: Data(json.utf8))
+        #expect(old.topics.map { $0.proseTitle } == [nil])
+        #expect(EpisodeSummaryDrafter.template(old) == EpisodeSummaryDrafter.hostsPlaceholder(old.hosts) + " This week: Vandalizing Wikipedia.")
+        // A filled-in prose title survives a round trip.
+        let made = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript())
+        #expect(made.topics.allSatisfy { $0.proseTitle != nil })
+        #expect(try JSONDecoder().decode(EpisodeSummaryInputs.self, from: JSONEncoder().encode(made)) == made)
+    }
+
     // MARK: Grounding
 
     @Test func namesMustBeInTheInputs() {
