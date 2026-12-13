@@ -297,7 +297,7 @@ final class TrackGainTests: XCTestCase {
         let gainA = Float(pow(10, (auto[0] + 6) / 20))
         let gainB = Float(pow(10, (auto[1] - 6) / 20))
         let leveledURL = dir.appendingPathComponent("leveled.wav")
-        try session.render(plan, to: .mix(url: leveledURL))
+        _ = try session.render(plan, to: .mix(url: leveledURL))
         let leveledMix = try AudioIO.decodeMono(leveledURL).samples
         for i in [401, 1203, 20017] {
             XCTAssertEqual(leveledMix[i], a[i] * gainA + b[i] * gainB, accuracy: 1e-6)
@@ -308,7 +308,7 @@ final class TrackGainTests: XCTestCase {
         unleveled.setOffsetDB(0, 6)
         XCTAssertEqual(unleveled.trackGainDB, [0, 0])
         let unleveledURL = dir.appendingPathComponent("unleveled.wav")
-        try session.render(unleveled, to: .mix(url: unleveledURL))
+        _ = try session.render(unleveled, to: .mix(url: unleveledURL))
         let unleveledMix = try AudioIO.decodeMono(unleveledURL).samples
         let offsetGain = Float(pow(10, 6.0 / 20))
         for i in [401, 1203, 20017] {

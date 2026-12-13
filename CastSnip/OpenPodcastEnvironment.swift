@@ -55,8 +55,15 @@ struct EditorCommands {
     var toggleInspector: () -> Void
 }
 
+private struct HideCurrentChapterArtKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 extension FocusedValues {
     @Entry var editorCommands: EditorCommands?
     /// Chapter ▸ Hide This Art is available when an enabled Art strip shows a visible candidate as current.
-    @Entry var hideCurrentChapterArt: (() -> Void)?
+    var hideCurrentChapterArt: (() -> Void)? {
+        get { self[HideCurrentChapterArtKey.self] }
+        set { self[HideCurrentChapterArtKey.self] = newValue }
+    }
 }

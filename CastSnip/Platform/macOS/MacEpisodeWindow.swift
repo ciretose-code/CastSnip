@@ -548,9 +548,16 @@ struct MacWindowAnchor: NSViewRepresentable {
     }
 }
 
+private struct HostWindowWidthKey: EnvironmentKey {
+    static let defaultValue: () -> CGFloat = { 0 }
+}
+
 extension EnvironmentValues {
     /// The width of the window hosting a view; 0 until the window is attached.
-    @Entry var hostWindowWidth: () -> CGFloat = { 0 }
+    var hostWindowWidth: () -> CGFloat {
+        get { self[HostWindowWidthKey.self] }
+        set { self[HostWindowWidthKey.self] = newValue }
+    }
 }
 
 /// The Mac editor. A `WindowGroup` creates one of these per window, and the `@State` session
