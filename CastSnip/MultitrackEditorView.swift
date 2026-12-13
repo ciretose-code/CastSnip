@@ -1273,12 +1273,14 @@ private struct EditRow: View {
     @State private var flash = 0.0
 
     var body: some View {
+        let isKindVisible = model.kindFilter.contains(edit.kind)
         HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
                 .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
             rowContent
         }
-        .opacity(edit.isEnabled ? 1 : 0.6)
+        .opacity((edit.isEnabled ? 1 : 0.6) * (isKindVisible ? 1 : 0.5))
+        .help(isKindVisible ? "" : "\(edit.kind.plural) are hidden. This edit is listed while it is selected.")
         .overlay {
             RoundedRectangle(cornerRadius: 6)
                 .fill(EditPalette.color(edit.kind).opacity(flash))

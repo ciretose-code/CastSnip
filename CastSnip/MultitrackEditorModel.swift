@@ -315,6 +315,8 @@ final class MultitrackEditorModel {
     private(set) var editRevealRevision = 0
     var selectedEditID: UUID? {
         didSet {
+            // The selected edit stays listed even when a filter would hide it.
+            if selectedEditID != oldValue { cachedVisibleEdits = nil }
             guard selectedEditID != nil else { return }
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
             selectedMoveID = nil
@@ -482,8 +484,11 @@ final class MultitrackEditorModel {
     var undoManager: UndoManager?
     private var timer: Timer?
 
-    /// Auto Edit settings (`.shared`; tests set a store on isolated defaults).
-    @ObservationIgnored var settings = AutoEditSettingsStore.shared
+    @ObservationIgnored var settings: AutoEditSettingsStore
+
+    init(settings: AutoEditSettingsStore = .shared) {
+        self.settings = settings
+    }
 
     // MARK: Derived
 
@@ -520,15 +525,27 @@ final class MultitrackEditorModel {
         // Read the inputs before using the cache so observers still track changes to them.
         let plan = plan
         let kindFilter = kindFilter, showDisabled = showDisabled, showAlreadySilent = showAlreadySilent
+        let selectedEditID = selectedEditID
         if let cachedVisibleEdits { return cachedVisibleEdits }
         let silentIDs = showAlreadySilent ? [] : alreadySilentIDs
         let edits = (plan?.edits ?? []).filter {
-            kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id)
+            $0.id == selectedEditID
+                || (kindFilter.contains($0.kind) && (showDisabled || $0.isEnabled) && !silentIDs.contains($0.id))
         }
         // Keep edits in time order. Rows mark edits that need a listen.
         .sorted { $0.startFrame < $1.startFrame }
         cachedVisibleEdits = edits
         return edits
+    }
+
+    /// The edit's type chip is on, or the edit is selected and stays in view dimmed.
+    func showsEdit(_ e: ReviewEdit) -> Bool { kindFilter.contains(e.kind) || e.id == selectedEditID }
+
+    /// The edit passes the type chips, Show Skipped and the already-silent filter.
+    /// Checks these filters independently of the selected edit's exception in `visibleEdits`.
+    func passesFilters(_ e: ReviewEdit) -> Bool {
+        kindFilter.contains(e.kind) && (showDisabled || e.isEnabled)
+            && (showAlreadySilent || !alreadySilentIDs.contains(e.id))
     }
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
@@ -1925,7 +1942,8 @@ final class MultitrackEditorModel {
         editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
-    /// Explicit verdict (Y / N): sets the label, applies or skips the edit, moves to the next one.
+    /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
+    /// A rejection clears the selection when no eligible edit follows.
     /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
     func judge(_ id: UUID, isFiller: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
@@ -1954,7 +1972,12 @@ final class MultitrackEditorModel {
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
             : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
         editsChanged(p, actionName: name, changedEditID: id)
-        step(1)
+        if let next = nextAfterVerdict(on: id), isFiller || next != id {
+            select(next, audition: true)
+        } else {
+            cancelPendingPreview()
+            select(nil, audition: true)
+        }
     }
 
     // MARK: Moving audio
@@ -2067,7 +2090,6 @@ final class MultitrackEditorModel {
     func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
         p.edits[i].kind = kind
-        kindFilter.insert(kind)
         editsChanged(p, actionName: "Change Edit Type")
     }
 
@@ -2179,7 +2201,6 @@ final class MultitrackEditorModel {
         }
         p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
-        kindFilter.insert(kind)
         editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
         selectedEditID = added.first?.id
         rangeSelection = nil
@@ -2196,6 +2217,16 @@ final class MultitrackEditorModel {
             return (offset > 0 ? list.first { $0.startFrame >= f } ?? list.last : list.last { $0.startFrame < f } ?? list.first)?.id
         }
         return list[min(max(0, i + offset), list.count - 1)].id
+    }
+
+    /// A verdict on a hidden selected edit moves forward to the next edit that passes the filters,
+    /// or clears the selection when none follows. An edit that passes the filters moves as `neighbour` does.
+    func nextAfterVerdict(on id: UUID) -> UUID? {
+        let list = visibleEdits
+        guard let i = list.firstIndex(where: { $0.id == id }), !passesFilters(list[i]) else {
+            return neighbour(of: id, offset: 1)
+        }
+        return list[(i + 1)...].first(where: passesFilters)?.id
     }
 
     /// Prefer a listed edit inside its active audition range, then the nearest edit.
