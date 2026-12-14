@@ -2681,7 +2681,7 @@ final class MultitrackEditorModel {
         playhead = source
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
-        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound
+        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound - 1.0 / rate
             || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }

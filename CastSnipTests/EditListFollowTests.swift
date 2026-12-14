@@ -502,7 +502,7 @@ struct EditListFollowTests {
         let suite = "edit-viewport-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let (model, player, _, _) = try await modelForListAudition(dir, defaults: defaults)
+        let (model, _, _, _) = try await modelForListAudition(dir, defaults: defaults)
         defer { model.stop() }
 
         // With 3 s of context, this restored edit's lead-in is at 21 s and its end is at 20 s.
@@ -518,8 +518,13 @@ struct EditListFollowTests {
         try #require(model.isPlaying)
         #expect(view(model, is: 13, 10))
         #expect(model.playhead == 21)
-        try await playerReaches(22.8, model, player)
-        #expect(view(model, is: 21.8, 10))
+
+        // A 20–21 s hold would keep this window, whose paging point (20.7 s) is before the playhead.
+        model.viewStart = 11.2
+        for _ in 0..<100 where view(model, is: 11.2, 10) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(view(model, is: 20, 10))
     }
 
     @Test(.timeLimit(.minutes(1))) func listAuditionHoldEndsWhenThePlayheadMovesBeforeTheLeadIn() async throws {
@@ -545,7 +550,7 @@ struct EditListFollowTests {
         #expect(view(model, is: 10.6, 10))
     }
 
-    @Test(.timeLimit(.minutes(1))) func listAuditionHoldEndsWhenTheFirstTickIsBeforeTheLeadIn() async throws {
+    @Test(.timeLimit(.minutes(1))) func listAuditionHoldSurvivesAFirstTickLessThanAFrameBeforeTheLeadIn() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let suite = "edit-viewport-\(UUID().uuidString)"
@@ -554,16 +559,21 @@ struct EditListFollowTests {
         let (model, player, short, edit) = try await modelForListAudition(dir, defaults: defaults)
         defer { model.stop() }
 
-        // The lead-in is at 5.00005 s and playback starts on the frame at 5 s.
+        // The lead-in and the window start at 5.00005 s. Playback starts on the frame at 5 s, 0.4 frame earlier.
         model.settings.auditionSeconds = 2.99995
         model.viewStart = 25
         choose(edit, after: short, in: model, byKeyboard: false)
         try #require(model.isPlaying)
         #expect(view(model, is: 5.00005, 10))
         try await playerReaches(5, model, player)
-        #expect(view(model, is: 4, 10))
-        try await playerReaches(14.6, model, player)
-        #expect(view(model, is: 13.6, 10))
+        #expect(view(model, is: 5.00005, 10))
+        try await playerReaches(14.6, model, player)   // past 95% of the window, before the end handle
+        #expect(view(model, is: 5.00005, 10))
+        #expect(showsHandlesAndPlayhead(model, edit))
+
+        // Three frames before the 5 s frame is more than a frame before the lead-in and ends the hold.
+        try await playerReaches(4.999625, model, player)
+        #expect(view(model, is: 3.999625, 10))
     }
 
     @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
