@@ -2790,11 +2790,19 @@ final class MultitrackEditorModel {
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
         // The log is written whole into `.staging` and published with one rename.
         let staging = dir.appendingPathComponent(".staging", isDirectory: true)
+        let stagingPath = staging.standardizedFileURL.path
         let staged = staging.appendingPathComponent(UUID().uuidString + ".json")
-        if Self.sweptStagingFolders.insert(staging.standardizedFileURL.path).inserted {
-            try? FileManager.default.removeItem(at: staging)
-        }
         do {
+            if !Self.sweptStagingFolders.contains(stagingPath) {
+                do {
+                    try FileManager.default.removeItem(at: staging)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    // Confirm the folder itself is missing before counting the sweep as complete.
+                    var info = stat()
+                    guard lstat(staging.path, &info) != 0, errno == ENOENT else { throw error }
+                }
+                Self.sweptStagingFolders.insert(stagingPath)
+            }
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
@@ -2804,8 +2812,12 @@ final class MultitrackEditorModel {
             log.trackBookmarks = marks.count == 2 ? marks : nil
             try log.write(to: staged)
             if keepsUnrestoredReviewLog, reviewLogURL == nil, FileManager.default.fileExists(atPath: url.path) {
-                Self.setAside(url)
-                guard !FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileWriteFileExists) }
+                // Keep the original at its restore path until the staged log replaces it.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = url.deletingPathExtension().appendingPathExtension("\(stamp).bak")
+                guard link(url.path, backup.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
                 note("The earlier saved edit for these tracks was kept as a backup")
             }
             guard rename(staged.path, url.path) == 0 else {
