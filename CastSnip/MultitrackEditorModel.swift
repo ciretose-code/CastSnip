@@ -885,10 +885,12 @@ final class MultitrackEditorModel {
         passRunning = true
         restoredDuringPass = false
         let started = Date()
+        let job = tracksBackgroundWork ? backgroundWork.begin(label, cancel: {}) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
                 await MainActor.run {
+                    if let job { self.backgroundWork.end(job) }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
                         self.setPlan(apply(current, result), actionName: actionName)
@@ -901,6 +903,7 @@ final class MultitrackEditorModel {
                 }
             } catch {
                 await MainActor.run {
+                    if let job { self.backgroundWork.end(job, success: false) }
                     if self.dropPassForUndo(actionName) { return }
                     let message = "\(error)"
                     self.status = .failed(message)
@@ -1373,7 +1376,11 @@ final class MultitrackEditorModel {
                                                swearWords: flaggedWords.flagsSwearWords)
     }
 
+    #if os(iOS)
+    static let transcribingLabel = "Transcribing both tracks on this iPad (about a minute)…"
+    #else
     static let transcribingLabel = "Transcribing both tracks on this Mac (about a minute)…"
+    #endif
 
     /// A transcript is in memory or saved for these sources (no transcription needed).
     func hasTranscript(_ sources: [SourceInfo]) -> Bool {
@@ -1382,6 +1389,14 @@ final class MultitrackEditorModel {
 
     /// Off in tests: tracks don't start transcribing when they load.
     @ObservationIgnored var transcribesInBackground = true
+
+    /// Keep the iPad awake and request background time during editor work. Off on the Mac.
+    #if os(iOS)
+    @ObservationIgnored var tracksBackgroundWork = true
+    #else
+    @ObservationIgnored var tracksBackgroundWork = false
+    #endif
+    @ObservationIgnored var backgroundWork: BackgroundWork = .shared
 
     /// Starts transcribing both tracks as soon as they load, so a pass that needs the
     /// transcript (false starts, repeats, chapters) usually finds it ready. Nothing waits
@@ -1397,17 +1412,20 @@ final class MultitrackEditorModel {
         }
         backgroundTranscribing = true
         let urls = session.urls
-        transcriptTask = Task.detached(priority: .utility) {
+        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel, cancel: {}) : nil
+        let task = Task.detached(priority: .utility) {
             let t = try await SpeechTranscription.transcribe(audio: session.audio)
             Self.saveTranscript(t, for: sources)
             return t
         }
-        Task { [weak self] in
-            let result = await self?.transcriptTask?.result
+        transcriptTask = task
+        Task { [weak self, work = backgroundWork] in
+            let transcript = try? await task.value
+            if let job { work.end(job, success: transcript != nil) }
             guard let self, self.trackURLs == urls else { return }   // other tracks were opened meanwhile
             self.backgroundTranscribing = false
-            if case .success(let t) = result {
-                self.transcript = t
+            if let transcript {
+                self.transcript = transcript
                 self.scheduleTopicMatch()
                 self.autoFlagIfNeeded()
             } else { self.transcriptTask = nil }
@@ -2877,11 +2895,13 @@ final class MultitrackEditorModel {
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
+        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…", cancel: {}) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
                 let report = try session.render(rendered, to: output)
                 await MainActor.run {
+                    if let job { self.backgroundWork.end(job) }
                     self.exported = true
                     self.saveReviewNow()
                     if case .twoTracks(let dir) = output {
@@ -2910,7 +2930,10 @@ final class MultitrackEditorModel {
                     then(report)
                 }
             } catch {
-                await MainActor.run { self.status = .failed("\(error)") }
+                await MainActor.run {
+                    if let job { self.backgroundWork.end(job, success: false) }
+                    self.status = .failed("\(error)")
+                }
             }
         }
     }
