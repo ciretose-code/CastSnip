@@ -885,12 +885,13 @@ final class MultitrackEditorModel {
         passRunning = true
         restoredDuringPass = false
         let started = Date()
-        let job = tracksBackgroundWork ? backgroundWork.begin(label) : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin(label, cancel: {}) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
                 await MainActor.run {
-                    if let job { self.backgroundWork.end(job) }
+                    // The job ends after the result, `after` or the Undo cleanup has run.
+                    defer { if let job { self.backgroundWork.end(job) } }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
                         self.setPlan(apply(current, result), actionName: actionName)
@@ -903,7 +904,7 @@ final class MultitrackEditorModel {
                 }
             } catch {
                 await MainActor.run {
-                    if let job { self.backgroundWork.end(job, success: false) }
+                    defer { if let job { self.backgroundWork.end(job, success: false) } }
                     if self.dropPassForUndo(actionName) { return }
                     let message = "\(error)"
                     self.status = .failed(message)
@@ -1412,7 +1413,7 @@ final class MultitrackEditorModel {
         }
         backgroundTranscribing = true
         let urls = session.urls
-        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel) : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel, cancel: {}) : nil
         let task = Task.detached(priority: .utility) {
             let t = try await SpeechTranscription.transcribe(audio: session.audio)
             Self.saveTranscript(t, for: sources)
@@ -2895,7 +2896,7 @@ final class MultitrackEditorModel {
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
-        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…") : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…", cancel: {}) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan

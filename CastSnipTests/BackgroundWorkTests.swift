@@ -143,7 +143,37 @@ struct EditorBackgroundWorkTests {
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
     }
 
-    @Test func aPassKeepsItsJobAfterBackgroundTimeExpires() async throws {
+    @Test func aPassKeepsItsJobUntilItsResultIsApplied() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, work) = try await loaded(dir)
+        var afterRan = false
+        var jobEnded = false
+
+        model.run("Slow pass…", actionName: "Slow Pass") { _, plan in
+            try await Task.sleep(nanoseconds: 300_000_000)
+            return plan
+        } after: { _ in afterRan = true }
+        #expect(model.isBusy)
+        #expect(work.running.map { $0.name } == ["Slow pass…"])
+        // Check the model when the job is removed.
+        withObservationTracking {
+            _ = work.running
+        } onChange: {
+            MainActor.assumeIsolated {
+                jobEnded = true
+                #expect(afterRan)
+                #expect(model.status == .ready)
+            }
+        }
+
+        try await waitWhileBusy(model)
+        #expect(jobEnded)
+        #expect(model.status == .ready)
+        #expect(work.running.isEmpty)
+    }
+
+    @Test func aPassJobEndsWhenBackgroundTimeRunsOut() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, work) = try await loaded(dir)
@@ -152,20 +182,16 @@ struct EditorBackgroundWorkTests {
             try await Task.sleep(nanoseconds: 300_000_000)
             return plan
         }
-        #expect(model.isBusy)
-        #expect(work.running.map { $0.name } == ["Slow pass…"])
         let job = try #require(work.running.first)
 
-        work.expire(job)
+        work.continuedTaskExpired(job)
 
-        #expect(work.running.first === job)
+        #expect(work.running.isEmpty)
         #expect(work.resumeInterrupted().isEmpty)
-        #if os(iOS)
-        #expect(job.backgroundTask == .invalid)
-        #endif
-
+        #expect(model.isBusy)   // the pass itself keeps running with the plan locked
         try await waitWhileBusy(model)
         #expect(model.status == .ready)
+        #expect(model.lastAction?.hasPrefix("Slow Pass took") == true)
         #expect(work.running.isEmpty)
     }
 
@@ -179,6 +205,14 @@ struct EditorBackgroundWorkTests {
             throw Boom()
         }
         #expect(work.running.count == 1)
+        var failedFirst = false
+        withObservationTracking {
+            _ = work.running
+        } onChange: {
+            MainActor.assumeIsolated {
+                if case .failed = model.status { failedFirst = true }
+            }
+        }
 
         try await waitWhileBusy(model)
         guard case .failed = model.status else {
@@ -186,6 +220,7 @@ struct EditorBackgroundWorkTests {
             return
         }
         #expect(work.running.isEmpty)
+        #expect(failedFirst)
     }
 
     @Test func aPassDroppedByUndoEndsItsJob() async throws {
@@ -206,11 +241,20 @@ struct EditorBackgroundWorkTests {
             return plan
         }
         #expect(work.running.count == 1)
+        var droppedFirst = false
+        withObservationTracking {
+            _ = work.running
+        } onChange: {
+            MainActor.assumeIsolated {
+                droppedFirst = model.lastAction == "Slow Pass canceled by Undo"
+            }
+        }
         undo.undo()
 
         try await waitWhileBusy(model)
         #expect(model.lastAction == "Slow Pass canceled by Undo")
         #expect(work.running.isEmpty)
+        #expect(droppedFirst)
     }
 
     @Test func aMixKeepsItsJobThroughSidecarWrites() async throws {
