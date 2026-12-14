@@ -2681,8 +2681,7 @@ final class MultitrackEditorModel {
         playhead = source
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
-        // Compare frames because playback can start just before the lead-in after rounding.
-        if let span = listAuditionViewSpan, frame(displayedPlayhead) < frame(span.lowerBound)
+        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound
             || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }

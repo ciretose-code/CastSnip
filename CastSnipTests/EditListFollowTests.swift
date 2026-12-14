@@ -545,7 +545,7 @@ struct EditListFollowTests {
         #expect(view(model, is: 10.6, 10))
     }
 
-    @Test(.timeLimit(.minutes(1))) func listAuditionHoldSurvivesALeadInBetweenFrames() async throws {
+    @Test(.timeLimit(.minutes(1))) func listAuditionHoldEndsWhenTheFirstTickIsBeforeTheLeadIn() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let suite = "edit-viewport-\(UUID().uuidString)"
@@ -561,9 +561,9 @@ struct EditListFollowTests {
         try #require(model.isPlaying)
         #expect(view(model, is: 5.00005, 10))
         try await playerReaches(5, model, player)
-        #expect(view(model, is: 5.00005, 10))
+        #expect(view(model, is: 4, 10))
         try await playerReaches(14.6, model, player)
-        #expect(view(model, is: 5.00005, 10))
+        #expect(view(model, is: 13.6, 10))
     }
 
     @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
