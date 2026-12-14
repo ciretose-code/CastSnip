@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import AutoEditKit
 
 enum KeyboardShortcutsHelp {
     static let text = """
@@ -52,4 +53,175 @@ enum KeyboardShortcutsHelp {
     ⌥P     Pop
     ⌥M     Other
     """
+}
+
+// MARK: - Multitrack editor keys
+
+/// One key press in the multitrack editor, apart from the platform's event type.
+struct EditorKeyStroke: Equatable {
+    enum Key: Equatable { case space, up, down, left, right, `return`, delete, escape }
+    /// The keys the editor knows by position. Return and Enter are both `.return`. Delete and
+    /// Forward Delete are both `.delete`. Nil for any other key.
+    var key: Key?
+    var characters = ""
+    var charactersIgnoringModifiers = ""
+    var command = false, option = false, control = false, shift = false
+}
+
+/// An editor key's action, chosen by `EditorKeyMap` and run by `MultitrackEditorModel.perform(_:)`.
+enum EditorKeyAction: Equatable {
+    /// A results card consumes the key without acting on it.
+    case swallow
+    case dismissOverlay
+    case acceptChapter, rejectChapter, addChapter
+    case nudgeChapter(Double), stepChapter(Int)
+    case typeSelection(ReviewEdit.Kind)
+    case togglePlay, stepEdit(Int), toggleSelectedEdit, deleteSelected
+    /// Pan by this fraction of the visible duration.
+    case pan(Double)
+    case zoomToFit, zoom(Double), revealSelected
+    case playSelected, playOriginal, untangle, insertRoom
+    case judge(isFiller: Bool), markFiller, mute, cut
+    case restoreTightenCut, toggleShowTightened
+    case toggleMute(track: Int), toggleSolo(track: Int)
+}
+
+/// The multitrack editor's keys. Nil leaves the key to the menus or the focused control.
+@MainActor
+enum EditorKeyMap {
+    static func action(for s: EditorKeyStroke, overlayShowing: Bool, overlayWorking: Bool) -> EditorKeyAction? {
+        if overlayShowing {
+            // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus. A card whose pass
+            // has finished closes on Escape or Return. The card consumes other keys.
+            if s.command { return nil }
+            if !overlayWorking, s.key == .escape || s.key == .return { return .dismissOverlay }
+            return .swallow
+        }
+        if let chapter = chapterAction(for: s) { return chapter }
+        // Shift does not count from here on.
+        if s.option || s.control {
+            guard s.option, !s.control, !s.command,
+                  let kind = MultitrackEditorModel.muteAsKind(forKey: s.charactersIgnoringModifiers) else { return nil }
+            return .typeSelection(kind)
+        }
+        if !s.command {
+            switch s.key {
+            case .space: return .togglePlay
+            case .down: return .stepEdit(1)
+            case .up: return .stepEdit(-1)
+            case .return: return .toggleSelectedEdit
+            case .delete: return .deleteSelected
+            case .left: return .pan(-0.25)
+            case .right: return .pan(0.25)
+            case .escape, nil: break
+            }
+        }
+        let chars = s.characters.lowercased()
+        // The editor handles ⌘0 and leaves other ⌘ shortcuts to the menus (⌘S, ⌘Z, ⌘=, …).
+        if s.command { return chars == "0" ? .zoomToFit : nil }
+        switch chars {
+        case "j": return .stepEdit(1)
+        case "k": return .stepEdit(-1)
+        case "p": return .playSelected
+        case "u": return .untangle
+        case "g": return .insertRoom
+        case "o": return .playOriginal
+        case "y": return .judge(isFiller: true)
+        case "n": return .judge(isFiller: false)
+        case "f": return .markFiller
+        case "m": return .mute
+        case "x": return .cut
+        case "z": return .revealSelected
+        case "r": return .restoreTightenCut
+        case "t": return .toggleShowTightened
+        case "1": return .toggleMute(track: 0)
+        case "2": return .toggleMute(track: 1)
+        case "!": return .toggleSolo(track: 0)
+        case "@": return .toggleSolo(track: 1)
+        case "=", "+": return .zoom(2)
+        case "-": return .zoom(0.5)
+        default: return nil
+        }
+    }
+
+    /// Chapter keys (⌘↩, ⌥⌘⌫, ⌥⌘[ / ], ⌥⌘← / →, ⌘N) are handled before the menus when the editor
+    /// has focus outside a text field. The main menu has no item with these keys while the editor is open.
+    private static func chapterAction(for s: EditorKeyStroke) -> EditorKeyAction? {
+        guard s.command, !s.control, !s.shift else { return nil }
+        if !s.option {
+            if s.key == .return { return .acceptChapter }
+            return s.charactersIgnoringModifiers == "n" ? .addChapter : nil
+        }
+        switch s.key {
+        case .delete: return .rejectChapter
+        case .left: return .nudgeChapter(-0.5)
+        case .right: return .nudgeChapter(0.5)
+        default: break
+        }
+        switch s.charactersIgnoringModifiers {
+        case "[": return .stepChapter(-1)
+        case "]": return .stepChapter(1)
+        default: return nil
+        }
+    }
+}
+
+extension MultitrackEditorModel {
+    /// Runs an editor key's action and reports whether it consumed the key. Chapter actions that
+    /// require a selection leave the key available when no chapter is selected.
+    func perform(_ action: EditorKeyAction) -> Bool {
+        switch action {
+        case .swallow: break
+        case .dismissOverlay:
+            dismissAutoEditOverlay()
+            dismissChapterFindOverlay()
+        case .acceptChapter:
+            guard let id = selectedChapterID else { return false }
+            acceptChapter(id)
+        case .rejectChapter:
+            guard let id = selectedChapterID else { return false }
+            rejectChapter(id)
+        case .nudgeChapter(let seconds):
+            guard let id = selectedChapterID else { return false }
+            nudgeChapter(id, by: seconds)
+        case .addChapter: addChapterAtPlayhead()
+        case .stepChapter(let offset): stepChapter(offset)
+        case .typeSelection(let kind): typeSelection(as: kind)
+        case .togglePlay: togglePlay()
+        case .stepEdit(let offset): step(offset)
+        case .toggleSelectedEdit: if let id = selectedEditID { toggle(id) }
+        case .deleteSelected:
+            if let id = selectedTightenOverrideID { removeTightenOverride(id) }
+            else if selectedTightenCut != nil { restoreSelectedTightenCut() }
+            else if let id = selectedMoveID { deleteMove(id) }
+            else if let id = selectedGapID { deleteGap(id) }
+            else if let id = selectedEditID { delete(id) }
+            else if let id = selectedChapterID { deleteChapter(id) }
+        case .pan(let fraction): pan(by: viewDuration * fraction)
+        case .zoomToFit: zoomToFit()
+        case .zoom(let factor): zoom(by: factor)
+        case .revealSelected:
+            if let e = selectedEdit { reveal(e) } else if let c = selectedChapter { revealChapter(c) }
+        case .playSelected:
+            if let m = selectedMove { auditionMove(m) }
+            else if let id = selectedChapterID { hearChapter(id) }
+            else { auditionSelected(original: false) }
+        case .playOriginal: auditionSelected(original: true)
+        case .untangle: untangleSelection()
+        case .insertRoom: insertGap()
+        case .judge(let isFiller): if let id = selectedEditID { judge(id, isFiller: isFiller) }
+        case .markFiller: addManual(cut: false, kind: .filler)
+        case .mute: addManual(cut: false)
+        case .cut: addManual(cut: true)
+        case .restoreTightenCut: restoreSelectedTightenCut()
+        case .toggleShowTightened: showTightened.toggle()
+        case .toggleMute(let track):
+            if track == 0 { muteA.toggle() } else { muteB.toggle() }
+            updateSolo()
+        case .toggleSolo(let track):
+            if track == 0 { soloA.toggle() } else { soloB.toggle() }
+            updateSolo()
+        }
+        return true
+    }
 }
