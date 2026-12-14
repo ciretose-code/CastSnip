@@ -212,9 +212,6 @@ targets:
           # The Mac target's Info.plist additions (the show values); this target's are under `info:` below.
           - "Info.plist"
           - "Platform/iOS/Info.plist"
-          # The multitrack editor views come to iPad in Phase 2.6
-          - "MultitrackEditorView.swift"
-          - "TrackLanesView.swift"
       - path: README.md
         buildPhase: resources
         optional: true

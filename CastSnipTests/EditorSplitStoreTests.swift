@@ -54,9 +54,6 @@ struct EditorSplitStoreTests {
     }
 }
 
-// MultitrackEditorView.swift (the edit list width and ChipWrap) is not in the iPad target,
-// and ChipWrapTests hosts the layout in an AppKit hosting controller.
-#if os(macOS)
 struct EditListWidthTests {
     @Test func wideWindowOpensALittleOverHalf() {
         #expect(MultitrackEditorView.editListOpeningWidth(windowWidth: 1600) == 1600 * 0.55)
@@ -74,8 +71,14 @@ struct EditListWidthTests {
 
 @MainActor
 struct ChipWrapTests {
-    private var chips: NSHostingController<some View> {
-        NSHostingController(rootView: ChipWrap {
+    #if os(macOS)
+    private typealias Host<Content: View> = NSHostingController<Content>
+    #else
+    private typealias Host<Content: View> = UIHostingController<Content>
+    #endif
+
+    private var chips: Host<some View> {
+        Host(rootView: ChipWrap {
             ForEach(0..<8, id: \.self) { _ in Color.clear.frame(width: 100, height: 20) }
         })
     }
@@ -90,4 +93,3 @@ struct ChipWrapTests {
         #expect(size.height > 20)
     }
 }
-#endif

@@ -9,7 +9,9 @@
 //  selection. Scroll to pan, pinch or ⌘-scroll to zoom.
 //
 
+#if os(macOS)
 import AppKit
+#endif
 import SwiftUI
 import AutoEditKit
 
@@ -34,7 +36,11 @@ struct TrackLanesView: View {
                         draw(ctx, size: size, laneHeight: laneHeight)
                     }
                     // Interaction layer (mouse + scroll/zoom)
+                    #if os(macOS)
                     LaneInteraction(model: model, width: width, rulerHeight: rulerHeight, laneHeight: laneHeight)
+                    #else
+                    LaneTouchLayer(model: model, width: width, rulerHeight: rulerHeight, laneHeight: laneHeight)
+                    #endif
                     // Playhead on top, redrawn cheaply while playing
                     playhead(width: width, height: geo.size.height)
                 }
@@ -54,7 +60,7 @@ struct TrackLanesView: View {
                 VStack(spacing: 6) {
                     Text(laneLabels[t]).font(.caption.bold()).foregroundStyle(EditPalette.trackText(t))
                     Button {
-                        if NSEvent.modifierFlags.contains(.option) {
+                        if PlatformModifiers.optionIsDown {
                             if t == 0 { model.soloA.toggle() } else { model.soloB.toggle() }
                         } else {
                             if t == 0 { model.muteA.toggle() } else { model.muteB.toggle() }
@@ -94,7 +100,7 @@ struct TrackLanesView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: laneHeight)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(Color(platformColor: .platformWindowBackground))
                 .overlay(alignment: .top) { Divider() }
             }
             Spacer(minLength: 0)
@@ -203,7 +209,7 @@ struct TrackLanesView: View {
         for t in 0..<2 {
             let top = rulerHeight + CGFloat(t) * laneHeight
             let lane = CGRect(x: 0, y: top, width: width, height: laneHeight)
-            ctx.fill(Path(lane), with: .color(Color(nsColor: .controlBackgroundColor)))
+            ctx.fill(Path(lane), with: .color(Color(platformColor: .platformControlBackground)))
             ctx.stroke(Path(CGRect(x: 0, y: top, width: width, height: 0.5)), with: .color(.secondary.opacity(0.3)))
             // waveform
             let columns = max(1, Int(width))
@@ -402,7 +408,7 @@ struct TrackLanesView: View {
 
     private func drawRuler(_ ctx: GraphicsContext, width: CGFloat) {
         let ticks = ViewportMath.rulerTickIntervals(viewportDuration: model.viewDuration, width: Double(width))
-        ctx.fill(Path(CGRect(x: 0, y: 0, width: width, height: rulerHeight)), with: .color(Color(nsColor: .windowBackgroundColor)))
+        ctx.fill(Path(CGRect(x: 0, y: 0, width: width, height: rulerHeight)), with: .color(Color(platformColor: .platformWindowBackground)))
         var t = (model.viewStart / ticks.major).rounded(.down) * ticks.major
         let end = model.viewStart + model.viewDuration
         var path = Path()
@@ -421,6 +427,7 @@ struct TrackLanesView: View {
     }
 }
 
+#if os(macOS)
 /// AppKit view for precise mouse, scroll and pinch handling over the lanes.
 private struct LaneInteraction: NSViewRepresentable {
     let model: MultitrackEditorModel
@@ -667,6 +674,8 @@ private struct LaneInteraction: NSViewRepresentable {
         }
     }
 }
+
+#endif
 
 /// Whole-episode overview in the metadata window's style (`WaveformOverviewStyle`): chapter
 /// regions in the chapter palette, both tracks as rounded bars, edit ticks, and the visible window.

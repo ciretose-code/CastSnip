@@ -7,6 +7,9 @@
 //
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 extension View {
     /// `.buttonStyle(.link)` on the Mac; a borderless (tinted text) button on iPad.
@@ -43,6 +46,18 @@ extension View {
         onDeleteCommand(perform: action)
         #else
         onKeyPress(.delete) { action(); return .handled }
+        #endif
+    }
+}
+
+/// Modifier keys held right now, for clicks that change meaning with a modifier.
+enum PlatformModifiers {
+    /// Option is held (`NSEvent.modifierFlags`) on the Mac. iPad has no global modifier state.
+    @MainActor static var optionIsDown: Bool {
+        #if os(macOS)
+        NSEvent.modifierFlags.contains(.option)
+        #else
+        false
         #endif
     }
 }

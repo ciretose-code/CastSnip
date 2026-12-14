@@ -22,7 +22,9 @@
 //  .html, .rtf or .txt file on the editor; topics are matched to chapters and offered as titles
 //
 
+#if os(macOS)
 import AppKit
+#endif
 import SwiftUI
 import UniformTypeIdentifiers
 import AutoEditKit
@@ -71,19 +73,25 @@ struct MultitrackEditorView: View {
                 OverviewStrip(model: model)
                     .frame(height: 40)
                     .padding(.horizontal, 4)
-                    .background(Color(nsColor: .windowBackgroundColor))
+                    .background(Color(platformColor: .platformWindowBackground))
                     .layoutPriority(1)
             }
             Divider()
             footer
                 .layoutPriority(1)
         }
+        #if os(macOS)
         .frame(minWidth: Self.editorMinimumWidth, minHeight: 520)
+        #endif
         // A real inspector column: it starts below the toolbar (an HSplitView's divider ran up
         // through it), and it keeps the drag-to-resize divider.
         .inspector(isPresented: $showsEditList) {
             EditListView(model: model)
+                #if os(macOS)
                 .inspectorColumnWidth(min: 260, ideal: editListWidth)
+                #else
+                .inspectorColumnWidth(min: 300, ideal: 380, max: 520)
+                #endif
         }
         // Fade the card only. The same animation on this column animates every frame in it:
         // the first time a card appears, the header, overview and footer collapse and the
@@ -102,11 +110,18 @@ struct MultitrackEditorView: View {
             .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil)
             .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
         }
+        #if os(macOS)
         .focusedSceneValue(\.editorCommands, EditorCommands(
             addChapter: { model.addChapterAtPlayhead() },
             showReviewLabels: model.plan?.edits.isEmpty == false ? { revealReviewLabels() } : nil,
             isInspectorShown: showsEditList,
             toggleInspector: { showsEditList.toggle() }))
+        #else
+        .focusedSceneValue(\.editorCommands, EditorCommands(
+            addChapter: { model.addChapterAtPlayhead() },
+            isInspectorShown: showsEditList,
+            toggleInspector: { showsEditList.toggle() }))
+        #endif
         .onDrop(of: [.fileURL], isTargeted: $notesDropTargeted) { providers in dropNotes(providers) }
         .overlay {
             if notesDropTargeted, !model.isBusy {
@@ -119,7 +134,11 @@ struct MultitrackEditorView: View {
         .toolbar { toolbar }
         // Editor keys are caught at the window level so they work wherever focus is
         // (the edit list used to swallow Space and Return).
+        #if os(macOS)
         .background { KeyMonitor(handleKey: handleKey) }
+        #else
+        .padEditorKeys(model)
+        #endif
         .onAppear {
             model.undoManager = undoManager
         }
@@ -132,11 +151,13 @@ struct MultitrackEditorView: View {
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
+            #if os(macOS)
             Button { close() } label: { Label("Close", systemImage: "xmark") }
                 .help("Close this edit and return to the start screen (asks first if not exported)")
             Button { importTracks() } label: { Label("Import Tracks", systemImage: "square.and.arrow.down.on.square") }
                 .help("Import Tracks: open both hosts' raw tracks (A, then B). They open unedited.")
                 .disabled(passesLocked)
+            #endif
             Button { model.togglePlay() } label: {
                 Label(model.isPlaying ? "Pause" : "Play", systemImage: model.isPlaying ? "pause.fill" : "play.fill")
             }
@@ -167,17 +188,23 @@ struct MultitrackEditorView: View {
     }
 
     private func perform(_ action: EditorExportAction) {
+        #if os(macOS)
         switch action {
         case .mixAndOpen: mixAndOpen()
         case .exportTracks: exportTracks()
         }
+        #else
+        padPerform(action)
+        #endif
     }
 
+    #if os(macOS)
     /// Debug menu ▸ Show Review Labels in Finder: save the labels now, then reveal the file.
     private func revealReviewLabels() {
         model.saveReviewNow()
         if let url = model.reviewLogURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
+    #endif
 
     /// One pass inside Clean Up or Find: a submenu with Run (Run Again once done) and Clear.
     private func passItems(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
@@ -215,7 +242,9 @@ struct MultitrackEditorView: View {
             tightenItems
             Divider()
             Button("Run All Passes") { model.autoEditAll() }
+            #if os(macOS)
             SettingsLink { Text("Settings…") }
+            #endif
         } label: {
             Label(total > 0 ? "Clean Up (\(total))" : "Clean Up", systemImage: "scissors")
         }
@@ -274,7 +303,9 @@ struct MultitrackEditorView: View {
             Toggle("Crosstalk", isOn: Binding(get: { store.crosstalk }, set: { store.crosstalk = $0 }))
             Divider()
             Button("Run All") { model.detectAllFindPasses() }
+            #if os(macOS)
             SettingsLink { Text("Settings…") }
+            #endif
         } label: {
             Label(total > 0 ? "Find (\(total))" : "Find", systemImage: "magnifyingglass")
         }
@@ -398,14 +429,17 @@ struct MultitrackEditorView: View {
             Text("Import both hosts' raw tracks").font(.title3)
             Text("They open unedited. Then use Auto Edit, or the Clean Up and Find menus in the toolbar, in any order, and review each edit.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
+            #if os(macOS)
             Button("Import Tracks…") { importTracks() }.keyboardShortcut(.defaultAction)
                 .disabled(model.isBusy)
+            #endif
             if case .busy(let label) = model.status { ProgressView(label) }
             if case .failed(let message) = model.status { Text(message).foregroundStyle(.red) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    #if os(macOS)
     // MARK: Keyboard
 
     struct KeyMonitor: NSViewRepresentable {
@@ -575,6 +609,8 @@ struct MultitrackEditorView: View {
         }
     }
 
+    #endif
+
     /// Episode notes, in the Chapters menu: attach (or replace) a notes document, show its topics, fetch article titles.
     @ViewBuilder private var notesItems: some View {
         Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
@@ -599,6 +635,7 @@ struct MultitrackEditorView: View {
         return true
     }
 
+    #if os(macOS)
     // MARK: Files
 
     private func importTracks() {
@@ -642,6 +679,7 @@ struct MultitrackEditorView: View {
         if let review = model.reviewFileName { MixOrigin.record(file: url, review: review) }
         model.export(.mix(url: url)) { _ in openInEditor(url, previous) }
     }
+    #endif
 }
 
 /// Right-hand list of chapters and individual edits with kind filters.
@@ -682,7 +720,7 @@ struct EditListView: View {
                     let on = model.kindFilter.contains(kind)
                     let name = kind.plural.lowercased()
                     chip(kind.plural, color: EditPalette.color(kind), on: on) {
-                        model.clickKindChip(kind, solo: NSEvent.modifierFlags.contains(.option))
+                        model.clickKindChip(kind, solo: PlatformModifiers.optionIsDown)
                     }
                     .help("Show or hide \(name). Option-click to show only \(name). Option-click again to show every kind.")
                     .contextMenu {
@@ -784,7 +822,7 @@ struct EditListView: View {
                     }
                 }
                 .listStyle(.inset)
-                .onDeleteCommand { if let id = model.selectedChapterID { model.deleteChapter(id) } }
+                .platformDeleteCommand { if let id = model.selectedChapterID { model.deleteChapter(id) } }
                 .onChange(of: model.selectedChapterID) { _, id in
                     guard let id else { return }
                     scrollIntoView(id, proxy) { model.selectedChapterID == id }
@@ -921,14 +959,16 @@ struct EditListView: View {
 
     private func chapterDivider(in total: CGFloat) -> some View {
         ZStack {
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
+            Rectangle().fill(Color(platformColor: .platformSeparator)).frame(height: 1)
         }
         .frame(height: 8)
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
+        #if os(macOS)
         .onHover { inside in
             if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
         }
+        #endif
         .gesture(
             DragGesture(minimumDistance: 1)
                 .onChanged { value in
@@ -1188,7 +1228,7 @@ struct EditListView: View {
                 Button("Go to the \(c.kind.title.lowercased()) at \(MultitrackEditorModel.clock(model.displayTime(model.seconds(c.startFrame)), tenths: true))") {
                     model.selectedEditID = c.id
                 }
-                .buttonStyle(.link).font(.caption)
+                .linkButtonStyle().font(.caption)
             }
         }
     }
@@ -1205,7 +1245,7 @@ struct EditListView: View {
             }
             ForEach(links) { r in
                 Button("Go to the \(r.kind.title.lowercased()) (\(r.isEnabled ? "applied" : "not applied"))") { model.selectedEditID = r.id }
-                    .buttonStyle(.link).font(.caption)
+                    .linkButtonStyle().font(.caption)
                     .help("This flagged word is inside a suggested \(r.kind.title.lowercased()). Applying that removes it.")
             }
         } else if !links.isEmpty {
@@ -1308,7 +1348,7 @@ private struct EditRow: View {
         let isKindVisible = model.kindFilter.contains(edit.kind)
         HStack(spacing: 8) {
             Toggle("", isOn: Binding(get: { edit.isEnabled }, set: { _ in model.toggle(edit.id) }))
-                .labelsHidden().toggleStyle(.checkbox).disabled(model.isBusy)
+                .labelsHidden().checkboxToggleStyle().disabled(model.isBusy)
             rowContent
                 .help(coveredHelp ?? "")
         }
