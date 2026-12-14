@@ -151,6 +151,12 @@ struct EpisodeSummaryTests {
         #expect(evidence.sentenceCase(" Big  Patch ") == " big  patch ")
     }
 
+    @Test func sentenceCaseEvidenceSplitsWordsOnTabsAndNonBreakingSpaces() {
+        let evidence = EpisodeSummaryInputs.CasingEvidence(["we\tQuillo\u{00A0}today"])
+        // A tab and a non-breaking space separate "Quillo" from the lowercase words around it, so it counts mid-sentence.
+        #expect(evidence.sentenceCase("Quillo Report") == "Quillo report")
+    }
+
     @Test func sentenceCaseCountsOnlyCapitalsOnTheirOwnMidSentence() {
         let evidence = EpisodeSummaryInputs.CasingEvidence([
             "they said the Northwind Space Agency would launch soon", "we switched to Quillo last week",
@@ -251,6 +257,18 @@ struct EpisodeSummaryTests {
 
     @Test func withoutNotesOrTranscriptTheTemplateUsesTheTitlesAsWritten() {
         let inputs = EpisodeSummaryInputs.make(chapters: chapters)
+        #expect(inputs.topics.allSatisfy { $0.proseTitle == nil })
+        #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts)
+                + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
+    }
+
+    @Test func whitespaceOnlyNotesGiveNoCasingEvidence() {
+        let notes = EpisodeNotes(fileName: "notes.txt", sha256: "n", sourceFormat: .text, topics: [
+            .init(heading: "Harbour lights", body: "   "), .init(heading: "Kettle repairs", body: "\t"),
+            .init(heading: "Gate hinges", body: "\n"),
+        ])
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, notes: notes)
+        // Bodies of only spaces, a tab or a newline are no text, so the titles keep their capitals.
         #expect(inputs.topics.allSatisfy { $0.proseTitle == nil })
         #expect(EpisodeSummaryDrafter.template(inputs) == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts)
                 + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
