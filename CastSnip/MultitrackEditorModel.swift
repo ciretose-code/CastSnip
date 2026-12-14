@@ -306,6 +306,8 @@ final class MultitrackEditorModel {
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
     @ObservationIgnored private var playbackKeepsView = false
+    /// Displayed end-handle time through which playback paging is held.
+    @ObservationIgnored private var playbackHoldsViewThrough = -Double.infinity
     private var playbackAudition: PlaybackAudition?
     var playbackRevealID: UUID? {
         guard isPlaying else { return nil }
@@ -2371,7 +2373,14 @@ final class MultitrackEditorModel {
         // list does not scroll back to an earlier timeline click.
         if !isPlaying { playheadEditID = e.id }
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
-        if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false, keepsView: keepsView) }
+        guard audition && settings.autoPlayOnJump else { return }
+        playSelectedInPlan(original: false, keepsView: keepsView)
+        // Paging starts at 95% of the window and can move a visible handle offscreen.
+        // Hold the view through the end handle when the audition starts inside the window.
+        let lead = displayTime(auditionRange(for: e).lowerBound), end = displayTime(seconds(e.endFrame))
+        if isPlaying, !keepsView, lead >= viewStart, end <= viewStart + viewDuration {
+            playbackHoldsViewThrough = end
+        }
     }
 
     /// Show the initial result of a pass without moving the playhead or starting an audition.
@@ -2547,6 +2556,7 @@ final class MultitrackEditorModel {
         playbackError = nil
         playbackAudition = audition
         playbackKeepsView = keepsView
+        playbackHoldsViewThrough = -.infinity
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2569,6 +2579,7 @@ final class MultitrackEditorModel {
         timer = nil
         playbackAudition = nil
         playbackKeepsView = false
+        playbackHoldsViewThrough = -.infinity
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2658,7 +2669,7 @@ final class MultitrackEditorModel {
         playheadOutput = player.outputPosition.map { ($0, source) }
         playhead = source
         if !player.isPlaying { stop(); return }
-        if !playbackKeepsView {
+        if !playbackKeepsView && displayPlayhead > playbackHoldsViewThrough {
             viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayPlayhead,
                                                viewportDuration: viewDuration)
         }
@@ -2676,6 +2687,9 @@ final class MultitrackEditorModel {
     func seek(to t: Double) {
         playhead = min(max(0, t), duration)
         if isPlaying {
+            // A timeline click returns viewport paging to ordinary playback.
+            playbackKeepsView = false
+            playbackHoldsViewThrough = -.infinity
             player?.seek(to: frame(playhead))
             let before = playheadEditID
             updatePlayheadEdit()

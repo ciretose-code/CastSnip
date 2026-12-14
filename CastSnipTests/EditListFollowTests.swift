@@ -350,6 +350,111 @@ struct EditListFollowTests {
         abs(model.viewStart - start) < 1e-6 && abs(model.viewDuration - duration) < 1e-6
     }
 
+    /// A 40-second model with default audition settings (3 s of context, auto-play on), a mute
+    /// at 2–2.5 s on track 0 and one at 8–14.8 s on track 1, a 10-second zoom, and a playback
+    /// request observer. The second edit's audition start (5 s) through its end handle spans
+    /// 98% of the window, past the 95% paging point.
+    private func modelForListAudition(_ dir: URL, defaults: UserDefaults) async throws
+        -> (model: MultitrackEditorModel, player: EditPlayer, short: UUID, edit: ReviewEdit) {
+        let model = try await loadedModel(dir, seconds: 40)
+        model.settings = AutoEditSettingsStore(defaults: defaults)
+        try #require(model.auditionContext == 3)
+        try #require(model.settings.autoPlayOnJump)
+        model.rangeSelection = .init(track: 0, start: 2, end: 2.5)
+        model.addManual(cut: false)
+        let short = try #require(model.selectedEditID)
+        model.rangeSelection = .init(track: 1, start: 8, end: 14.8)
+        model.addManual(cut: false)
+        let edit = try #require(model.selectedEdit)
+        let player = try #require(model.player)
+        player.setPlaybackRequestObserver { _ in }
+        model.playsAudio = true
+        model.viewDuration = 10
+        return (model, player, short, edit)
+    }
+
+    /// Select `edit` from the list, or step to it from the short edit with the keyboard.
+    private func choose(_ edit: ReviewEdit, after short: UUID, in model: MultitrackEditorModel, byKeyboard: Bool) {
+        if byKeyboard {
+            model.selectedEditID = short
+            model.step(1)
+        } else {
+            model.select(edit.id, audition: true)
+        }
+    }
+
+    /// Move the stand-in player to `t` and wait for a playback tick to publish it.
+    private func playerReaches(_ t: Double, _ model: MultitrackEditorModel, _ player: EditPlayer) async throws {
+        player.seek(to: model.frame(t))
+        for _ in 0..<100 where model.playhead != t {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(model.playhead == t)
+    }
+
+    /// Both handles of `e` and the playhead are inside the window.
+    private func showsHandlesAndPlayhead(_ model: MultitrackEditorModel, _ e: ReviewEdit) -> Bool {
+        let end = model.viewStart + model.viewDuration
+        return model.viewStart <= model.seconds(e.startFrame) && model.seconds(e.endFrame) <= end
+            && model.viewStart <= model.playhead && model.playhead <= end
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func listOrKeyboardAuditionKeepsTheLeadInAndHandlesInView(byKeyboard: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, short, edit) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        // The offscreen selection scrolls once, to the audition start.
+        model.viewStart = 25
+        choose(edit, after: short, in: model, byKeyboard: byKeyboard)
+        try #require(model.selectedEditID == edit.id)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 5, 10))
+        #expect(abs(model.playhead - 5) < 1e-6)
+
+        // Up to the end handle the view stays, including past 95% of the window.
+        for t in [9.0, 14.6] {
+            try await playerReaches(t, model, player)
+            #expect(view(model, is: 5, 10))
+            #expect(showsHandlesAndPlayhead(model, edit))
+        }
+        // Past the end handle the trailing context pages as ordinary playback does.
+        try await playerReaches(16, model, player)
+        #expect(view(model, is: 15, 10))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func listOrKeyboardAuditionOfAVisibleEditNeitherScrollsNorPages(byKeyboard: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, short, edit) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        // The audition start (5 s) through the end handle (14.8 s) is already in view.
+        model.viewStart = 4.9
+        choose(edit, after: short, in: model, byKeyboard: byKeyboard)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 4.9, 10))
+        try await playerReaches(14.6, model, player)   // past 95% of the window, before the end handle
+        #expect(view(model, is: 4.9, 10))
+        #expect(showsHandlesAndPlayhead(model, edit))
+
+        // A seek past the paging point and before the end handle ends the hold.
+        model.seek(to: 14.5)
+        for _ in 0..<100 where view(model, is: 4.9, 10) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(view(model, is: 13.5, 10))
+    }
+
     @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -431,6 +536,35 @@ struct EditListFollowTests {
         }
         try #require(model.playhead == 7)
         #expect(view(model, is: 6.8, 2))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func clickDuringATimelineAuditionResumesPaging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, _, long) = try await modelWithShortAndLongEdit(dir, defaults: defaults)
+        defer { model.stop() }
+        let player = try #require(model.player)
+        player.setPlaybackRequestObserver { _ in }
+        model.playsAudio = true
+        model.settings.autoPlayOnJump = true
+        model.viewStart = 15
+        model.viewDuration = 2
+
+        // A double-click on the long edit auditions it without moving the view.
+        model.select(long, audition: true, keepsView: true)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 15, 2))
+
+        // A ruler click in the last 5% of the window resumes paging on the next tick.
+        model.seek(to: 16.95)
+        #expect(model.isPlaying)
+        for _ in 0..<100 where view(model, is: 15, 2) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(view(model, is: 16.75, 2))
     }
 
     @Test(.timeLimit(.minutes(1))) func selectionShowsSourceAuditionContextAcrossInsertedRoom() async throws {
