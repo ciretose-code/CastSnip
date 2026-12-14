@@ -540,8 +540,14 @@ final class LaneInteractionController {
         }
     }
 
-    /// Hit-tests a press at `p` without changing the model or drag state.
+    /// The draggable target at `p`, without changing the model or drag state.
     func grab(at p: CGPoint) -> Grab? {
+        guard !model.isBusy else { return nil }
+        return pressTarget(at: p)
+    }
+
+    /// Includes chapters and clips that can still be selected while editing is locked.
+    private func pressTarget(at p: CGPoint) -> Grab? {
         if !model.isBusy, let e = model.selectedEdit, edit(e, coversLaneAt: p.y) {
             let edges = [(true, e.startFrame), (false, e.endFrame)]
                 .map { (isStart: $0.0, distance: abs(xFor(model.displayTime(model.seconds($0.1))) - p.x)) }
@@ -570,7 +576,7 @@ final class LaneInteractionController {
     func begin(at p: CGPoint, bothTracks: Bool, count: Int = 1) {
         downPoint = p
         drag = .none
-        switch grab(at: p) {
+        switch pressTarget(at: p) {
         case .handle(let id, let isStart)?:
             guard model.beginDrag() else { return }
             drag = .handle(id: id, isStart: isStart)

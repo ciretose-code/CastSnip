@@ -327,8 +327,15 @@ struct LaneInteractionTests {
         let clip = try #require(model.selectedMove)
 
         let plan = try #require(model.plan)
-        let markX = controller(model).xFor(model.displayTime(mark))
-        let clipX = controller(model).xFor(model.displayTime(ofOutput: plan.destination(clip)))
+        let lanes = controller(model)
+        let markX = lanes.xFor(model.displayTime(mark))
+        let chapterLine = CGPoint(x: markX, y: 50)
+        let chapterFlag = CGPoint(x: markX + 20, y: 10)
+        let clipX = lanes.xFor(model.displayTime(ofOutput: plan.destination(clip)))
+        let clipPoint = CGPoint(x: clipX + 10, y: 150)
+        #expect(lanes.grab(at: chapterLine) == .chapter(mark.id))
+        #expect(lanes.grab(at: chapterFlag) == .chapter(mark.id))
+        #expect(lanes.grab(at: clipPoint) != nil)
         model.selectedEditID = mute.id
         model.selectedChapterID = nil
         model.selectedMoveID = nil
@@ -342,12 +349,18 @@ struct LaneInteractionTests {
             lanes.end(at: to, count: 1)
         }
 
-        #expect(controller(model).grab(at: CGPoint(x: 300, y: 50)) != .handle(id: mute.id, isStart: false))
-        drag(CGPoint(x: 300, y: 50), by: 100)   // the mute's end edge
-        drag(CGPoint(x: markX + 20, y: 10), by: 100)   // the chapter's flag
+        let handle = CGPoint(x: 300, y: 50)
+        #expect(lanes.grab(at: handle) == nil)
+        #expect(lanes.grab(at: chapterLine) == nil)
+        #expect(lanes.grab(at: chapterFlag) == nil)
+        #expect(lanes.grab(at: clipPoint) == nil)
+        drag(handle, by: 100)
+        drag(chapterFlag, by: 100)
         #expect(model.selectedChapterID == mark.id, "a press on a chapter still selects it")
-        drag(CGPoint(x: clipX + 10, y: 150), by: 100)   // the moved clip
+        #expect(model.rangeSelection == nil)
+        drag(clipPoint, by: 100)
         #expect(model.selectedMoveID == clip.id, "a press on a clip still selects it")
+        #expect(model.rangeSelection == nil)
         #expect(model.plan?.edits == plan.edits)
         #expect(model.plan?.chapters == plan.chapters)
         #expect(model.plan?.moves == plan.moves)
