@@ -2378,8 +2378,7 @@ final class MultitrackEditorModel {
         playSelectedInPlan(original: false, keepsView: keepsView)
         guard isPlaying, !keepsView else { return }
         // Paging starts at 95% of the window and can move a visible handle offscreen.
-        let span = displayTime(auditionRange(for: e).lowerBound)...displayTime(seconds(e.endFrame))
-        if viewContains(span) { listAuditionViewSpan = span }
+        if let span = leadInThroughEndHandle(of: e), viewContains(span) { listAuditionViewSpan = span }
     }
 
     /// Show the initial result of a pass without moving the playhead or starting an audition.
@@ -2466,11 +2465,18 @@ final class MultitrackEditorModel {
         span.lowerBound >= viewStart && span.upperBound <= viewStart + viewDuration
     }
 
+    /// Displayed span from the edit's audition lead-in to its end handle. Nil when the
+    /// lead-in displays after the end handle, as with a restored edit that ends before its context.
+    private func leadInThroughEndHandle(of e: ReviewEdit) -> ClosedRange<Double>? {
+        let lead = displayTime(auditionRange(for: e).lowerBound), end = displayTime(seconds(e.endFrame))
+        return lead <= end ? lead...end : nil
+    }
+
     /// Scroll to show the edit at the current zoom. Autoplay can leave trailing context clipped.
     private func scrollToShow(_ e: ReviewEdit, keepingVisibleLeadIn: Bool = false) {
         let range = auditionRange(for: e)
         let lead = displayTime(range.lowerBound), end = displayTime(seconds(e.endFrame))
-        if keepingVisibleLeadIn, viewContains(lead...end) { return }
+        if keepingVisibleLeadIn, let span = leadInThroughEndHandle(of: e), viewContains(span) { return }
         let start = ViewportMath.startShowingEdit(
             start: displayTime(seconds(e.startFrame)), end: end,
             contextStart: lead, contextEnd: displayTime(range.upperBound),
@@ -2675,7 +2681,9 @@ final class MultitrackEditorModel {
         playhead = source
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
-        if let span = listAuditionViewSpan, displayedPlayhead > span.upperBound || !viewContains(span) {
+        // Compare frames because playback can start just before the lead-in after rounding.
+        if let span = listAuditionViewSpan, frame(displayedPlayhead) < frame(span.lowerBound)
+            || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }
         if !playbackKeepsView && listAuditionViewSpan == nil {

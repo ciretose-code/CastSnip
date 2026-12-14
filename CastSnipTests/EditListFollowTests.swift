@@ -496,6 +496,76 @@ struct EditListFollowTests {
         #expect(view(model, is: 10.5, 5))
     }
 
+    @Test(.timeLimit(.minutes(1))) func listAuditionOfAnEditEndingBeforeItsLeadInSetsNoHold() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, _, _) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        // With 3 s of context, this restored edit's lead-in is at 21 s and its end is at 20 s.
+        let reversed = ReviewEdit(kind: .filler, scope: .track(0), startFrame: model.frame(24),
+                                  endFrame: model.frame(20), fadeFrames: 0, isEnabled: false)
+        var plan = try #require(model.plan)
+        plan.edits.append(reversed)
+        model.editsChanged(plan, actionName: "Restore Edit")
+
+        model.viewStart = 13
+        model.select(reversed.id, audition: true)
+        try #require(model.selectedEditID == reversed.id)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 13, 10))
+        #expect(model.playhead == 21)
+        try await playerReaches(22.8, model, player)
+        #expect(view(model, is: 21.8, 10))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func listAuditionHoldEndsWhenThePlayheadMovesBeforeTheLeadIn() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, _, edit) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        model.viewStart = 5
+        model.select(edit.id, audition: true)
+        try #require(model.isPlaying)
+        try #require(view(model, is: 5, 10))
+        try await playerReaches(14.6, model, player)
+        #expect(view(model, is: 5, 10))
+
+        // Moving the player directly stands in for a remap that leaves the playhead before the lead-in.
+        try await playerReaches(3, model, player)
+        #expect(view(model, is: 2, 10))
+        try await playerReaches(11.6, model, player)
+        #expect(view(model, is: 10.6, 10))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func listAuditionHoldSurvivesALeadInBetweenFrames() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, short, edit) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        // The lead-in is at 5.00005 s and playback starts on the frame at 5 s.
+        model.settings.auditionSeconds = 2.99995
+        model.viewStart = 25
+        choose(edit, after: short, in: model, byKeyboard: false)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 5.00005, 10))
+        try await playerReaches(5, model, player)
+        #expect(view(model, is: 5.00005, 10))
+        try await playerReaches(14.6, model, player)
+        #expect(view(model, is: 5.00005, 10))
+    }
+
     @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
