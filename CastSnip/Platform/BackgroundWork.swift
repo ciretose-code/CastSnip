@@ -4,9 +4,9 @@
 //
 //  Long jobs the user starts (transcription, encoding, exporting clips) on iPad. While one
 //  runs, the screen stays awake. If the user switches apps, iPadOS gives about 30 s of
-//  background time, at roughly a third of the speed. When that runs out the job is cancelled
-//  cleanly and remembered; it runs again from its start when the app comes back to the front
-//  (finished work such as a cached transcript is reused). That is the main path.
+//  background time, at roughly a third of the speed. When that runs out, cancellable jobs can
+//  restart when the app comes back to the front (reusing work such as a cached transcript).
+//  Other jobs keep the screen awake until they finish.
 //
 //  Best effort on top: a job with progress also asks for a continued-processing task
 //  (iPadOS 26), which can keep it going in the background with the system's progress UI. If
@@ -40,7 +40,7 @@ final class BackgroundWork {
     final class Job: Identifiable {
         let id = UUID()
         let name: String
-        let cancel: () -> Void
+        let cancel: (() -> Void)?
         let resume: (() -> Void)?
         var fraction: Double = 0
         /// The system's continued-processing task, if it granted one. Kept until `end` completes it.
@@ -49,7 +49,7 @@ final class BackgroundWork {
         var backgroundTask: UIBackgroundTaskIdentifier = .invalid
         #endif
 
-        init(name: String, cancel: @escaping () -> Void, resume: (() -> Void)?) {
+        init(name: String, cancel: (() -> Void)?, resume: (() -> Void)?) {
             self.name = name
             self.cancel = cancel
             self.resume = resume
@@ -65,8 +65,9 @@ final class BackgroundWork {
 
     /// Starts tracking a job. `cancel` stops it; `resume` (if given) starts and registers a
     /// replacement synchronously when the app returns. Call `end` when the job finishes or fails.
+    /// Omitting `cancel` keeps the job tracked through expiration.
     @discardableResult
-    func begin(_ name: String, continued: Bool = false, cancel: @escaping () -> Void, resume: (() -> Void)? = nil) -> Job {
+    func begin(_ name: String, continued: Bool = false, cancel: (() -> Void)? = nil, resume: (() -> Void)? = nil) -> Job {
         let job = Job(name: name, cancel: cancel, resume: resume)
         running.append(job)
         #if os(iOS)
@@ -96,19 +97,29 @@ final class BackgroundWork {
         running.remove(at: i)
         job.continued?.setTaskCompleted(success: success)
         job.continued = nil
+        endBackgroundTask(for: job)
+        #if os(iOS)
+        if running.isEmpty { UIApplication.shared.isIdleTimerDisabled = false }
+        #endif
+    }
+
+    private func endBackgroundTask(for job: Job) {
         #if os(iOS)
         if job.backgroundTask != .invalid {
             UIApplication.shared.endBackgroundTask(job.backgroundTask)
             job.backgroundTask = .invalid
         }
-        if running.isEmpty { UIApplication.shared.isIdleTimerDisabled = false }
         #endif
     }
 
-    /// Background time ran out: cancel now, remember to run it again on return.
-    private func expire(_ job: Job) {
+    /// Background time ran out. Keep jobs without a cancellation handler tracked until they end.
+    func expire(_ job: Job) {
         guard running.contains(where: { $0 === job }) else { return }
-        job.cancel()
+        guard let cancel = job.cancel else {
+            endBackgroundTask(for: job)
+            return
+        }
+        cancel()
         if let resume = job.resume {
             toResume.append((job.name, resume))
         }
@@ -118,6 +129,8 @@ final class BackgroundWork {
     /// Keep the handle attached during expiration so `end` can complete the system task.
     func continuedTaskExpired(_ job: Job) {
         expire(job)
+        job.continued?.setTaskCompleted(success: false)
+        job.continued = nil
     }
 
     /// Runs queued restarts and returns the names of jobs that started a replacement.

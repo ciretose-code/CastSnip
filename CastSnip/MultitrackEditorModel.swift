@@ -885,7 +885,7 @@ final class MultitrackEditorModel {
         passRunning = true
         restoredDuringPass = false
         let started = Date()
-        let job = tracksBackgroundWork ? backgroundWork.begin(label, cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin(label) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
@@ -1412,7 +1412,7 @@ final class MultitrackEditorModel {
         }
         backgroundTranscribing = true
         let urls = session.urls
-        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel, cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel) : nil
         let task = Task.detached(priority: .utility) {
             let t = try await SpeechTranscription.transcribe(audio: session.audio)
             Self.saveTranscript(t, for: sources)
@@ -2895,13 +2895,12 @@ final class MultitrackEditorModel {
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
-        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…", cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…") : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
                 let report = try session.render(rendered, to: output)
                 await MainActor.run {
-                    if let job { self.backgroundWork.end(job) }
                     self.exported = true
                     self.saveReviewNow()
                     if case .twoTracks(let dir) = output {
@@ -2927,6 +2926,7 @@ final class MultitrackEditorModel {
                         }
                     }
                     self.status = .ready
+                    if let job { self.backgroundWork.end(job) }
                     then(report)
                 }
             } catch {

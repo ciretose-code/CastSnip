@@ -7,7 +7,11 @@
 
 import Foundation
 import AutoEditKit
+import Observation
 import Testing
+#if os(iOS)
+import UIKit
+#endif
 @testable import CastSnip
 
 @MainActor
@@ -139,7 +143,7 @@ struct EditorBackgroundWorkTests {
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
     }
 
-    @Test func aPassHoldsOneJobWhileBusyAndNoneAfter() async throws {
+    @Test func aPassKeepsItsJobAfterBackgroundTimeExpires() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, work) = try await loaded(dir)
@@ -150,6 +154,15 @@ struct EditorBackgroundWorkTests {
         }
         #expect(model.isBusy)
         #expect(work.running.map { $0.name } == ["Slow pass…"])
+        let job = try #require(work.running.first)
+
+        work.expire(job)
+
+        #expect(work.running.first === job)
+        #expect(work.resumeInterrupted().isEmpty)
+        #if os(iOS)
+        #expect(job.backgroundTask == .invalid)
+        #endif
 
         try await waitWhileBusy(model)
         #expect(model.status == .ready)
@@ -200,14 +213,34 @@ struct EditorBackgroundWorkTests {
         #expect(work.running.isEmpty)
     }
 
-    @Test func anExportRenderHoldsOneJobUntilItFinishes() async throws {
+    @Test func aMixKeepsItsJobThroughSidecarWrites() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, work) = try await loaded(dir)
+        let word = TranscriptWord(text: "Hello.", start: 1, end: 1.5)
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[word], []]))
+        let mix = dir.appendingPathComponent("mix.wav")
+        let chaptersURL = ChapterSidecar.url(forMix: mix)
+        let transcriptURL = ChapterSidecar.transcriptURL(forMix: mix)
+        var jobEnded = false
         var report: AutoEditSession.RenderReport?
 
-        model.export(.mix(url: dir.appendingPathComponent("mix.wav"))) { report = $0 }
+        model.export(.mix(url: mix)) {
+            #expect(jobEnded)
+            report = $0
+        }
         #expect(work.running.map { $0.name } == ["Rendering…"])
+        // Check the files when the job is removed, before the export callback runs.
+        withObservationTracking {
+            _ = work.running
+        } onChange: {
+            MainActor.assumeIsolated {
+                jobEnded = true
+                #expect(model.status == .ready)
+                #expect(FileManager.default.fileExists(atPath: chaptersURL.path))
+                #expect(FileManager.default.fileExists(atPath: transcriptURL.path))
+            }
+        }
 
         for _ in 0..<400 where report == nil {
             if case .failed(let message) = model.status {
