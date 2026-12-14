@@ -306,8 +306,8 @@ final class MultitrackEditorModel {
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
     @ObservationIgnored private var playbackKeepsView = false
-    /// Displayed end-handle time through which playback paging is held.
-    @ObservationIgnored private var playbackHoldsViewThrough = -Double.infinity
+    /// Displayed span from the list audition's lead-in to its end handle.
+    @ObservationIgnored private var listAuditionViewSpan: ClosedRange<Double>?
     private var playbackAudition: PlaybackAudition?
     var playbackRevealID: UUID? {
         guard isPlaying else { return nil }
@@ -2367,20 +2367,19 @@ final class MultitrackEditorModel {
         selectedEditID = id
         if reselecting { editRevealRevision &+= 1 }
         guard let e = selectedEdit else { return }
-        if !keepsView { scrollToShow(e) }
+        let shouldAudition = audition && settings.autoPlayOnJump
+        if !keepsView { scrollToShow(e, keepingVisibleLeadIn: shouldAudition) }
         playhead = max(0, seconds(e.startFrame) - auditionContext)
         // A paused selection or step lands on this row. Remember it so a recreated
         // list does not scroll back to an earlier timeline click.
         if !isPlaying { playheadEditID = e.id }
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
-        guard audition && settings.autoPlayOnJump else { return }
+        guard shouldAudition else { return }
         playSelectedInPlan(original: false, keepsView: keepsView)
+        guard isPlaying, !keepsView else { return }
         // Paging starts at 95% of the window and can move a visible handle offscreen.
-        // Hold the view through the end handle when the audition starts inside the window.
-        let lead = displayTime(auditionRange(for: e).lowerBound), end = displayTime(seconds(e.endFrame))
-        if isPlaying, !keepsView, lead >= viewStart, end <= viewStart + viewDuration {
-            playbackHoldsViewThrough = end
-        }
+        let span = displayTime(auditionRange(for: e).lowerBound)...displayTime(seconds(e.endFrame))
+        if viewContains(span) { listAuditionViewSpan = span }
     }
 
     /// Show the initial result of a pass without moving the playhead or starting an audition.
@@ -2463,12 +2462,18 @@ final class MultitrackEditorModel {
         return start...end
     }
 
-    /// Scroll to show the edit at the current zoom.
-    private func scrollToShow(_ e: ReviewEdit) {
+    private func viewContains(_ span: ClosedRange<Double>) -> Bool {
+        span.lowerBound >= viewStart && span.upperBound <= viewStart + viewDuration
+    }
+
+    /// Scroll to show the edit at the current zoom. Autoplay can leave trailing context clipped.
+    private func scrollToShow(_ e: ReviewEdit, keepingVisibleLeadIn: Bool = false) {
         let range = auditionRange(for: e)
+        let lead = displayTime(range.lowerBound), end = displayTime(seconds(e.endFrame))
+        if keepingVisibleLeadIn, viewContains(lead...end) { return }
         let start = ViewportMath.startShowingEdit(
-            start: displayTime(seconds(e.startFrame)), end: displayTime(seconds(e.endFrame)),
-            contextStart: displayTime(range.lowerBound), contextEnd: displayTime(range.upperBound),
+            start: displayTime(seconds(e.startFrame)), end: end,
+            contextStart: lead, contextEnd: displayTime(range.upperBound),
             currentStart: viewStart, viewportDuration: viewDuration, audioDuration: displayDuration)
         if start != viewStart { viewStart = start }
     }
@@ -2556,7 +2561,7 @@ final class MultitrackEditorModel {
         playbackError = nil
         playbackAudition = audition
         playbackKeepsView = keepsView
-        playbackHoldsViewThrough = -.infinity
+        listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2579,7 +2584,7 @@ final class MultitrackEditorModel {
         timer = nil
         playbackAudition = nil
         playbackKeepsView = false
-        playbackHoldsViewThrough = -.infinity
+        listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2669,8 +2674,12 @@ final class MultitrackEditorModel {
         playheadOutput = player.outputPosition.map { ($0, source) }
         playhead = source
         if !player.isPlaying { stop(); return }
-        if !playbackKeepsView && displayPlayhead > playbackHoldsViewThrough {
-            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayPlayhead,
+        let displayedPlayhead = displayPlayhead
+        if let span = listAuditionViewSpan, displayedPlayhead > span.upperBound || !viewContains(span) {
+            listAuditionViewSpan = nil
+        }
+        if !playbackKeepsView && listAuditionViewSpan == nil {
+            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
                                                viewportDuration: viewDuration)
         }
         // Check which edit to keep in view about four times per second.
@@ -2689,7 +2698,7 @@ final class MultitrackEditorModel {
         if isPlaying {
             // A timeline click returns viewport paging to ordinary playback.
             playbackKeepsView = false
-            playbackHoldsViewThrough = -.infinity
+            listAuditionViewSpan = nil
             player?.seek(to: frame(playhead))
             let before = playheadEditID
             updatePlayheadEdit()

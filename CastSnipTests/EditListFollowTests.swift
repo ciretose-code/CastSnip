@@ -351,10 +351,10 @@ struct EditListFollowTests {
     }
 
     /// A 40-second model with default audition settings (3 s of context, auto-play on), a mute
-    /// at 2–2.5 s on track 0 and one at 8–14.8 s on track 1, a 10-second zoom, and a playback
-    /// request observer. The second edit's audition start (5 s) through its end handle spans
+    /// at 2–2.5 s on track 0 and one starting at 8 s on track 1, a 10-second zoom, and a playback
+    /// request observer. With the default end at 14.8 s, the second edit's lead-in and handles span
     /// 98% of the window, past the 95% paging point.
-    private func modelForListAudition(_ dir: URL, defaults: UserDefaults) async throws
+    private func modelForListAudition(_ dir: URL, defaults: UserDefaults, editEnd: Double = 14.8) async throws
         -> (model: MultitrackEditorModel, player: EditPlayer, short: UUID, edit: ReviewEdit) {
         let model = try await loadedModel(dir, seconds: 40)
         model.settings = AutoEditSettingsStore(defaults: defaults)
@@ -363,7 +363,7 @@ struct EditListFollowTests {
         model.rangeSelection = .init(track: 0, start: 2, end: 2.5)
         model.addManual(cut: false)
         let short = try #require(model.selectedEditID)
-        model.rangeSelection = .init(track: 1, start: 8, end: 14.8)
+        model.rangeSelection = .init(track: 1, start: 8, end: editEnd)
         model.addManual(cut: false)
         let edit = try #require(model.selectedEdit)
         let player = try #require(model.player)
@@ -453,6 +453,47 @@ struct EditListFollowTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(view(model, is: 13.5, 10))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func listOrKeyboardAuditionLeavesTrailingContextClipped(byKeyboard: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, _, short, edit) = try await modelForListAudition(dir, defaults: defaults, editEnd: 10)
+        defer { model.stop() }
+
+        // The 5–10 s lead-in and handles are visible, while the audition continues to 13 s.
+        model.viewStart = 2
+        choose(edit, after: short, in: model, byKeyboard: byKeyboard)
+        try #require(model.selectedEditID == edit.id)
+        try #require(model.isPlaying)
+        #expect(view(model, is: 2, 10))
+        #expect(model.playhead == 5)
+        #expect(showsHandlesAndPlayhead(model, edit))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func zoomingInDuringAListAuditionResumesPaging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "edit-viewport-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let (model, player, _, edit) = try await modelForListAudition(dir, defaults: defaults)
+        defer { model.stop() }
+
+        model.viewStart = 5
+        model.select(edit.id, audition: true)
+        try #require(model.isPlaying)
+        try #require(view(model, is: 5, 10))
+
+        // Zoom in during the lead-in so the end handle falls outside the window.
+        model.zoom(by: 2, around: 5)
+        try #require(view(model, is: 5, 5))
+        try await playerReaches(11, model, player)
+        #expect(view(model, is: 10.5, 5))
     }
 
     @Test(.timeLimit(.minutes(1))) func selectingAnEditKeepsTheZoom() async throws {
