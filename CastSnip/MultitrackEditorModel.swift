@@ -2765,8 +2765,20 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    /// Keeps a backup of an existing review log this session did not restore, including an unreadable log.
+    @ObservationIgnored var keepsUnrestoredReviewLog: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     /// Folder for loading and saving reviews. Tests can use a temporary folder.
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
+
+    /// Staging folders already swept for files left by an earlier run.
+    @ObservationIgnored private static var sweptStagingFolders: Set<String> = []
 
     func saveReviewNow() {
         // A session with a review file rewrites it even after the last edits are cleared.
@@ -2776,18 +2788,33 @@ final class MultitrackEditorModel {
                 || !plan.tightenOverrides.isEmpty else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        // The log is written whole into `.staging` and published with one rename.
+        let staging = dir.appendingPathComponent(".staging", isDirectory: true)
+        let staged = staging.appendingPathComponent(UUID().uuidString + ".json")
+        if Self.sweptStagingFolders.insert(staging.standardizedFileURL.path).inserted {
+            try? FileManager.default.removeItem(at: staging)
+        }
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
-            try log.write(to: url)
+            try log.write(to: staged)
+            if keepsUnrestoredReviewLog, reviewLogURL == nil, FileManager.default.fileExists(atPath: url.path) {
+                Self.setAside(url)
+                guard !FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileWriteFileExists) }
+                note("The earlier saved edit for these tracks was kept as a backup")
+            }
+            guard rename(staged.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             reviewLogURL = url
             reviewSaveError = nil
         } catch {
+            try? FileManager.default.removeItem(at: staged)
             reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
         }
     }
