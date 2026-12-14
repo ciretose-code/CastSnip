@@ -2,7 +2,7 @@
 //  LaneInteractionTests.swift
 //  CastSnipTests
 //
-//  Taps and chapter hit-tests on the track lanes, through the shared lane controller.
+//  Taps, drags and hit-tests on the track lanes, through the shared lane controller.
 //  Nothing is saved, no audio plays and nothing is transcribed.
 //
 
@@ -42,10 +42,16 @@ struct LaneInteractionTests {
 
     /// Lanes 1000 pt wide showing 0-20 s (50 pt a second) under a 22 pt ruler:
     /// track A from y 22 to 122, track B from 122 to 222.
-    private func controller(_ model: MultitrackEditorModel) -> LaneInteractionController {
+    private func controller(_ model: MultitrackEditorModel, reach: LaneInteractionController.Reach = .mouse) -> LaneInteractionController {
         model.viewStart = 0
         model.viewDuration = 20
-        return LaneInteractionController(model: model, geometry: .init(width: 1000, rulerHeight: 22, laneHeight: 100))
+        return LaneInteractionController(model: model, geometry: .init(width: 1000, rulerHeight: 22, laneHeight: 100), reach: reach)
+    }
+
+    /// The range selection is on `track` (nil for both) from `start` to `end` seconds, to a millisecond.
+    private func selection(_ model: MultitrackEditorModel, is track: Int?, _ start: Double, _ end: Double) -> Bool {
+        guard let s = model.rangeSelection else { return false }
+        return s.track == track && abs(s.start - start) < 0.001 && abs(s.end - end) < 0.001
     }
 
     /// Sets Tightened for one test; the returned closure puts the app's saved setting back.
@@ -163,5 +169,190 @@ struct LaneInteractionTests {
         #expect(lanes.chapterHit(CGPoint(x: 503, y: 50))?.id == mark.id)
         #expect(lanes.chapterHit(CGPoint(x: 504, y: 50)) == nil)
         #expect(lanes.chapterHit(CGPoint(x: 600, y: 50)) == nil, "the flag's reach applies only in the ruler")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func selectionDragFollowsTheLaneUnderThePointer() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = nil
+
+        var lanes = controller(model)
+        lanes.begin(at: CGPoint(x: 100, y: 50), bothTracks: false)   // 2 s on track A
+        let shouldAutoscroll = lanes.move(to: CGPoint(x: 102, y: 50))
+        #expect(!shouldAutoscroll, "a move inside the slop skips autoscroll")
+        #expect(model.rangeSelection == nil, "a move inside the slop is still a click")
+        lanes.move(to: CGPoint(x: 300, y: 50))
+        #expect(selection(model, is: 0, 2, 6))
+        lanes.move(to: CGPoint(x: 350, y: 150))   // onto track B
+        #expect(selection(model, is: nil, 2, 7))
+        lanes.move(to: CGPoint(x: 400, y: 50))   // back onto track A
+        lanes.end(at: CGPoint(x: 400, y: 50), count: 1)
+        #expect(selection(model, is: 0, 2, 8))
+
+        // A start in the ruler covers both tracks, even ending on one lane.
+        lanes = controller(model)
+        lanes.begin(at: CGPoint(x: 100, y: 10), bothTracks: false)
+        lanes.move(to: CGPoint(x: 300, y: 50))
+        lanes.end(at: CGPoint(x: 300, y: 50), count: 1)
+        #expect(selection(model, is: nil, 2, 6))
+
+        // Option on the Mac also makes the drag cover both tracks.
+        lanes = controller(model)
+        lanes.begin(at: CGPoint(x: 100, y: 150), bothTracks: true)
+        lanes.move(to: CGPoint(x: 300, y: 150))
+        lanes.end(at: CGPoint(x: 300, y: 150), count: 1)
+        #expect(selection(model, is: nil, 2, 6))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func handleDragResizesTheEditAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        undo.beginUndoGrouping()
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        undo.endUndoGrouping()
+        let mute = try #require(model.selectedEdit)
+        #expect(mute.decision != .adjusted)
+
+        let lanes = controller(model)
+        #expect(lanes.grab(at: CGPoint(x: 300, y: 50)) == .handle(id: mute.id, isStart: false))
+        lanes.begin(at: CGPoint(x: 300, y: 50), bothTracks: false)   // the end edge, 6 s
+        lanes.move(to: CGPoint(x: 350, y: 50))
+        lanes.move(to: CGPoint(x: 400, y: 50))
+        undo.beginUndoGrouping()
+        lanes.end(at: CGPoint(x: 400, y: 50), count: 1)
+        undo.endUndoGrouping()
+
+        let resized = try #require(model.plan?.edits.first { $0.id == mute.id })
+        #expect(resized.startFrame == mute.startFrame)
+        #expect(abs(resized.endFrame - model.frame(8)) <= 1)
+        #expect(resized.decision == .adjusted)
+        #expect(undo.undoActionName == "Adjust Edit")
+
+        undo.undo()
+        let restored = try #require(model.plan?.edits.first { $0.id == mute.id })
+        #expect(restored.endFrame == mute.endFrame)
+        #expect(restored.decision == mute.decision)
+        #expect(undo.undoActionName == "Mute Selection", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func touchReachTakesTheNearestHandleAndTheMouseTheStartEdge() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 4.16)   // 200 to 208 pt
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+
+        let p = CGPoint(x: 205, y: 50)   // 5 pt from the start, 3 from the end
+        #expect(controller(model).grab(at: p) == .handle(id: mute.id, isStart: true))
+        #expect(controller(model, reach: .touch).grab(at: p) == .handle(id: mute.id, isStart: false))
+        let past = CGPoint(x: 220, y: 50)   // 12 pt past the end
+        #expect(controller(model, reach: .touch).grab(at: past) == .handle(id: mute.id, isStart: false))
+        #expect(controller(model).grab(at: past) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func chapterDragMovesItAndATapSelectsItWithoutMoving() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.playhead = 10
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.selectedChapter)
+        model.selectedChapterID = nil
+        model.rangeSelection = .init(track: 0, start: 1, end: 2)
+
+        var lanes = controller(model)
+        lanes.begin(at: CGPoint(x: 520, y: 10), bothTracks: false)   // on its flag
+        lanes.move(to: CGPoint(x: 522, y: 10))   // inside the slop
+        lanes.end(at: CGPoint(x: 522, y: 10), count: 1)
+        #expect(model.selectedChapterID == mark.id)
+        #expect(model.rangeSelection == nil)
+        let tapped = try #require(model.chapters.first { $0.id == mark.id })
+        #expect(abs(model.outputSeconds(tapped) - 10) < 0.001)
+
+        lanes = controller(model)   // reset the viewport after chapter selection
+        lanes.begin(at: CGPoint(x: 500, y: 50), bothTracks: false)   // on its line in track A
+        lanes.move(to: CGPoint(x: 550, y: 50))
+        lanes.move(to: CGPoint(x: 600, y: 50))
+        lanes.end(at: CGPoint(x: 600, y: 50), count: 1)
+        let moved = try #require(model.chapters.first { $0.id == mark.id })
+        #expect(abs(model.outputSeconds(moved) - 12) < 0.01)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func movedClipDragRepositionsIt() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        let dest = try #require(model.plan?.destination(clip))
+        let lanes = controller(model)
+        let x = lanes.xFor(model.displayTime(ofOutput: dest)) + 10
+        model.selectedMoveID = nil
+        guard case .clip(let id, _)? = lanes.grab(at: CGPoint(x: x, y: 150)) else {
+            Issue.record("expected the moved clip")
+            return
+        }
+        #expect(id == clip.id)
+        #expect(model.selectedMoveID == nil, "hit-testing leaves the clip unselected")
+
+        lanes.begin(at: CGPoint(x: x, y: 150), bothTracks: false)
+        lanes.move(to: CGPoint(x: x + 100, y: 150))   // 2 s later
+        lanes.end(at: CGPoint(x: x + 100, y: 150), count: 1)
+        let plan = try #require(model.plan)
+        let moved = try #require(plan.moves.first { $0.id == clip.id })
+        #expect(abs(plan.destination(moved) - (dest + model.frame(2))) <= 2)
+        #expect(model.selectedMoveID == clip.id)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func whileAPassRunsOnlySelectionDragsChangeAnything() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        model.playhead = 10
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.selectedChapter)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+
+        let plan = try #require(model.plan)
+        let markX = controller(model).xFor(model.displayTime(mark))
+        let clipX = controller(model).xFor(model.displayTime(ofOutput: plan.destination(clip)))
+        model.selectedEditID = mute.id
+        model.selectedChapterID = nil
+        model.selectedMoveID = nil
+        model.status = .busy("Testing")
+
+        func drag(_ from: CGPoint, by dx: CGFloat) {
+            let lanes = controller(model)
+            let to = CGPoint(x: from.x + dx, y: from.y)
+            lanes.begin(at: from, bothTracks: false)
+            lanes.move(to: to)
+            lanes.end(at: to, count: 1)
+        }
+
+        #expect(controller(model).grab(at: CGPoint(x: 300, y: 50)) != .handle(id: mute.id, isStart: false))
+        drag(CGPoint(x: 300, y: 50), by: 100)   // the mute's end edge
+        drag(CGPoint(x: markX + 20, y: 10), by: 100)   // the chapter's flag
+        #expect(model.selectedChapterID == mark.id, "a press on a chapter still selects it")
+        drag(CGPoint(x: clipX + 10, y: 150), by: 100)   // the moved clip
+        #expect(model.selectedMoveID == clip.id, "a press on a clip still selects it")
+        #expect(model.plan?.edits == plan.edits)
+        #expect(model.plan?.chapters == plan.chapters)
+        #expect(model.plan?.moves == plan.moves)
+
+        drag(CGPoint(x: 100, y: 150), by: 200)   // a selection on track B
+        #expect(selection(model, is: 1, 2, 6))
     }
 }
