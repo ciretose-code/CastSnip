@@ -38,7 +38,11 @@ struct PadMultitrackTests {
 
     #if os(macOS)
     @Test func macEditorKeepsItsMinimumSize() {
-        let fitted = NSHostingController(rootView: editor(MultitrackEditorModel())).sizeThatFits(in: .zero)
+        // NSHostingController.sizeThatFits(in: .zero) reports 0×0 for this view.
+        // Use the hosting view's layout to measure its fitting size.
+        let host = NSHostingView(rootView: editor(MultitrackEditorModel()))
+        host.layoutSubtreeIfNeeded()
+        let fitted = host.fittingSize
         #expect(fitted.width >= MultitrackEditorView.editorMinimumWidth)
         #expect(fitted.height >= 520)
     }
