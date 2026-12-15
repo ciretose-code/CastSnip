@@ -3,7 +3,7 @@
 //  CastSnip
 //
 //  Two waveform lanes on the raw (source) timeline with edit overlays:
-//  silence (dimmed), tightened pauses (striped across both lanes), individual
+//  silence (black where fully silent; drag a selected mute's edges), tightened pauses (striped across both lanes), individual
 //  edits (colored boxes; drag the selected edit's edges to resize), chapter
 //  marks (dashed while suggested; drag to move), the playhead and a drag
 //  selection. Scroll to pan, pinch or ⌘-scroll to zoom.
@@ -12,6 +12,21 @@
 import AppKit
 import SwiftUI
 import AutoEditKit
+
+/// Where a silence mute is fully out of the mix. `Mute.gain` is 0 on this range
+/// and ramps across `fadeFrames` inside each end.
+enum SilenceWaveform {
+    static func fullySilentFrames(_ mute: Mute) -> Range<Int64> {
+        let length = mute.endFrame - mute.startFrame
+        guard length > 0 else { return 0..<0 }
+        let fade = min(mute.fadeFrames, length / 2)
+        guard fade > 0 else { return mute.startFrame..<mute.endFrame }
+        let lower = mute.startFrame + fade
+        let upper = mute.endFrame - fade
+        guard upper > lower else { return 0..<0 }
+        return lower..<upper
+    }
+}
 
 struct TrackLanesView: View {
     @Bindable var model: MultitrackEditorModel
@@ -175,6 +190,13 @@ struct TrackLanesView: View {
         CGFloat((t - model.viewStart) / model.viewDuration) * width
     }
 
+    /// Edge handle. One lane sits three-quarters down so the waveform stays clear.
+    /// A selection across both tracks is centered, in the gap where there is no waveform.
+    private static func edgeHandle(at x: CGFloat, in rect: CGRect, centered: Bool = false) -> CGRect {
+        let y = centered ? rect.midY : rect.minY + rect.height * 0.75
+        return CGRect(x: x - 3, y: y - 12, width: 6, height: 24)
+    }
+
     private func playhead(width: CGFloat, height: CGFloat) -> some View {
         let px = x(model.displayPlayhead, width)
         return Rectangle()
@@ -205,23 +227,70 @@ struct TrackLanesView: View {
             let lane = CGRect(x: 0, y: top, width: width, height: laneHeight)
             ctx.fill(Path(lane), with: .color(Color(nsColor: .controlBackgroundColor)))
             ctx.stroke(Path(CGRect(x: 0, y: top, width: width, height: 0.5)), with: .color(.secondary.opacity(0.3)))
-            // waveform
+            // Fully silent columns are stroked once in black. Fades at each end of a
+            // silence mute are still audible, so they keep the track color. The gray
+            // wash marks the whole mute, fades included.
             let columns = max(1, Int(width))
             let p = model.peaks(track: t, columns: columns, start: start, duration: dur)
             let level = CGFloat(plan.trackGains[t])          // draw at the leveled size
             let mid = top + laneHeight / 2, half = (laneHeight / 2 - 4) * level
-            var path = Path()
+            let cap = 1 / max(level, 0.001)
+            var muteRects: [CGRect] = []
+            var spans: [(CGFloat, CGFloat)] = []
+            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
+                let x0 = xs(m.startFrame)
+                muteRects.append(CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight))
+                let silent = SilenceWaveform.fullySilentFrames(m)
+                guard !silent.isEmpty else { continue }
+                let ix0 = xs(silent.lowerBound), ix1 = xs(silent.upperBound)
+                guard ix1 > ix0 else { continue }
+                spans.append((ix0, ix1))
+            }
+            // Merge overlapping ranges so each column is tested against one span.
+            spans.sort { $0.0 < $1.0 }
+            var merged: [(CGFloat, CGFloat)] = []
+            for span in spans {
+                if let last = merged.last, span.0 <= last.1 {
+                    merged[merged.count - 1].1 = max(last.1, span.1)
+                } else {
+                    merged.append(span)
+                }
+            }
+            spans = merged
+            var audible = Path()
+            var muted = Path()
+            var s = 0
             for c in 0..<min(columns, p.count / 2) {
                 let lo = CGFloat(p[2 * c]), hi = CGFloat(p[2 * c + 1])
-                let cap = 1 / max(level, 0.001)
-                path.move(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - min(cap, hi) * half))
-                path.addLine(to: CGPoint(x: CGFloat(c) + 0.5, y: mid - max(-cap, lo) * half + 0.5))
+                let x = CGFloat(c) + 0.5
+                let y0 = mid - min(cap, hi) * half
+                let y1 = mid - max(-cap, lo) * half + 0.5
+                while s < spans.count && spans[s].1 <= x { s += 1 }
+                let silenced = s < spans.count && spans[s].0 <= x
+                if silenced {
+                    muted.move(to: CGPoint(x: x, y: y0))
+                    muted.addLine(to: CGPoint(x: x, y: y1))
+                } else {
+                    audible.move(to: CGPoint(x: x, y: y0))
+                    audible.addLine(to: CGPoint(x: x, y: y1))
+                }
             }
-            ctx.stroke(path, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
-            // silence: dim the waveform
-            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
-                let r = CGRect(x: xs(m.startFrame), y: top, width: max(1, xs(m.endFrame) - xs(m.startFrame)), height: laneHeight)
+            ctx.stroke(audible, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
+            for r in muteRects {
                 ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(0.28)))
+            }
+            ctx.stroke(muted, with: .color(.black), lineWidth: 1)
+            if let sel = model.selectedSilence, sel.track == t,
+               let m = plan.silenceMutes.first(where: {
+                   $0.track == t && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
+               }), visible(m.startFrame, m.endFrame) {
+                let x0 = xs(m.startFrame)
+                let r = CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight)
+                ctx.stroke(Path(r), with: .color(Color.primary), lineWidth: 1.5)
+                for hx in [r.minX, r.maxX] {
+                    let handle = Self.edgeHandle(at: hx, in: r)
+                    ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(Color.primary))
+                }
             }
         }
         let lanesTop = rulerHeight, lanesBottom = rulerHeight + 2 * laneHeight
@@ -352,8 +421,9 @@ struct TrackLanesView: View {
                 ctx.stroke(shape, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: selected ? 2.5 : 1.2, dash: [4, 3]))
             }
             if selected {
+                let centered = if case .track = e.scope { false } else { true }
                 for hx in [rect.minX, rect.maxX] {
-                    let handle = CGRect(x: hx - 3, y: rect.midY - 12, width: 6, height: 24)
+                    let handle = Self.edgeHandle(at: hx, in: rect, centered: centered)
                     ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(color))
                 }
             }
@@ -442,6 +512,7 @@ private struct LaneInteraction: NSViewRepresentable {
             case none
             case select(start: Double, track: Int?)
             case handle(id: UUID, isStart: Bool)
+            case silence(isStart: Bool)                                         // a silence mute's edge
             case clip(id: UUID, grab: Int64)                                    // a moved clip
             case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)  // drag the selection
             case chapter(id: UUID, moved: Bool)                                 // a chapter mark
@@ -480,6 +551,15 @@ private struct LaneInteraction: NSViewRepresentable {
                         if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
                             guard model.beginDrag() else { return }
                             drag = .handle(id: e.id, isStart: isStart)
+                            return
+                        }
+                    }
+                }
+                if !model.isBusy, let m = model.selectedSilenceMute, lane(p.y) == m.track {
+                    for (isStart, f) in [(true, m.startFrame), (false, m.endFrame)] {
+                        if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 {
+                            guard model.beginDrag() else { return }
+                            drag = .silence(isStart: isStart)
                             return
                         }
                     }
@@ -554,6 +634,9 @@ private struct LaneInteraction: NSViewRepresentable {
                 case .handle(let id, let isStart):
                     let st = model.sourceTime(time(p.x))
                     model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
+                case .silence(let isStart):
+                    let st = model.sourceTime(time(p.x))
+                    model.setSilenceBounds(start: isStart ? st : nil, end: isStart ? nil : st)
                 case .clip(let id, let grab):
                     model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
                 case .moveSelection(let sel, let start):
@@ -579,6 +662,8 @@ private struct LaneInteraction: NSViewRepresentable {
                 switch drag {
                 case .handle(let id, _):
                     model.endDrag(id)
+                case .silence:
+                    model.endSilenceDrag()
                 case .clip:
                     model.endMoveDrag()
                 case .chapter(let id, let moved):
@@ -621,6 +706,10 @@ private struct LaneInteraction: NSViewRepresentable {
                }) {
                 model.select(hit.id, audition: event.clickCount >= 2)
                 if event.clickCount < 2 { model.seek(to: t) }
+            } else if let l = lane(p.y),
+                      let hit = model.plan?.silenceMutes.last(where: { $0.track == l && f >= $0.startFrame && f < $0.endFrame }) {
+                model.selectedSilence = .init(track: hit.track, startFrame: hit.startFrame, endFrame: hit.endFrame)
+                model.seek(to: t)
             } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
                       let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
                       let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
@@ -639,6 +728,7 @@ private struct LaneInteraction: NSViewRepresentable {
                 model.selectedEditID = nil
                 model.selectedMoveID = nil
                 model.selectedGapID = nil
+                model.selectedSilence = nil
                 model.selectedTightenCut = nil
                 model.selectedTightenOverrideID = nil
                 model.seek(to: t)

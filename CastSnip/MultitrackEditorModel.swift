@@ -158,6 +158,13 @@ final class MultitrackEditorModel {
         case failed(String)
     }
 
+    /// One Remove Silence mute, identified by the frames it currently covers.
+    struct SilenceSelection: Equatable {
+        var track: Int
+        var startFrame: Int64
+        var endFrame: Int64
+    }
+
     /// A range the user dragged on a lane (track) or across both lanes (track == nil).
     struct RangeSelection: Equatable {
         var track: Int?
@@ -321,6 +328,7 @@ final class MultitrackEditorModel {
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
             selectedTightenCut = nil
             selectedTightenOverrideID = nil
@@ -328,10 +336,10 @@ final class MultitrackEditorModel {
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? {
-        didSet { if selectedMoveID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     var selectedGapID: UUID? {
-        didSet { if selectedGapID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedGapID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     /// A tightened pause (source range) selected on the lanes while Tightened is on.
     var selectedTightenCut: Cut? {
@@ -341,6 +349,7 @@ final class MultitrackEditorModel {
             selectedEditID = nil
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
         }
     }
@@ -352,6 +361,7 @@ final class MultitrackEditorModel {
             selectedEditID = nil
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
         }
     }
@@ -362,9 +372,29 @@ final class MultitrackEditorModel {
                 selectedEditID = nil
                 selectedMoveID = nil
                 selectedGapID = nil
+                selectedSilence = nil
                 selectedTightenCut = nil
                 selectedTightenOverrideID = nil
             }
+        }
+    }
+    /// A Remove Silence mute selected on the lanes, so its edges can be dragged.
+    var selectedSilence: SilenceSelection? {
+        didSet {
+            guard selectedSilence != nil else { return }
+            selectedEditID = nil
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
+    }
+    /// The selected mute, if it is still in the plan at those frames.
+    var selectedSilenceMute: Mute? {
+        guard let sel = selectedSilence else { return nil }
+        return plan?.silenceMutes.first {
+            $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
         }
     }
     /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
@@ -702,6 +732,7 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        selectedSilence = nil
         selectedTightenCut = nil
         selectedTightenOverrideID = nil
         tightenActive = false
@@ -940,6 +971,7 @@ final class MultitrackEditorModel {
     func clearSilence() {
         guard var p = plan else { return }
         p.silenceMutes = []
+        selectedSilence = nil
         editsChanged(p, actionName: "Clear Silence")
     }
 
@@ -2204,6 +2236,45 @@ final class MultitrackEditorModel {
     }
     /// A drag that didn't move anything (a click).
     func cancelDrag() { dragOrigin = nil }
+    /// New bounds for one silence mute. An edge stops one frame short of the other,
+    /// and the end stays within `limit` (that track's last timeline frame).
+    nonisolated static func adjustedSilence(_ mute: Mute, startFrame: Int64?, endFrame: Int64?, limit: Int64) -> Mute {
+        var m = mute
+        let minLength: Int64 = 1
+        guard limit > minLength else { return m }
+        if let startFrame { m.startFrame = max(0, min(startFrame, m.endFrame - minLength)) }
+        if let endFrame { m.endFrame = min(limit, max(endFrame, m.startFrame + minLength)) }
+        return m
+    }
+
+    /// Resize the selected silence mute (seconds, source time). Live while dragging.
+    func setSilenceBounds(start: Double? = nil, end: Double? = nil) {
+        guard !isBusy, var sel = selectedSilence, var p = plan else { return }
+        guard let i = p.silenceMutes.firstIndex(where: {
+            $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
+        }) else { return }
+        let track = p.silenceMutes[i].track
+        let frames = p.sources.indices.contains(track) ? p.sources[track].frames : p.totalFrames
+        let limit = p.shiftFrames(track) + frames
+        let adjusted = Self.adjustedSilence(p.silenceMutes[i], startFrame: start.map(frame), endFrame: end.map(frame), limit: limit)
+        guard adjusted.startFrame != p.silenceMutes[i].startFrame || adjusted.endFrame != p.silenceMutes[i].endFrame else { return }
+        p.silenceMutes[i] = adjusted
+        sel.startFrame = adjusted.startFrame
+        sel.endFrame = adjusted.endFrame
+        plan = p
+        selectedSilence = sel
+        player?.update(p)
+    }
+
+    /// One undo step for a silence-edge drag. A click that did not move is not undoable.
+    func endSilenceDrag() {
+        guard !isBusy, let origin = dragOrigin, let current = plan else { return }
+        dragOrigin = nil
+        guard current.silenceMutes != origin.silenceMutes else { return }
+        plan = origin
+        editsChanged(current, actionName: "Adjust Silence")
+    }
+
     func endDrag(_ id: UUID) {
         guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
