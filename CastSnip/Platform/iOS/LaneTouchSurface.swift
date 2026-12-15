@@ -47,6 +47,9 @@ final class LaneTouchSurface: UIView {
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
     private let drag = UIPanGestureRecognizer()
+    private let pinch = UIPinchGestureRecognizer(), twoFingerPan = UIPanGestureRecognizer()
+    private var twoFinger = TwoFingerIntent.undecided
+    private var twoFingerStart = CGPoint.zero   // centroid at the start of the pan
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -61,8 +64,15 @@ final class LaneTouchSurface: UIView {
         let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleScroll(_:)))
         scroll.allowedTouchTypes = []
         scroll.allowedScrollTypesMask = .all   // trackpad and mouse-wheel scrolling
-        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
-        for g: UIGestureRecognizer in [doubleTap, tap, drag, scroll, pinch] { addGestureRecognizer(g) }
+        twoFingerPan.minimumNumberOfTouches = 2
+        twoFingerPan.maximumNumberOfTouches = 2
+        twoFingerPan.allowedScrollTypesMask = []
+        twoFingerPan.delegate = self   // recognizes together with the pinch
+        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
+        twoFingerTap.numberOfTouchesRequired = 2
+        for g: UIGestureRecognizer in [twoFingerPan, twoFingerTap] { g.allowedTouchTypes = drag.allowedTouchTypes }
+        for g: UIGestureRecognizer in [pinch, twoFingerPan] { g.addTarget(self, action: #selector(handleTwoFinger(_:))) }
+        for g: UIGestureRecognizer in [doubleTap, tap, drag, scroll, pinch, twoFingerPan, twoFingerTap] { addGestureRecognizer(g) }
     }
     required init?(coder: NSCoder) { return nil }
 
@@ -92,10 +102,22 @@ final class LaneTouchSurface: UIView {
         scrolled(by: g.translation(in: self))
         g.setTranslation(.zero, in: self)
     }
-    @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
-        guard let lanes, g.state == .began || g.state == .changed else { return }
-        lanes.model.zoom(by: Double(g.scale), around: lanes.time(g.location(in: self).x))
-        g.scale = 1   // incremental, as the Mac's magnification is
+    @objc private func handleTwoFingerTap() { twoFingerTapped() }
+    /// The pinch and the two-finger pan both report here. The first clear movement decides which acts.
+    @objc private func handleTwoFinger(_ g: UIGestureRecognizer) {
+        func active(_ r: UIGestureRecognizer) -> Bool { r.state == .began || r.state == .changed }
+        let other: UIGestureRecognizer = g === pinch ? twoFingerPan : pinch
+        let d: CGPoint = g === twoFingerPan || active(twoFingerPan) ? twoFingerPan.translation(in: self) : .zero
+        guard active(g) else {
+            if g === twoFingerPan { twoFingerEnded(by: d, cancelled: g.state != .ended) }
+            return
+        }
+        if g.state == .began, !active(other) { twoFinger = .undecided }   // a new gesture
+        let centroid = twoFingerPan.location(in: self)
+        if twoFingerMoved(from: CGPoint(x: centroid.x - d.x, y: centroid.y - d.y), by: d,
+                          scale: active(pinch) ? pinch.scale : 1, around: pinch.location(in: self).x) {
+            pinch.scale = 1   // incremental, as the Mac's magnification is
+        }
     }
 
     /// What a finger landing at `p` would drag: what is selected, or a chapter by its flag. Anything else pans.
@@ -150,6 +172,35 @@ final class LaneTouchSurface: UIView {
         guard let lanes, dx != 0 else { return }
         lanes.model.pan(by: -Double(dx / max(1, lanes.geometry.width)) * lanes.model.viewDuration)
     }
+
+    /// A two-finger tap plays or pauses when the Play button is enabled.
+    func twoFingerTapped() {
+        guard let model = lanes?.model, model.plan != nil, model.autoEditRun == nil, model.chapterFindRun == nil else { return }
+        model.togglePlay()
+    }
+    /// Two fingers have moved their centroid by `d` from `start`, and their spread has changed by `scale` since it
+    /// was last applied. The first clear movement starts a selection at `start` or zooms around `x`.
+    /// Returns whether `scale` was applied, so the pinch starts again from 1.
+    @discardableResult
+    func twoFingerMoved(from start: CGPoint, by d: CGPoint, scale: CGFloat, around x: CGFloat) -> Bool {
+        guard let lanes else { return false }
+        if twoFinger == .undecided {
+            twoFinger = .resolve(translation: d, scale: scale)
+            twoFingerStart = start
+            if twoFinger == .select { lanes.beginSelection(at: start, bothTracks: false) }
+        }
+        if twoFinger == .select { lanes.move(to: CGPoint(x: twoFingerStart.x + d.x, y: twoFingerStart.y + d.y)) }
+        guard twoFinger == .zoom, scale != 1 else { return false }
+        lanes.model.zoom(by: Double(scale), around: lanes.time(x))
+        return true
+    }
+    /// Finishes the selection at the translated centroid. Cancellation keeps the last drawn range.
+    func twoFingerEnded(by d: CGPoint, cancelled: Bool) {
+        let p = CGPoint(x: twoFingerStart.x + d.x, y: twoFingerStart.y + d.y)
+        if twoFinger == .select { if cancelled { lanes?.cancel(at: p) } else { lanes?.end(at: p, count: 1) } }
+        twoFinger = .undecided
+    }
+
     func capturePress(at p: CGPoint) -> Press? {
         guard let lanes, let plan = lanes.model.plan else { return nil }
         let model = lanes.model, display = lanes.time(p.x)
@@ -228,6 +279,28 @@ final class LaneTouchSurface: UIView {
             model.seek(to: press.sourceTime)
             if count >= 2 { model.play(from: press.sourceTime) }
         }
+    }
+}
+
+extension LaneTouchSurface: UIGestureRecognizerDelegate {
+    /// The two-finger pan runs alongside the pinch. `TwoFingerIntent` picks which acts.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other === pinch
+    }
+}
+
+/// What two fingers on the lanes are doing, from how far their centroid has moved and how much their spread has changed.
+enum TwoFingerIntent: Equatable {
+    case undecided, select, zoom
+    static let travel: CGFloat = 16, spread: CGFloat = 0.08
+
+    /// Undecided until the centroid has moved `travel` points or the spread has changed by `spread`. Then a
+    /// selection when the movement is rightward, more across than up or down, and the spread stays within the threshold.
+    /// Other movement zooms.
+    static func resolve(translation d: CGPoint, scale: CGFloat) -> TwoFingerIntent {
+        let pinched = abs(scale - 1) >= spread
+        guard pinched || hypot(d.x, d.y) >= travel else { return .undecided }
+        return !pinched && d.x > abs(d.y) ? .select : .zoom
     }
 }
 #endif

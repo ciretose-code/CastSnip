@@ -504,6 +504,50 @@ struct LaneInteractionTests {
         #expect(model.playhead == 1)
     }
 
+    @Test(.timeLimit(.minutes(1))) func beginSelectionOverASelectedEditsHandleDrawsASelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let before = try #require(model.plan)
+        let undo = UndoManager()   // attached after the mute, so any step is the drag's
+        model.undoManager = undo
+
+        var lanes = controller(model)
+        let edge = CGPoint(x: 300, y: 50)   // the mute's end edge, 6 s
+        try #require(lanes.grab(at: edge) == .handle(id: mute.id, isStart: false))
+        lanes.beginSelection(at: edge, bothTracks: false)
+        lanes.move(to: CGPoint(x: 400, y: 50))
+        #expect(selection(model, is: 0, 6, 8))
+        lanes.end(at: CGPoint(x: 450, y: 50), count: 1)
+        #expect(selection(model, is: 0, 6, 9))
+        #expect(model.plan?.edits == before.edits, "the edit retains its bounds")
+        #expect(!undo.canUndo, "drawing a selection leaves undo history empty")
+
+        // From the ruler, or when asked, it covers both tracks.
+        lanes = controller(model)
+        lanes.beginSelection(at: CGPoint(x: 100, y: 10), bothTracks: false)
+        lanes.move(to: CGPoint(x: 300, y: 50))
+        lanes.end(at: CGPoint(x: 300, y: 50), count: 1)
+        #expect(selection(model, is: nil, 2, 6))
+        lanes = controller(model)
+        lanes.beginSelection(at: CGPoint(x: 100, y: 150), bothTracks: true)
+        lanes.move(to: CGPoint(x: 200, y: 150))
+        lanes.end(at: CGPoint(x: 200, y: 150), count: 1)
+        #expect(selection(model, is: nil, 2, 4))
+
+        // Range selection stays available during a pass.
+        model.status = .busy("Testing")
+        lanes = controller(model)
+        lanes.beginSelection(at: edge, bothTracks: false)
+        lanes.move(to: CGPoint(x: 350, y: 50))
+        lanes.end(at: CGPoint(x: 350, y: 50), count: 1)
+        #expect(selection(model, is: 0, 6, 7))
+        #expect(model.plan?.edits == before.edits)
+    }
+
     #if os(iOS)
     private func freshDefaults() -> UserDefaults {
         let name = "LaneInteractionTests-\(UUID().uuidString)"
@@ -1013,6 +1057,143 @@ struct LaneInteractionTests {
         #expect(!model.showChapters)
         #expect(model.selectedChapterID == nil)
         #expect(model.playhead == 3, "the tap does nothing else")
+    }
+
+    @Test func twoFingerIntentTable() {
+        func intent(_ dx: CGFloat, _ dy: CGFloat, _ scale: CGFloat) -> TwoFingerIntent {
+            TwoFingerIntent.resolve(translation: CGPoint(x: dx, y: dy), scale: scale)
+        }
+        #expect(intent(0, 0, 1) == .undecided)
+        #expect(intent(15, 0, 1) == .undecided, "under 16 pt")
+        #expect(intent(10, 10, 1.05) == .undecided, "14 pt along the diagonal")
+        #expect(intent(3, 1, 1.05) == .undecided, "a slow pinch, before its spread has changed 8%")
+        #expect(intent(3, 1, 1.09) == .zoom, "the same slow pinch once it has")
+        #expect(intent(2, 0, 0.9) == .zoom, "pinching in")
+        #expect(intent(16, 0, 1) == .select)
+        #expect(intent(20, 3, 1.02) == .select)
+        #expect(intent(14, 12, 0.97) == .select, "more across than down")
+        #expect(intent(40, 0, 1.1) == .zoom, "moving right while the spread changes is a pinch")
+        #expect(intent(-20, 0, 1) == .zoom, "leftward")
+        #expect(intent(-200, 5, 1.02) == .zoom)
+        #expect(intent(2, 20, 1) == .zoom, "vertical")
+        #expect(intent(12, 14, 1) == .zoom, "more down than across")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTwoFingerDragToTheRightSelectsARangeAndNeverZooms() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let before = try #require(model.plan)
+        model.playhead = 1
+
+        var touch = surface(model)
+        let start = CGPoint(x: 300, y: 50)   // on the selected mute's end handle
+        #expect(!touch.twoFingerMoved(from: start, by: CGPoint(x: 10, y: 1), scale: 1.02, around: 300))
+        #expect(model.rangeSelection == nil, "undecided")
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 100, y: 2), scale: 1.03, around: 350)
+        #expect(selection(model, is: 0, 6, 8))
+        // The spread grows and a finger lifts. The selection still uses the original centroid.
+        #expect(!touch.twoFingerMoved(from: CGPoint(x: 360, y: 80), by: CGPoint(x: 150, y: 2), scale: 1.3, around: 400))
+        #expect(selection(model, is: 0, 6, 9))
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 200, y: 100), scale: 1.3, around: 400)   // onto track B
+        #expect(selection(model, is: nil, 6, 10))
+        touch.twoFingerEnded(by: CGPoint(x: 200, y: 100), cancelled: false)
+        #expect(selection(model, is: nil, 6, 10))
+        #expect(model.viewStart == 0 && model.viewDuration == 20, "selection leaves the viewport in place")
+        #expect(model.plan?.edits == before.edits, "the edit under the fingers retains its bounds")
+        #expect(model.playhead == 1)
+
+        // From the ruler it covers both tracks.
+        touch = surface(model)
+        touch.twoFingerMoved(from: CGPoint(x: 100, y: 10), by: CGPoint(x: 200, y: 40), scale: 1, around: 100)
+        touch.twoFingerEnded(by: CGPoint(x: 200, y: 40), cancelled: false)
+        #expect(selection(model, is: nil, 2, 6))
+
+        // A new gesture starts fresh, and cancellation keeps its last drawn range.
+        touch.twoFingerMoved(from: CGPoint(x: 100, y: 150), by: CGPoint(x: 100, y: 0), scale: 1, around: 100)
+        touch.twoFingerEnded(by: CGPoint(x: 300, y: 0), cancelled: true)
+        #expect(selection(model, is: 1, 2, 4))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aSlowPinchZoomsOnceDecidedAndALeftwardDragDoesNothing() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.playhead = 1
+        let centre = CGPoint(x: 500, y: 100)
+
+        var touch = surface(model)
+        #expect(!touch.twoFingerMoved(from: centre, by: CGPoint(x: 1, y: 0), scale: 1.03, around: 500))
+        #expect(!touch.twoFingerMoved(from: centre, by: CGPoint(x: 2, y: 1), scale: 1.06, around: 500))
+        #expect(model.viewDuration == 20, "nothing is applied while undecided")
+        #expect(touch.twoFingerMoved(from: centre, by: CGPoint(x: 2, y: 1), scale: 1.1, around: 500))
+        #expect(abs(model.viewDuration - 20 / 1.1) < 0.001, "the accumulated scale is applied at once")
+        #expect(abs(model.viewStart - (10 - 10 / 1.1)) < 0.001, "around the time under the pinch")
+        #expect(touch.twoFingerMoved(from: centre, by: CGPoint(x: 60, y: 0), scale: 1.05, around: 500))   // drifting right
+        #expect(abs(model.viewDuration - 20 / 1.1 / 1.05) < 0.001, "and it continues")
+        touch.twoFingerEnded(by: CGPoint(x: 60, y: 0), cancelled: false)
+        #expect(model.rangeSelection == nil, "a pinch leaves the selection empty")
+
+        touch = surface(model)   // 0 to 20 s again
+        #expect(!touch.twoFingerMoved(from: centre, by: CGPoint(x: -100, y: 4), scale: 1, around: 500))
+        #expect(!touch.twoFingerMoved(from: centre, by: CGPoint(x: 50, y: 4), scale: 1, around: 500), "the first direction decides the intent")
+        touch.twoFingerEnded(by: CGPoint(x: 50, y: 4), cancelled: false)
+        #expect(model.rangeSelection == nil)
+        #expect(model.viewStart == 0 && model.viewDuration == 20)
+        #expect(model.playhead == 1, "the playhead stays in place")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTwoFingerTapPausesAndDoesNothingWithACardUp() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        defer { model.stop() }
+
+        model.playbackDidStart(audition: nil)   // updates the playing state without starting audio
+        touch.twoFingerTapped()
+        #expect(!model.isPlaying, "a two-finger tap pauses")
+
+        struct Stopped: Error {}
+        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in throw Stopped() }
+        try #require(model.chapterFindRun != nil)
+        model.playbackDidStart(audition: nil)
+        touch.twoFingerTapped()
+        #expect(model.isPlaying, "the card blocks the tap just as it disables the Play button")
+        model.stop()
+
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.chapterFindRun != nil, "the failed card is still up")
+        model.playbackDidStart(audition: nil)
+        touch.twoFingerTapped()
+        #expect(model.isPlaying)
+        model.dismissChapterFindOverlay()
+        touch.twoFingerTapped()
+        #expect(!model.isPlaying, "the tap works again once the card is dismissed")
+
+        let empty = MultitrackEditorModel()
+        empty.playsAudio = false
+        let bare = surface(empty)
+        defer { empty.stop() }
+        empty.playbackDidStart(audition: nil)
+        bare.twoFingerTapped()
+        #expect(empty.isPlaying, "the tap leaves playback alone without a plan")
+    }
+
+    @Test func theTwoFingerPanRecognizesTogetherWithThePinchOnly() throws {
+        let touch = LaneTouchSurface()
+        defer { withExtendedLifetime(touch) {} }   // the recognizer's delegate is weak
+        let all = touch.gestureRecognizers ?? []
+        let pinch = try #require(all.first { $0 is UIPinchGestureRecognizer })
+        let pan = try #require(all.compactMap { $0 as? UIPanGestureRecognizer }.first { $0.minimumNumberOfTouches == 2 })
+        #expect(pan.maximumNumberOfTouches == 2)
+        #expect(pan.delegate?.gestureRecognizer?(pan, shouldRecognizeSimultaneouslyWith: pinch) == true)
+        for other in all where other !== pinch && other !== pan {
+            #expect(pan.delegate?.gestureRecognizer?(pan, shouldRecognizeSimultaneouslyWith: other) != true)
+        }
+        #expect(all.contains { ($0 as? UITapGestureRecognizer)?.numberOfTouchesRequired == 2 })
     }
     #endif
 }

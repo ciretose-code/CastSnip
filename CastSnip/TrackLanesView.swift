@@ -600,6 +600,13 @@ final class LaneInteractionController {
         }
     }
 
+    /// Starts drawing a selection at `p` regardless of what is under the press.
+    func beginSelection(at p: CGPoint, bothTracks: Bool) {
+        downPoint = p
+        let both = bothTracks || p.y < geometry.rulerHeight
+        drag = .select(start: model.sourceTime(time(p.x)), track: both ? nil : lane(p.y))
+    }
+
     /// The press moved to `p`. Returns whether the view should autoscroll for this event.
     @discardableResult
     func move(to p: CGPoint) -> Bool {
