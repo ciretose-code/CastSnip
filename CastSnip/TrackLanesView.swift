@@ -3,7 +3,7 @@
 //  CastSnip
 //
 //  Two waveform lanes on the raw (source) timeline with edit overlays:
-//  silence (black waveform on the gray wash), tightened pauses (striped across both lanes), individual
+//  silence (black where fully silent; drag a selected mute's edges), tightened pauses (striped across both lanes), individual
 //  edits (colored boxes; drag the selected edit's edges to resize), chapter
 //  marks (dashed while suggested; drag to move), the playhead and a drag
 //  selection. Scroll to pan, pinch or ⌘-scroll to zoom.
@@ -273,6 +273,18 @@ struct TrackLanesView: View {
                 ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(0.28)))
             }
             ctx.stroke(muted, with: .color(.black), lineWidth: 1)
+            if let sel = model.selectedSilence, sel.track == t,
+               let m = plan.silenceMutes.first(where: {
+                   $0.track == t && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
+               }), visible(m.startFrame, m.endFrame) {
+                let x0 = xs(m.startFrame)
+                let r = CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight)
+                ctx.stroke(Path(r), with: .color(Color.primary), lineWidth: 1.5)
+                for hx in [r.minX, r.maxX] {
+                    let handle = CGRect(x: hx - 3, y: r.midY - 12, width: 6, height: 24)
+                    ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(Color.primary))
+                }
+            }
         }
         let lanesTop = rulerHeight, lanesBottom = rulerHeight + 2 * laneHeight
 
@@ -492,6 +504,7 @@ private struct LaneInteraction: NSViewRepresentable {
             case none
             case select(start: Double, track: Int?)
             case handle(id: UUID, isStart: Bool)
+            case silence(isStart: Bool)                                         // a silence mute's edge
             case clip(id: UUID, grab: Int64)                                    // a moved clip
             case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)  // drag the selection
             case chapter(id: UUID, moved: Bool)                                 // a chapter mark
@@ -530,6 +543,15 @@ private struct LaneInteraction: NSViewRepresentable {
                         if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
                             guard model.beginDrag() else { return }
                             drag = .handle(id: e.id, isStart: isStart)
+                            return
+                        }
+                    }
+                }
+                if !model.isBusy, let m = model.selectedSilenceMute, lane(p.y) == m.track {
+                    for (isStart, f) in [(true, m.startFrame), (false, m.endFrame)] {
+                        if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 {
+                            guard model.beginDrag() else { return }
+                            drag = .silence(isStart: isStart)
                             return
                         }
                     }
@@ -604,6 +626,9 @@ private struct LaneInteraction: NSViewRepresentable {
                 case .handle(let id, let isStart):
                     let st = model.sourceTime(time(p.x))
                     model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
+                case .silence(let isStart):
+                    let st = model.sourceTime(time(p.x))
+                    model.setSilenceBounds(start: isStart ? st : nil, end: isStart ? nil : st)
                 case .clip(let id, let grab):
                     model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
                 case .moveSelection(let sel, let start):
@@ -629,6 +654,8 @@ private struct LaneInteraction: NSViewRepresentable {
                 switch drag {
                 case .handle(let id, _):
                     model.endDrag(id)
+                case .silence:
+                    model.endSilenceDrag()
                 case .clip:
                     model.endMoveDrag()
                 case .chapter(let id, let moved):
@@ -671,6 +698,10 @@ private struct LaneInteraction: NSViewRepresentable {
                }) {
                 model.select(hit.id, audition: event.clickCount >= 2)
                 if event.clickCount < 2 { model.seek(to: t) }
+            } else if let l = lane(p.y),
+                      let hit = model.plan?.silenceMutes.last(where: { $0.track == l && f >= $0.startFrame && f < $0.endFrame }) {
+                model.selectedSilence = .init(track: hit.track, startFrame: hit.startFrame, endFrame: hit.endFrame)
+                model.seek(to: t)
             } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
                       let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
                       let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
@@ -689,6 +720,7 @@ private struct LaneInteraction: NSViewRepresentable {
                 model.selectedEditID = nil
                 model.selectedMoveID = nil
                 model.selectedGapID = nil
+                model.selectedSilence = nil
                 model.selectedTightenCut = nil
                 model.selectedTightenOverrideID = nil
                 model.seek(to: t)
