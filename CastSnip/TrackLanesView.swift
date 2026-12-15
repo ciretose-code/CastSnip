@@ -658,6 +658,18 @@ final class LaneInteractionController {
         drag = .none
     }
 
+    /// The press was interrupted at `p`, with no tap. A handle, clip or moved chapter is committed where
+    /// it is, as one undo step. A selection being moved is dropped; one being drawn stays as drawn.
+    func cancel(at p: CGPoint) {
+        switch drag {
+        case .handle, .clip, .chapter(_, true): end(at: p, count: 1)
+        case .chapter: model.cancelDrag()
+        case .moveSelection: model.moveGhost = nil
+        case .select, .none: break
+        }
+        drag = .none
+    }
+
     /// A selection started on one lane spans both tracks while the pointer is on the other lane.
     private func updateSelection(start: Double, startLane: Int?, at p: CGPoint) {
         let track = MultitrackEditorModel.RangeSelection.draggingTrack(from: startLane, pointerLane: lane(p.y))
