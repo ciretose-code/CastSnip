@@ -926,3 +926,25 @@ struct ClickPassEditorTests {
         #expect(last.endFrame == Int64(samples.count))
     }
 }
+
+struct SilenceWaveformTests {
+    @Test func zeroFadeIsSilentAcrossTheWholeMute() {
+        let mute = Mute(track: 0, startFrame: 1000, endFrame: 5000, fadeFrames: 0, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 1000..<5000)
+    }
+
+    @Test func fadesStayOutOfTheBlackSpan() {
+        let mute = Mute(track: 1, startFrame: 1000, endFrame: 5000, fadeFrames: 480, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 1480..<4520)
+    }
+
+    @Test func aMuteShorterThanTwoFadesNeverReachesSilence() {
+        let mute = Mute(track: 0, startFrame: 0, endFrame: 1000, fadeFrames: 600, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute).isEmpty)
+    }
+
+    @Test func theCenterFrameOfAnOddMuteIsSilent() {
+        let mute = Mute(track: 0, startFrame: 0, endFrame: 11, fadeFrames: 5, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 5..<6)
+    }
+}

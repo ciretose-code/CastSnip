@@ -13,6 +13,21 @@ import AppKit
 import SwiftUI
 import AutoEditKit
 
+/// Where a silence mute is fully out of the mix. `Mute.gain` is 0 on this range
+/// and ramps across `fadeFrames` inside each end.
+enum SilenceWaveform {
+    static func fullySilentFrames(_ mute: Mute) -> Range<Int64> {
+        let length = mute.endFrame - mute.startFrame
+        guard length > 0 else { return 0..<0 }
+        let fade = min(mute.fadeFrames, length / 2)
+        guard fade > 0 else { return mute.startFrame..<mute.endFrame }
+        let lower = mute.startFrame + fade
+        let upper = mute.endFrame - fade
+        guard upper > lower else { return 0..<0 }
+        return lower..<upper
+    }
+}
+
 struct TrackLanesView: View {
     @Bindable var model: MultitrackEditorModel
     private let rulerHeight: CGFloat = 22
@@ -205,27 +220,36 @@ struct TrackLanesView: View {
             let lane = CGRect(x: 0, y: top, width: width, height: laneHeight)
             ctx.fill(Path(lane), with: .color(Color(nsColor: .controlBackgroundColor)))
             ctx.stroke(Path(CGRect(x: 0, y: top, width: width, height: 0.5)), with: .color(.secondary.opacity(0.3)))
-            // Waveform. Silence is out of the mix, so those columns are stroked
-            // once in black. The gray wash still marks the region.
+            // Fully silent columns are stroked once in black. Fades at each end of a
+            // silence mute are still audible, so they keep the track color. The gray
+            // wash marks the whole mute, fades included.
             let columns = max(1, Int(width))
             let p = model.peaks(track: t, columns: columns, start: start, duration: dur)
             let level = CGFloat(plan.trackGains[t])          // draw at the leveled size
             let mid = top + laneHeight / 2, half = (laneHeight / 2 - 4) * level
             let cap = 1 / max(level, 0.001)
             var muteRects: [CGRect] = []
+            var spans: [(CGFloat, CGFloat)] = []
             for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
                 let x0 = xs(m.startFrame)
                 muteRects.append(CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight))
+                let silent = SilenceWaveform.fullySilentFrames(m)
+                guard !silent.isEmpty else { continue }
+                let ix0 = xs(silent.lowerBound), ix1 = xs(silent.upperBound)
+                guard ix1 > ix0 else { continue }
+                spans.append((ix0, ix1))
             }
             // Merge overlapping ranges so each column is tested against one span.
-            var spans: [(CGFloat, CGFloat)] = []
-            for r in muteRects.sorted(by: { $0.minX < $1.minX }) {
-                if let last = spans.last, r.minX <= last.1 {
-                    spans[spans.count - 1].1 = max(last.1, r.maxX)
+            spans.sort { $0.0 < $1.0 }
+            var merged: [(CGFloat, CGFloat)] = []
+            for span in spans {
+                if let last = merged.last, span.0 <= last.1 {
+                    merged[merged.count - 1].1 = max(last.1, span.1)
                 } else {
-                    spans.append((r.minX, r.maxX))
+                    merged.append(span)
                 }
             }
+            spans = merged
             var audible = Path()
             var muted = Path()
             var s = 0
