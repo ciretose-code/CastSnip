@@ -747,6 +747,7 @@ final class MultitrackEditorModel {
                 let tightened = resume && (saved?.log.tightenApplied ?? true)
                 let loadedPlan = plan
                 await MainActor.run {
+                    if self.isClosed { return }   // closed while the tracks loaded
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
@@ -921,6 +922,7 @@ final class MultitrackEditorModel {
     /// dropped, whether it finished or failed. Returns true when it was dropped.
     private func dropPassForUndo(_ actionName: String) -> Bool {
         passRunning = false
+        if isClosed { return true }   // drop the result if the edit closed during the pass
         guard restoredDuringPass else { return false }
         restoredDuringPass = false
         status = .ready
@@ -2713,6 +2715,42 @@ final class MultitrackEditorModel {
     /// Informational footer message (replaces the last-action note).
     func note(_ message: String) { lastAction = message }
 
+    // MARK: Closing
+
+    /// Closing on iPad detaches the edit so late work cannot update the review log.
+    @ObservationIgnored var detachesOnClose: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+    /// Set by `close()` when it detaches the edit.
+    @ObservationIgnored private(set) var isClosed = false
+    /// An export is rendering, as indicated by the status set by `export`.
+    var isRendering: Bool { status == .busy("Rendering…") }
+
+    /// Save the edit and stop playback. Keep a detaching edit open during a render
+    /// or when the final save sets `reviewSaveError`.
+    func close() -> Bool {
+        guard detachesOnClose else {
+            saveReviewNow()
+            stop()
+            return true
+        }
+        if isRendering { return false }
+        reviewSaveError = nil   // only this save decides
+        saveReviewNow()
+        if reviewSaveError != nil { return false }
+        isClosed = true
+        saveTask?.cancel()
+        viewSaveTask?.cancel()
+        if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        terminationObserver = nil
+        stop()
+        return true
+    }
+
     // MARK: Review labels
 
     /// Application Support/AutoEdit/Reviews: one file per pair of sources, rewritten on every change.
@@ -2732,7 +2770,7 @@ final class MultitrackEditorModel {
 
     /// Zoom/scroll changes are saved a moment after they settle (not on every frame).
     private func scheduleViewSave() {
-        guard plan != nil else { return }
+        guard plan != nil, !isClosed else { return }
         viewSaveTask?.cancel()
         viewSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -2752,6 +2790,7 @@ final class MultitrackEditorModel {
     }
 
     func scheduleReviewSave() {
+        guard !isClosed else { return }
         saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)

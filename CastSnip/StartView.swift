@@ -34,6 +34,8 @@ final class Workspace {
 
     func openHostTracks(_ urls: [URL], restore: Bool? = nil) {
         guard urls.count == 2 else { return }
+        // On iPad, save and detach the current edit before opening another.
+        if let open = multitrack, open.detachesOnClose, !open.close() { explain(open); return }
         multitrack?.stop()
         let model = MultitrackEditorModel(listDefaults: .standard)
         model.importTracks(urls, restore: restore)
@@ -76,10 +78,18 @@ final class Workspace {
     }
 
     private func finishClosing(_ m: MultitrackEditorModel) {
-        m.saveReviewNow()
-        m.stop()
+        guard m.close() else { explain(m); return }
         multitrack = nil
         savedEditCache = [:]
+    }
+
+    /// Tell the user which condition kept the edit open.
+    private func explain(_ m: MultitrackEditorModel) {
+        if m.isRendering {
+            PlatformDialog.inform("Export in progress", message: "Close the edit when the export has finished.")
+        } else {
+            PlatformDialog.inform("This edit couldn't be saved", message: m.reviewSaveError ?? "")
+        }
     }
 
     /// File panel for two tracks (one panel with both selected, or one at a time).
