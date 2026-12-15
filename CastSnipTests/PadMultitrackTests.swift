@@ -257,6 +257,45 @@ struct EditorCloseTests {
         #expect(model.isBusy)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func anImportBacksUpAnEmptyReviewOnlyIfTheEditStaysOpen(closeDuringImport: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, log) = try await loadedModel(dir, detaches: true)
+        defer { model.savesReviews = false }
+
+        model.clearEdits(of: .filler)
+        model.setTrackGain(0, dB: 4)
+        model.saveReviewNow()
+        try #require(model.reviewLogURL == log)
+        model.setTrackGain(0, dB: 0)
+        model.saveReviewNow()
+        let saved = try ReviewLog.read(log)
+        try #require(saved.records.isEmpty && saved.trackOffsetDB == [0, 0])
+        let before = try Data(contentsOf: log)
+
+        model.importTracks(model.trackURLs)
+        try #require(model.plan == nil && model.isBusy)
+        if closeDuringImport {
+            try #require(model.close())
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+        } else {
+            try await waitReady(model)
+        }
+
+        let files = try FileManager.default.contentsOfDirectory(at: model.reviewsFolder, includingPropertiesForKeys: nil)
+        if closeDuringImport {
+            #expect(files.map { $0.lastPathComponent } == [log.lastPathComponent])
+            let after = try Data(contentsOf: log)
+            #expect(after == before)
+        } else {
+            let backup = try #require(files.first)
+            #expect(files.count == 1 && backup.pathExtension == "bak")
+            let after = try Data(contentsOf: backup)
+            #expect(after == before)
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func anOldSaveErrorDoesNotKeepAnEditWithNothingToSaveOpen() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

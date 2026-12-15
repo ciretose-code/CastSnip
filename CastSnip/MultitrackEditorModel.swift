@@ -721,6 +721,7 @@ final class MultitrackEditorModel {
         lastMatchKey = nil
         let settings = settings.settings
         let reviewsFolder = reviewsFolder
+        let detachesOnClose = detachesOnClose
         Task.detached(priority: .userInitiated) {
             do {
                 let session = try AutoEditSession(tracks: urls)
@@ -737,17 +738,19 @@ final class MultitrackEditorModel {
                             || (saved.log.trackShiftFrames ?? []).contains(where: { $0 != 0 }) else { return false }
                     return restore ?? Self.askToContinue(saved.log)
                 }
-                if let saved {
-                    if resume {
-                        plan = try session.restore(saved.log, levelTracks: settings.levelTracks)
-                    } else if restore == nil {
-                        Self.setAside(saved.url)   // starting over: keep the old save as a backup
-                    }
+                let reviewToBackUp = !resume && restore == nil ? saved?.url : nil
+                if let saved, resume {
+                    plan = try session.restore(saved.log, levelTracks: settings.levelTracks)
+                } else if !detachesOnClose, let reviewToBackUp {
+                    Self.setAside(reviewToBackUp)
                 }
                 let tightened = resume && (saved?.log.tightenApplied ?? true)
                 let loadedPlan = plan
                 await MainActor.run {
                     if self.isClosed { return }   // closed while the tracks loaded
+                    if detachesOnClose, let reviewToBackUp {
+                        Self.setAside(reviewToBackUp)
+                    }
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
