@@ -5,10 +5,13 @@
 //  The multitrack editor maps each stroke to one action. Results cards take keys and leave
 //  ⌘ shortcuts to the menus. Chapter actions that require a selection leave the key available
 //  when no chapter is selected. On the Mac, key-down events become strokes by key code.
+//  On iPad, key presses become strokes by key equivalent, and Space, menu shortcuts and text fields are left alone.
 //
 
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import SwiftUI
 #endif
 import Foundation
 import Testing
@@ -219,6 +222,102 @@ struct EditorKeyMapTests {
         #expect(action(optionP) == .typeSelection(.pop))
         let commandEnter = MultitrackEditorView.keyStroke(try event(76, "\u{3}", flags: .command))
         #expect(action(commandEnter) == .acceptChapter)
+    }
+    #endif
+
+    #if os(iOS)
+    @Test func keyPressesBecomeStrokesByKeyEquivalent() {
+        let named: [(KeyEquivalent, EditorKeyStroke.Key)] = [
+            (.space, .space), (.upArrow, .up), (.downArrow, .down), (.leftArrow, .left), (.rightArrow, .right),
+            (.return, .return), (KeyEquivalent("\u{3}"), .return), (.delete, .delete), (.deleteForward, .delete),
+            (.escape, .escape),
+        ]
+        for (key, expected) in named {
+            let chars = String(key.character)
+            #expect(PadEditorKeys.stroke(key: key, characters: chars, modifiers: [])
+                    == EditorKeyStroke(key: expected, characters: chars, charactersIgnoringModifiers: chars), "\(expected)")
+        }
+        // Other keys leave just the character fields.
+        #expect(PadEditorKeys.stroke(key: "j", characters: "j", modifiers: [])
+                == EditorKeyStroke(characters: "j", charactersIgnoringModifiers: "j"))
+        // The four editor modifiers come through. Caps Lock and numeric pad are dropped.
+        let nudge = PadEditorKeys.stroke(key: .rightArrow, characters: "",
+                                        modifiers: [.command, .option, .capsLock, .numericPad])
+        #expect(nudge.key == .right && nudge.command && nudge.option && !nudge.control && !nudge.shift)
+        let solo = PadEditorKeys.stroke(key: "1", characters: "1", modifiers: [.shift, .control])
+        #expect(solo.shift && solo.control && !solo.command && !solo.option && solo.characters == "!")
+        // Option types read the key equivalent, whatever the characters are. ⌥⌘] steps chapters.
+        #expect(action(PadEditorKeys.stroke(key: "p", characters: "π", modifiers: .option)) == .typeSelection(.pop))
+        #expect(action(PadEditorKeys.stroke(key: "n", characters: "", modifiers: .option)) == .typeSelection(.noise))
+        #expect(action(PadEditorKeys.stroke(key: "]", characters: "‘", modifiers: [.command, .option])) == .stepChapter(1))
+    }
+
+    @Test func padTrackDigitsMuteAndShiftedDigitsSolo() {
+        let tracks: [(key: KeyEquivalent, symbol: String, track: Int)] = [("1", "!", 0), ("2", "@", 1)]
+        for (key, symbol, track) in tracks {
+            let digit = String(key.character)
+            let unshifted = PadEditorKeys.stroke(key: key, characters: digit, modifiers: [])
+            let shifted = PadEditorKeys.stroke(key: key, characters: digit, modifiers: .shift)
+            let produced = PadEditorKeys.stroke(key: key, characters: symbol, modifiers: .shift)
+            #expect(shifted.charactersIgnoringModifiers == digit)
+            #expect(PadEditorKeys.action(for: unshifted, overlayShowing: false, overlayWorking: false,
+                                         textInputFocused: false) == .toggleMute(track: track))
+            #expect(PadEditorKeys.action(for: shifted, overlayShowing: false, overlayWorking: false,
+                                         textInputFocused: false) == .toggleSolo(track: track))
+            // A produced symbol passes through untouched.
+            #expect(PadEditorKeys.action(for: produced, overlayShowing: false, overlayWorking: false,
+                                         textInputFocused: false) == .toggleSolo(track: track))
+        }
+    }
+
+    @Test func padLeavesSpaceMenuStrokesAndTextFieldsAlone() {
+        func padAction(_ s: EditorKeyStroke, overlay: Bool = false, typing: Bool = false) -> EditorKeyAction? {
+            PadEditorKeys.action(for: s, overlayShowing: overlay, overlayWorking: false, textInputFocused: typing)
+        }
+        // Space stays available for a playback shortcut, with or without a results card.
+        #expect(padAction(stroke(.space, " ")) == nil)
+        #expect(padAction(stroke(.space, " ", shift: true)) == nil)
+        #expect(padAction(stroke(.space, " "), overlay: true) == nil)
+        // The menus own these ⌘ strokes, ⌘N and ⌘0 included.
+        let menu: [(String, EditorKeyStroke)] = [
+            ("⌘N", stroke(nil, "n", cmd: true)), ("⌘0", stroke(nil, "0", cmd: true)),
+            ("⌘=", stroke(nil, "=", cmd: true)), ("⌘−", stroke(nil, "-", cmd: true)),
+            ("⌘S", stroke(nil, "s", cmd: true)), ("⌘W", stroke(nil, "w", cmd: true)),
+            ("⌥⌘I", stroke(nil, "ˆ", ignoring: "i", cmd: true, opt: true)),
+            ("⌥⌘A", stroke(nil, "å", ignoring: "a", cmd: true, opt: true)),
+            ("⇧⌘N", stroke(nil, "N", cmd: true, shift: true)), ("⇧⌘E", stroke(nil, "E", cmd: true, shift: true)),
+        ]
+        for (label, s) in menu {
+            #expect(PadEditorKeys.menuOwns(s), "\(label)")
+            #expect(padAction(s) == nil, "\(label)")
+            #expect(padAction(s, overlay: true) == nil, "\(label) with a card")
+        }
+        // Other ⌘ strokes are not on the list.
+        #expect(!PadEditorKeys.menuOwns(stroke(.return, "\r", cmd: true)))
+        #expect(!PadEditorKeys.menuOwns(stroke(nil, "‘", ignoring: "]", cmd: true, opt: true)))
+        #expect(!PadEditorKeys.menuOwns(stroke(nil, "n")))
+        // Nothing reaches the editor while a text field is being edited.
+        for s in [stroke(nil, "j"), stroke(.return, "\r"), stroke(.delete, "\u{7F}"), stroke(.left),
+                  stroke(.return, "\r", cmd: true), stroke(nil, "ƒ", ignoring: "f", opt: true)] {
+            #expect(padAction(s, typing: true) == nil)
+        }
+        #expect(padAction(stroke(.escape, "\u{1B}"), overlay: true, typing: true) == nil)
+        // Everything else is the shared map.
+        let kept: [(String, EditorKeyStroke, EditorKeyAction)] = [
+            ("J", stroke(nil, "j"), .stepEdit(1)), ("↓", stroke(.down), .stepEdit(1)),
+            ("Y", stroke(nil, "y"), .judge(isFiller: true)), ("Return", stroke(.return, "\r"), .toggleSelectedEdit),
+            ("⌫", stroke(.delete, "\u{7F}"), .deleteSelected), ("→", stroke(.right), .pan(0.25)),
+            ("⌥F", stroke(nil, "ƒ", ignoring: "f", opt: true), .typeSelection(.filler)),
+            ("⌘↩", stroke(.return, "\r", cmd: true), .acceptChapter),
+            ("⌥⌘]", stroke(nil, "‘", ignoring: "]", cmd: true, opt: true), .stepChapter(1)),
+            ("⌥⌘⌫", stroke(.delete, "\u{7F}", cmd: true, opt: true), .rejectChapter),
+            ("⌥⌘←", stroke(.left, cmd: true, opt: true), .nudgeChapter(-0.5)),
+        ]
+        for (label, s, expected) in kept {
+            #expect(padAction(s) == expected, "\(label)")
+        }
+        #expect(padAction(stroke(.escape, "\u{1B}"), overlay: true) == .dismissOverlay)
+        #expect(padAction(stroke(nil, "j"), overlay: true) == .swallow)
     }
     #endif
 }
