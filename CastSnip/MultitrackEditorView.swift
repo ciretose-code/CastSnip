@@ -163,6 +163,9 @@ struct MultitrackEditorView: View {
             }
             .help(model.isPlaying ? "Pause (Space)" : "Play the edited result from the playhead (Space)")
             .disabled(model.plan == nil || model.autoEditRun != nil || model.chapterFindRun != nil)
+            #if os(iOS)
+            .keyboardShortcut(.space, modifiers: [])   // on the Mac the key monitor handles Space
+            #endif
         }
         ToolbarItemGroup {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }

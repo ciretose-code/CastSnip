@@ -314,7 +314,7 @@ struct CastSnipApp: App {
                     requestClose()
                 }
                 .keyboardShortcut("W", modifiers: .command)
-                .disabled(fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
+                .disabled(workspace.multitrack == nil && fileURL == nil && !podcastAudioFile.hasUnsavedChanges)
             }
 
             EditorMenuCommands(audioFile: podcastAudioFile)
@@ -449,7 +449,11 @@ struct CastSnipApp: App {
 
     func requestClose() {
         if workspace.multitrack != nil {
+            #if os(iOS)
+            workspace.closeMultitrack(confirm: false)   // the edit is saved; it stays open only if that save fails or an export is rendering
+            #else
             workspace.closeMultitrack()
+            #endif
             return
         }
         request(.close)

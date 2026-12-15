@@ -62,13 +62,9 @@ struct ContentView: View {
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
             #else
-            ContentUnavailableView {
-                Label("Multitrack editing comes to iPad later", systemImage: "waveform.badge.plus")
-            } description: {
-                Text(multitrack.trackURLs.map(\.lastPathComponent).joined(separator: " + "))
-            } actions: {
-                Button("Close") { workspace.closeMultitrack(confirm: false) }
-            }
+            MultitrackEditorView(model: multitrack, windowWidth: 0,
+                                 openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
+                                 close: { workspace.closeMultitrack(confirm: false) })
             #endif
         } else if podcastAudioFile.isLoading {
             VStack {
