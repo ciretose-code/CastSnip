@@ -12,6 +12,7 @@
 import AppKit
 #elseif os(iOS)
 import SwiftUI
+import UIKit
 #endif
 import Foundation
 import Testing
@@ -268,6 +269,50 @@ struct EditorKeyMapTests {
             #expect(PadEditorKeys.action(for: produced, overlayShowing: false, overlayWorking: false,
                                          textInputFocused: false) == .toggleSolo(track: track))
         }
+    }
+
+    @Test func padZoomsOutOnlyForPlainMinus() {
+        let rows: [(String, EventModifiers, EditorKeyAction?)] = [
+            ("-", [], .zoom(0.5)), ("-", .shift, nil), ("_", .shift, nil),
+        ]
+        for (characters, modifiers, expected) in rows {
+            let s = PadEditorKeys.stroke(key: "-", characters: characters, modifiers: modifiers)
+            #expect(PadEditorKeys.action(for: s, overlayShowing: false, overlayWorking: false,
+                                         textInputFocused: false) == expected)
+        }
+    }
+
+    @Test func padDetectsWhenATextFieldIsFirstResponder() async throws {
+        func foregroundKeyWindow() -> UIWindow? {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive && $0.keyWindow != nil }?.keyWindow
+        }
+        // The hosted app may still be activating its scene when the test starts.
+        var appWindow = foregroundKeyWindow()
+        for _ in 0..<100 where appWindow == nil {
+            try await Task.sleep(for: .milliseconds(50))
+            appWindow = foregroundKeyWindow()
+        }
+        let previousWindow = try #require(appWindow)
+        let scene = try #require(previousWindow.windowScene)
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        let field = UITextField(frame: CGRect(x: 20, y: 80, width: 200, height: 44))
+        controller.view.addSubview(field)
+        window.rootViewController = controller
+        defer {
+            field.resignFirstResponder()
+            window.isHidden = true
+            previousWindow.makeKey()
+        }
+        window.makeKeyAndVisible()
+        try #require(window.isKeyWindow)
+        try #require(field.becomeFirstResponder())
+        try #require(field.isFirstResponder)
+        #expect(PadEditorKeys.textInputIsFocused)
+
+        try #require(field.resignFirstResponder())
+        #expect(!PadEditorKeys.textInputIsFocused)
     }
 
     @Test func padLeavesSpaceMenuStrokesAndTextFieldsAlone() {

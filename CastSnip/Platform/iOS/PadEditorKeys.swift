@@ -77,10 +77,11 @@ struct PadEditorKeys: ViewModifier {
         default: named = nil
         }
         let shift = modifiers.contains(.shift)
-        // KeyPress supplies unmodified digits. The shared map uses the shifted symbols for solo.
+        // Restore the shifted symbols when KeyPress supplies unmodified characters.
         let mappedCharacters = switch (shift, characters) {
         case (true, "1"): "!"
         case (true, "2"): "@"
+        case (true, "-"): "_"
         default: characters
         }
         return EditorKeyStroke(key: named, characters: mappedCharacters, charactersIgnoringModifiers: String(key.character),
