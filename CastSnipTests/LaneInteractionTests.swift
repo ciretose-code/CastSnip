@@ -521,43 +521,84 @@ struct LaneInteractionTests {
         return view
     }
 
-    @Test func aFingerDragsOnlyWhatIsSelectedOrAChapterFlag() {
-        typealias Grab = LaneInteractionController.Grab
-        let edit = UUID(), chapter = UUID(), clip = UUID()
-        let range = MultitrackEditorModel.RangeSelection(track: 0, start: 1, end: 2)
-        let table: [(Grab?, UUID?, Bool, LaneTouchIntent)] = [
-            (.handle(id: edit, isStart: true), nil, false, .drag),
-            (.handle(id: edit, isStart: false), nil, true, .drag),
-            (.selection(range), nil, false, .drag),
-            (.chapter(chapter), nil, true, .drag),    // its flag in the ruler
-            (.chapter(chapter), nil, false, .pan),    // its line across the lanes
-            (.clip(id: clip, offset: 40), clip, false, .drag),
-            (.clip(id: clip, offset: 40), nil, false, .pan),
-            (.clip(id: clip, offset: 40), UUID(), false, .pan),
-            (nil, clip, false, .pan),
-            (nil, nil, true, .pan),
-        ]
-        for (grab, selectedMove, inRuler, expected) in table {
-            #expect(LaneTouchIntent.resolve(grab: grab, selectedMoveID: selectedMove, inRuler: inRuler) == expected,
-                    "\(String(describing: grab)), in the ruler: \(inRuler)")
-        }
+    /// A tap at `p` with no wait: the press is read and acted on at once.
+    private func tap(_ touch: LaneTouchSurface, at p: CGPoint, count: Int = 1) {
+        if let press = touch.capturePress(at: p) { touch.press(press, count: count) }
     }
 
-    @Test func aTapPicksAChapterThenAClipThenADoubleTappedEdit() {
-        let chapter = UUID(), clip = UUID(), edit = UUID()
-        let table: [(UUID?, UUID?, UUID?, Int, LaneTouchPress)] = [
-            (chapter, clip, edit, 1, .chapter(chapter)),
-            (chapter, nil, nil, 2, .chapter(chapter)),
-            (nil, clip, edit, 1, .clip(clip)),
-            (nil, clip, edit, 2, .clip(clip)),
-            (nil, nil, edit, 2, .replay(edit)),
-            (nil, nil, edit, 1, .lanes),   // a single tap in an edit is the controller's: select and seek
-            (nil, nil, nil, 1, .lanes),
-            (nil, nil, nil, 2, .lanes),
-        ]
-        for (c, m, e, count, expected) in table {
-            #expect(LaneTouchPress.target(chapter: c, clip: m, edit: e, count: count) == expected)
+    @Test(.timeLimit(.minutes(1))) func aFingerDragsOnlyWhatIsSelectedOrAChapterFlag() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        model.playhead = 10
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.selectedChapter)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        let dest = try #require(model.plan?.destination(clip))
+        let touch = surface(model)
+        let markX = controller(model).xFor(model.displayTime(mark))
+        let clipPoint = CGPoint(x: controller(model).xFor(model.displayTime(ofOutput: dest)) + 10, y: 150)
+        let edge = CGPoint(x: 310, y: 50)   // 10 pt past the mute's end edge
+
+        model.selectedEditID = mute.id   // also deselects the clip
+        #expect(touch.dragTarget(at: edge) == .handle(id: mute.id, isStart: false))
+        #expect(touch.dragTarget(at: CGPoint(x: markX + 20, y: 10)) == .chapter(mark.id), "a chapter by its flag")
+        #expect(touch.dragTarget(at: CGPoint(x: markX, y: 150)) == nil, "a chapter's line across the lanes pans")
+        #expect(touch.dragTarget(at: clipPoint) == nil, "a moved clip that is not selected pans")
+        #expect(touch.dragTarget(at: CGPoint(x: 900, y: 50)) == nil, "an empty stretch pans")
+
+        model.selectedMoveID = clip.id
+        guard case .clip(let id, _)? = touch.dragTarget(at: clipPoint) else {
+            Issue.record("expected the selected clip")
+            return
         }
+        #expect(id == clip.id)
+
+        let range = MultitrackEditorModel.RangeSelection(track: 1, start: 6, end: 8)
+        model.rangeSelection = range
+        #expect(touch.dragTarget(at: CGPoint(x: 350, y: 150)) == .selection(range))
+
+        model.status = .busy("Testing")
+        #expect(touch.dragTarget(at: edge) == nil, "nothing drags while a pass runs")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTapPicksAChapterThenAClipOverTheEditUnderIt() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        let dest = try #require(model.plan?.destination(clip))
+        model.rangeSelection = .init(track: 1, start: 13, end: 16)   // a mute under the clip's new place
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let clipPoint = CGPoint(x: controller(model).xFor(model.displayTime(ofOutput: dest)) + 10, y: 150)
+
+        // A moved clip wins over the edit under it, on a single tap and on a double-tap.
+        tap(surface(model), at: clipPoint)
+        #expect(model.selectedMoveID == clip.id)
+        #expect(model.selectedEditID == nil)
+        tap(surface(model), at: clipPoint, count: 2)
+        #expect(model.selectedMoveID == clip.id)
+        #expect(model.plan?.edits.first { $0.id == mute.id }?.auditioned == false, "the edit under the clip is not replayed")
+
+        // A chapter's line across the clip wins over both.
+        model.playhead = 14.5
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.selectedChapter)
+        model.selectedChapterID = nil
+        let line = CGPoint(x: controller(model).xFor(model.displayTime(mark)), y: 150)
+        try #require(line.x > clipPoint.x && line.x < clipPoint.x + 30, "the mark's line crosses the clip")
+        tap(surface(model), at: line)
+        #expect(model.selectedChapterID == mark.id)
+        #expect(model.selectedMoveID == nil)
+        #expect(model.selectedEditID == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func aTapInsideHandleReachOfAShortSelectedEditRegistersNoUndoStep() async throws {
@@ -584,7 +625,7 @@ struct LaneInteractionTests {
 
         // A tap past the edge, still within reach: nothing is under it, so it deselects and seeks.
         touch.touchBegan(at: past)
-        touch.press(at: past, count: 1)
+        tap(touch, at: past)
         #expect(model.selectedEditID == nil)
         #expect(abs(model.playhead - 4.4) < 0.001)
         #expect(!undo.canUndo, "a tap registers no undo step")
@@ -592,7 +633,7 @@ struct LaneInteractionTests {
         // A tap inside the edit selects it.
         touch = surface(model)
         touch.touchBegan(at: inside)
-        touch.press(at: inside, count: 1)
+        tap(touch, at: inside)
         #expect(model.selectedEditID == mute.id)
         #expect(!undo.canUndo, "a tap registers no undo step")
         #expect(model.plan?.edits == before.edits)
@@ -630,6 +671,26 @@ struct LaneInteractionTests {
         undo.undo()
         #expect(model.plan?.edits.first { $0.id == mute.id }?.endFrame == mute.endFrame)
         #expect(undo.undoActionName == "Mute Selection", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aReleaseAfterTheViewPagedMovesTheEdgeToTheTimeUnderTheFinger() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+
+        let touch = surface(model)
+        touch.touchBegan(at: CGPoint(x: 310, y: 50))
+        touch.touchMoved(to: CGPoint(x: 350, y: 50))   // 7 s
+        #expect(abs((model.plan?.edits.first { $0.id == mute.id }?.endFrame ?? 0) - model.frame(7)) <= 1)
+        model.viewStart = 2   // the view pages: 350 pt is now 9 s
+        touch.touchEnded(at: CGPoint(x: 350, y: 50))
+
+        let resized = try #require(model.plan?.edits.first { $0.id == mute.id })
+        #expect(abs(resized.endFrame - model.frame(9)) <= 1, "the same x is a later time once the view has paged")
+        #expect(resized.decision == .adjusted)
     }
 
     @Test(.timeLimit(.minutes(1))) func aCancelledTouchKeepsTheDragAtItsLastMove() async throws {
@@ -712,13 +773,13 @@ struct LaneInteractionTests {
         model.selectedEditID = nil
         let p = CGPoint(x: 250, y: 50)   // 5 s on track A
 
-        surface(model).press(at: p, count: 1)
+        tap(surface(model), at: p)
         #expect(model.selectedEditID == mute.id)
         #expect(model.plan?.edits.first { $0.id == mute.id }?.auditioned == false, "a single tap does not play")
 
         model.selectedEditID = nil
         model.rangeSelection = .init(track: 1, start: 12, end: 13)
-        surface(model).press(at: p, count: 2)
+        tap(surface(model), at: p, count: 2)
         #expect(model.selectedEditID == mute.id)
         #expect(model.rangeSelection == nil)
         #expect(model.plan?.edits.first { $0.id == mute.id }?.auditioned == true, "a double-tap plays it with auto-play off")
@@ -742,15 +803,15 @@ struct LaneInteractionTests {
         model.selectedChapterID = nil
         model.selectedMoveID = nil
 
-        surface(model).press(at: clipPoint, count: 1)
+        tap(surface(model), at: clipPoint)
         #expect(model.selectedMoveID == clip.id)
         #expect(!undo.canUndo, "selecting a clip is not an undo step")
 
         model.selectedMoveID = nil
         model.status = .busy("Testing")
-        surface(model).press(at: clipPoint, count: 1)
+        tap(surface(model), at: clipPoint)
         #expect(model.selectedMoveID == clip.id, "a clip can be selected while a pass runs")
-        surface(model).press(at: flag, count: 1)
+        tap(surface(model), at: flag)
         #expect(model.selectedChapterID == mark.id, "and so can a chapter")
         #expect(!undo.canUndo)
         #expect(model.plan?.moves == plan.moves)
@@ -866,7 +927,7 @@ struct LaneInteractionTests {
         touch.press(editPress, count: 1)
         #expect(model.selectedEditID == mute.id)
         #expect(model.selectedChapterID == nil)
-        #expect(model.playhead == 5)
+        #expect(abs(model.playhead - 5) < 0.001)
 
         model.viewStart = 8.5
         model.viewDuration = 10
@@ -874,7 +935,36 @@ struct LaneInteractionTests {
         touch.press(emptyPress, count: 1)
         #expect(model.selectedEditID == nil)
         #expect(model.selectedChapterID == nil)
-        #expect(model.playhead == 5)
+        #expect(abs(model.playhead - 5) < 0.001)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aDelayedTapOnAChapterHiddenSinceLeavesChaptersHidden() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.playhead = 10
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.selectedChapter)
+        model.selectedChapterID = nil
+        let flag = CGPoint(x: 520, y: 10)
+
+        // The view paged during the wait: the tap still selects the chapter it landed on.
+        var touch = surface(model)
+        var press = try #require(touch.capturePress(at: flag))
+        model.viewStart = 5
+        touch.press(press, count: 1)
+        #expect(model.selectedChapterID == mark.id)
+
+        // Chapters were hidden during the wait: nothing is selected and they stay hidden.
+        model.selectedChapterID = nil
+        touch = surface(model)
+        press = try #require(touch.capturePress(at: flag))
+        model.showChapters = false
+        model.playhead = 3
+        touch.press(press, count: 1)
+        #expect(!model.showChapters)
+        #expect(model.selectedChapterID == nil)
+        #expect(model.playhead == 3, "the tap does nothing else")
     }
     #endif
 }
