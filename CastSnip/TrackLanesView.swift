@@ -501,35 +501,56 @@ final class LaneInteractionController {
         }
     }
 
-    /// A press that did not drag. A `count` of 2 or more auditions the edit under it, or plays from an empty stretch.
-    func tap(at p: CGPoint, count: Int) {
-        model.rangeSelection = nil
-        let t = model.sourceTime(time(p.x))
+    struct TapHit {
+        enum Target { case edit(UUID), gap(UUID), tightenCut(Cut), tightenOverride(UUID), empty }
+        let sourceTime: Double
+        let target: Target
+    }
+
+    /// Resolve the point before a delayed gesture can outlive the viewport it landed on.
+    func tapHit(at p: CGPoint) -> TapHit {
+        let display = time(p.x)
+        let t = model.sourceTime(display)
         let f = model.frame(t)
-        // clicking inside an edit selects it; otherwise move the playhead
-        if let l = lane(p.y),
-           let hit = model.plan?.edits.last(where: { e in
-               guard model.showsEdit(e), f >= e.startFrame, f < e.endFrame else { return false }
-               if case .track(let tr) = e.scope { return tr == l }
-               return true
-           }) {
-            model.select(hit.id, audition: count >= 2)
-            if count < 2 { model.seek(to: t) }
+        if let hit = model.plan?.edits.last(where: {
+            model.showsEdit($0) && f >= $0.startFrame && f < $0.endFrame && edit($0, coversLaneAt: p.y)
+        }) {
+            return TapHit(sourceTime: t, target: .edit(hit.id))
         } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
-                  let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
+                  let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: display)),
                   let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
                       .enumerated().first(where: { i, _ in plan.segments.filter(\.isGap).firstIndex(of: seg) == i })?.element {
-            model.selectedEditID = nil
-            model.selectedGapID = g.id
+            return TapHit(sourceTime: t, target: .gap(g.id))
         } else if model.showTightened, let plan = model.plan,
                   let cut = plan.tightenCuts.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
-            model.selectedTightenCut = cut
-            model.seek(to: t)
+            return TapHit(sourceTime: t, target: .tightenCut(cut))
         } else if model.showTightened, let plan = model.plan,
                   let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
-            model.selectedTightenOverrideID = kept.id
+            return TapHit(sourceTime: t, target: .tightenOverride(kept.id))
+        }
+        return TapHit(sourceTime: t, target: .empty)
+    }
+
+    /// A press that did not drag. A `count` of 2 or more auditions the edit under it, or plays from an empty stretch.
+    func tap(at p: CGPoint, count: Int) { tap(tapHit(at: p), count: count) }
+
+    func tap(_ hit: TapHit, count: Int) {
+        model.rangeSelection = nil
+        let t = hit.sourceTime
+        switch hit.target {
+        case .edit(let id):
+            model.select(id, audition: count >= 2)
+            if count < 2 { model.seek(to: t) }
+        case .gap(let id):
+            model.selectedEditID = nil
+            model.selectedGapID = id
+        case .tightenCut(let cut):
+            model.selectedTightenCut = cut
             model.seek(to: t)
-        } else {
+        case .tightenOverride(let id):
+            model.selectedTightenOverrideID = id
+            model.seek(to: t)
+        case .empty:
             model.selectedEditID = nil
             model.selectedMoveID = nil
             model.selectedGapID = nil

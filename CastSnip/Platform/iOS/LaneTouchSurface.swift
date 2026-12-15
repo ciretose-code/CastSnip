@@ -10,6 +10,7 @@
 import AutoEditKit
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 struct LaneTouchLayer: UIViewRepresentable {
     let model: MultitrackEditorModel
@@ -48,16 +49,41 @@ enum LaneTouchPress: Equatable {
 }
 
 final class LaneTouchSurface: UIView {
-    private enum Touch { case idle, pending(CGPoint), dragging, panning(CGFloat) }
+    struct Press {
+        fileprivate let controller: LaneInteractionController
+        fileprivate let hit: LaneInteractionController.TapHit
+        fileprivate let chapterID, clipID: UUID?
+    }
+
+    /// Keep the landing hit with its recognizer through any delay for double-tap recognition.
+    private final class TapRecognizer: UITapGestureRecognizer {
+        private(set) var hit: Press?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            if hit == nil, let surface = view as? LaneTouchSurface, let first = touches.first {
+                hit = surface.capturePress(at: first.location(in: surface))
+            }
+            super.touchesBegan(touches, with: event)
+        }
+
+        override func reset() {
+            super.reset()
+            hit = nil
+        }
+    }
+
+    private enum Touch {
+        case idle, pending(CGPoint, LaneInteractionController.Grab), dragging(CGFloat), panning(CGFloat)
+    }
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
     private let drag = UIPanGestureRecognizer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let doubleTap = TapRecognizer(target: self, action: #selector(handleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let tap = TapRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.require(toFail: doubleTap)
         drag.addTarget(self, action: #selector(handleDrag(_:)))
         drag.maximumNumberOfTouches = 1
@@ -75,6 +101,7 @@ final class LaneTouchSurface: UIView {
     func configure(model: MultitrackEditorModel, geometry: LaneInteractionController.Geometry) {
         if let lanes, lanes.model === model { lanes.geometry = geometry; return }
         lanes = LaneInteractionController(model: model, geometry: geometry, reach: .touch)
+        touch = .idle
     }
 
     /// The pan reports a finger only once it has moved, so where it landed is read here. A touch that
@@ -84,7 +111,9 @@ final class LaneTouchSurface: UIView {
         if drag.state == .possible, let first = touches.first { touchBegan(at: first.location(in: self)) }
     }
 
-    @objc private func handleTap(_ g: UITapGestureRecognizer) { press(at: g.location(in: self), count: g.numberOfTapsRequired) }
+    @objc private func handleTap(_ g: TapRecognizer) {
+        if let hit = g.hit { press(hit, count: g.numberOfTapsRequired) }
+    }
     @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
         switch g.state {
         case .began, .changed: touchMoved(to: g.location(in: self))
@@ -106,31 +135,49 @@ final class LaneTouchSurface: UIView {
     /// A finger landed at `p`. What is under it decides what a drag from here does.
     func touchBegan(at p: CGPoint) {
         guard let lanes else { return }
-        let intent = LaneTouchIntent.resolve(grab: lanes.grab(at: p), selectedMoveID: lanes.model.selectedMoveID,
+        if let grab = eligibleGrab(at: p, using: lanes) { touch = .pending(p, grab) }
+        else { touch = .panning(p.x) }
+    }
+
+    private func eligibleGrab(at p: CGPoint, using lanes: LaneInteractionController) -> LaneInteractionController.Grab? {
+        let grab = lanes.grab(at: p)
+        let intent = LaneTouchIntent.resolve(grab: grab, selectedMoveID: lanes.model.selectedMoveID,
                                              inRuler: p.y < lanes.geometry.rulerHeight)
-        touch = intent == .drag ? .pending(p) : .panning(p.x)
+        return intent == .drag ? grab : nil
+    }
+
+    private func sameTarget(_ original: LaneInteractionController.Grab, _ current: LaneInteractionController.Grab?) -> Bool {
+        if case .clip(let originalID, _) = original, case .clip(let currentID, _)? = current {
+            return originalID == currentID
+        }
+        return original == current
     }
 
     /// The finger moved to `p`. A drag begins only past the slop, so a tap never begins one.
     func touchMoved(to p: CGPoint) {
         guard let lanes else { return }
         switch touch {
-        case .pending(let start):
+        case .pending(let start, let original):
             guard abs(p.x - start.x) > lanes.reach.slop else { return }
+            guard sameTarget(original, eligibleGrab(at: start, using: lanes)) else { touch = .idle; return }
             lanes.begin(at: start, bothTracks: false)
-            touch = .dragging
-            fallthrough
-        case .dragging: lanes.move(to: p)
+        case .dragging(let x):
+            guard p.x != x else { return }
         case .panning(let x):
+            guard p.x != x else { return }
             pan(byPoints: p.x - x)
             touch = .panning(p.x)
-        case .idle: break
+            return
+        case .idle: return
         }
+        touch = .dragging(p.x)
+        lanes.move(to: p)
     }
 
-    /// The finger lifted at `p`. A drag takes the release point before it ends.
+    /// The finger lifted at `p`. Consume any remaining horizontal movement before ending.
     func touchEnded(at p: CGPoint) {
-        if case .dragging = touch { lanes?.move(to: p); lanes?.end(at: p, count: 1) }
+        touchMoved(to: p)
+        if case .dragging = touch { lanes?.end(at: p, count: 1) }
         touch = .idle
     }
 
@@ -149,25 +196,35 @@ final class LaneTouchSurface: UIView {
         lanes.model.pan(by: -Double(dx / max(1, lanes.geometry.width)) * lanes.model.viewDuration)
     }
 
-    /// A tap (`count` 1) or double-tap (`count` 2) at `p`.
-    func press(at p: CGPoint, count: Int) {
-        guard let lanes, let plan = lanes.model.plan else { return }
-        let model = lanes.model, display = lanes.time(p.x)
-        let f = model.frame(model.sourceTime(display)), o = model.outputFrame(ofDisplay: display)
+    func capturePress(at p: CGPoint) -> Press? {
+        guard let lanes, let plan = lanes.model.plan else { return nil }
+        let o = lanes.model.outputFrame(ofDisplay: lanes.time(p.x))
         let clip = plan.moves.last { $0.track == lanes.lane(p.y) && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }
-        let edit = plan.edits.last { model.showsEdit($0) && f >= $0.startFrame && f < $0.endFrame && lanes.edit($0, coversLaneAt: p.y) }
-        switch LaneTouchPress.target(chapter: lanes.chapterHit(p)?.id, clip: clip?.id, edit: edit?.id, count: count) {
+        return Press(controller: lanes, hit: lanes.tapHit(at: p), chapterID: lanes.chapterHit(p)?.id, clipID: clip?.id)
+    }
+
+    func press(at p: CGPoint, count: Int) {
+        if let hit = capturePress(at: p) { press(hit, count: count) }
+    }
+
+    func press(_ press: Press, count: Int) {
+        guard let lanes, lanes === press.controller, let plan = lanes.model.plan else { return }
+        let model = lanes.model
+        var editID: UUID?
+        if case .edit(let id) = press.hit.target { editID = id }
+        switch LaneTouchPress.target(chapter: press.chapterID, clip: press.clipID, edit: editID, count: count) {
         case .chapter(let id):
             model.rangeSelection = nil
             model.selectChapter(id, audition: count >= 2)
         case .clip(let id):
+            guard let clip = plan.moves.first(where: { $0.id == id }) else { return }
             model.selectedEditID = nil
             model.selectedMoveID = id
-            if count >= 2, let clip { model.auditionMove(clip) }
+            if count >= 2 { model.auditionMove(clip) }
         case .replay(let id):
             model.rangeSelection = nil
             model.replay(id)
-        case .lanes: lanes.tap(at: p, count: count)
+        case .lanes: lanes.tap(press.hit, count: count)
         }
     }
 }

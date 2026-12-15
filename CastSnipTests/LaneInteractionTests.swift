@@ -756,5 +756,125 @@ struct LaneInteractionTests {
         #expect(model.plan?.moves == plan.moves)
         #expect(model.plan?.chapters == plan.chapters)
     }
+
+    @Test(.timeLimit(.minutes(1))) func liftingAtTheLastMoveKeepsAResizedCollapsedCut() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 4, end: 6)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(model.collapsed)
+
+        let touch = surface(model)
+        let last = CGPoint(x: 175, y: 50)   // 3.5 s, before the collapsed join
+        touch.touchBegan(at: CGPoint(x: 200, y: 50))
+        touch.touchMoved(to: last)
+        let live = try #require(model.plan?.edits.first { $0.id == cut.id })
+        #expect(live.startFrame == model.frame(3.5))
+        #expect(model.sourceTime(3.5) == 6, "the live resize moved the join")
+
+        touch.touchEnded(at: last)
+        let kept = try #require(model.plan?.edits.first { $0.id == cut.id })
+        #expect(kept.startFrame == live.startFrame)
+        #expect(kept.endFrame == cut.endFrame)
+        #expect(kept.decision == .adjusted)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func releasingPastSlopStartsAndFinishesAPendingHandleDrag() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+
+        let touch = surface(model)
+        touch.touchBegan(at: CGPoint(x: 300, y: 50))
+        touch.touchMoved(to: CGPoint(x: 308, y: 75))
+        #expect(model.selectedEdit?.endFrame == mute.endFrame)
+        touch.touchEnded(at: CGPoint(x: 325, y: 75))
+
+        let resized = try #require(model.selectedEdit)
+        #expect(resized.endFrame == model.frame(6.5))
+        #expect(resized.decision == .adjusted)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPanUsesTheDistanceFromItsLastMoveToRelease() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        model.viewDuration = 10
+
+        touch.touchBegan(at: CGPoint(x: 500, y: 50))
+        touch.touchMoved(to: CGPoint(x: 400, y: 50))
+        #expect(abs(model.viewStart - 1) < 0.001)
+        touch.touchEnded(at: CGPoint(x: 350, y: 50))
+        #expect(abs(model.viewStart - 1.5) < 0.001)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPendingHandleDragCannotPickUpAClipAfterPaging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        model.rangeSelection = .init(track: 1, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let before = try #require(model.plan)
+        let clip = try #require(before.moves.first)
+        let touch = surface(model)
+        let lanes = controller(model, reach: .touch)
+        let start = CGPoint(x: 600, y: 150)
+        model.viewDuration = 10
+        model.selectedMoveID = nil
+        try #require(lanes.grab(at: start) == .handle(id: mute.id, isStart: false))
+
+        touch.touchBegan(at: start)
+        model.viewStart = 8.5
+        try #require(lanes.grab(at: start) == .clip(id: clip.id, offset: model.frame(0.5)))
+        touch.touchMoved(to: CGPoint(x: 625, y: 150))
+        touch.touchEnded(at: CGPoint(x: 650, y: 150))
+
+        #expect(model.selectedEditID == mute.id)
+        #expect(model.selectedMoveID == nil)
+        #expect(model.plan?.moves == before.moves)
+        #expect(model.plan?.edits == before.edits)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aDelayedTapUsesItsOriginalTargetAndSeekPositionAfterPaging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        model.playhead = 13.5
+        model.addChapterAtPlayhead()
+        model.selectedChapterID = nil
+        model.selectedEditID = nil
+        let touch = surface(model)
+        model.viewDuration = 10
+        let editPress = try #require(touch.capturePress(at: CGPoint(x: 500, y: 50)))
+        let emptyPress = try #require(touch.capturePress(at: CGPoint(x: 500, y: 150)))
+
+        model.viewStart = 8.5
+        touch.press(editPress, count: 1)
+        #expect(model.selectedEditID == mute.id)
+        #expect(model.selectedChapterID == nil)
+        #expect(model.playhead == 5)
+
+        model.viewStart = 8.5
+        model.viewDuration = 10
+        model.playhead = 13.5
+        touch.press(emptyPress, count: 1)
+        #expect(model.selectedEditID == nil)
+        #expect(model.selectedChapterID == nil)
+        #expect(model.playhead == 5)
+    }
     #endif
 }
