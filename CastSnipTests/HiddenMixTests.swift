@@ -119,6 +119,32 @@ struct HiddenMixTests {
         #expect(exists(loose))
     }
 
+    @Test func removeIgnoresASymlinkToAnotherReview() throws {
+        let root = try temp()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let store = try draftStore(in: root)
+        let sibling = try write(mixURL(other, in: root))
+        let siblingDraft = try write(store.draftURL(for: sibling))
+        let link = HiddenMix.folder(forReview: review, in: root)
+        try fm.createSymbolicLink(at: link, withDestinationURL: HiddenMix.folder(forReview: other, in: root))
+
+        #expect(HiddenMix.remove(forReview: review, in: root, drafts: store).isEmpty)
+        #expect(try fm.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType == .typeSymbolicLink)
+        #expect(exists(sibling))
+        #expect(exists(siblingDraft))
+    }
+
+    @Test func removeIgnoresARegularFileAtTheReviewPath() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = HiddenMix.folder(forReview: review, in: root)
+        let file = try write(URL(fileURLWithPath: folder.path, isDirectory: false))
+
+        #expect(HiddenMix.remove(forReview: review, in: root, drafts: nil).isEmpty)
+        #expect(exists(file))
+    }
+
     @Test func removeDeletesTheDraftsOfItsMixes() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -138,6 +164,63 @@ struct HiddenMixTests {
         #expect(exists(siblingDraft))
     }
 
+    @Test func removeDeletesTheMixDraftInsideAWAVNamedDirectory() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try draftStore(in: root)
+        let folder = HiddenMix.folder(forReview: review, in: root)
+        let run = folder.appendingPathComponent("take.wav", isDirectory: true)
+        let mix = try write(run.appendingPathComponent("mix.wav"))
+        let mixDraft = try write(store.draftURL(for: mix))
+        let directoryDraft = try write(store.draftURL(for: run))
+
+        #expect(HiddenMix.remove(forReview: review, in: root, drafts: store).isEmpty)
+        #expect(!exists(folder))
+        #expect(!exists(mixDraft))
+        #expect(exists(directoryDraft))
+    }
+
+    @Test func removeReportsAnImmutableMixAndCanRetry() throws {
+        let root = try temp()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let store = try draftStore(in: root)
+        let mix = try write(mixURL(review, in: root))
+        let draft = try write(store.draftURL(for: mix))
+        try fm.setAttributes([.immutable: true], ofItemAtPath: mix.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: mix.path) }
+
+        let failures = HiddenMix.remove(forReview: review, in: root, drafts: store)
+        #expect(failures.count == 1)
+        #expect((failures.first as? CocoaError)?.code == .fileWriteNoPermission)
+        #expect(exists(mix))
+        #expect(exists(draft))
+
+        try fm.setAttributes([.immutable: false], ofItemAtPath: mix.path)
+        #expect(HiddenMix.remove(forReview: review, in: root, drafts: store).isEmpty)
+        #expect(!exists(HiddenMix.folder(forReview: review, in: root)))
+        #expect(!exists(draft))
+    }
+
+    @Test func removeReportsAReviewFolderThatCannotBeDeleted() throws {
+        let root = try temp()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let folder = HiddenMix.folder(forReview: review, in: root)
+        let sidecar = try write(folder.appendingPathComponent("chapters.json"))
+        try fm.setAttributes([.immutable: true], ofItemAtPath: sidecar.path)
+        defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: sidecar.path) }
+
+        let failures = HiddenMix.remove(forReview: review, in: root, drafts: nil)
+        #expect(failures.count == 1)
+        #expect((failures.first as? CocoaError)?.code == .fileWriteNoPermission)
+        #expect(exists(sidecar))
+
+        try fm.setAttributes([.immutable: false], ofItemAtPath: sidecar.path)
+        #expect(HiddenMix.remove(forReview: review, in: root, drafts: nil).isEmpty)
+        #expect(!exists(folder))
+    }
+
     @Test func aDraftThatCannotBeDeletedIsReturned() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -149,7 +232,8 @@ struct HiddenMixTests {
 
         let failures = HiddenMix.remove(forReview: review, in: mixes, drafts: store)
         #expect(failures.count == 1)
-        #expect(failures.first?.errorDescription?.contains("episode-mix.wav") == true)
+        let failure = try #require(failures.first as? EditDrafts.ResolutionError)
+        #expect(failure.errorDescription?.contains("episode-mix.wav") == true)
         #expect(exists(draft))
         #expect(!exists(HiddenMix.folder(forReview: review, in: mixes)), "the mix is still removed")
     }

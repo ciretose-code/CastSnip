@@ -24,21 +24,37 @@ enum HiddenMix {
         return owner.lastPathComponent + ".json"
     }
 
-    /// Deletes the saved edit's mix folder and the drafts of the mixes in it, and returns the drafts
-    /// that could not be deleted. Does nothing unless `review` is a plain `review-` file name.
+    /// Deletes a saved edit's mix folder and its drafts, returning filesystem and draft cleanup errors.
     @MainActor @discardableResult
     static func remove(forReview review: String, in root: URL = MixCache.directory,
-                       drafts: EditDrafts?) -> [EditDrafts.ResolutionError] {
+                       drafts: EditDrafts?) -> [any Error] {
         guard review.hasPrefix(namePrefix), !review.contains("/") else { return [] }
         let fm = FileManager.default, target = folder(forReview: review, in: root)
-        let files = fm.enumerator(at: target, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
-        var failures: [EditDrafts.ResolutionError] = []
-        // A mix is deleted while its folder is still there, so its draft's key resolves as it did when written.
-        for mix in files where mix.pathExtension.lowercased() == "wav" {
-            guard (try? fm.removeItem(at: mix)) != nil else { continue }
-            if let failure = drafts?.importedFileDeleted(at: mix) { failures.append(failure) }
+        var failures: [any Error] = []
+        do {
+            // Read the entry's own type so a symlink cannot redirect cleanup to another review.
+            guard try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType == .typeDirectory else { return [] }
+            var enumerationError: (any Error)?
+            let files = fm.enumerator(at: target, includingPropertiesForKeys: nil) { _, error in
+                enumerationError = error
+                return false
+            }?.compactMap { $0 as? URL }
+            if let enumerationError { throw enumerationError }
+            guard let files else { throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: target]) }
+
+            // Keep the parent folders in place while resolving the drafts' keys.
+            for mix in files where mix.pathExtension.lowercased() == "wav" {
+                guard try fm.attributesOfItem(atPath: mix.path)[.type] as? FileAttributeType == .typeRegular else { continue }
+                try fm.removeItem(at: mix)
+                if let failure = drafts?.importedFileDeleted(at: mix) { failures.append(failure) }
+            }
+            try fm.removeItem(at: target)
+        } catch let error as CocoaError where (error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile)
+            && !fm.fileExists(atPath: target.path) {
+            return failures
+        } catch {
+            failures.append(error)
         }
-        try? fm.removeItem(at: target)
         return failures
     }
 }
