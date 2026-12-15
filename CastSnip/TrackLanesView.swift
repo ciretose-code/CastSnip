@@ -665,6 +665,13 @@ final class LaneInteractionController {
         drag = .none
     }
 
+    /// Finishes a recognized selection at `p`, including within the press slop.
+    func endSelection(at p: CGPoint) {
+        guard case .select(let start, let track) = drag else { return }
+        updateSelection(start: start, startLane: track, at: p)
+        drag = .none
+    }
+
     /// The press was interrupted at `p`, with no tap. A handle, clip or moved chapter is committed where
     /// it is, as one undo step. A selection being moved is dropped; one being drawn stays as drawn.
     func cancel(at p: CGPoint) {

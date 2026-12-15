@@ -1079,6 +1079,13 @@ struct LaneInteractionTests {
         #expect(intent(12, 14, 1) == .zoom, "more down than across")
     }
 
+    @Test func directTouchSpreadTakesPrecedenceOverRightwardTravel() throws {
+        let scale = try #require(TwoFingerIntent.scale(from: 40, to: 44))
+        #expect(abs(scale - 1.1) < 0.001)
+        let travel = CGPoint(x: 20, y: 0)
+        #expect(TwoFingerIntent.resolve(translation: travel, scale: scale) == .zoom)
+    }
+
     @Test(.timeLimit(.minutes(1))) func aTwoFingerDragToTheRightSelectsARangeAndNeverZooms() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1143,6 +1150,62 @@ struct LaneInteractionTests {
         #expect(model.rangeSelection == nil)
         #expect(model.viewStart == 0 && model.viewDuration == 20)
         #expect(model.playhead == 1, "the playhead stays in place")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aLeftwardDragWaitsForPinchSpreadBeforeZooming() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let start = CGPoint(x: 500, y: 50)
+
+        #expect(!touch.twoFingerMoved(from: start, by: CGPoint(x: -20, y: 0), scale: 1.02, around: 500))
+        #expect(!touch.twoFingerMoved(from: start, by: CGPoint(x: -40, y: 0), scale: 1.06, around: 500))
+        #expect(model.viewStart == 0 && model.viewDuration == 20)
+        #expect(touch.twoFingerMoved(from: start, by: CGPoint(x: -60, y: 0), scale: 1.1, around: 500))
+        #expect(abs(model.viewDuration - 20 / 1.1) < 0.001)
+        #expect(touch.twoFingerMoved(from: start, by: CGPoint(x: -70, y: 0), scale: 1.02, around: 500))
+        #expect(abs(model.viewDuration - 20 / 1.1 / 1.02) < 0.001)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTwoFingerSelectionEndingNearItsStartDoesNotSeek() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let start = CGPoint(x: 250, y: 50)
+        model.playhead = 1
+        model.playbackDidStart(audition: nil)
+        defer { model.stop() }
+
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 40, y: 0), scale: 1, around: 250)
+        #expect(selection(model, is: 0, 5, 5.8))
+        touch.twoFingerEnded(by: CGPoint(x: 5, y: 0), cancelled: false)
+        #expect(selection(model, is: 0, 5, 5.1))
+        #expect(model.playhead == 1)
+        #expect(model.isPlaying)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTwoFingerPanCanCrossTheSelectionThresholdOnRelease() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let start = CGPoint(x: 250, y: 50)
+        let release = CGPoint(x: 18, y: 0)
+
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 15, y: 0), scale: 1, around: 250)
+        #expect(model.rangeSelection == nil)
+        touch.twoFingerEnded(by: release, cancelled: true)
+        #expect(model.rangeSelection == nil)
+
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 15, y: 0), scale: 1, around: 250)
+        touch.twoFingerEnded(by: release, scale: 1.1, cancelled: false)
+        #expect(model.rangeSelection == nil, "release spread takes precedence over travel")
+
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 15, y: 0), scale: 1, around: 250)
+        touch.twoFingerEnded(by: release, cancelled: false)
+        #expect(selection(model, is: 0, 5, 5.36))
     }
 
     @Test(.timeLimit(.minutes(1))) func aTwoFingerTapPausesAndDoesNothingWithACardUp() async throws {
