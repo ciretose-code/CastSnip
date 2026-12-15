@@ -190,6 +190,13 @@ struct TrackLanesView: View {
         CGFloat((t - model.viewStart) / model.viewDuration) * width
     }
 
+    /// Edge handle. One lane sits three-quarters down so the waveform stays clear.
+    /// A selection across both tracks is centered, in the gap where there is no waveform.
+    private static func edgeHandle(at x: CGFloat, in rect: CGRect, centered: Bool = false) -> CGRect {
+        let y = centered ? rect.midY : rect.minY + rect.height * 0.75
+        return CGRect(x: x - 3, y: y - 12, width: 6, height: 24)
+    }
+
     private func playhead(width: CGFloat, height: CGFloat) -> some View {
         let px = x(model.displayPlayhead, width)
         return Rectangle()
@@ -281,7 +288,7 @@ struct TrackLanesView: View {
                 let r = CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight)
                 ctx.stroke(Path(r), with: .color(Color.primary), lineWidth: 1.5)
                 for hx in [r.minX, r.maxX] {
-                    let handle = CGRect(x: hx - 3, y: r.midY - 12, width: 6, height: 24)
+                    let handle = Self.edgeHandle(at: hx, in: r)
                     ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(Color.primary))
                 }
             }
@@ -414,8 +421,9 @@ struct TrackLanesView: View {
                 ctx.stroke(shape, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: selected ? 2.5 : 1.2, dash: [4, 3]))
             }
             if selected {
+                let centered = if case .track = e.scope { false } else { true }
                 for hx in [rect.minX, rect.maxX] {
-                    let handle = CGRect(x: hx - 3, y: rect.midY - 12, width: 6, height: 24)
+                    let handle = Self.edgeHandle(at: hx, in: rect, centered: centered)
                     ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(color))
                 }
             }
