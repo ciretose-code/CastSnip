@@ -233,6 +233,37 @@ enum ViewportMath {
         clampViewportStart(time - viewportDuration / 2, audioDuration: audioDuration, viewportDuration: viewportDuration)
     }
 
+    /// Window start that shows an edit and its audition range at the current zoom.
+    /// All bounds are in displayed time. When space is limited, prefer both edit handles
+    /// and the lead-in. For a long edit whose lead-in is as wide as the view or wider, center
+    /// the start. The start counts as visible only before the window's end, as the lanes draw it.
+    static func startShowingEdit(
+        start: TimeInterval,
+        end: TimeInterval,
+        contextStart: TimeInterval,
+        contextEnd: TimeInterval,
+        currentStart: TimeInterval,
+        viewportDuration: TimeInterval,
+        audioDuration: TimeInterval
+    ) -> TimeInterval {
+        guard viewportDuration > 0 else { return currentStart }
+        let windowEnd = currentStart + viewportDuration
+        let target: TimeInterval
+        if contextEnd <= contextStart + viewportDuration {
+            if contextStart >= currentStart && contextEnd <= windowEnd { return currentStart }
+            target = (contextStart + contextEnd - viewportDuration) / 2
+        } else if end <= start + viewportDuration {
+            let leadIn = max(contextStart, end - viewportDuration)
+            if leadIn >= currentStart && end <= windowEnd { return currentStart }
+            target = leadIn
+        } else {
+            let leadIn = start < contextStart + viewportDuration ? contextStart : start - viewportDuration / 2
+            if leadIn >= currentStart && start < windowEnd { return currentStart }
+            target = leadIn
+        }
+        return clampViewportStart(target, audioDuration: audioDuration, viewportDuration: viewportDuration)
+    }
+
     /// Whether throttled transport UI (chapter list, time readout) should refresh.
     /// Seeks while paused always publish; during play, updates are capped to
     /// `transportPublishInterval`.

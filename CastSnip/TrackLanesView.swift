@@ -704,7 +704,7 @@ private struct LaneInteraction: NSViewRepresentable {
                    if case .track(let tr) = e.scope { return tr == l }
                    return true
                }) {
-                model.select(hit.id, audition: event.clickCount >= 2)
+model.select(hit.id, audition: event.clickCount >= 2, keepsView: event.clickCount < 2)
                 if event.clickCount < 2 { model.seek(to: t) }
             } else if let l = lane(p.y),
                       let hit = model.plan?.silenceMutes.last(where: { $0.track == l && f >= $0.startFrame && f < $0.endFrame }) {

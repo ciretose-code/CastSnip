@@ -256,6 +256,59 @@ final class ViewportMathTests: XCTestCase {
         XCTAssertEqual(ViewportMath.centeredStart(on: 119, audioDuration: 120, viewportDuration: 20), 100)
     }
 
+    func testStartShowingEdit_KeepsWindowWhenEditAndContextAreInView() {
+        // The window is off-center. Recentering would move its start to 8.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, contextStart: 9, contextEnd: 12, currentStart: 7.5,
+                                                     viewportDuration: 5, audioDuration: 100), 7.5)
+    }
+
+    func testStartShowingEdit_CentersAnEditThatFitsWithoutZooming() {
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 11, contextStart: 9, contextEnd: 12, currentStart: 50,
+                                                     viewportDuration: 5, audioDuration: 100), 8, accuracy: 1e-9)
+        // Near the end of the file, show the last full window.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 18.5, end: 19.5, contextStart: 17.5, contextEnd: 20, currentStart: 0,
+                                                     viewportDuration: 4, audioDuration: 20), 16, accuracy: 1e-9)
+    }
+
+    func testStartShowingEdit_KeepsBothHandlesWhenContextOverflows() {
+        // Keep the full lead-in when only the trailing context overflows.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 14, contextStart: 9, contextEnd: 15, currentStart: 7,
+                                                     viewportDuration: 5, audioDuration: 100), 9, accuracy: 1e-9)
+        // Keep the end handle and as much lead-in as fits.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 14, contextStart: 7, contextEnd: 17, currentStart: 10,
+                                                     viewportDuration: 5, audioDuration: 100), 9, accuracy: 1e-9)
+    }
+
+    func testStartShowingEdit_LongEditShowsItsStartWithContext() {
+        // The start is off screen, so show it with lead-in context.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 25,
+                                                     viewportDuration: 8, audioDuration: 100), 7, accuracy: 1e-9)
+        // The start is visible but the lead-in is off screen.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 9,
+                                                     viewportDuration: 8, audioDuration: 100), 7, accuracy: 1e-9)
+        // Keep the window when both the lead-in and the start are visible.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 6,
+                                                     viewportDuration: 8, audioDuration: 100), 6)
+        // Use the full lead-in when it fits even if it spans more than half the window.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 0,
+                                                     viewportDuration: 4, audioDuration: 100), 7, accuracy: 1e-9)
+        // Center the start when the lead-in is wider than the window.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 0,
+                                                     viewportDuration: 2, audioDuration: 100), 9, accuracy: 1e-9)
+        // Keep a narrow window that already shows the start and more of the lead-in.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 8.5,
+                                                     viewportDuration: 2, audioDuration: 100), 8.5)
+    }
+
+    func testStartShowingEdit_LeadInAsWideAsTheViewKeepsTheStartInside() {
+        // The lead-in (7…10) fills the window, so center the edit's start.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 0,
+                                                     viewportDuration: 3, audioDuration: 100), 8.5, accuracy: 1e-9)
+        // A start exactly at the window's end is outside the visible range.
+        XCTAssertEqual(ViewportMath.startShowingEdit(start: 10, end: 30, contextStart: 7, contextEnd: 33, currentStart: 7,
+                                                     viewportDuration: 3, audioDuration: 100), 8.5, accuracy: 1e-9)
+    }
+
     func testFollowedStart_WhenSnapRequested_SnapsEvenIfPaused() {
         let next = ViewportMath.followedStart(
             currentStart: 0,
