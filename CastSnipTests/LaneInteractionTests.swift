@@ -938,6 +938,54 @@ struct LaneInteractionTests {
         #expect(abs(model.playhead - 5) < 0.001)
     }
 
+    @Test(.timeLimit(.minutes(1))) func aDelayedTapOnEmptyLanesDoesNotSelectANewlyShownFiller() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false, kind: .filler)
+        let filler = try #require(model.selectedEdit)
+        model.selectedEditID = nil
+        model.clickKindChip(.filler, solo: false)
+        try #require(!model.showsEdit(filler))
+        model.rangeSelection = .init(track: 1, start: 12, end: 13)
+
+        let touch = surface(model)
+        let press = try #require(touch.capturePress(at: CGPoint(x: 250, y: 50)))
+        model.clickKindChip(.filler, solo: false)
+        try #require(model.showsEdit(filler))
+        touch.press(press, count: 1)
+
+        #expect(model.selectedEditID == nil)
+        #expect(model.rangeSelection == nil)
+        #expect(abs(model.playhead - 5) < 0.001)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aDelayedTapSeeksToTheSourceTimeCapturedBeforeTightenedSwitches() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 4, end: 6)
+        model.addManual(cut: true)
+        model.selectedEditID = nil
+
+        for count in [1, 2] {
+            let touch = surface(model)
+            try #require(model.collapsed)
+            try #require(model.sourceTime(8) == 10)
+            let press = try #require(touch.capturePress(at: CGPoint(x: 400, y: 50)))
+            model.showTightened = true
+            model.playhead = 0
+            touch.press(press, count: count)
+
+            #expect(model.selectedEditID == nil)
+            #expect(abs(model.playhead - 10) < 0.001, "display second 8 was source second 10 when the finger landed")
+            model.showTightened = false
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func aDelayedTapOnAChapterHiddenSinceLeavesChaptersHidden() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

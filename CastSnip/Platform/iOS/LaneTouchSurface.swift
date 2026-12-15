@@ -24,9 +24,14 @@ struct LaneTouchLayer: UIViewRepresentable {
 }
 
 final class LaneTouchSurface: UIView {
-    /// A tap as read when the finger landed: its place on the displayed timeline and what was under it.
+    /// The source position and target read when the finger landed.
     struct Press {
-        fileprivate let lanes: LaneInteractionController, display: Double, y: CGFloat, chapterID, clipID, editID: UUID?
+        fileprivate enum Target {
+            case chapter(UUID), clip(UUID), edit(UUID), gap(UUID), tightenCut(Cut), tightenOverride(UUID), empty
+        }
+        fileprivate let lanes: LaneInteractionController
+        fileprivate let sourceTime: Double
+        fileprivate let target: Target
     }
     /// Reads the press at finger-down and keeps it through any wait for a double-tap.
     private final class TapRecognizer: UITapGestureRecognizer {
@@ -103,7 +108,6 @@ final class LaneTouchSurface: UIView {
         }
     }
     func touchBegan(at p: CGPoint) { touch = dragTarget(at: p).map { Touch.pending(p, $0) } ?? .panning(p.x) }
-
     /// The finger moved to `p`. A drag begins only past the slop, and only on what the finger landed on.
     func touchMoved(to p: CGPoint) {
         guard let lanes else { return }
@@ -140,40 +144,89 @@ final class LaneTouchSurface: UIView {
         if case .dragging = touch { lanes?.cancel(at: p) }
         touch = .idle
     }
-
     /// A trackpad or mouse-wheel scroll of `d` points pans along its larger axis, as on the Mac.
     func scrolled(by d: CGPoint) { pan(byPoints: abs(d.x) > abs(d.y) ? d.x : d.y) }
     private func pan(byPoints dx: CGFloat) {
         guard let lanes, dx != 0 else { return }
         lanes.model.pan(by: -Double(dx / max(1, lanes.geometry.width)) * lanes.model.viewDuration)
     }
-
     func capturePress(at p: CGPoint) -> Press? {
         guard let lanes, let plan = lanes.model.plan else { return nil }
         let model = lanes.model, display = lanes.time(p.x)
-        let o = model.outputFrame(ofDisplay: display), f = model.frame(model.sourceTime(display))
-        let clip = plan.moves.last { $0.track == lanes.lane(p.y) && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }
-        let edit = plan.edits.last { model.showsEdit($0) && f >= $0.startFrame && f < $0.endFrame && lanes.edit($0, coversLaneAt: p.y) }
-        return Press(lanes: lanes, display: display, y: p.y, chapterID: lanes.chapterHit(p)?.id, clipID: clip?.id, editID: edit?.id)
+        let source = model.sourceTime(display)
+        let o = model.outputFrame(ofDisplay: display), f = model.frame(source), lane = lanes.lane(p.y)
+        let target: Press.Target
+        if let chapter = lanes.chapterHit(p) {
+            target = .chapter(chapter.id)
+        } else if let clip = plan.moves.last(where: { move in
+            let start = plan.destination(move)
+            return move.track == lane && o >= start && o < start + move.lengthFrames
+        }) {
+            target = .clip(clip.id)
+        } else if let edit = plan.edits.last(where: {
+            model.showsEdit($0) && f >= $0.startFrame && f < $0.endFrame && lanes.edit($0, coversLaneAt: p.y)
+        }) {
+            target = .edit(edit.id)
+        } else if model.collapsed, lane != nil, let segment = plan.gapSegment(atOutput: o),
+                  let (_, gap) = zip(plan.segments.filter(\.isGap), plan.gaps.sorted { $0.atFrame < $1.atFrame })
+                    .first(where: { $0.0 == segment }) {
+            target = .gap(gap.id)
+        } else if model.showTightened, let cut = plan.tightenCuts.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+            target = .tightenCut(cut)
+        } else if model.showTightened, let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+            target = .tightenOverride(kept.id)
+        } else {
+            target = .empty
+        }
+        return Press(lanes: lanes, sourceTime: source, target: target)
     }
-    /// Act on a press as it was read: a chapter wins, then a moved clip, then (double-tap only) an edit to replay.
+    /// Dispatch the captured target and source position even if the timeline or filters have changed.
     func press(_ press: Press, count: Int) {
         guard let lanes, lanes === press.lanes, let plan = lanes.model.plan else { return }
         let model = lanes.model
-        if let id = press.chapterID {
+        switch press.target {
+        case .chapter(let id):
             guard model.visibleChapters.contains(where: { $0.id == id }) else { return }   // hidden since: its chip stays off
             model.rangeSelection = nil
             model.selectChapter(id, audition: count >= 2)
-        } else if let id = press.clipID {
+        case .clip(let id):
             guard let clip = plan.moves.first(where: { $0.id == id }) else { return }
             model.selectedEditID = nil
             model.selectedMoveID = id
             if count >= 2 { model.auditionMove(clip) }
-        } else if let id = press.editID, count >= 2 {
+        case .edit(let id):
+            guard count >= 2 || plan.edits.contains(where: { $0.id == id && model.showsEdit($0) }) else { return }
             model.rangeSelection = nil
-            model.replay(id)
-        } else {   // the controller's own tap, at the press's time wherever the view is now
-            lanes.tap(at: CGPoint(x: lanes.xFor(press.display), y: press.y), count: count)
+            if count >= 2 {
+                model.replay(id)
+            } else {
+                model.select(id, audition: false)
+                model.seek(to: press.sourceTime)
+            }
+        case .gap(let id):
+            guard model.collapsed, plan.gaps.contains(where: { $0.id == id }) else { return }
+            model.rangeSelection = nil
+            model.selectedEditID = nil
+            model.selectedGapID = id
+        case .tightenCut(let cut):
+            guard model.showTightened, plan.tightenCuts.contains(cut) else { return }
+            model.rangeSelection = nil
+            model.selectedTightenCut = cut
+            model.seek(to: press.sourceTime)
+        case .tightenOverride(let id):
+            guard model.showTightened, plan.tightenOverrides.contains(where: { $0.id == id }) else { return }
+            model.rangeSelection = nil
+            model.selectedTightenOverrideID = id
+            model.seek(to: press.sourceTime)
+        case .empty:
+            model.rangeSelection = nil
+            model.selectedEditID = nil
+            model.selectedMoveID = nil
+            model.selectedGapID = nil
+            model.selectedTightenCut = nil
+            model.selectedTightenOverrideID = nil
+            model.seek(to: press.sourceTime)
+            if count >= 2 { model.play(from: press.sourceTime) }
         }
     }
 }
