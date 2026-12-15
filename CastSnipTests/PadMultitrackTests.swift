@@ -8,11 +8,12 @@
 import Foundation
 import SwiftUI
 import Testing
-import AutoEditKit
 #if os(macOS)
 import AppKit
+import AutoEditKit
 #else
 import UIKit
+@_spi(Testing) import AutoEditKit
 #endif
 @testable import CastSnip
 
@@ -144,6 +145,48 @@ struct PadMultitrackTests {
     #endif
 
     #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func resumedPlaybackRestartsTheTransportAndPlayhead() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let player = try #require(model.player)
+        player.setPlaybackRequestObserver { _ in }
+        model.playsAudio = true
+
+        let root = ContentView().environment(AudioFile()).environment(workspace)
+        let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820))
+        defer { shown.done() }
+        for _ in 0..<20 where player.playbackChanged == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let playbackChanged = try #require(player.playbackChanged)
+
+        model.play(from: 0)
+        try #require(model.isPlaying)
+        player.pause()
+        playbackChanged(false)
+        for _ in 0..<20 where model.isPlaying {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(!model.isPlaying)
+
+        // Simulate the player having resumed and advanced before it notifies the editor.
+        try player.play(from: model.frame(1))
+        playbackChanged(true)
+        for _ in 0..<20 where model.playhead < 1 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(model.isPlaying)
+        #expect(model.playhead == 1)
+        model.togglePlay()
+        #expect(!player.isPlaying)
+    }
+
     @Test func hostTracksHintNamesBothTracksAndSaysASavedEditContinues() {
         let a = URL(fileURLWithPath: "/tmp/a.wav"), b = URL(fileURLWithPath: "/tmp/b.wav")
         let hint = ImportedListView.hostTracksHint([b, a])
