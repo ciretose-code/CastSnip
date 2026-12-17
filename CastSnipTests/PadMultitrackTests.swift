@@ -13,6 +13,7 @@ import AppKit
 import AutoEditKit
 #else
 import UIKit
+import os
 @_spi(Testing) import AutoEditKit
 #endif
 @testable import CastSnip
@@ -82,10 +83,10 @@ struct PadMultitrackTests {
         #expect(workspace.multitrack === model)
     }
 
-    /// Two 2 s tone tracks opened through the workspace. Nothing is saved, transcribed or played.
-    private func openTracks(in workspace: Workspace, folder: URL) async throws -> MultitrackEditorModel {
+    /// Two tone tracks opened through the workspace. Nothing is saved, transcribed or played.
+    private func openTracks(in workspace: Workspace, folder: URL, duration: Double = 2) async throws -> MultitrackEditorModel {
         let rate = 8000.0
-        let tone = (0..<Int(rate * 2)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let tone = (0..<Int(rate * duration)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         let a = folder.appendingPathComponent("a.wav"), b = folder.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
@@ -123,15 +124,17 @@ struct PadMultitrackTests {
     }
     #else
     /// Puts the view in a window on the test host's scene. `done` removes it.
-    private func showInWindow<V: View>(_ view: V, size: CGSize) throws -> (root: UIView, layout: () -> Void, done: () -> Void) {
+    private func showInWindow<V: View>(_ view: V, size: CGSize, makeKey: Bool = false) throws -> (root: UIView, layout: () -> Void, done: () -> Void) {
         let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(origin: .zero, size: size)
         window.rootViewController = UIHostingController(rootView: view)
-        window.isHidden = false
+        if makeKey { window.makeKeyAndVisible() } else { window.isHidden = false }
         return (window, { window.layoutIfNeeded() }, {
             window.isHidden = true
             window.rootViewController = nil
+            if makeKey { previous?.makeKey() }
         })
     }
 
@@ -145,7 +148,15 @@ struct PadMultitrackTests {
     #endif
 
     #if os(iOS)
-    @Test(.timeLimit(.minutes(1))) func resumedPlaybackRestartsTheTransportAndPlayhead() async throws {
+    private func chapterTitleField(in view: UIView) -> UITextField? {
+        if let field = view as? UITextField, field.text == "Original" { return field }
+        for child in view.subviews {
+            if let field = chapterTitleField(in: child) { return field }
+        }
+        return nil
+    }
+
+    @Test(.timeLimit(.minutes(1))) func focusedChapterTitleIsSavedBeforeWorkspaceClose() async throws {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -153,11 +164,85 @@ struct PadMultitrackTests {
         let workspace = Workspace()
         let model = try await openTracks(in: workspace, folder: folder)
         defer { workspace.closeMultitrack(confirm: false) }
+        model.reviewsFolder = folder.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = true
+        model.addChapterAtPlayhead()
+        let first = try #require(model.selectedChapterID)
+        model.renameChapter(first, to: "Original")
+
+        let root = EditListView(model: model).environment(ChapterArtModel.shared)
+        let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820), makeKey: true)
+        defer { shown.done() }
+        for _ in 0..<40 where chapterTitleField(in: shown.root) == nil {
+            try await Task.sleep(for: .milliseconds(50))
+            shown.layout()
+        }
+        let field = try #require(chapterTitleField(in: shown.root))
+        try #require(field.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(100))
+        try #require(field.isFirstResponder)
+        field.selectAll(nil)
+        field.insertText("Revised title")
+        field.sendActions(for: .editingChanged)
+        try #require(field.text == "Revised title")
+        try #require(field.isFirstResponder)
+        try #require(model.selectedChapter?.title == "Original")
+
+        workspace.closeMultitrack(confirm: false)
+        #expect(workspace.multitrack == nil)
+        let log = try #require(model.reviewLogURL)
+        let saved = try ReviewLog.read(log)
+        let chapter = try #require(saved.restoredChapters().first { $0.id == first })
+        #expect(chapter.title == "Revised title")
+        #expect(chapter.titleSource == "typed")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func leaveEpisodeStopsWhenTheEditCannotClose(rendering: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = CastSnipApp()
+        let model = try await openTracks(in: app.workspace, folder: folder)
+        app.podcastAudioFile.podcast.title = "Still open"
+        if rendering {
+            model.status = .busy("Rendering…")
+        } else {
+            model.reviewsFolder = folder.appendingPathComponent("not-a-folder")
+            try Data("x".utf8).write(to: model.reviewsFolder)
+            model.savesReviews = true
+            model.addChapterAtPlayhead()
+        }
+        app.leaveEpisode(then: .close)
+        let expectedNotice = rendering ? "Export in progress" : "This edit couldn't be saved"
+        if let notice = DialogCenter.shared.current, notice.title == expectedNotice {
+            DialogCenter.shared.dismiss(notice.id)
+        }
+        #expect(app.workspace.multitrack === model)
+        #expect(app.podcastAudioFile.podcast.title == "Still open")
+        model.reviewsFolder = folder.appendingPathComponent("Reviews", isDirectory: true)
+        model.status = .ready
+        app.leaveEpisode(then: .close)
+        #expect(app.workspace.multitrack == nil)
+        #expect(app.podcastAudioFile.podcast.title != "Still open")
+    }
+
+    private func withPlayback(
+        duration: Double = 2,
+        _ test: @MainActor (Workspace, MultitrackEditorModel, EditPlayer, @Sendable (Bool) -> Void) async throws -> Void
+    ) async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: duration)
+        defer { workspace.closeMultitrack(confirm: false) }
         let player = try #require(model.player)
         player.setPlaybackRequestObserver { _ in }
         model.playsAudio = true
 
-        let root = ContentView().environment(AudioFile()).environment(workspace)
+        let root = ContentView().environment(AudioFile()).environment(workspace).environment(ChapterArtModel.shared)
         let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820))
         defer { shown.done() }
         for _ in 0..<20 where player.playbackChanged == nil {
@@ -165,26 +250,210 @@ struct PadMultitrackTests {
             try await Task.sleep(for: .milliseconds(100))
         }
         let playbackChanged = try #require(player.playbackChanged)
+        try await test(workspace, model, player, playbackChanged)
+    }
 
-        model.play(from: 0)
-        try #require(model.isPlaying)
-        player.pause()
-        playbackChanged(false)
+    private func waitForTransportStop(_ model: MultitrackEditorModel) async throws {
         for _ in 0..<20 where model.isPlaying {
             try await Task.sleep(for: .milliseconds(50))
         }
         try #require(!model.isPlaying)
+    }
+
+    private func checkOrdinaryResume(_ model: MultitrackEditorModel, player: EditPlayer,
+                                     playbackChanged: @Sendable (Bool) -> Void) async throws {
+        try #require(model.isPlaying && player.isPlaying)
+        player.pause()
+        playbackChanged(false)
+        try await waitForTransportStop(model)
 
         // Simulate the player having resumed and advanced before it notifies the editor.
         try player.play(from: model.frame(1))
         playbackChanged(true)
-        for _ in 0..<20 where model.playhead < 1 {
+        for _ in 0..<20 where !model.isPlaying || model.playhead != 1 {
             try await Task.sleep(for: .milliseconds(50))
         }
+        #expect(player.isPlaying)
         #expect(model.isPlaying)
         #expect(model.playhead == 1)
+        #expect(!model.previewingPlan)
         model.togglePlay()
         #expect(!player.isPlaying)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func resumedPlaybackRestartsTheTransportAndPlayhead() async throws {
+        try await withPlayback { _, model, player, playbackChanged in
+            model.play(from: 0)
+            try await checkOrdinaryResume(model, player: player, playbackChanged: playbackChanged)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func closedEditCannotResumeAfterAnInterruption() async throws {
+        try await withPlayback { workspace, model, player, playbackChanged in
+            model.play(from: 0)
+            try #require(model.isPlaying && player.isPlaying)
+            player.pause()
+            playbackChanged(false)
+            workspace.closeMultitrack(confirm: false)
+            try #require(workspace.multitrack == nil)
+            try #require(model.isClosed)
+
+            try player.play(from: model.frame(1))
+            playbackChanged(true)
+            #expect(!player.isPlaying)
+            #expect(!model.isPlaying)
+            #expect(workspace.multitrack == nil)
+            #expect(model.isClosed)
+        }
+    }
+
+    private func addUncheckedTimeCut(to model: MultitrackEditorModel) throws -> ReviewEdit {
+        let edit = ReviewEdit(kind: .contentTrim, scope: .both,
+                              startFrame: model.frame(4), endFrame: model.frame(12),
+                              fadeFrames: 0, isEnabled: false)
+        var plan = try #require(model.plan)
+        plan.edits.append(edit)
+        model.editsChanged(plan, actionName: "Add Time Cut")
+        return edit
+    }
+
+    @Test(.timeLimit(.minutes(1))) func unstartedAcrossTheCutRevokesOrdinaryResume() async throws {
+        try await withPlayback(duration: 16) { _, model, player, playbackChanged in
+            let edit = try addUncheckedTimeCut(to: model)
+            model.play(from: 0)
+            try #require(model.allowsInterruptionResume && player.isPlaying)
+            player.pause()
+            playbackChanged(false)
+
+            // Observe permission as the preview loads, then exercise cleanup without a successful start.
+            let permissionAtInstall = OSAllocatedUnfairLock(initialState: Bool?.none)
+            player.setPlanUpdateObserver { [weak model] plan in
+                if plan.edits.first(where: { $0.id == edit.id })?.isEnabled == true {
+                    let allowed = model?.allowsInterruptionResume
+                    permissionAtInstall.withLock { $0 = allowed }
+                }
+            }
+            model.playsAudio = false
+            model.auditionAcrossCut(edit.id)
+            let pending = try #require(model.acrossCutTask)
+            await pending.value
+            model.playsAudio = true
+            #expect(permissionAtInstall.withLock { $0 } == false)
+            #expect(!model.previewingPlan)
+            #expect(!model.allowsInterruptionResume)
+            let committed = try #require(model.plan)
+            player.seek(to: committed.totalFrames)
+            #expect(player.outputPosition == committed.outputFrames)
+
+            // Simulate the engine resuming with the preview's shorter range on the restored plan.
+            try player.play(fromOutput: model.frame(1), untilOutput: model.frame(7))
+            playbackChanged(true)
+            #expect(!player.isPlaying)
+            #expect(!model.isPlaying)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func ordinaryPlaybackReplacingAcrossTheCutCanResume(fromChapter: Bool) async throws {
+        try await withPlayback(duration: 16) { _, model, player, playbackChanged in
+            let edit = try addUncheckedTimeCut(to: model)
+            model.auditionAcrossCut(edit.id)
+            let pending = try #require(model.acrossCutTask)
+            await pending.value
+            try #require(model.previewingPlan && model.isPlaying && player.isPlaying)
+
+            let request = OSAllocatedUnfairLock(initialState: EditPlayer.PlaybackRequest?.none)
+            player.setPlaybackRequestObserver { next in request.withLock { $0 = next } }
+            if fromChapter {
+                model.addChapterAtPlayhead()
+                let id = try #require(model.selectedChapterID)
+                model.playFromChapter(id)
+            } else {
+                model.play(from: 0)
+            }
+            let ordinary = try #require(request.withLock { $0 })
+            #expect(ordinary.endFrame == nil)
+            #expect(ordinary.plan?.edits.first { $0.id == edit.id }?.isEnabled == false)
+            #expect(ordinary.plan?.segments == model.plan?.segments)
+            #expect(!model.previewingPlan)
+            try await checkOrdinaryResume(model, player: player, playbackChanged: playbackChanged)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func interruptedAcrossTheCutStaysStopped(timerObservedStop: Bool) async throws {
+        try await withPlayback(duration: 16) { _, model, player, playbackChanged in
+            let edit = try addUncheckedTimeCut(to: model)
+            let committed = try #require(model.plan)
+            let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+            player.setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+
+            model.auditionAcrossCut(edit.id)
+            let pending = try #require(model.acrossCutTask)
+            await pending.value
+            try #require(model.previewingPlan && model.isPlaying && player.isPlaying)
+            let preview = try #require(requests.withLock { $0.first })
+            try #require(preview.plan?.edits.first { $0.id == edit.id }?.isEnabled == true)
+            try #require(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == false)
+            let end = try #require(preview.endFrame)
+            let committedEnd = committed.sourceFrame(ofOutput: end)
+            try #require(edit.startFrame < committedEnd && committedEnd < edit.endFrame)
+            try #require(player.position < edit.startFrame)
+
+            player.pause()
+            playbackChanged(false)
+            if timerObservedStop {
+                try await waitForTransportStop(model)
+                try #require(!model.previewingPlan)
+            }
+            try player.play(fromOutput: preview.startFrame, untilOutput: end)
+            playbackChanged(true)
+            #expect(!player.isPlaying)
+            try await waitForTransportStop(model)
+            #expect(!model.isPlaying)
+            #expect(!model.previewingPlan)
+            #expect(model.acrossCutTask == nil)
+            #expect(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == false)
+            #expect(model.plan?.tightenCuts == committed.tightenCuts)
+            player.seek(to: committed.totalFrames)
+            #expect(player.outputPosition == committed.outputFrames)
+            #expect(requests.withLock { $0.count } == 2)
+
+            model.play(from: 0)
+            try #require(requests.withLock { $0.count } == 3)
+            let ordinary = try #require(requests.withLock { $0.last })
+            #expect(ordinary.plan?.segments == committed.segments)
+            #expect(ordinary.plan?.edits.first { $0.id == edit.id }?.isEnabled == false)
+            #expect(ordinary.endFrame == nil)
+            try await checkOrdinaryResume(model, player: player, playbackChanged: playbackChanged)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func replacedPlayerCannotResumeAfterAnInterruption() async throws {
+        try await withPlayback { _, model, player, playbackChanged in
+            model.play(from: 0)
+            try #require(model.isPlaying && player.isPlaying)
+            player.pause()
+            playbackChanged(false)
+
+            model.importTracks(model.trackURLs, restore: false)
+            for _ in 0..<200 where model.status != .ready { try await Task.sleep(for: .milliseconds(50)) }
+            let replacement = try #require(model.player)
+            try #require(replacement !== player)
+            replacement.setPlaybackRequestObserver { _ in }
+            model.play(from: 0)
+            try #require(model.isPlaying && replacement.isPlaying)
+
+            try player.play(from: model.frame(1))
+            playbackChanged(true)
+            for _ in 0..<20 where player.isPlaying {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            #expect(!player.isPlaying)
+            #expect(replacement.isPlaying)
+            #expect(model.isPlaying)
+            #expect(model.player === replacement)
+        }
     }
 
     @Test func hostTracksHintNamesBothTracksAndSaysASavedEditContinues() {
@@ -373,6 +642,43 @@ struct EditorCloseTests {
         #expect(model.isClosed)
         #expect(FileManager.default.fileExists(atPath: log.path))
     }
+
+    #if os(iOS)
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func pendingTitleSurvivesClosingDuringAPass(retry: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, log) = try await loadedModel(dir, detaches: true)
+        defer { model.savesReviews = false }
+        model.addChapterAtPlayhead()
+        let id = try #require(model.selectedChapterID)
+        model.renameChapter(id, to: "Original")
+        model.pendingChapterTitle = (id, "  Revised title  ")
+        let gap = Gap(atFrame: model.frame(5), lengthFrames: model.frame(2))
+        let pass = runHeldPass(model, adding: gap)
+        defer { pass.release.finish() }
+        try #require(model.isBusy)
+
+        if retry {
+            let folder = model.reviewsFolder
+            model.reviewsFolder = dir.appendingPathComponent("not-a-folder")
+            try Data("x".utf8).write(to: model.reviewsFolder)
+            try #require(!model.close())
+            #expect(model.pendingChapterTitle?.id == id)
+            #expect(model.selectedChapter?.title == "Original")
+            model.reviewsFolder = folder
+            pass.release.finish()
+            try await waitReady(model)
+            #expect(model.selectedChapter?.title == "Revised title")
+        }
+        try #require(model.close())
+        #expect(model.pendingChapterTitle == nil)
+        if !retry { #expect(model.selectedChapter?.title == "Original") }
+        let saved = try ReviewLog.read(log)
+        #expect(saved.restoredChapters().first { $0.id == id }?.title == "Revised title")
+        #expect(saved.gaps == (retry ? [gap] : []))
+    }
+    #endif
 
     @Test(.timeLimit(.minutes(1))) func anImportThatFinishesAfterADetachingCloseIsDropped() async throws {
         let dir = try tempDir()

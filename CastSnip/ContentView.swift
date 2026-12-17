@@ -61,21 +61,12 @@ struct ContentView: View {
                                  windowWidth: hostWindowWidth(),
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
-            #else
+            #elseif os(iOS)
             MultitrackEditorView(model: multitrack, windowWidth: 0,
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack(confirm: false) })
             .onChange(of: multitrack.player.map(ObjectIdentifier.init), initial: true) {
-                guard let player = multitrack.player else { return }
-                player.playbackChanged = { [weak workspace, weak multitrack, weak player] playing in
-                    guard playing else { return }
-                    Task { @MainActor in
-                        guard let multitrack, workspace?.multitrack === multitrack,
-                              let player, multitrack.player === player, player.isPlaying,
-                              !multitrack.isPlaying else { return }
-                        multitrack.playbackDidStart(audition: nil)
-                    }
-                }
+                workspace.observePlayback(of: multitrack)
             }
             #endif
         } else if podcastAudioFile.isLoading {

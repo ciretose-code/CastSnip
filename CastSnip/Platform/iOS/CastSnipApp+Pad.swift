@@ -89,7 +89,8 @@ extension CastSnipApp {
     /// Leave the open episode, then open another file or close: edits on the app's own MP3
     /// copy are saved first (as on going to the background); others ask Save / Don't Save.
     func leaveEpisode(then action: PendingDocumentAction) {
-        if workspace.multitrack != nil { workspace.closeMultitrack(confirm: false) }
+        workspace.closeMultitrack(confirm: false)
+        guard workspace.multitrack == nil else { return }
         var steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
         while !steps.isEmpty {
             switch steps.removeFirst() {
@@ -119,6 +120,7 @@ extension CastSnipApp {
         let path = url.standardizedFileURL.path
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL.path
         return path.hasPrefix(docs + "/") || path.hasPrefix(Bundle.main.bundleURL.standardizedFileURL.path + "/")
+            || path.hasPrefix(MixCache.directory.standardizedFileURL.path + "/")
     }
 
     // MARK: Lifecycle
