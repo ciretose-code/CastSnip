@@ -89,7 +89,8 @@ extension CastSnipApp {
     /// Leave the open episode, then open another file or close: edits on the app's own MP3
     /// copy are saved first (as on going to the background); others ask Save / Don't Save.
     func leaveEpisode(then action: PendingDocumentAction) {
-        if workspace.multitrack != nil { workspace.closeMultitrack(confirm: false) }
+        workspace.closeMultitrack(confirm: false)
+        guard workspace.multitrack == nil else { return }
         var steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
         while !steps.isEmpty {
             switch steps.removeFirst() {
@@ -119,6 +120,7 @@ extension CastSnipApp {
         let path = url.standardizedFileURL.path
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL.path
         return path.hasPrefix(docs + "/") || path.hasPrefix(Bundle.main.bundleURL.standardizedFileURL.path + "/")
+            || path.hasPrefix(MixCache.directory.standardizedFileURL.path + "/")
     }
 
     // MARK: Lifecycle
@@ -195,7 +197,12 @@ extension CastSnipApp {
     /// Save writes tags into an MP3 after the long-silence check. A Save before leaving
     /// waits for a tagged MP3 if the episode needs encoding first.
     func padSave(done: ((Bool) -> Void)? = nil) {
-        if let multitrack = workspace.multitrack { multitrack.saveNow(); done?(true); return }
+        if let multitrack = workspace.multitrack {
+            // Ordinary Save targets the review. The leave alert is asking about the episode behind it.
+            guard let done else { multitrack.saveNow(); return }
+            workspace.closeMultitrack(confirm: false)
+            guard workspace.multitrack == nil else { done(false); return }
+        }
         guard let url = fileURL ?? podcastAudioFile.podcast.url else { done?(false); return }
         guard podcastAudioFile.canSaveInPlace(to: url) else {
             showEncodeOptions(for: url, onSave: done)

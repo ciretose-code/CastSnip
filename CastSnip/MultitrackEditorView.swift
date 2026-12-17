@@ -163,6 +163,9 @@ struct MultitrackEditorView: View {
             }
             .help(model.isPlaying ? "Pause (Space)" : "Play the edited result from the playhead (Space)")
             .disabled(model.plan == nil || model.autoEditRun != nil || model.chapterFindRun != nil)
+            #if os(iOS)
+            .keyboardShortcut(.space, modifiers: [])   // on the Mac the key monitor handles Space
+            #endif
         }
         ToolbarItemGroup {
             Button { model.autoEditAll() } label: { Label("Auto Edit", systemImage: "wand.and.stars") }
@@ -1527,8 +1530,16 @@ private struct ChapterPanel: View {
                     .help(mark.isDetected ? "Remove (kept as a rejected suggestion)" : "Remove this chapter")
                     .disabled(model.isBusy)
             }
+            #if os(iOS)
+            let titleText = Binding<String>(get: { draft }, set: { text in
+                draft = text
+                model.pendingChapterTitle = (mark.id, text)
+            })
+            #else
+            let titleText = $draft
+            #endif
             // the model's keywords are only a hint, shown as placeholder text
-            TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: $draft)
+            TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: titleText)
                 .textFieldStyle(.roundedBorder)
                 .focused($titleFocused)
                 .onSubmit(commit)
@@ -1539,7 +1550,12 @@ private struct ChapterPanel: View {
                 Label(untitledNote, systemImage: "exclamationmark.circle")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
-            ChapterNotesSection(mark: mark, model: model, onApply: { draft = $0 })
+            ChapterNotesSection(mark: mark, model: model, onApply: {
+                draft = $0
+                #if os(iOS)
+                if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
+                #endif
+            })
             ChapterArtEditorSection(mark: mark, model: model, title: draft)
                 .disabled(model.isBusy)
             HStack {
@@ -1575,7 +1591,15 @@ private struct ChapterPanel: View {
         }
         .controlSize(.small)
         .padding(8)
-        .onAppear { draft = mark.title }
+        .onAppear {
+            #if os(iOS)
+            if let pending = model.pendingChapterTitle, pending.id == mark.id {
+                draft = pending.text
+                return
+            }
+            #endif
+            draft = mark.title
+        }
         .onDisappear(perform: commit)
     }
 
@@ -1593,6 +1617,10 @@ private struct ChapterPanel: View {
     }
 
     private func commit() {
+        #if os(iOS)
+        guard !model.isClosed, !model.isBusy else { return }
+        if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
+        #endif
         if draft.trimmingCharacters(in: .whitespacesAndNewlines) != mark.title { model.renameChapter(mark.id, to: draft) }
     }
 }

@@ -148,6 +148,54 @@ struct LaneInteractionTests {
         #expect(model.playhead == 10, "selecting room leaves the playhead where it was")
     }
 
+    @Test(.timeLimit(.minutes(1))) func tapInsideAnEditKeepsTheView() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        model.selectedEditID = nil
+        let lanes = controller(model)
+        // 5-15 s at 100 pt a second: the edit's start and lead-in are off the left edge.
+        model.viewStart = 5
+        model.viewDuration = 10
+
+        lanes.tap(at: CGPoint(x: 50, y: 50), count: 1)   // 5.5 s on track A
+
+        #expect(model.selectedEditID == mute.id)
+        #expect(model.viewStart == 5, "a tap on an edit keeps the timeline where it was")
+        #expect(model.viewDuration == 10)
+        #expect(model.playhead == 5.5)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func tapOnASilenceMuteSelectsItOnItsTrack() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let silence = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(10), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [silence]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        let lanes = controller(model)
+
+        // Same time on track B: the mute is on track A only.
+        lanes.tap(at: CGPoint(x: 450, y: 150), count: 1)   // 9 s
+        #expect(model.selectedSilence == nil)
+        #expect(model.playhead == 9)
+
+        lanes.tap(at: CGPoint(x: 450, y: 50), count: 1)    // 9 s on track A
+        #expect(model.selectedSilence == .init(track: 0, startFrame: silence.startFrame, endFrame: silence.endFrame))
+        #expect(model.selectedSilenceMute == silence)
+        #expect(model.selectedEditID == nil)
+        #expect(model.playhead == 9)
+
+        // Nothing at 15 s: the mute is no longer selected.
+        lanes.tap(at: CGPoint(x: 750, y: 50), count: 1)
+        #expect(model.selectedSilence == nil)
+        #expect(model.playhead == 15)
+    }
+
     @Test(.timeLimit(.minutes(1))) func chapterHitFindsTheFlagInTheRulerAndTheLineWithinReach() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -255,6 +303,64 @@ struct LaneInteractionTests {
         let past = CGPoint(x: 220, y: 50)   // 12 pt past the end
         #expect(controller(model, reach: .touch).grab(at: past) == .handle(id: mute.id, isStart: false))
         #expect(controller(model).grab(at: past) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func silenceEdgeDragTrimsTheSelectedMuteAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var plan = try #require(model.plan)
+        let silence = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(10), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [silence]
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Remove Silence")
+        undo.endUndoGrouping()
+        model.rangeSelection = nil
+
+        let lanes = controller(model)
+        let endEdge = CGPoint(x: 500, y: 50)   // 10 s on track A
+        #expect(lanes.grab(at: endEdge) == nil, "an unselected mute has no edges to drag")
+        model.selectedSilence = .init(track: 0, startFrame: silence.startFrame, endFrame: silence.endFrame)
+        #expect(lanes.grab(at: CGPoint(x: 398, y: 50)) == .silence(isStart: true))
+        #expect(lanes.grab(at: CGPoint(x: 504, y: 50)) == .silence(isStart: false))
+        #expect(lanes.grab(at: CGPoint(x: 500, y: 150)) == nil, "the edges are on the mute's own track")
+
+        lanes.begin(at: endEdge, bothTracks: false)
+        lanes.move(to: CGPoint(x: 550, y: 50))
+        lanes.move(to: CGPoint(x: 600, y: 50))
+        undo.beginUndoGrouping()
+        lanes.end(at: CGPoint(x: 600, y: 50), count: 1)
+        undo.endUndoGrouping()
+
+        let trimmed = try #require(model.plan?.silenceMutes.first)
+        #expect(trimmed.startFrame == silence.startFrame)
+        #expect(abs(trimmed.endFrame - model.frame(12)) <= 1)
+        #expect(model.selectedSilenceMute == trimmed, "the mute stays selected at its new edges")
+        #expect(model.rangeSelection == nil, "the press did not start a selection")
+        #expect(undo.undoActionName == "Adjust Silence")
+
+        undo.undo()
+        #expect(model.plan?.silenceMutes == [silence])
+        #expect(undo.undoActionName == "Remove Silence", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func touchReachTakesTheNearerSilenceEdgeAndTheMouseTheStartEdge() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let silence = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(8.16), fadeFrames: 0, kind: "silence")   // 400 to 408 pt
+        plan.silenceMutes = [silence]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        model.rangeSelection = nil
+        model.selectedSilence = .init(track: 0, startFrame: silence.startFrame, endFrame: silence.endFrame)
+
+        let p = CGPoint(x: 405, y: 50)   // 5 pt from the start, 3 from the end
+        #expect(controller(model).grab(at: p) == .silence(isStart: true))
+        #expect(controller(model, reach: .touch).grab(at: p) == .silence(isStart: false))
     }
 
     @Test(.timeLimit(.minutes(1))) func chapterDragMovesItAndATapSelectsItWithoutMoving() async throws {
