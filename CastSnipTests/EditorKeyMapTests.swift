@@ -271,6 +271,19 @@ struct EditorKeyMapTests {
         }
     }
 
+    @Test func padMultitrackHandlesCommandZeroToFit() {
+        let fit = PadEditorKeys.stroke(key: "0", characters: "0", modifiers: .command)
+        #expect(!PadEditorKeys.menuOwns(fit))
+        #expect(PadEditorKeys.action(for: fit, overlayShowing: false, overlayWorking: false,
+                                     textInputFocused: false) == .zoomToFit)
+        #expect(PadEditorKeys.action(for: fit, overlayShowing: false, overlayWorking: false,
+                                     textInputFocused: true) == nil)
+        for working in [false, true] {
+            #expect(PadEditorKeys.action(for: fit, overlayShowing: true, overlayWorking: working,
+                                         textInputFocused: false) == nil)
+        }
+    }
+
     @Test func padZoomsOutOnlyForPlainMinus() {
         let rows: [(String, EventModifiers, EditorKeyAction?)] = [
             ("-", [], .zoom(0.5)), ("-", .shift, nil), ("_", .shift, nil),
@@ -323,9 +336,9 @@ struct EditorKeyMapTests {
         #expect(padAction(stroke(.space, " ")) == nil)
         #expect(padAction(stroke(.space, " ", shift: true)) == nil)
         #expect(padAction(stroke(.space, " "), overlay: true) == nil)
-        // The menus own these ⌘ strokes, ⌘N and ⌘0 included.
+        // The menus own these ⌘ strokes.
         let menu: [(String, EditorKeyStroke)] = [
-            ("⌘N", stroke(nil, "n", cmd: true)), ("⌘0", stroke(nil, "0", cmd: true)),
+            ("⌘N", stroke(nil, "n", cmd: true)),
             ("⌘=", stroke(nil, "=", cmd: true)), ("⌘−", stroke(nil, "-", cmd: true)),
             ("⌘S", stroke(nil, "s", cmd: true)), ("⌘W", stroke(nil, "w", cmd: true)),
             ("⌥⌘I", stroke(nil, "ˆ", ignoring: "i", cmd: true, opt: true)),

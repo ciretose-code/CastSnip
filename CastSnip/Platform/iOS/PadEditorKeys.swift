@@ -89,11 +89,12 @@ struct PadEditorKeys: ViewModifier {
                                control: modifiers.contains(.control), shift: shift)
     }
 
-    /// ⌘ strokes the menus own: Add Chapter (⌘N), Zoom to Fit, In and Out (⌘0, ⌘=, ⌘−), Save (⌘S),
+    /// ⌘ strokes the menus own: Add Chapter (⌘N), Zoom In and Out (⌘=, ⌘−), Save (⌘S),
     /// Close (⌘W), Show/Hide Inspector (⌥⌘I), Attach Episode Notes (⌥⌘A), New Multitrack Edit (⇧⌘N)
-    /// and Back to Multitrack Edit (⇧⌘E).
+    /// and Back to Multitrack Edit (⇧⌘E). EditorKeyMap handles ⌘0 because the multitrack
+    /// editor leaves the Zoom to Fit menu item disabled.
     private static let menuStrokes: [(character: String, option: Bool, shift: Bool)] = [
-        ("n", false, false), ("0", false, false), ("=", false, false), ("-", false, false),
+        ("n", false, false), ("=", false, false), ("-", false, false),
         ("s", false, false), ("w", false, false), ("i", true, false), ("a", true, false),
         ("n", false, true), ("e", false, true),
     ]
