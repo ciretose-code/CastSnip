@@ -8,11 +8,12 @@
 import Foundation
 import SwiftUI
 import Testing
-import AutoEditKit
 #if os(macOS)
 import AppKit
+import AutoEditKit
 #else
 import UIKit
+@_spi(Testing) import AutoEditKit
 #endif
 @testable import CastSnip
 
@@ -49,15 +50,148 @@ struct PadMultitrackTests {
     }
     #endif
 
-    #if os(iOS)
-    @Test func exportActionsSayTheyComeLater() {
-        let model = MultitrackEditorModel()
-        let view = editor(model)
-        for action in EditorExportAction.allCases {
-            model.lastAction = nil
-            view.padPerform(action)
-            #expect(model.lastAction == "Mix & Finish comes to iPad in a later build.")
+    @Test func editHostTracksNeedsExactlyTwoFiles() {
+        #expect(!PadNavigation.canEditHostTracks(selectedCount: 0))
+        #expect(!PadNavigation.canEditHostTracks(selectedCount: 1))
+        #expect(PadNavigation.canEditHostTracks(selectedCount: 2))
+        #expect(!PadNavigation.canEditHostTracks(selectedCount: 3))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func contentViewShowsTheEditorForAnOpenEdit() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        try #require(model.plan != nil)
+
+        let root = ContentView().environment(AudioFile()).environment(workspace)
+        let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820))
+        defer { shown.done() }
+        // The header's Speed picker.
+        let speed = ["1×", "1.25×", "1.5×"]
+        var titles: [[String]] = []
+        for _ in 0..<20 where !titles.contains(speed) {
+            try await Task.sleep(for: .milliseconds(100))
+            shown.layout()
+            titles = segmentTitles(in: shown.root)
         }
+        #expect(titles.contains(speed))
+        #expect(workspace.multitrack === model)
+    }
+
+    /// Two 2 s tone tracks opened through the workspace. Nothing is saved, transcribed or played.
+    private func openTracks(in workspace: Workspace, folder: URL) async throws -> MultitrackEditorModel {
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 2)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = folder.appendingPathComponent("a.wav"), b = folder.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
+        // `restore: false`: never ask about (or set aside) a saved edit.
+        workspace.openHostTracks([a, b], restore: false)
+        let model = try #require(workspace.multitrack)
+        // Set before the import's completion can run on the main actor.
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        for _ in 0..<200 where model.status != .ready {
+            if case .failed(let message) = model.status { Issue.record("import failed: \(message)"); break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(model.status == .ready)
+        return model
+    }
+
+    #if os(macOS)
+    /// Puts the view in an offscreen window. `done` releases it.
+    private func showInWindow<V: View>(_ view: V, size: CGSize) throws -> (root: NSView, layout: () -> Void, done: () -> Void) {
+        let host = NSHostingController(rootView: view)
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentViewController = host
+        window.setContentSize(size)
+        return (host.view, { host.view.layoutSubtreeIfNeeded() }, { window.contentViewController = nil })
+    }
+
+    private func segmentTitles(in view: NSView) -> [[String]] {
+        var found = view.subviews.flatMap { segmentTitles(in: $0) }
+        if let control = view as? NSSegmentedControl {
+            found.append((0..<control.segmentCount).map { control.label(forSegment: $0) ?? "" })
+        }
+        return found
+    }
+    #else
+    /// Puts the view in a window on the test host's scene. `done` removes it.
+    private func showInWindow<V: View>(_ view: V, size: CGSize) throws -> (root: UIView, layout: () -> Void, done: () -> Void) {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.isHidden = false
+        return (window, { window.layoutIfNeeded() }, {
+            window.isHidden = true
+            window.rootViewController = nil
+        })
+    }
+
+    private func segmentTitles(in view: UIView) -> [[String]] {
+        var found = view.subviews.flatMap { segmentTitles(in: $0) }
+        if let control = view as? UISegmentedControl {
+            found.append((0..<control.numberOfSegments).map { control.titleForSegment(at: $0) ?? "" })
+        }
+        return found
+    }
+    #endif
+
+    #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func resumedPlaybackRestartsTheTransportAndPlayhead() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let player = try #require(model.player)
+        player.setPlaybackRequestObserver { _ in }
+        model.playsAudio = true
+
+        let root = ContentView().environment(AudioFile()).environment(workspace)
+        let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820))
+        defer { shown.done() }
+        for _ in 0..<20 where player.playbackChanged == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let playbackChanged = try #require(player.playbackChanged)
+
+        model.play(from: 0)
+        try #require(model.isPlaying)
+        player.pause()
+        playbackChanged(false)
+        for _ in 0..<20 where model.isPlaying {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(!model.isPlaying)
+
+        // Simulate the player having resumed and advanced before it notifies the editor.
+        try player.play(from: model.frame(1))
+        playbackChanged(true)
+        for _ in 0..<20 where model.playhead < 1 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(model.isPlaying)
+        #expect(model.playhead == 1)
+        model.togglePlay()
+        #expect(!player.isPlaying)
+    }
+
+    @Test func hostTracksHintNamesBothTracksAndSaysASavedEditContinues() {
+        let a = URL(fileURLWithPath: "/tmp/a.wav"), b = URL(fileURLWithPath: "/tmp/b.wav")
+        let hint = ImportedListView.hostTracksHint([b, a])
+        #expect(hint == "Host tracks: a.wav (A), b.wav (B). A saved edit of these tracks continues where you left off.")
+        #expect(!hint.contains("comes later"))
     }
     #endif
 }

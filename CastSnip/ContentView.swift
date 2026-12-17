@@ -62,12 +62,20 @@ struct ContentView: View {
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
             #else
-            ContentUnavailableView {
-                Label("Multitrack editing comes to iPad later", systemImage: "waveform.badge.plus")
-            } description: {
-                Text(multitrack.trackURLs.map(\.lastPathComponent).joined(separator: " + "))
-            } actions: {
-                Button("Close") { workspace.closeMultitrack(confirm: false) }
+            MultitrackEditorView(model: multitrack, windowWidth: 0,
+                                 openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
+                                 close: { workspace.closeMultitrack(confirm: false) })
+            .onChange(of: multitrack.player.map(ObjectIdentifier.init), initial: true) {
+                guard let player = multitrack.player else { return }
+                player.playbackChanged = { [weak workspace, weak multitrack, weak player] playing in
+                    guard playing else { return }
+                    Task { @MainActor in
+                        guard let multitrack, workspace?.multitrack === multitrack,
+                              let player, multitrack.player === player, player.isPlaying,
+                              !multitrack.isPlaying else { return }
+                        multitrack.playbackDidStart(audition: nil)
+                    }
+                }
             }
             #endif
         } else if podcastAudioFile.isLoading {
