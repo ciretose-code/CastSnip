@@ -44,7 +44,11 @@ final class LaneTouchSurface: UIView {
         override func reset() { super.reset(); hit = nil }
     }
 
-    private enum Touch { case idle, pending(CGPoint, LaneInteractionController.Grab), dragging(Double), panning(CGFloat) }
+    /// A pending grab keeps the silence mute selected when the finger landed because a silence grab names only an edge.
+    private enum Touch {
+        case idle, pending(CGPoint, LaneInteractionController.Grab, MultitrackEditorModel.SilenceSelection?)
+        case dragging(Double), panning(CGFloat)
+    }
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
     private let drag = UIPanGestureRecognizer()
@@ -108,16 +112,22 @@ final class LaneTouchSurface: UIView {
         case .clip(let id, _): return id == lanes.model.selectedMoveID ? grab : nil
         }
     }
-    func touchBegan(at p: CGPoint) { touch = dragTarget(at: p).map { Touch.pending(p, $0) } ?? .panning(p.x) }
+    func touchBegan(at p: CGPoint) {
+        touch = dragTarget(at: p).map { Touch.pending(p, $0, lanes?.model.selectedSilence) } ?? .panning(p.x)
+    }
     /// The finger moved to `p`. A drag begins only past the slop, and only on what the finger landed on.
     func touchMoved(to p: CGPoint) {
         guard let lanes else { return }
         let t = lanes.time(p.x)
         switch touch {
-        case .pending(let start, let landed):
+        case .pending(let start, let landed, let silence):
             guard abs(p.x - start.x) > lanes.reach.slop else { return }
             guard sameTarget(landed, dragTarget(at: start)) else { touch = .idle; return }
+            // A silence edge belongs to the mute that was selected when the finger landed.
+            if case .silence = landed, lanes.model.selectedSilence != silence { touch = .idle; return }
             lanes.begin(at: start, bothTracks: false)
+            // Commit the drag where it is before a pass or export starts. Finger drags ignore the cancel point.
+            lanes.model.endTouchDrag = { [weak self] in self?.touchCancelled(at: .zero) }
         case .dragging(let last):
             guard t != last else { return }   // the display time the last move used: nothing new to apply
         case .panning(let x):
@@ -140,10 +150,12 @@ final class LaneTouchSurface: UIView {
         touchMoved(to: p)
         if case .dragging = touch { lanes?.end(at: p, count: 1) }
         touch = .idle
+        lanes?.model.endTouchDrag = nil
     }
     func touchCancelled(at p: CGPoint) {
         if case .dragging = touch { lanes?.cancel(at: p) }
         touch = .idle
+        lanes?.model.endTouchDrag = nil
     }
     /// A trackpad or mouse-wheel scroll of `d` points pans along its larger axis, as on the Mac.
     func scrolled(by d: CGPoint) { pan(byPoints: abs(d.x) > abs(d.y) ? d.x : d.y) }

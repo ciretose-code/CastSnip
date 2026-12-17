@@ -3,7 +3,7 @@
 //  CastSnipTests
 //
 //  Taps, drags and hit-tests on the track lanes, through the shared lane controller.
-//  Nothing is saved, no audio plays and nothing is transcribed.
+//  Tests use temporary files without playing audio or transcribing.
 //
 
 import CoreGraphics
@@ -1239,6 +1239,103 @@ struct LaneInteractionTests {
         #expect(!model.showChapters)
         #expect(model.selectedChapterID == nil)
         #expect(model.playhead == 3, "the tap does nothing else")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPendingSilenceGrabDoesNotResizeAMuteSelectedAfterTheFingerLanded() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        // The mutes on track A span 400–500 pt and 510–520 pt.
+        let first = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(10), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10.2), endFrame: model.frame(10.4), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        model.rangeSelection = nil
+        let before = try #require(model.plan?.silenceMutes)
+        let firstSel = MultitrackEditorModel.SilenceSelection(track: 0, startFrame: first.startFrame, endFrame: first.endFrame)
+        let secondSel = MultitrackEditorModel.SilenceSelection(track: 0, startFrame: second.startFrame, endFrame: second.endFrame)
+        let touch = surface(model)
+        let p = CGPoint(x: 520, y: 50)   // 20 pt past the first mute's end, on the second mute's end
+        model.selectedSilence = firstSel
+        try #require(touch.dragTarget(at: p) == .silence(isStart: false))
+
+        touch.touchBegan(at: p)
+        model.selectedSilence = secondSel
+        try #require(touch.dragTarget(at: p) == .silence(isStart: false), "the same grab for either mute")
+        touch.touchMoved(to: CGPoint(x: 560, y: 50))
+        touch.touchEnded(at: CGPoint(x: 600, y: 50))
+
+        #expect(model.plan?.silenceMutes == before, "neither mute is resized")
+        #expect(model.selectedSilence == secondSel)
+        #expect(model.viewStart == 0 && model.viewDuration == 20, "the finger does nothing")
+    }
+
+    /// A finger drags the end edge of a mute on track A from 6 s to 7 s. `start` runs while the finger is still down.
+    /// The drag must already be committed as its own undo step, and lifting the finger afterwards changes nothing.
+    private func startDuringAFingerDrag(_ dir: URL, _ start: (MultitrackEditorModel) -> Void) async throws {
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        undo.beginUndoGrouping()
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        undo.endUndoGrouping()
+        let mute = try #require(model.selectedEdit)
+
+        let touch = surface(model)
+        touch.touchBegan(at: CGPoint(x: 310, y: 50))   // 10 pt past the end edge at 6 s
+        touch.touchMoved(to: CGPoint(x: 350, y: 50))   // 7 s
+        let live = try #require(model.plan?.edits.first { $0.id == mute.id })
+        try #require(abs(live.endFrame - model.frame(7)) <= 1, "the drag has already resized the edit")
+        try #require(live.decision == mute.decision, "the resize is still in progress")
+        try #require(undo.undoActionName == "Mute Selection", "the drag has not registered undo yet")
+
+        undo.beginUndoGrouping()
+        start(model)
+        undo.endUndoGrouping()
+        #expect(model.isBusy)
+        let kept = try #require(model.plan?.edits.first { $0.id == mute.id })
+        #expect(abs(kept.endFrame - model.frame(7)) <= 1)
+        #expect(kept.decision == .adjusted, "starting the work committed the drag")
+        #expect(undo.undoActionName == "Adjust Edit")
+
+        touch.touchMoved(to: CGPoint(x: 400, y: 50))
+        touch.touchEnded(at: CGPoint(x: 400, y: 50))
+        #expect(model.plan?.edits.first { $0.id == mute.id } == kept, "the drag is over")
+
+        // Any undo step from the work goes in its own group.
+        undo.beginUndoGrouping()
+        defer { undo.endUndoGrouping() }
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        #expect(model.status == .ready)
+        #expect(model.plan?.edits.first { $0.id == mute.id }?.decision == .adjusted, "the committed drag survives completion")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPassStartedDuringAFingerDragKeepsTheDragAsItsOwnUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await startDuringAFingerDrag(dir) { model in
+            model.run("Test pass…", actionName: "Test Pass") { _, plan in
+                try await Task.sleep(nanoseconds: 100_000_000)
+                return plan
+            }
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func findClicksStartedDuringAFingerDragKeepsTheDragAsItsOwnUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await startDuringAFingerDrag(dir) { $0.detectClicks() }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func anExportStartedDuringAFingerDragKeepsTheDragAsItsOwnUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let out = dir.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        try await startDuringAFingerDrag(dir) { $0.export(.twoTracks(directory: out)) { _ in } }
     }
     #endif
 }
