@@ -924,3 +924,48 @@ struct ClickPassEditorTests {
         #expect(last.endFrame == Int64(samples.count))
     }
 }
+
+struct SilenceAdjustmentTests {
+    private func mute() -> Mute {
+        Mute(track: 0, startFrame: 1000, endFrame: 4000, fadeFrames: 480, kind: "silence")
+    }
+
+    @Test func theEndGrowsAndStopsAtTheTrack() {
+        let later = MultitrackEditorModel.adjustedSilence(mute(), startFrame: nil, endFrame: 5000, limit: 8000)
+        #expect(later.endFrame == 5000)
+        #expect(later.startFrame == 1000)
+        #expect(later.fadeFrames == 480)
+        let capped = MultitrackEditorModel.adjustedSilence(mute(), startFrame: nil, endFrame: 9000, limit: 8000)
+        #expect(capped.endFrame == 8000)
+    }
+
+    @Test func theStartStopsOneFrameBeforeTheEnd() {
+        let pulled = MultitrackEditorModel.adjustedSilence(mute(), startFrame: 5000, endFrame: nil, limit: 8000)
+        #expect(pulled.startFrame == 3999)
+        #expect(pulled.endFrame == 4000)
+        let early = MultitrackEditorModel.adjustedSilence(mute(), startFrame: -10, endFrame: nil, limit: 8000)
+        #expect(early.startFrame == 0)
+    }
+}
+
+struct SilenceWaveformTests {
+    @Test func zeroFadeIsSilentAcrossTheWholeMute() {
+        let mute = Mute(track: 0, startFrame: 1000, endFrame: 5000, fadeFrames: 0, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 1000..<5000)
+    }
+
+    @Test func fadesStayOutOfTheBlackSpan() {
+        let mute = Mute(track: 1, startFrame: 1000, endFrame: 5000, fadeFrames: 480, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 1480..<4520)
+    }
+
+    @Test func aMuteShorterThanTwoFadesNeverReachesSilence() {
+        let mute = Mute(track: 0, startFrame: 0, endFrame: 1000, fadeFrames: 600, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute).isEmpty)
+    }
+
+    @Test func theCenterFrameOfAnOddMuteIsSilent() {
+        let mute = Mute(track: 0, startFrame: 0, endFrame: 11, fadeFrames: 5, kind: "silence")
+        #expect(SilenceWaveform.fullySilentFrames(mute) == 5..<6)
+    }
+}
