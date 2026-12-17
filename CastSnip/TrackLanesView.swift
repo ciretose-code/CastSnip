@@ -536,6 +536,8 @@ final class LaneInteractionController {
     }
     private var drag: Drag = .none
     private var downPoint: CGPoint = .zero
+    /// Set while a selection started by `beginSelection` is drawn so its ends stay within the source duration.
+    private var selectionStaysInAudio = false
 
     init(model: MultitrackEditorModel, geometry: Geometry, reach: Reach = .mouse) {
         self.model = model; self.geometry = geometry; self.reach = reach
@@ -661,6 +663,7 @@ final class LaneInteractionController {
     func begin(at p: CGPoint, bothTracks: Bool, count: Int = 1) {
         downPoint = p
         drag = .none
+        selectionStaysInAudio = false
         switch pressTarget(at: p) {
         case .handle(let id, let isStart)?:
             guard model.beginDrag() else { return }
@@ -691,8 +694,9 @@ final class LaneInteractionController {
     /// Starts drawing a selection at `p` regardless of what is under the press.
     func beginSelection(at p: CGPoint, bothTracks: Bool) {
         downPoint = p
+        selectionStaysInAudio = true
         let both = bothTracks || p.y < geometry.rulerHeight
-        drag = .select(start: model.sourceTime(time(p.x)), track: both ? nil : lane(p.y))
+        drag = .select(start: selectionTime(p.x), track: both ? nil : lane(p.y))
     }
 
     /// The press moved to `p`. Returns whether the view should autoscroll for this event.
@@ -780,8 +784,14 @@ final class LaneInteractionController {
     /// A selection started on one lane spans both tracks while the pointer is on the other lane.
     private func updateSelection(start: Double, startLane: Int?, at p: CGPoint) {
         let track = MultitrackEditorModel.RangeSelection.draggingTrack(from: startLane, pointerLane: lane(p.y))
-        let t = model.sourceTime(time(p.x))
+        let t = selectionTime(p.x)
         model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
+    }
+
+    /// Source seconds under `x`, clamped to the audio bounds for a selection from `beginSelection`.
+    private func selectionTime(_ x: CGFloat) -> Double {
+        let t = model.sourceTime(time(x))
+        return selectionStaysInAudio ? min(max(t, 0), model.duration) : t
     }
 }
 
