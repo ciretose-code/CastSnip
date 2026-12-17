@@ -27,7 +27,8 @@ final class LaneTouchSurface: UIView {
     /// The source position and target read when the finger landed.
     struct Press {
         fileprivate enum Target {
-            case chapter(UUID), clip(UUID), edit(UUID), gap(UUID), tightenCut(Cut), tightenOverride(UUID), empty
+            case chapter(UUID), clip(UUID), edit(UUID), silence(MultitrackEditorModel.SilenceSelection)
+            case gap(UUID), tightenCut(Cut), tightenOverride(UUID), empty
         }
         fileprivate let lanes: LaneInteractionController
         fileprivate let sourceTime: Double
@@ -102,7 +103,7 @@ final class LaneTouchSurface: UIView {
     func dragTarget(at p: CGPoint) -> LaneInteractionController.Grab? {
         guard let lanes, let grab = lanes.grab(at: p) else { return nil }
         switch grab {
-        case .handle, .selection: return grab
+        case .handle, .silence, .selection: return grab
         case .chapter: return p.y < lanes.geometry.rulerHeight ? grab : nil
         case .clip(let id, _): return id == lanes.model.selectedMoveID ? grab : nil
         }
@@ -167,6 +168,8 @@ final class LaneTouchSurface: UIView {
             model.showsEdit($0) && f >= $0.startFrame && f < $0.endFrame && lanes.edit($0, coversLaneAt: p.y)
         }) {
             target = .edit(edit.id)
+        } else if let mute = plan.silenceMutes.last(where: { $0.track == lane && f >= $0.startFrame && f < $0.endFrame }) {
+            target = .silence(.init(track: mute.track, startFrame: mute.startFrame, endFrame: mute.endFrame))
         } else if model.collapsed, lane != nil, let segment = plan.gapSegment(atOutput: o),
                   let (_, gap) = zip(plan.segments.filter(\.isGap), plan.gaps.sorted { $0.atFrame < $1.atFrame })
                     .first(where: { $0.0 == segment }) {
@@ -200,9 +203,16 @@ final class LaneTouchSurface: UIView {
             if count >= 2 {
                 model.replay(id)
             } else {
-                model.select(id, audition: false)
+                model.select(id, audition: false, keepsView: true)
                 model.seek(to: press.sourceTime)
             }
+        case .silence(let sel):
+            guard plan.silenceMutes.contains(where: {
+                $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
+            }) else { return }   // trimmed or removed since the finger landed
+            model.rangeSelection = nil
+            model.selectedSilence = sel
+            model.seek(to: press.sourceTime)
         case .gap(let id):
             guard model.collapsed, plan.gaps.contains(where: { $0.id == id }) else { return }
             model.rangeSelection = nil
@@ -223,6 +233,7 @@ final class LaneTouchSurface: UIView {
             model.selectedEditID = nil
             model.selectedMoveID = nil
             model.selectedGapID = nil
+            model.selectedSilence = nil
             model.selectedTightenCut = nil
             model.selectedTightenOverrideID = nil
             model.seek(to: press.sourceTime)

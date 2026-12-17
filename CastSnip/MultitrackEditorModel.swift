@@ -9,8 +9,9 @@
 
 #if os(macOS)
 import AppKit
-#else
+#elseif os(iOS)
 import UIKit
+import os
 #endif
 import Foundation
 import Observation
@@ -158,6 +159,13 @@ final class MultitrackEditorModel {
         case failed(String)
     }
 
+    /// One Remove Silence mute, identified by the frames it currently covers.
+    struct SilenceSelection: Equatable {
+        var track: Int
+        var startFrame: Int64
+        var endFrame: Int64
+    }
+
     /// A range the user dragged on a lane (track) or across both lanes (track == nil).
     struct RangeSelection: Equatable {
         var track: Int?
@@ -193,6 +201,11 @@ final class MultitrackEditorModel {
     }
     var status: Status = .empty {
         didSet {
+            if case .busy = oldValue, !isBusy, detachesOnClose, !isClosed {
+                commitPendingChapterEdits()
+                pendingChapterTitle = nil
+                pendingChapterURL = nil
+            }
             // A scheduled match may have fired while the plan was locked.
             if case .busy = oldValue, !isBusy { scheduleTopicMatch() }
         }
@@ -226,7 +239,20 @@ final class MultitrackEditorModel {
     @ObservationIgnored var contentPassStore: ContentPassStore?
     var contentPass: ContentPassStore { contentPassStore ?? .shared }
     /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
-    @ObservationIgnored var previewingPlan = false
+    @ObservationIgnored var previewingPlan = false {
+        willSet {
+            #if os(iOS)
+            // The player can retain the preview range even if starting the engine fails.
+            if newValue { interruptionResume.withLock { $0 = false } }
+            #endif
+        }
+    }
+    #if os(iOS)
+    private nonisolated let interruptionResume = OSAllocatedUnfairLock(initialState: false)
+    /// Whether the last playback request may resume after an audio interruption.
+    /// Stopping a preview can restore the edit before the interruption ends.
+    nonisolated var allowsInterruptionResume: Bool { interruptionResume.withLock { $0 } }
+    #endif
     /// "▶ Across the cut" while its preview is being built. Any newer play or stop cancels it.
     @ObservationIgnored var acrossCutTask: Task<Void, Never>?
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
@@ -305,6 +331,9 @@ final class MultitrackEditorModel {
     private(set) var timelineSeekJumpsList = false
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
+    @ObservationIgnored private var playbackKeepsView = false
+    /// Displayed span from the list audition's lead-in to its end handle.
+    @ObservationIgnored private var listAuditionViewSpan: ClosedRange<Double>?
     private var playbackAudition: PlaybackAudition?
     var playbackRevealID: UUID? {
         guard isPlaying else { return nil }
@@ -321,6 +350,7 @@ final class MultitrackEditorModel {
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
             selectedTightenCut = nil
             selectedTightenOverrideID = nil
@@ -328,10 +358,10 @@ final class MultitrackEditorModel {
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? {
-        didSet { if selectedMoveID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     var selectedGapID: UUID? {
-        didSet { if selectedGapID != nil { selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedGapID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     /// A tightened pause (source range) selected on the lanes while Tightened is on.
     var selectedTightenCut: Cut? {
@@ -341,6 +371,7 @@ final class MultitrackEditorModel {
             selectedEditID = nil
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
         }
     }
@@ -352,6 +383,7 @@ final class MultitrackEditorModel {
             selectedEditID = nil
             selectedMoveID = nil
             selectedGapID = nil
+            selectedSilence = nil
             selectedChapterID = nil
         }
     }
@@ -362,9 +394,29 @@ final class MultitrackEditorModel {
                 selectedEditID = nil
                 selectedMoveID = nil
                 selectedGapID = nil
+                selectedSilence = nil
                 selectedTightenCut = nil
                 selectedTightenOverrideID = nil
             }
+        }
+    }
+    /// A Remove Silence mute selected on the lanes, so its edges can be dragged.
+    var selectedSilence: SilenceSelection? {
+        didSet {
+            guard selectedSilence != nil else { return }
+            selectedEditID = nil
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
+    }
+    /// The selected mute, if it is still in the plan at those frames.
+    var selectedSilenceMute: Mute? {
+        guard let sel = selectedSilence else { return nil }
+        return plan?.silenceMutes.first {
+            $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
         }
     }
     /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
@@ -702,6 +754,7 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        selectedSilence = nil
         selectedTightenCut = nil
         selectedTightenOverrideID = nil
         tightenActive = false
@@ -721,6 +774,7 @@ final class MultitrackEditorModel {
         lastMatchKey = nil
         let settings = settings.settings
         let reviewsFolder = reviewsFolder
+        let detachesOnClose = detachesOnClose
         Task.detached(priority: .userInitiated) {
             do {
                 let session = try AutoEditSession(tracks: urls)
@@ -737,16 +791,19 @@ final class MultitrackEditorModel {
                             || (saved.log.trackShiftFrames ?? []).contains(where: { $0 != 0 }) else { return false }
                     return restore ?? Self.askToContinue(saved.log)
                 }
-                if let saved {
-                    if resume {
-                        plan = try session.restore(saved.log, levelTracks: settings.levelTracks)
-                    } else if restore == nil {
-                        Self.setAside(saved.url)   // starting over: keep the old save as a backup
-                    }
+                let reviewToBackUp = !resume && restore == nil ? saved?.url : nil
+                if let saved, resume {
+                    plan = try session.restore(saved.log, levelTracks: settings.levelTracks)
+                } else if !detachesOnClose, let reviewToBackUp {
+                    Self.setAside(reviewToBackUp)
                 }
                 let tightened = resume && (saved?.log.tightenApplied ?? true)
                 let loadedPlan = plan
                 await MainActor.run {
+                    if self.isClosed { return }   // closed while the tracks loaded
+                    if detachesOnClose, let reviewToBackUp {
+                        Self.setAside(reviewToBackUp)
+                    }
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
@@ -921,6 +978,7 @@ final class MultitrackEditorModel {
     /// dropped, whether it finished or failed. Returns true when it was dropped.
     private func dropPassForUndo(_ actionName: String) -> Bool {
         passRunning = false
+        if isClosed { return true }   // drop the result if the edit closed during the pass
         guard restoredDuringPass else { return false }
         restoredDuringPass = false
         status = .ready
@@ -940,6 +998,7 @@ final class MultitrackEditorModel {
     func clearSilence() {
         guard var p = plan else { return }
         p.silenceMutes = []
+        selectedSilence = nil
         editsChanged(p, actionName: "Clear Silence")
     }
 
@@ -1017,7 +1076,7 @@ final class MultitrackEditorModel {
             return try session.detectFillers(plan, model: model)
         } after: { model in
             model.kindFilter.insert(.filler)
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded(kinds: [.filler])
         }
     }
 
@@ -1056,7 +1115,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(.filler)
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded(kinds: [.filler] + model.autoEditFindKinds)
             model.finishAutoEditOverlay()
         }
     }
@@ -1233,7 +1292,7 @@ final class MultitrackEditorModel {
             model.kindFilter.insert(kind)
             let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
             if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded(kinds: [kind])
         }
     }
 
@@ -1253,7 +1312,8 @@ final class MultitrackEditorModel {
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
             let found = model.findCount
             model.lastAction = found == 0 ? "Nothing found" : "\(found) found"
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded(kinds: [.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds)
+                                                 + (flagging == nil ? [] : [.flaggedWord]))
         }
     }
 
@@ -1292,7 +1352,7 @@ final class MultitrackEditorModel {
         } after: { model, proposals in
             model.kindFilter.insert(.pop)
             model.lastAction = proposals.isEmpty ? "No clicks found" : model.clickCounts(proposals)
-            if model.selectedEditID == nil { model.selectedEditID = model.visibleEdits.first?.id }
+            model.selectFirstVisibleEditIfNeeded(kinds: [.pop])
         }
     }
 
@@ -1567,10 +1627,14 @@ final class MultitrackEditorModel {
     func renameChapter(_ id: UUID, to title: String) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         updateChapter(id, actionName: "Rename Chapter") { m, _ in
-            m.title = t
-            // an offered option kept as is stays that option; anything else was typed
-            if t.isEmpty { m.titleSource = nil } else if t != m.titleOption { m.titleSource = "typed" }
+            Self.applyChapterTitle(t, to: &m)
         }
+    }
+
+    private static func applyChapterTitle(_ t: String, to m: inout ChapterMark) {
+        m.title = t
+        // an offered option kept as is stays that option; anything else was typed
+        if t.isEmpty { m.titleSource = nil } else if t != m.titleOption { m.titleSource = "typed" }
     }
 
     /// The chapter's picture: a kept JPEG (Chapter Art strip), exported with the mix (undoable).
@@ -1869,13 +1933,17 @@ final class MultitrackEditorModel {
 
     /// Type the chapter's link ("" = no link). Undoable.
     func setChapterURL(_ id: UUID, to text: String) {
+        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
+            Self.applyChapterURL(text, to: &m)
+        }
+    }
+
+    private static func applyChapterURL(_ text: String, to m: inout ChapterMark) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = t.isEmpty ? "" : (NotesLinks.normalized(t) ?? t)
-        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
-            guard normalized != (m.url ?? "") else { return }
-            m.url = normalized
-            m.urlEdited = true
-        }
+        guard normalized != (m.url ?? "") else { return }
+        m.url = normalized
+        m.urlEdited = true
     }
 
     /// Back to the topic's link.
@@ -2131,11 +2199,18 @@ final class MultitrackEditorModel {
 
     /// Play a stretch of the edited timeline (seconds of output time; nil = until stopped).
     func playOutput(from start: Double, until end: Double?, audition: PlaybackAudition? = nil) {
-        cancelPendingPreview()
+        prepareForPlayback()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
-        do { try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) }) } catch { return }
+        do {
+            try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) })
+        } catch {
+            #if os(iOS)
+            if previewingPlan { player.pause() }
+            #endif
+            return
+        }
         playbackDidStart(audition: audition)
     }
 
@@ -2204,6 +2279,45 @@ final class MultitrackEditorModel {
     }
     /// A drag that didn't move anything (a click).
     func cancelDrag() { dragOrigin = nil }
+    /// New bounds for one silence mute. An edge stops one frame short of the other,
+    /// and the end stays within `limit` (that track's last timeline frame).
+    nonisolated static func adjustedSilence(_ mute: Mute, startFrame: Int64?, endFrame: Int64?, limit: Int64) -> Mute {
+        var m = mute
+        let minLength: Int64 = 1
+        guard limit > minLength else { return m }
+        if let startFrame { m.startFrame = max(0, min(startFrame, m.endFrame - minLength)) }
+        if let endFrame { m.endFrame = min(limit, max(endFrame, m.startFrame + minLength)) }
+        return m
+    }
+
+    /// Resize the selected silence mute (seconds, source time). Live while dragging.
+    func setSilenceBounds(start: Double? = nil, end: Double? = nil) {
+        guard !isBusy, var sel = selectedSilence, var p = plan else { return }
+        guard let i = p.silenceMutes.firstIndex(where: {
+            $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
+        }) else { return }
+        let track = p.silenceMutes[i].track
+        let frames = p.sources.indices.contains(track) ? p.sources[track].frames : p.totalFrames
+        let limit = p.shiftFrames(track) + frames
+        let adjusted = Self.adjustedSilence(p.silenceMutes[i], startFrame: start.map(frame), endFrame: end.map(frame), limit: limit)
+        guard adjusted.startFrame != p.silenceMutes[i].startFrame || adjusted.endFrame != p.silenceMutes[i].endFrame else { return }
+        p.silenceMutes[i] = adjusted
+        sel.startFrame = adjusted.startFrame
+        sel.endFrame = adjusted.endFrame
+        plan = p
+        selectedSilence = sel
+        player?.update(p)
+    }
+
+    /// One undo step for a silence-edge drag. A click that did not move is not undoable.
+    func endSilenceDrag() {
+        guard !isBusy, let origin = dragOrigin, let current = plan else { return }
+        dragOrigin = nil
+        guard current.silenceMutes != origin.silenceMutes else { return }
+        plan = origin
+        editsChanged(current, actionName: "Adjust Silence")
+    }
+
     func endDrag(_ id: UUID) {
         guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
@@ -2354,16 +2468,37 @@ final class MultitrackEditorModel {
         if passing != passingEditID { passingEditID = passing }
     }
 
-    func select(_ id: UUID?, audition: Bool) {
+    /// Select an edit and park the playhead before it at the current zoom. The view can scroll
+    /// to show the edit and its audition context. Set `keepsView` for clicks on the timeline.
+    func select(_ id: UUID?, audition: Bool, keepsView: Bool = false) {
         // Moving to another edit ends any double-click in progress on this one.
         if lastRowClick?.id != id { lastRowClick = nil }
         let reselecting = id != nil && id == selectedEditID
         selectedEditID = id
         if reselecting { editRevealRevision &+= 1 }
         guard let e = selectedEdit else { return }
-        reveal(e)
+        let shouldAudition = audition && settings.autoPlayOnJump
+        if !keepsView { scrollToShow(e, keepingVisibleLeadIn: shouldAudition) }
+        playhead = max(0, seconds(e.startFrame) - auditionContext)
+        // A paused selection or step lands on this row. Remember it so a recreated
+        // list does not scroll back to an earlier timeline click.
+        if !isPlaying { playheadEditID = e.id }
         // Jumping plays the edit as the current plan has it (unchecked edits audible), for every kind.
-        if audition && settings.autoPlayOnJump { playSelectedInPlan(original: false) }
+        guard shouldAudition else { return }
+        playSelectedInPlan(original: false, keepsView: keepsView)
+        guard isPlaying, !keepsView else { return }
+        // Paging starts at 95% of the window and can move a visible handle offscreen.
+        if let span = leadInThroughEndHandle(of: e), viewContains(span) { listAuditionViewSpan = span }
+    }
+
+    /// Show the initial result of a pass without moving the playhead or starting an audition.
+    /// A result is a listed edit of one of `kinds` that a detector proposed. With none listed,
+    /// the selection and the view stay as they are.
+    func selectFirstVisibleEditIfNeeded(kinds: [ReviewEdit.Kind]) {
+        guard selectedEditID == nil,
+              let edit = visibleEdits.first(where: { kinds.contains($0.kind) && $0.proposal != nil }) else { return }
+        selectedEditID = edit.id
+        scrollToShow(edit)
     }
 
     /// Jump to an edit and play it with context from the current plan, regardless of auto-play.
@@ -2428,6 +2563,37 @@ final class MultitrackEditorModel {
         return min(context, duration)
     }
 
+    /// Audition bounds in source seconds.
+    private func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
+        let context = auditionContext
+        let start = min(duration, max(0, seconds(edit.startFrame) - context))
+        let end = min(duration, max(start, seconds(edit.endFrame) + context))
+        return start...end
+    }
+
+    private func viewContains(_ span: ClosedRange<Double>) -> Bool {
+        span.lowerBound >= viewStart && span.upperBound <= viewStart + viewDuration
+    }
+
+    /// Displayed span from the edit's audition lead-in to its end handle. Nil when the
+    /// lead-in displays after the end handle, as with a restored edit that ends before its context.
+    private func leadInThroughEndHandle(of e: ReviewEdit) -> ClosedRange<Double>? {
+        let lead = displayTime(auditionRange(for: e).lowerBound), end = displayTime(seconds(e.endFrame))
+        return lead <= end ? lead...end : nil
+    }
+
+    /// Scroll to show the edit at the current zoom. Autoplay can leave trailing context clipped.
+    private func scrollToShow(_ e: ReviewEdit, keepingVisibleLeadIn: Bool = false) {
+        let range = auditionRange(for: e)
+        let lead = displayTime(range.lowerBound), end = displayTime(seconds(e.endFrame))
+        if keepingVisibleLeadIn, let span = leadInThroughEndHandle(of: e), viewContains(span) { return }
+        let start = ViewportMath.startShowingEdit(
+            start: displayTime(seconds(e.startFrame)), end: end,
+            contextStart: lead, contextEnd: displayTime(range.upperBound),
+            currentStart: viewStart, viewportDuration: viewDuration, audioDuration: displayDuration)
+        if start != viewStart { viewStart = start }
+    }
+
     /// Zoom so the edit and the audition context are visible.
     func reveal(_ e: ReviewEdit) {
         let ctx = auditionContext
@@ -2465,14 +2631,13 @@ final class MultitrackEditorModel {
     /// Play the selected edit with context before and after, as the current plan has it
     /// (unchecked edits audible, checked ones applied). A loaded preview is stopped first,
     /// so the committed plan plays.
-    private func playSelectedInPlan(original: Bool) {
+    private func playSelectedInPlan(original: Bool, keepsView: Bool = false) {
         guard let e = selectedEdit else { return }
         markAuditioned(e.id)
         stop()
-        let context = auditionContext
-        let start = min(duration, max(0, seconds(e.startFrame) - context))
-        let end = min(duration, max(start, seconds(e.endFrame) + context))
-        play(from: start, until: end, original: original, audition: .edit(e.id, sourceFrames: frame(start)...frame(end)))
+        let range = auditionRange(for: e)
+        play(from: range.lowerBound, until: range.upperBound, original: original,
+             audition: .edit(e.id, sourceFrames: frame(range.lowerBound)...frame(range.upperBound)), keepsView: keepsView)
     }
 
     // MARK: Playback
@@ -2481,6 +2646,18 @@ final class MultitrackEditorModel {
     private func cancelPendingPreview() {
         acrossCutTask?.cancel()
         acrossCutTask = nil
+    }
+
+    private func prepareForPlayback() {
+        #if os(iOS)
+        // Across the Cut installs its plan with the transport stopped. A new request
+        // during a running preview takes over on the committed timeline.
+        if previewingPlan && isPlaying {
+            stop()
+            return
+        }
+        #endif
+        cancelPendingPreview()
     }
 
     func togglePlay() {
@@ -2493,8 +2670,9 @@ final class MultitrackEditorModel {
         }
     }
 
-    func play(from start: Double, until end: Double? = nil, original: Bool = false, audition: PlaybackAudition? = nil) {
-        cancelPendingPreview()
+    func play(from start: Double, until end: Double? = nil, original: Bool = false,
+              audition: PlaybackAudition? = nil, keepsView: Bool = false) {
+        prepareForPlayback()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
@@ -2504,12 +2682,18 @@ final class MultitrackEditorModel {
             playbackError = "Playback failed: \(error.localizedDescription)"
             return
         }
-        playbackDidStart(audition: audition)
+        playbackDidStart(audition: audition, keepsView: keepsView)
     }
 
-    func playbackDidStart(audition: PlaybackAudition?) {
+    func playbackDidStart(audition: PlaybackAudition?, keepsView: Bool = false) {
+        #if os(iOS)
+        let canResume = !previewingPlan && !isClosed
+        interruptionResume.withLock { $0 = canResume }
+        #endif
         playbackError = nil
         playbackAudition = audition
+        playbackKeepsView = keepsView
+        listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2531,6 +2715,8 @@ final class MultitrackEditorModel {
         timer?.invalidate()
         timer = nil
         playbackAudition = nil
+        playbackKeepsView = false
+        listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
@@ -2620,9 +2806,15 @@ final class MultitrackEditorModel {
         playheadOutput = player.outputPosition.map { ($0, source) }
         playhead = source
         if !player.isPlaying { stop(); return }
-        // keep the playhead in view
-        let d = displayPlayhead
-        viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: d, viewportDuration: viewDuration)
+        let displayedPlayhead = displayPlayhead
+        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound - 1.0 / rate
+            || displayedPlayhead > span.upperBound || !viewContains(span) {
+            listAuditionViewSpan = nil
+        }
+        if !playbackKeepsView && listAuditionViewSpan == nil {
+            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
+                                               viewportDuration: viewDuration)
+        }
         // Check which edit to keep in view about four times per second.
         // The flash updates every tick, so it starts as the playhead enters the row.
         if playheadEditCountdown > 0 {
@@ -2637,6 +2829,9 @@ final class MultitrackEditorModel {
     func seek(to t: Double) {
         playhead = min(max(0, t), duration)
         if isPlaying {
+            // A timeline click returns viewport paging to ordinary playback.
+            playbackKeepsView = false
+            listAuditionViewSpan = nil
             player?.seek(to: frame(playhead))
             let before = playheadEditID
             updatePlayheadEdit()
@@ -2713,6 +2908,73 @@ final class MultitrackEditorModel {
     /// Informational footer message (replaces the last-action note).
     func note(_ message: String) { lastAction = message }
 
+    // MARK: Closing
+
+    /// Closing on iPad detaches the edit so late work cannot update the review log.
+    @ObservationIgnored var detachesOnClose: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+    /// Set by `close()` when it detaches the edit.
+    @ObservationIgnored private(set) var isClosed = false
+    @ObservationIgnored var pendingChapterTitle: (id: UUID, text: String)?
+    @ObservationIgnored var pendingChapterURL: (id: UUID, text: String)?
+    /// An export is rendering, as indicated by the status set by `export`.
+    var isRendering: Bool { status == .busy("Rendering…") }
+
+    /// Save and export what is still in the fields without changing a running pass's plan
+    /// or adding undo steps while the user types.
+    private var planWithPendingChapterEdits: EditPlan? {
+        guard detachesOnClose, var copy = plan else { return plan }
+        if let pending = pendingChapterTitle, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            let title = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title != copy.chapters[i].title { Self.applyChapterTitle(title, to: &copy.chapters[i]) }
+        }
+        if let pending = pendingChapterURL, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            Self.applyChapterURL(pending.text, to: &copy.chapters[i])
+        }
+        return copy
+    }
+
+    private func commitPendingChapterEdits() {
+        if let pending = pendingChapterTitle,
+           let mark = plan?.chapters.first(where: { $0.id == pending.id }),
+           mark.title != pending.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            renameChapter(pending.id, to: pending.text)
+        }
+        if let pending = pendingChapterURL { setChapterURL(pending.id, to: pending.text) }
+    }
+
+    /// Save the edit and stop playback. Keep a detaching edit open during a render
+    /// or when the final save sets `reviewSaveError`.
+    func close() -> Bool {
+        guard detachesOnClose else {
+            saveReviewNow()
+            stop()
+            return true
+        }
+        if isRendering { return false }
+        reviewSaveError = nil   // only this save decides
+        if !isBusy { commitPendingChapterEdits() }
+        saveReviewNow()
+        if reviewSaveError != nil { return false }
+        pendingChapterTitle = nil
+        pendingChapterURL = nil
+        isClosed = true
+        #if os(iOS)
+        interruptionResume.withLock { $0 = false }
+        #endif
+        saveTask?.cancel()
+        viewSaveTask?.cancel()
+        if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        terminationObserver = nil
+        stop()
+        return true
+    }
+
     // MARK: Review labels
 
     /// Application Support/AutoEdit/Reviews: one file per pair of sources, rewritten on every change.
@@ -2732,7 +2994,7 @@ final class MultitrackEditorModel {
 
     /// Zoom/scroll changes are saved a moment after they settle (not on every frame).
     private func scheduleViewSave() {
-        guard plan != nil else { return }
+        guard plan != nil, !isClosed else { return }
         viewSaveTask?.cancel()
         viewSaveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -2752,6 +3014,7 @@ final class MultitrackEditorModel {
     }
 
     func scheduleReviewSave() {
+        guard !isClosed else { return }
         saveTask?.cancel()
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -2769,6 +3032,11 @@ final class MultitrackEditorModel {
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
 
     func saveReviewNow() {
+        guard !isClosed else { return }
+        saveReview(planWithPendingChapterEdits)
+    }
+
+    private func saveReview(_ plan: EditPlan?) {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
@@ -2860,7 +3128,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
-        guard let session, let current = plan else { return }
+        guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
     }
