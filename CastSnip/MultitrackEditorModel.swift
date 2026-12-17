@@ -3028,8 +3028,20 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    /// Keeps a backup of an existing review log this session did not restore, including an unreadable log.
+    @ObservationIgnored var keepsUnrestoredReviewLog: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     /// Folder for loading and saving reviews. Tests can use a temporary folder.
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
+
+    /// Staging folders already swept for files left by an earlier run.
+    @ObservationIgnored private static var sweptStagingFolders: Set<String> = []
 
     func saveReviewNow() {
         guard !isClosed else { return }
@@ -3044,18 +3056,45 @@ final class MultitrackEditorModel {
                 || !plan.tightenOverrides.isEmpty else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        // The log is written whole into `.staging` and published with one rename.
+        let staging = dir.appendingPathComponent(".staging", isDirectory: true)
+        let stagingPath = staging.standardizedFileURL.path
+        let staged = staging.appendingPathComponent(UUID().uuidString + ".json")
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if !Self.sweptStagingFolders.contains(stagingPath) {
+                do {
+                    try FileManager.default.removeItem(at: staging)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    // Confirm the folder itself is missing before counting the sweep as complete.
+                    var info = stat()
+                    guard lstat(staging.path, &info) != 0, errno == ENOENT else { throw error }
+                }
+                Self.sweptStagingFolders.insert(stagingPath)
+            }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
-            try log.write(to: url)
+            try log.write(to: staged)
+            if keepsUnrestoredReviewLog, reviewLogURL == nil, FileManager.default.fileExists(atPath: url.path) {
+                // Keep the original at its restore path until the staged log replaces it.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = url.deletingPathExtension().appendingPathExtension("\(stamp).bak")
+                guard link(url.path, backup.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                note("The earlier saved edit for these tracks was kept as a backup")
+            }
+            guard rename(staged.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             reviewLogURL = url
             reviewSaveError = nil
         } catch {
+            try? FileManager.default.removeItem(at: staged)
             reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
         }
     }

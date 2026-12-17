@@ -4,6 +4,7 @@ import AppKit
 #else
 import UIKit
 #endif
+import Darwin
 import Foundation
 import AutoEditKit
 @testable import CastSnip
@@ -120,5 +121,314 @@ struct MixOriginTests {
         let outcome = MixMetadataSnapshot(podcast: old, previousSidecar: side).apply(to: new, newSidecar: moved)
         #expect(new.chapters.map(\.title) == ["Intro", "Alpha"])
         #expect(outcome.note == nil)
+    }
+}
+
+/// The multitrack review log is written into Reviews/.staging and published with one rename.
+/// When backup protection is enabled, a log this session did not restore is kept under a backup name.
+@MainActor
+struct ReviewLogStagingTests {
+    private func tempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("review-staging-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// An editor with two 20 s tone tracks loaded and audio output disabled. Saving is off until the test turns it on.
+    private func loadedModel(_ dir: URL, restore: Bool = false) async throws -> MultitrackEditorModel {
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
+        let model = MultitrackEditorModel()
+        model.reviewsFolder = dir.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = false
+        model.transcribesInBackground = false
+        model.playsAudio = false
+        model.importTracks([a, b], restore: restore)
+        for _ in 0..<200 where model.status != .ready {
+            if case .failed(let m) = model.status {
+                Issue.record("import failed: \(m)")
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try #require(model.status == .ready)
+        return model
+    }
+
+    private func names(in folder: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+    }
+
+    private func staging(_ model: MultitrackEditorModel) -> URL {
+        model.reviewsFolder.appendingPathComponent(".staging", isDirectory: true)
+    }
+
+    private func logURL(_ model: MultitrackEditorModel) throws -> URL {
+        let plan = try #require(model.plan)
+        return model.reviewsFolder.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+    }
+
+    /// An editor loaded beside a log for its tracks that cannot be read, so nothing was restored.
+    private func modelBesideADamagedLog(_ dir: URL) async throws -> (MultitrackEditorModel, URL, Data) {
+        let url = try logURL(await loadedModel(dir))
+        let damaged = Data("not a review log".utf8)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try damaged.write(to: url)
+        let model = try await loadedModel(dir)
+        try #require(model.reviewLogURL == nil)
+        return (model, url, damaged)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aSaveLeavesTheLogAndAnEmptyStagingFolder() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.savesReviews = true
+        defer { model.savesReviews = false }   // pending autosaves must not recreate the folder
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+        let url = try logURL(model)
+        #expect(model.reviewLogURL == url)
+        #expect(model.reviewSaveError == nil)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -4])
+        #expect(try names(in: staging(model)).isEmpty)
+        #expect(try names(in: model.reviewsFolder) == [".staging", url.lastPathComponent])
+
+        model.setTrackGain(0, dB: 3)
+        model.saveReviewNow()
+        #expect(try ReviewLog.read(url).trackOffsetDB == [3, -4])
+        #expect(try names(in: staging(model)).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedPublishKeepsThePreviousLogAndRemovesTheStagedFile() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+        let url = try logURL(model)
+        let before = try Data(contentsOf: url)
+
+        // The staging folder stays writable while the review folder refuses the rename.
+        let reviews = model.reviewsFolder
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: reviews.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: reviews.path) }
+        try #require(!FileManager.default.isWritableFile(atPath: reviews.path))
+        model.setTrackGain(1, dB: -9)
+        model.saveReviewNow()
+        #expect(model.reviewSaveError?.hasPrefix("Could not save review labels:") == true)
+        #expect(try Data(contentsOf: url) == before)
+        #expect(try names(in: staging(model)).isEmpty)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: reviews.path)
+        model.saveReviewNow()
+        #expect(model.reviewSaveError == nil)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -9])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedPublishKeepsAnUnrestoredLogAtItsRestorePath() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try await loadedModel(dir)
+        first.savesReviews = true
+        first.setTrackGain(1, dB: -4)
+        first.saveReviewNow()
+        first.savesReviews = false
+        let url = try #require(first.reviewLogURL)
+        let before = try Data(contentsOf: url)
+
+        let model = try await loadedModel(dir, restore: false)
+        try #require(model.reviewLogURL == nil)
+        let plan = try #require(model.plan)
+        let reviews = model.reviewsFolder
+        // An append-only folder allows a new backup link and prevents replacing the original.
+        let result = chflags(reviews.path, UInt32(UF_APPEND))
+        try #require(result == 0)
+        defer { _ = chflags(reviews.path, 0) }
+        model.keepsUnrestoredReviewLog = true
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -9)
+        model.saveReviewNow()
+
+        #expect(model.reviewSaveError?.hasPrefix("Could not save review labels:") == true)
+        #expect(model.reviewLogURL == nil)
+        #expect(try Data(contentsOf: url) == before)
+        let saved = MultitrackEditorModel.savedEdit(for: plan.sources, in: reviews)
+        #expect(saved?.log.trackOffsetDB == [0, -4])
+        #expect(try names(in: staging(model)).isEmpty)
+        let backups = try names(in: reviews).filter { $0.hasSuffix(".bak") }
+        try #require(backups.count == 1)
+        #expect(try Data(contentsOf: reviews.appendingPathComponent(backups[0])) == before)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func staleStagedFilesAreSweptBeforeTheFirstSaveOnly() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        try FileManager.default.createDirectory(at: staging(model), withIntermediateDirectories: true)
+        try Data("left by an earlier run".utf8).write(to: staging(model).appendingPathComponent("stale.json"))
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+        #expect(model.reviewSaveError == nil)
+        #expect(try names(in: staging(model)).isEmpty)
+
+        // Later saves in this process leave the folder alone.
+        try Data().write(to: staging(model).appendingPathComponent("other.json"))
+        model.setTrackGain(1, dB: -5)
+        model.saveReviewNow()
+        #expect(try names(in: staging(model)) == ["other.json"])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedStagingSweepIsRetriedOnTheNextSave() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let folder = staging(model)
+        let files = FileManager.default
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data().write(to: folder.appendingPathComponent("stale.json"))
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        try #require(!files.isWritableFile(atPath: folder.path))
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+
+        #expect(model.reviewSaveError?.hasPrefix("Could not save review labels:") == true)
+        #expect(model.reviewLogURL == nil)
+        #expect(try names(in: folder) == ["stale.json"])
+
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        model.saveReviewNow()
+        #expect(model.reviewSaveError == nil)
+        let url = try #require(model.reviewLogURL)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -4])
+        #expect(try names(in: folder).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func anUnreadableLogIsKeptAsABackupWhenAsked() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, url, damaged) = try await modelBesideADamagedLog(dir)
+        model.keepsUnrestoredReviewLog = true
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+
+        #expect(model.reviewSaveError == nil)
+        #expect(model.reviewLogURL == url)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -4])
+        let backups = try names(in: model.reviewsFolder).filter { $0.hasSuffix(".bak") }
+        try #require(backups.count == 1)
+        #expect(backups[0].hasPrefix(url.deletingPathExtension().lastPathComponent + "."))
+        #expect(try Data(contentsOf: model.reviewsFolder.appendingPathComponent(backups[0])) == damaged)
+        #expect(model.lastAction?.contains("kept as a backup") == true)
+
+        // Only the first save of the session backs up the unrestored log.
+        model.setTrackGain(1, dB: -5)
+        model.saveReviewNow()
+        #expect(try names(in: model.reviewsFolder).filter { $0.hasSuffix(".bak") } == backups)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -5])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aLogThatCannotBeBackedUpIsNotReplaced() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, url, damaged) = try await modelBesideADamagedLog(dir)
+        // Every backup name the next few seconds could produce is taken.
+        let now = Int(Date().timeIntervalSince1970)
+        for stamp in now...(now + 5) {
+            try Data().write(to: url.deletingPathExtension().appendingPathExtension("\(stamp).bak"))
+        }
+        model.keepsUnrestoredReviewLog = true
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+
+        #expect(model.reviewSaveError?.hasPrefix("Could not save review labels:") == true)
+        #expect(model.reviewLogURL == nil)
+        #expect(try Data(contentsOf: url) == damaged)
+        #expect(try names(in: staging(model)).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aRestoredLogIsNotBackedUp() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try await loadedModel(dir)
+        first.savesReviews = true
+        first.setTrackGain(1, dB: -4)
+        first.saveReviewNow()
+        first.savesReviews = false
+        let url = try #require(first.reviewLogURL)
+
+        let reopened = try await loadedModel(dir, restore: true)
+        try #require(reopened.reviewLogURL == url)
+        reopened.keepsUnrestoredReviewLog = true
+        reopened.savesReviews = true
+        defer { reopened.savesReviews = false }
+        reopened.setTrackGain(0, dB: 2)
+        reopened.saveReviewNow()
+        #expect(try names(in: reopened.reviewsFolder) == [".staging", url.lastPathComponent])
+        #expect(try ReviewLog.read(url).trackOffsetDB == [2, -4])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func withTheFlagOffAnUnrestoredLogIsReplaced() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, url, _) = try await modelBesideADamagedLog(dir)
+        model.keepsUnrestoredReviewLog = false
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+
+        #expect(model.reviewSaveError == nil)
+        #expect(try ReviewLog.read(url).trackOffsetDB == [0, -4])
+        #expect(try names(in: model.reviewsFolder) == [".staging", url.lastPathComponent])
+        #expect(model.lastAction?.contains("backup") != true)
+    }
+
+    @Test func keepingAnUnrestoredLogIsOnForIPadOnly() {
+        #if os(iOS)
+        #expect(MultitrackEditorModel().keepsUnrestoredReviewLog)
+        #else
+        #expect(!MultitrackEditorModel().keepsUnrestoredReviewLog)
+        #endif
+    }
+
+    @Test(.timeLimit(.minutes(1))) func theSavePathKeepsTheHashesCapturedWhenLoadingFinished() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        model.setTrackGain(1, dB: -4)
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL)
+
+        // Track A changes on disk after loading. Hashing it again would give another file name.
+        let rate = 8000.0
+        let changed = (0..<Int(rate * 20)).map { Float(0.1 * sin(2 * Double.pi * 330 * Double($0) / rate)) }
+        try AutoEditSession.writeWAV(changed, rate: rate, to: model.trackURLs[0])
+        let onDisk = try AutoEditSession(tracks: model.trackURLs).load().sources
+        try #require(ReviewLog.fileName(for: onDisk) != url.lastPathComponent)
+
+        model.setTrackGain(0, dB: 3)
+        model.saveReviewNow()
+        #expect(model.reviewSaveError == nil)
+        #expect(model.reviewLogURL == url)
+        #expect(try names(in: model.reviewsFolder).filter { $0.hasPrefix("review-") } == [url.lastPathComponent])
+        #expect(try ReviewLog.read(url).trackOffsetDB == [3, -4])
     }
 }
