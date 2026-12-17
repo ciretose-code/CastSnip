@@ -497,6 +497,280 @@ struct TrackLanesView: View {
     }
 }
 
+/// Geometry, hit-testing, taps and drags over the track lanes, shared by the Mac pointer and touch.
+/// Points are in the lanes' own space: x from their left edge, y down from the top of the ruler.
+@MainActor
+final class LaneInteractionController {
+    struct Geometry { var width, rulerHeight, laneHeight: CGFloat }
+    /// How near a point must be, in points: an edge of the selected edit or silence mute (`handle`), a chapter line in
+    /// the lanes (`chapterLine`), and a chapter's flag in the ruler, left and right of its line
+    /// (`flagLeading`, `flagTrailing`). A press that moves no more than `slop` is a click. With
+    /// `nearestHandle`, a press within reach of both edges takes the nearer one. The start edge wins
+    /// ties and takes precedence when `nearestHandle` is off.
+    struct Reach {
+        var handle, chapterLine, flagLeading, flagTrailing, slop: CGFloat
+        var nearestHandle = false
+        static let mouse = Reach(handle: 6, chapterLine: 3, flagLeading: 4, flagTrailing: 120, slop: 3)
+        static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 22, flagTrailing: 120, slop: 10, nearestHandle: true)
+    }
+    let model: MultitrackEditorModel
+    var geometry: Geometry
+    var reach: Reach
+
+    /// What a press would pick up, in the order `begin` tries them.
+    enum Grab: Equatable {
+        case handle(id: UUID, isStart: Bool)
+        case silence(isStart: Bool)         // an edge of the selected silence mute
+        case chapter(UUID)
+        case clip(id: UUID, offset: Int64)  // output frames from the clip's start to the press
+        case selection(MultitrackEditorModel.RangeSelection)
+    }
+    private enum Drag {
+        case none
+        case select(start: Double, track: Int?)
+        case handle(id: UUID, isStart: Bool)
+        case silence(isStart: Bool)
+        case clip(id: UUID, grab: Int64)
+        case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)
+        case chapter(id: UUID, moved: Bool)
+    }
+    private var drag: Drag = .none
+    private var downPoint: CGPoint = .zero
+
+    init(model: MultitrackEditorModel, geometry: Geometry, reach: Reach = .mouse) {
+        self.model = model; self.geometry = geometry; self.reach = reach
+    }
+
+    func time(_ x: CGFloat) -> Double {
+        model.viewStart + Double(x / max(1, geometry.width)) * model.viewDuration
+    }
+    func xFor(_ t: Double) -> CGFloat {
+        CGFloat((t - model.viewStart) / model.viewDuration) * geometry.width
+    }
+    func lane(_ y: CGFloat) -> Int? {
+        let l = Int((y - geometry.rulerHeight) / geometry.laneHeight)
+        return y < geometry.rulerHeight ? nil : (0...1).contains(l) ? l : nil
+    }
+
+    /// The chapter mark under `p`: anywhere on its flag in the ruler, or within `reach.chapterLine` of its line.
+    func chapterHit(_ p: CGPoint) -> ChapterMark? {
+        let marks = model.visibleChapters
+        if p.y < geometry.rulerHeight {
+            // flags extend right of the line; the latest one starting left of the pointer wins
+            return marks.last { m in
+                let mx = xFor(model.displayTime(m))
+                return p.x >= mx - reach.flagLeading && p.x <= mx + reach.flagTrailing
+            }
+        }
+        return marks.min { abs(xFor(model.displayTime($0)) - p.x) < abs(xFor(model.displayTime($1)) - p.x) }
+            .flatMap { abs(xFor(model.displayTime($0)) - p.x) <= reach.chapterLine ? $0 : nil }
+    }
+
+    func edit(_ e: ReviewEdit, coversLaneAt y: CGFloat) -> Bool {
+        switch e.scope {
+        case .both, .muteBoth: return lane(y) != nil
+        case .track(let t): return lane(y) == t
+        }
+    }
+
+    /// A press that did not drag. A `count` of 2 or more auditions the edit under it, or plays from an empty stretch.
+    func tap(at p: CGPoint, count: Int) {
+        model.rangeSelection = nil
+        let t = model.sourceTime(time(p.x))
+        let f = model.frame(t)
+        // clicking inside an edit selects it; otherwise move the playhead
+        if let l = lane(p.y),
+           let hit = model.plan?.edits.last(where: { e in
+               guard model.showsEdit(e), f >= e.startFrame, f < e.endFrame else { return false }
+               if case .track(let tr) = e.scope { return tr == l }
+               return true
+           }) {
+            model.select(hit.id, audition: count >= 2, keepsView: count < 2)
+            if count < 2 { model.seek(to: t) }
+        } else if let l = lane(p.y),
+                  let hit = model.plan?.silenceMutes.last(where: { $0.track == l && f >= $0.startFrame && f < $0.endFrame }) {
+            model.selectedSilence = .init(track: hit.track, startFrame: hit.startFrame, endFrame: hit.endFrame)
+            model.seek(to: t)
+        } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
+                  let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
+                  let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
+                      .enumerated().first(where: { i, _ in plan.segments.filter(\.isGap).firstIndex(of: seg) == i })?.element {
+            model.selectedEditID = nil
+            model.selectedGapID = g.id
+        } else if model.showTightened, let plan = model.plan,
+                  let cut = plan.tightenCuts.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+            model.selectedTightenCut = cut
+            model.seek(to: t)
+        } else if model.showTightened, let plan = model.plan,
+                  let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
+            model.selectedTightenOverrideID = kept.id
+            model.seek(to: t)
+        } else {
+            model.selectedEditID = nil
+            model.selectedMoveID = nil
+            model.selectedGapID = nil
+            model.selectedSilence = nil
+            model.selectedTightenCut = nil
+            model.selectedTightenOverrideID = nil
+            model.seek(to: t)
+            if count >= 2 { model.play(from: t) }
+        }
+    }
+
+    /// The draggable target at `p`, without changing the model or drag state.
+    func grab(at p: CGPoint) -> Grab? {
+        guard !model.isBusy else { return nil }
+        return pressTarget(at: p)
+    }
+
+    /// Includes chapters and clips that can still be selected while editing is locked.
+    private func pressTarget(at p: CGPoint) -> Grab? {
+        if !model.isBusy, let e = model.selectedEdit, edit(e, coversLaneAt: p.y) {
+            let edges = [(true, e.startFrame), (false, e.endFrame)]
+                .map { (isStart: $0.0, distance: abs(xFor(model.displayTime(model.seconds($0.1))) - p.x)) }
+                .filter { $0.distance <= reach.handle }
+            if let h = reach.nearestHandle ? edges.min(by: { $0.distance < $1.distance }) : edges.first {
+                return .handle(id: e.id, isStart: h.isStart)
+            }
+        }
+        if !model.isBusy, let m = model.selectedSilenceMute, lane(p.y) == m.track {
+            let edges = [(true, m.startFrame), (false, m.endFrame)]
+                .map { (isStart: $0.0, distance: abs(xFor(model.displayTime(model.seconds($0.1))) - p.x)) }
+                .filter { $0.distance <= reach.handle }
+            if let h = reach.nearestHandle ? edges.min(by: { $0.distance < $1.distance }) : edges.first {
+                return .silence(isStart: h.isStart)
+            }
+        }
+        if let c = chapterHit(p) { return .chapter(c.id) }
+        let display = time(p.x)
+        if let l = lane(p.y), let plan = model.plan {
+            let o = model.outputFrame(ofDisplay: display)
+            if let m = plan.moves.last(where: { $0.track == l && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }) {
+                return .clip(id: m.id, offset: o - plan.destination(m))
+            }
+        }
+        if !model.isBusy, let sel = model.rangeSelection, let st = sel.track, lane(p.y) == st,
+           display >= model.displayTime(sel.start), display <= model.displayTime(sel.end) {
+            return .selection(sel)
+        }
+        return nil
+    }
+
+    /// A press at `p`. A selection drag covers both tracks with `bothTracks` or from the ruler.
+    /// `count` is the press's click count. A chapter pressed while a pass runs is selected at once.
+    func begin(at p: CGPoint, bothTracks: Bool, count: Int = 1) {
+        downPoint = p
+        drag = .none
+        switch pressTarget(at: p) {
+        case .handle(let id, let isStart)?:
+            guard model.beginDrag() else { return }
+            drag = .handle(id: id, isStart: isStart)
+        case .silence(let isStart)?:
+            guard model.beginDrag() else { return }
+            drag = .silence(isStart: isStart)
+        case .chapter(let id)?:
+            guard model.beginDrag() else {
+                model.rangeSelection = nil
+                model.selectChapter(id, audition: count >= 2)
+                return
+            }
+            drag = .chapter(id: id, moved: false)
+        case .clip(let id, let offset)?:
+            model.selectedEditID = nil
+            model.selectedMoveID = id
+            guard model.beginDrag() else { return }
+            drag = .clip(id: id, grab: offset)
+        case .selection(let sel)?:
+            drag = .moveSelection(selection: sel, start: time(p.x))
+        case nil:
+            let both = bothTracks || p.y < geometry.rulerHeight
+            drag = .select(start: model.sourceTime(time(p.x)), track: both ? nil : lane(p.y))
+        }
+    }
+
+    /// The press moved to `p`. Returns whether the view should autoscroll for this event.
+    @discardableResult
+    func move(to p: CGPoint) -> Bool {
+        switch drag {
+        case .handle(let id, let isStart):
+            let st = model.sourceTime(time(p.x))
+            model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
+        case .silence(let isStart):
+            let st = model.sourceTime(time(p.x))
+            model.setSilenceBounds(start: isStart ? st : nil, end: isStart ? nil : st)
+        case .clip(let id, let grab):
+            model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
+        case .moveSelection(let sel, let start):
+            let delta = time(p.x) - start
+            model.moveGhost = (sel.track ?? 0, model.displayTime(sel.start) + delta, model.displayTime(sel.end) + delta)
+        case .chapter(let id, let moved):
+            guard moved || abs(p.x - downPoint.x) > reach.slop else { return false }
+            drag = .chapter(id: id, moved: true)
+            model.selectedChapterID = id
+            model.moveChapter(id, toOutput: model.outputFrame(ofDisplay: max(0, time(p.x))), commit: false)
+        case .select(let start, let track):
+            guard abs(p.x - downPoint.x) > reach.slop else { return false }
+            updateSelection(start: start, startLane: track, at: p)
+        case .none: break
+        }
+        return true
+    }
+
+    /// The press ended at `p` with a click or tap count of `count`.
+    func end(at p: CGPoint, count: Int) {
+        switch drag {
+        case .handle(let id, _):
+            model.endDrag(id)
+        case .silence:
+            model.endSilenceDrag()
+        case .clip:
+            model.endMoveDrag()
+        case .chapter(let id, let moved):
+            if moved {
+                model.endChapterDrag(id)
+            } else {
+                model.cancelDrag()
+                model.rangeSelection = nil
+                model.selectChapter(id, audition: count >= 2)
+            }
+        case .moveSelection:
+            if let g = model.moveGhost, abs(p.x - downPoint.x) > reach.slop {
+                model.moveSelection(toOutput: model.outputFrame(ofDisplay: g.start))
+            } else {
+                tap(at: p, count: count)
+            }
+            model.moveGhost = nil
+        case .select(let start, let track):
+            if abs(p.x - downPoint.x) <= reach.slop {
+                tap(at: p, count: count)
+            } else {
+                updateSelection(start: start, startLane: track, at: p)
+            }
+        case .none: break
+        }
+        drag = .none
+    }
+
+    /// The press was interrupted at `p`, with no tap. A handle, silence edge, clip or moved chapter is committed
+    /// where it is, as one undo step. A selection being moved is dropped. One being drawn stays as drawn.
+    func cancel(at p: CGPoint) {
+        switch drag {
+        case .handle, .silence, .clip, .chapter(_, true): end(at: p, count: 1)
+        case .chapter: model.cancelDrag()
+        case .moveSelection: model.moveGhost = nil
+        case .select, .none: break
+        }
+        drag = .none
+    }
+
+    /// A selection started on one lane spans both tracks while the pointer is on the other lane.
+    private func updateSelection(start: Double, startLane: Int?, at p: CGPoint) {
+        let track = MultitrackEditorModel.RangeSelection.draggingTrack(from: startLane, pointerLane: lane(p.y))
+        let t = model.sourceTime(time(p.x))
+        model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
+    }
+}
+
 #if os(macOS)
 /// AppKit view for precise mouse, scroll and pinch handling over the lanes.
 private struct LaneInteraction: NSViewRepresentable {
@@ -515,33 +789,25 @@ private struct LaneInteraction: NSViewRepresentable {
 
     final class InteractionView: NSView {
         var owner: LaneInteraction!
-        private enum Drag {
-            case none
-            case select(start: Double, track: Int?)
-            case handle(id: UUID, isStart: Bool)
-            case silence(isStart: Bool)                                         // a silence mute's edge
-            case clip(id: UUID, grab: Int64)                                    // a moved clip
-            case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)  // drag the selection
-            case chapter(id: UUID, moved: Bool)                                 // a chapter mark
-        }
-        private var drag: Drag = .none
-        private var downPoint: CGPoint = .zero
+        private var controller: LaneInteractionController?
 
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { false }
 
         @MainActor private var model: MultitrackEditorModel { owner.model }
 
-        @MainActor private func time(_ x: CGFloat) -> Double {
-            model.viewStart + Double(x / max(1, bounds.width)) * model.viewDuration
+        /// Keep the controller from press to release and refresh its geometry from the current bounds.
+        @MainActor private var lanes: LaneInteractionController {
+            let geometry = LaneInteractionController.Geometry(width: bounds.width, rulerHeight: owner.rulerHeight, laneHeight: owner.laneHeight)
+            if let controller, controller.model === model {
+                controller.geometry = geometry
+                return controller
+            }
+            let controller = LaneInteractionController(model: model, geometry: geometry)
+            self.controller = controller
+            return controller
         }
-        @MainActor private func xFor(_ t: Double) -> CGFloat {
-            CGFloat((t - model.viewStart) / model.viewDuration) * bounds.width
-        }
-        private func lane(_ y: CGFloat) -> Int? {
-            let l = Int((y - owner.rulerHeight) / owner.laneHeight)
-            return y < owner.rulerHeight ? nil : (0...1).contains(l) ? l : nil
-        }
+        @MainActor private func time(_ x: CGFloat) -> Double { lanes.time(x) }
 
         override func resetCursorRects() {
             addCursorRect(bounds, cursor: .iBeam)
@@ -549,197 +815,22 @@ private struct LaneInteraction: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             MainActor.assumeIsolated {
-                let p = convert(event.locationInWindow, from: nil)
-                downPoint = p
-                drag = .none
-                // grab a handle of the selected edit?
-                if !model.isBusy, let e = model.selectedEdit {
-                    for (isStart, f) in [(true, e.startFrame), (false, e.endFrame)] {
-                        if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 && edit(e, coversLaneAt: p.y) {
-                            guard model.beginDrag() else { return }
-                            drag = .handle(id: e.id, isStart: isStart)
-                            return
-                        }
-                    }
-                }
-                if !model.isBusy, let m = model.selectedSilenceMute, lane(p.y) == m.track {
-                    for (isStart, f) in [(true, m.startFrame), (false, m.endFrame)] {
-                        if abs(xFor(model.displayTime(model.seconds(f))) - p.x) <= 6 {
-                            guard model.beginDrag() else { return }
-                            drag = .silence(isStart: isStart)
-                            return
-                        }
-                    }
-                }
-                // grab a chapter mark (its flag in the ruler, or the line itself)?
-                if let c = chapterHit(p) {
-                    guard model.beginDrag() else {
-                        model.rangeSelection = nil
-                        model.selectChapter(c.id, audition: event.clickCount >= 2)
-                        return
-                    }
-                    drag = .chapter(id: c.id, moved: false)
-                    return
-                }
-                let display = time(p.x)
-                // grab a moved clip?
-                if let l = lane(p.y), let plan = model.plan {
-                    let o = model.outputFrame(ofDisplay: display)
-                    if let m = plan.moves.last(where: { $0.track == l && o >= plan.destination($0) && o < plan.destination($0) + $0.lengthFrames }) {
-                        model.selectedEditID = nil
-                        model.selectedMoveID = m.id
-                        guard model.beginDrag() else { return }
-                        drag = .clip(id: m.id, grab: o - plan.destination(m))
-                        return
-                    }
-                }
-                // drag an existing selection to move it
-                if !model.isBusy, let sel = model.rangeSelection, let st = sel.track, lane(p.y) == st {
-                    let s0 = model.displayTime(sel.start), s1 = model.displayTime(sel.end)
-                    if display >= s0 && display <= s1 {
-                        drag = .moveSelection(selection: sel, start: display)
-                        return
-                    }
-                }
-                let both = event.modifierFlags.contains(.option) || p.y < owner.rulerHeight
-                drag = .select(start: model.sourceTime(display), track: both ? nil : lane(p.y))
-            }
-        }
-
-        /// The chapter mark under `p`: anywhere on its flag in the ruler, or within 3 pt of its line.
-        @MainActor private func chapterHit(_ p: CGPoint) -> ChapterMark? {
-            let marks = model.visibleChapters
-            if p.y < owner.rulerHeight {
-                // flags extend right of the line; the latest one starting left of the pointer wins
-                return marks.last { m in
-                    let mx = xFor(model.displayTime(m))
-                    return p.x >= mx - 4 && p.x <= mx + 120
-                }
-            }
-            return marks.min { abs(xFor(model.displayTime($0)) - p.x) < abs(xFor(model.displayTime($1)) - p.x) }
-                .flatMap { abs(xFor(model.displayTime($0)) - p.x) <= 3 ? $0 : nil }
-        }
-
-        /// Selection follows the pointer. Both tracks only when it is on the lane the drag did not start on.
-        @MainActor private func updateSelectionDrag(start: Double, startLane: Int?, at p: CGPoint) {
-            let track = MultitrackEditorModel.RangeSelection.draggingTrack(from: startLane, pointerLane: lane(p.y))
-            let t = model.sourceTime(time(p.x))
-            model.rangeSelection = .init(track: track, start: min(start, t), end: max(start, t))
-        }
-
-        @MainActor private func edit(_ e: ReviewEdit, coversLaneAt y: CGFloat) -> Bool {
-            switch e.scope {
-            case .both, .muteBoth: return lane(y) != nil
-            case .track(let t): return lane(y) == t
+                lanes.begin(at: convert(event.locationInWindow, from: nil),
+                            bothTracks: event.modifierFlags.contains(.option), count: event.clickCount)
             }
         }
 
         override func mouseDragged(with event: NSEvent) {
             MainActor.assumeIsolated {
-                let p = convert(event.locationInWindow, from: nil)
-                switch drag {
-                case .handle(let id, let isStart):
-                    let st = model.sourceTime(time(p.x))
-                    model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
-                case .silence(let isStart):
-                    let st = model.sourceTime(time(p.x))
-                    model.setSilenceBounds(start: isStart ? st : nil, end: isStart ? nil : st)
-                case .clip(let id, let grab):
-                    model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
-                case .moveSelection(let sel, let start):
-                    let delta = time(p.x) - start
-                    model.moveGhost = (sel.track ?? 0, model.displayTime(sel.start) + delta, model.displayTime(sel.end) + delta)
-                case .chapter(let id, let moved):
-                    guard moved || abs(p.x - downPoint.x) > 3 else { return }
-                    drag = .chapter(id: id, moved: true)
-                    model.selectedChapterID = id
-                    model.moveChapter(id, toOutput: model.outputFrame(ofDisplay: max(0, time(p.x))), commit: false)
-                case .select(let start, let track):
-                    guard abs(p.x - downPoint.x) > 3 else { return }
-                    updateSelectionDrag(start: start, startLane: track, at: p)
-                case .none: break
+                if lanes.move(to: convert(event.locationInWindow, from: nil)) {
+                    autoscroll(with: event)
                 }
-                autoscroll(with: event)
             }
         }
 
         override func mouseUp(with event: NSEvent) {
             MainActor.assumeIsolated {
-                let p = convert(event.locationInWindow, from: nil)
-                switch drag {
-                case .handle(let id, _):
-                    model.endDrag(id)
-                case .silence:
-                    model.endSilenceDrag()
-                case .clip:
-                    model.endMoveDrag()
-                case .chapter(let id, let moved):
-                    if moved {
-                        model.endChapterDrag(id)
-                    } else {
-                        model.cancelDrag()
-                        model.rangeSelection = nil
-                        model.selectChapter(id, audition: event.clickCount >= 2)
-                    }
-                case .moveSelection:
-                    if let g = model.moveGhost, abs(p.x - downPoint.x) > 3 {
-                        model.moveSelection(toOutput: model.outputFrame(ofDisplay: g.start))
-                    } else {
-                        click(at: p, event: event)
-                    }
-                    model.moveGhost = nil
-                case .select(let start, let track):
-                    if abs(p.x - downPoint.x) <= 3 {
-                        click(at: p, event: event)
-                    } else {
-                        updateSelectionDrag(start: start, startLane: track, at: p)
-                    }
-                case .none: break
-                }
-                drag = .none
-            }
-        }
-
-        @MainActor private func click(at p: CGPoint, event: NSEvent) {
-            model.rangeSelection = nil
-            let t = model.sourceTime(time(p.x))
-            let f = model.frame(t)
-            // clicking inside an edit selects it; otherwise move the playhead
-            if let l = lane(p.y),
-               let hit = model.plan?.edits.last(where: { e in
-                   guard model.showsEdit(e), f >= e.startFrame, f < e.endFrame else { return false }
-                   if case .track(let tr) = e.scope { return tr == l }
-                   return true
-               }) {
-model.select(hit.id, audition: event.clickCount >= 2, keepsView: event.clickCount < 2)
-                if event.clickCount < 2 { model.seek(to: t) }
-            } else if let l = lane(p.y),
-                      let hit = model.plan?.silenceMutes.last(where: { $0.track == l && f >= $0.startFrame && f < $0.endFrame }) {
-                model.selectedSilence = .init(track: hit.track, startFrame: hit.startFrame, endFrame: hit.endFrame)
-                model.seek(to: t)
-            } else if model.collapsed, let plan = model.plan, lane(p.y) != nil,
-                      let seg = plan.gapSegment(atOutput: model.outputFrame(ofDisplay: time(p.x))),
-                      let g = plan.gaps.sorted(by: { $0.atFrame < $1.atFrame })
-                          .enumerated().first(where: { i, _ in plan.segments.filter(\.isGap).firstIndex(of: seg) == i })?.element {
-                model.selectedEditID = nil
-                model.selectedGapID = g.id
-            } else if model.showTightened, let plan = model.plan,
-                      let cut = plan.tightenCuts.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
-                model.selectedTightenCut = cut
-                model.seek(to: t)
-            } else if model.showTightened, let plan = model.plan,
-                      let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
-                model.selectedTightenOverrideID = kept.id
-                model.seek(to: t)
-            } else {
-                model.selectedEditID = nil
-                model.selectedMoveID = nil
-                model.selectedGapID = nil
-                model.selectedSilence = nil
-                model.selectedTightenCut = nil
-                model.selectedTightenOverrideID = nil
-                model.seek(to: t)
-                if event.clickCount >= 2 { model.play(from: t) }
+                lanes.end(at: convert(event.locationInWindow, from: nil), count: event.clickCount)
             }
         }
 
