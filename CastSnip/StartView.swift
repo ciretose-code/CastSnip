@@ -10,8 +10,9 @@
 
 #if os(macOS)
 import AppKit
-#else
+#elseif os(iOS)
 import UIKit
+import AutoEditKit
 #endif
 import SwiftUI
 import UniformTypeIdentifiers
@@ -31,6 +32,31 @@ final class Workspace {
         chapterTitles = titles
         summary = SummarySuggestionModel(titles: titles)
     }
+
+    #if os(iOS)
+    func observePlayback(of model: MultitrackEditorModel) {
+        guard let player = model.player else { return }
+        player.playbackChanged = { [weak self, weak model, weak player] playing in
+            guard playing, let player else { return }
+            guard model?.allowsInterruptionResume == true else {
+                player.pause()
+                return
+            }
+            Task { @MainActor in
+                guard let model, self?.multitrack === model, !model.isClosed, model.player === player else {
+                    player.pause()
+                    return
+                }
+                guard player.isPlaying, !model.isPlaying else { return }
+                guard model.allowsInterruptionResume else {
+                    player.pause()
+                    return
+                }
+                model.playbackDidStart(audition: nil)
+            }
+        }
+    }
+    #endif
 
     func openHostTracks(_ urls: [URL], restore: Bool? = nil) {
         guard urls.count == 2 else { return }

@@ -9,8 +9,9 @@
 
 #if os(macOS)
 import AppKit
-#else
+#elseif os(iOS)
 import UIKit
+import os
 #endif
 import Foundation
 import Observation
@@ -200,6 +201,11 @@ final class MultitrackEditorModel {
     }
     var status: Status = .empty {
         didSet {
+            if case .busy = oldValue, !isBusy, detachesOnClose, !isClosed {
+                commitPendingChapterEdits()
+                pendingChapterTitle = nil
+                pendingChapterURL = nil
+            }
             // A scheduled match may have fired while the plan was locked.
             if case .busy = oldValue, !isBusy { scheduleTopicMatch() }
         }
@@ -233,7 +239,20 @@ final class MultitrackEditorModel {
     @ObservationIgnored var contentPassStore: ContentPassStore?
     var contentPass: ContentPassStore { contentPassStore ?? .shared }
     /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
-    @ObservationIgnored var previewingPlan = false
+    @ObservationIgnored var previewingPlan = false {
+        willSet {
+            #if os(iOS)
+            // The player can retain the preview range even if starting the engine fails.
+            if newValue { interruptionResume.withLock { $0 = false } }
+            #endif
+        }
+    }
+    #if os(iOS)
+    private nonisolated let interruptionResume = OSAllocatedUnfairLock(initialState: false)
+    /// Whether the last playback request may resume after an audio interruption.
+    /// Stopping a preview can restore the edit before the interruption ends.
+    nonisolated var allowsInterruptionResume: Bool { interruptionResume.withLock { $0 } }
+    #endif
     /// "▶ Across the cut" while its preview is being built. Any newer play or stop cancels it.
     @ObservationIgnored var acrossCutTask: Task<Void, Never>?
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
@@ -1608,10 +1627,14 @@ final class MultitrackEditorModel {
     func renameChapter(_ id: UUID, to title: String) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
         updateChapter(id, actionName: "Rename Chapter") { m, _ in
-            m.title = t
-            // an offered option kept as is stays that option; anything else was typed
-            if t.isEmpty { m.titleSource = nil } else if t != m.titleOption { m.titleSource = "typed" }
+            Self.applyChapterTitle(t, to: &m)
         }
+    }
+
+    private static func applyChapterTitle(_ t: String, to m: inout ChapterMark) {
+        m.title = t
+        // an offered option kept as is stays that option; anything else was typed
+        if t.isEmpty { m.titleSource = nil } else if t != m.titleOption { m.titleSource = "typed" }
     }
 
     /// The chapter's picture: a kept JPEG (Chapter Art strip), exported with the mix (undoable).
@@ -1910,13 +1933,17 @@ final class MultitrackEditorModel {
 
     /// Type the chapter's link ("" = no link). Undoable.
     func setChapterURL(_ id: UUID, to text: String) {
+        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
+            Self.applyChapterURL(text, to: &m)
+        }
+    }
+
+    private static func applyChapterURL(_ text: String, to m: inout ChapterMark) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = t.isEmpty ? "" : (NotesLinks.normalized(t) ?? t)
-        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
-            guard normalized != (m.url ?? "") else { return }
-            m.url = normalized
-            m.urlEdited = true
-        }
+        guard normalized != (m.url ?? "") else { return }
+        m.url = normalized
+        m.urlEdited = true
     }
 
     /// Back to the topic's link.
@@ -2172,11 +2199,18 @@ final class MultitrackEditorModel {
 
     /// Play a stretch of the edited timeline (seconds of output time; nil = until stopped).
     func playOutput(from start: Double, until end: Double?, audition: PlaybackAudition? = nil) {
-        cancelPendingPreview()
+        prepareForPlayback()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
-        do { try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) }) } catch { return }
+        do {
+            try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) })
+        } catch {
+            #if os(iOS)
+            if previewingPlan { player.pause() }
+            #endif
+            return
+        }
         playbackDidStart(audition: audition)
     }
 
@@ -2614,6 +2648,18 @@ final class MultitrackEditorModel {
         acrossCutTask = nil
     }
 
+    private func prepareForPlayback() {
+        #if os(iOS)
+        // Across the Cut installs its plan with the transport stopped. A new request
+        // during a running preview takes over on the committed timeline.
+        if previewingPlan && isPlaying {
+            stop()
+            return
+        }
+        #endif
+        cancelPendingPreview()
+    }
+
     func togglePlay() {
         if isPlaying { stop(); return }
         // paused inside an inserted gap: resume from there, not from the gap's end
@@ -2626,7 +2672,7 @@ final class MultitrackEditorModel {
 
     func play(from start: Double, until end: Double? = nil, original: Bool = false,
               audition: PlaybackAudition? = nil, keepsView: Bool = false) {
-        cancelPendingPreview()
+        prepareForPlayback()
         guard playsAudio, let player else { return }
         player.setTrackGains(trackGains)
         player.rate = Float(playbackRate)
@@ -2640,6 +2686,10 @@ final class MultitrackEditorModel {
     }
 
     func playbackDidStart(audition: PlaybackAudition?, keepsView: Bool = false) {
+        #if os(iOS)
+        let canResume = !previewingPlan && !isClosed
+        interruptionResume.withLock { $0 = canResume }
+        #endif
         playbackError = nil
         playbackAudition = audition
         playbackKeepsView = keepsView
@@ -2870,8 +2920,33 @@ final class MultitrackEditorModel {
     }()
     /// Set by `close()` when it detaches the edit.
     @ObservationIgnored private(set) var isClosed = false
+    @ObservationIgnored var pendingChapterTitle: (id: UUID, text: String)?
+    @ObservationIgnored var pendingChapterURL: (id: UUID, text: String)?
     /// An export is rendering, as indicated by the status set by `export`.
     var isRendering: Bool { status == .busy("Rendering…") }
+
+    /// Save and export what is still in the fields without changing a running pass's plan
+    /// or adding undo steps while the user types.
+    private var planWithPendingChapterEdits: EditPlan? {
+        guard detachesOnClose, var copy = plan else { return plan }
+        if let pending = pendingChapterTitle, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            let title = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title != copy.chapters[i].title { Self.applyChapterTitle(title, to: &copy.chapters[i]) }
+        }
+        if let pending = pendingChapterURL, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            Self.applyChapterURL(pending.text, to: &copy.chapters[i])
+        }
+        return copy
+    }
+
+    private func commitPendingChapterEdits() {
+        if let pending = pendingChapterTitle,
+           let mark = plan?.chapters.first(where: { $0.id == pending.id }),
+           mark.title != pending.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            renameChapter(pending.id, to: pending.text)
+        }
+        if let pending = pendingChapterURL { setChapterURL(pending.id, to: pending.text) }
+    }
 
     /// Save the edit and stop playback. Keep a detaching edit open during a render
     /// or when the final save sets `reviewSaveError`.
@@ -2883,9 +2958,15 @@ final class MultitrackEditorModel {
         }
         if isRendering { return false }
         reviewSaveError = nil   // only this save decides
+        if !isBusy { commitPendingChapterEdits() }
         saveReviewNow()
         if reviewSaveError != nil { return false }
+        pendingChapterTitle = nil
+        pendingChapterURL = nil
         isClosed = true
+        #if os(iOS)
+        interruptionResume.withLock { $0 = false }
+        #endif
         saveTask?.cancel()
         viewSaveTask?.cancel()
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
@@ -2951,6 +3032,11 @@ final class MultitrackEditorModel {
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
 
     func saveReviewNow() {
+        guard !isClosed else { return }
+        saveReview(planWithPendingChapterEdits)
+    }
+
+    private func saveReview(_ plan: EditPlan?) {
         // A session with a review file rewrites it even after the last edits are cleared.
         guard savesReviews, let plan, reviewLogURL != nil || !plan.edits.isEmpty || !plan.deletedEdits.isEmpty
                 || !plan.silenceMutes.isEmpty || !plan.chapters.isEmpty || !plan.moves.isEmpty || !plan.gaps.isEmpty
@@ -3042,7 +3128,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
-        guard let session, let current = plan else { return }
+        guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
     }

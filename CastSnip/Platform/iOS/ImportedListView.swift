@@ -130,7 +130,19 @@ struct ImportedListView: View {
     }
 
     private var actions: some View {
-        HStack(spacing: 12) {
+        // One row when it fits. In a narrow row the hint wraps to two lines under the button.
+        ViewThatFits(in: .horizontal) {
+            actionRow(AnyLayout(HStackLayout(spacing: 12)), hintLines: 1)
+            actionRow(AnyLayout(VStackLayout(alignment: .leading, spacing: 8)), hintLines: 2)
+        }
+        .labelStyle(.titleAndIcon)
+        .padding(16)
+        .background(.bar)
+    }
+
+    /// The Edit Host Tracks button (in Select mode) and the hint, side by side or stacked.
+    private func actionRow(_ layout: AnyLayout, hintLines: Int) -> some View {
+        layout {
             if selecting {
                 Button {
                     let urls = Workspace.ordered(selected.map(\.url))
@@ -138,23 +150,25 @@ struct ImportedListView: View {
                 } label: { Label("Edit Host Tracks", systemImage: "waveform.badge.plus") }
                     .buttonStyle(.borderedProminent)
                     .fixedSize()
-                    .disabled(true)   // the multitrack editor arrives on iPad in a later build (Phase 2.6)
+                    .disabled(!PadNavigation.canEditHostTracks(selectedCount: selected.count))
             }
-            Spacer(minLength: 8)
-            Text(hint).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+            Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(hintLines)
+                .frame(maxWidth: .infinity, alignment: hintLines == 1 ? .trailing : .leading)
         }
-        .labelStyle(.titleAndIcon)
-        .lineLimit(1)
-        .padding(16)
-        .background(.bar)
     }
 
     private var hint: String {
         guard selecting else { return WorkflowCopy.padSelectHint }
         switch selected.count {
-        case 2: return "Host tracks: \(Workspace.ordered(selected.map(\.url)).map(\.lastPathComponent).joined(separator: " (A), ")) (B). Multitrack editing on iPad comes later."
+        case 2: return Self.hostTracksHint(selected.map(\.url))
         default: return "Check both hosts' tracks (\(selected.count) of 2)."
         }
+    }
+
+    /// The hint for two checked files: their names in track order (A first), and that a saved edit continues.
+    static func hostTracksHint(_ urls: [URL]) -> String {
+        "Host tracks: \(Workspace.ordered(urls).map(\.lastPathComponent).joined(separator: " (A), ")) (B). "
+            + "A saved edit of these tracks continues where you left off."
     }
 
     private func importAll(_ urls: [URL]) {
