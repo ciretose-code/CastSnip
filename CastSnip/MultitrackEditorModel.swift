@@ -942,7 +942,7 @@ final class MultitrackEditorModel {
         passRunning = true
         restoredDuringPass = false
         let started = Date()
-        let job = tracksBackgroundWork ? backgroundWork.begin(label, cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable(label) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
@@ -1473,7 +1473,7 @@ final class MultitrackEditorModel {
         }
         backgroundTranscribing = true
         let urls = session.urls
-        let job = tracksBackgroundWork ? backgroundWork.begin(Self.transcribingLabel, cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable(Self.transcribingLabel) : nil
         let task = Task.detached(priority: .utility) {
             let t = try await SpeechTranscription.transcribe(audio: session.audio)
             Self.saveTranscript(t, for: sources)
@@ -3164,7 +3164,7 @@ final class MultitrackEditorModel {
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
-        let job = tracksBackgroundWork ? backgroundWork.begin("Rendering…", cancel: {}) : nil
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable("Rendering…") : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan

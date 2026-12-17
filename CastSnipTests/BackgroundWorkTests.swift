@@ -195,6 +195,37 @@ struct EditorBackgroundWorkTests {
         #expect(work.running.isEmpty)
     }
 
+    @Test func removeSilenceKeepsTheEditorAwakeAfterBackgroundTimeExpires() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, work) = try await loaded(dir)
+
+        model.removeSilence()
+        let job = try #require(work.running.first)
+        // Expire before yielding the main actor so the pass cannot have applied its result yet.
+        work.continuedTaskExpired(job)
+        #expect(model.isBusy)
+        #expect(work.isBusy)
+        #expect(work.resumeInterrupted().isEmpty)
+        #if os(iOS)
+        #expect(job.backgroundTask == .invalid)
+        #expect(UIApplication.shared.isIdleTimerDisabled)
+        #endif
+
+        // Finishing an unrelated job must still leave the pass protected.
+        let other = work.begin("Keeping unsaved edits", cancel: {})
+        work.end(other)
+        #expect(work.isBusy)
+        #if os(iOS)
+        #expect(UIApplication.shared.isIdleTimerDisabled)
+        #endif
+
+        try await waitWhileBusy(model)
+        #expect(model.status == .ready)
+        #expect(model.lastAction?.hasPrefix("Remove Silence took") == true)
+        #expect(!work.isBusy)
+    }
+
     @Test func aFailingPassEndsItsJob() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
