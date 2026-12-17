@@ -142,6 +142,54 @@ struct LaneInteractionTests {
         #expect(model.playhead == 10, "selecting room leaves the playhead where it was")
     }
 
+    @Test(.timeLimit(.minutes(1))) func tapInsideAnEditKeepsTheView() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        model.selectedEditID = nil
+        let lanes = controller(model)
+        // 5-15 s at 100 pt a second: the edit's start and lead-in are off the left edge.
+        model.viewStart = 5
+        model.viewDuration = 10
+
+        lanes.tap(at: CGPoint(x: 50, y: 50), count: 1)   // 5.5 s on track A
+
+        #expect(model.selectedEditID == mute.id)
+        #expect(model.viewStart == 5, "a tap on an edit keeps the timeline where it was")
+        #expect(model.viewDuration == 10)
+        #expect(model.playhead == 5.5)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func tapOnASilenceMuteSelectsItOnItsTrack() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let silence = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(10), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [silence]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        let lanes = controller(model)
+
+        // Same time on track B: the mute is on track A only.
+        lanes.tap(at: CGPoint(x: 450, y: 150), count: 1)   // 9 s
+        #expect(model.selectedSilence == nil)
+        #expect(model.playhead == 9)
+
+        lanes.tap(at: CGPoint(x: 450, y: 50), count: 1)    // 9 s on track A
+        #expect(model.selectedSilence == .init(track: 0, startFrame: silence.startFrame, endFrame: silence.endFrame))
+        #expect(model.selectedSilenceMute == silence)
+        #expect(model.selectedEditID == nil)
+        #expect(model.playhead == 9)
+
+        // Nothing at 15 s: the mute is no longer selected.
+        lanes.tap(at: CGPoint(x: 750, y: 50), count: 1)
+        #expect(model.selectedSilence == nil)
+        #expect(model.playhead == 15)
+    }
+
     @Test(.timeLimit(.minutes(1))) func chapterHitFindsTheFlagInTheRulerAndTheLineWithinReach() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

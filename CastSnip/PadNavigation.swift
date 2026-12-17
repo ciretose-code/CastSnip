@@ -97,6 +97,9 @@ enum PadNavigation {
         }
         return nil
     }
+
+    /// Edit Host Tracks needs exactly two checked files (track A and track B).
+    static func canEditHostTracks(selectedCount: Int) -> Bool { selectedCount == 2 }
 }
 
 /// Launch: the last episode comes back only when the app wasn't opened with a file.

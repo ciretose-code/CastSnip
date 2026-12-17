@@ -61,13 +61,12 @@ struct ContentView: View {
                                  windowWidth: hostWindowWidth(),
                                  openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
                                  close: { workspace.closeMultitrack() })
-            #else
-            ContentUnavailableView {
-                Label("Multitrack editing comes to iPad later", systemImage: "waveform.badge.plus")
-            } description: {
-                Text(multitrack.trackURLs.map(\.lastPathComponent).joined(separator: " + "))
-            } actions: {
-                Button("Close") { workspace.closeMultitrack(confirm: false) }
+            #elseif os(iOS)
+            MultitrackEditorView(model: multitrack, windowWidth: 0,
+                                 openInEditor: { url, previous in openMix(url, previousSidecar: previous) },
+                                 close: { workspace.closeMultitrack(confirm: false) })
+            .onChange(of: multitrack.player.map(ObjectIdentifier.init), initial: true) {
+                workspace.observePlayback(of: multitrack)
             }
             #endif
         } else if podcastAudioFile.isLoading {
@@ -445,14 +444,26 @@ struct ContentView: View {
     /// Mix & Finish: open the new mix, carrying over what was typed on the previous mix of the
     /// same edit (open here now, as the mix or its MP3).
     private func openMix(_ url: URL, previousSidecar: ChapterSidecar?) {
+        Self.openMix(url, previousSidecar: previousSidecar, workspace: workspace,
+                     podcastAudioFile: podcastAudioFile, openPodcast: openPodcast)
+    }
+
+    static func openMix(_ url: URL, previousSidecar: ChapterSidecar?, workspace: Workspace,
+                        podcastAudioFile: AudioFile, openPodcast: (URL) -> Void) {
         let review = workspace.multitrack?.reviewFileName
+        #if os(iOS)
+        workspace.closeMultitrack(confirm: false)
+        guard workspace.multitrack == nil else { return }
+        #endif
         if let open = podcastAudioFile.podcast.url, review != nil,
            open.standardizedFileURL == url.standardizedFileURL || MixOrigin.review(for: open) == review {
             RemixCarryOver.put(MixMetadataSnapshot(podcast: podcastAudioFile.podcast, previousSidecar: previousSidecar), for: url)
             // carried over: opening the new mix doesn't discard anything
             podcastAudioFile.hasUnsavedChanges = false
         }
+        #if os(macOS)
         workspace.closeMultitrack(confirm: false)
+        #endif
         openPodcast(url)
     }
 

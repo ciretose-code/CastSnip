@@ -28,7 +28,7 @@ enum MixOrigin {
 
     /// The saved edit's review log file name (`review-<sha>-<sha>.json`) that made `file`.
     static func review(for file: URL, defaults: UserDefaults = .standard) -> String? {
-        table(defaults)[file.standardizedFileURL.path]
+        table(defaults)[file.standardizedFileURL.path] ?? HiddenMix.review(forMix: file)
     }
 
     static func record(file: URL, review: String, defaults: UserDefaults = .standard) {
