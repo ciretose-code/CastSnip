@@ -148,15 +148,16 @@ struct PadMultitrackTests {
     #endif
 
     #if os(iOS)
-    private func chapterTitleField(in view: UIView) -> UITextField? {
-        if let field = view as? UITextField, field.text == "Original" { return field }
+    private func chapterField(in view: UIView, text: String) -> UITextField? {
+        if let field = view as? UITextField, field.text == text { return field }
         for child in view.subviews {
-            if let field = chapterTitleField(in: child) { return field }
+            if let field = chapterField(in: child, text: text) { return field }
         }
         return nil
     }
 
-    @Test(.timeLimit(.minutes(1))) func focusedChapterTitleIsSavedBeforeWorkspaceClose() async throws {
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: [false, true])
+    func focusedChapterFieldIsSavedBeforeWorkspaceClose(editLink: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("PadMultitrack-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -169,32 +170,133 @@ struct PadMultitrackTests {
         model.addChapterAtPlayhead()
         let first = try #require(model.selectedChapterID)
         model.renameChapter(first, to: "Original")
+        let original = editLink ? "https://example.org/original" : "Original"
+        let replacement = editLink ? "www.example.org/revised" : "Revised title"
+        if editLink {
+            model.fetchesArticleTitlesOnAttach = false
+            model.matchesTopicsAutomatically = false
+            let notes = folder.appendingPathComponent("notes.md")
+            try "# Show notes\n\n## Topic\n- Chapter link: \(original)".write(to: notes, atomically: true, encoding: .utf8)
+            try #require(model.attachNotes(from: notes))
+            model.setTopic(first, to: try #require(model.notes?.topics.first?.id))
+            model.showsNotesPanel = false
+        }
 
         let root = EditListView(model: model).environment(ChapterArtModel.shared)
         let shown = try showInWindow(root, size: CGSize(width: 1180, height: 820), makeKey: true)
         defer { shown.done() }
-        for _ in 0..<40 where chapterTitleField(in: shown.root) == nil {
+        for _ in 0..<40 where chapterField(in: shown.root, text: original) == nil {
             try await Task.sleep(for: .milliseconds(50))
             shown.layout()
         }
-        let field = try #require(chapterTitleField(in: shown.root))
+        let field = try #require(chapterField(in: shown.root, text: original))
         try #require(field.becomeFirstResponder())
         try await Task.sleep(for: .milliseconds(100))
         try #require(field.isFirstResponder)
         field.selectAll(nil)
-        field.insertText("Revised title")
+        field.insertText(replacement)
         field.sendActions(for: .editingChanged)
-        try #require(field.text == "Revised title")
+        try #require(field.text == replacement)
         try #require(field.isFirstResponder)
         try #require(model.selectedChapter?.title == "Original")
+        if editLink { try #require(model.selectedChapter?.url == original) }
 
         workspace.closeMultitrack(confirm: false)
         #expect(workspace.multitrack == nil)
         let log = try #require(model.reviewLogURL)
         let saved = try ReviewLog.read(log)
         let chapter = try #require(saved.restoredChapters().first { $0.id == first })
-        #expect(chapter.title == "Revised title")
-        #expect(chapter.titleSource == "typed")
+        if editLink {
+            #expect(chapter.url == "https://www.example.org/revised")
+            #expect(chapter.urlEdited == true)
+        } else {
+            #expect(chapter.title == "Revised title")
+            #expect(chapter.titleSource == "typed")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func openRecentSaveWaitsForTheDirtyEpisodeBehindTheReview() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = CastSnipApp()
+        let model = try await openTracks(in: app.workspace, folder: folder)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        model.reviewsFolder = folder.appendingPathComponent("Reviews", isDirectory: true)
+        model.savesReviews = true
+        model.addChapterAtPlayhead()
+        let episode = folder.appendingPathComponent("a.wav")
+        app.podcastAudioFile.podcast.url = episode
+        app.podcastAudioFile.markAsModified()
+
+        app.padSave()   // ordinary Save still targets the foreground review
+        #expect(model.reviewLogURL != nil)
+        #expect(app.workspace.multitrack === model)
+        #expect(app.pad.encodeOptions == nil)
+
+        model.status = .busy("Rendering…")
+        var refused: Bool?
+        app.padSave { refused = $0 }
+        if let notice = DialogCenter.shared.current, notice.title == "Export in progress" {
+            DialogCenter.shared.dismiss(notice.id)
+        }
+        #expect(refused == false)
+        #expect(app.workspace.multitrack === model)
+        #expect(app.pad.encodeOptions == nil)
+
+        model.status = .ready
+        var results: [Bool] = []
+        app.padSave { results.append($0) }   // Save in the leave alert
+        #expect(app.workspace.multitrack == nil)
+        #expect(results.isEmpty)
+        let options = try #require(app.pad.encodeOptions)
+        #expect(options.source == episode)
+        #expect(options.requiresTags)
+        app.pad.saveByEncoding.optionsClosed(options.id)
+        #expect(results == [false])
+        #expect(app.podcastAudioFile.hasUnsavedChanges)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func openMixWaitsForTheReviewToSaveBeforeCarryingOver() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        model.reviewsFolder = folder.appendingPathComponent("not-a-folder")
+        try Data("x".utf8).write(to: model.reviewsFolder)
+        model.savesReviews = true
+        model.addChapterAtPlayhead()
+        let mix = folder.appendingPathComponent("mix.wav")
+        let audio = AudioFile()
+        let review = try #require(model.reviewFileName)
+        audio.podcast.url = HiddenMix.folder(forReview: review).appendingPathComponent("\(UUID().uuidString)/previous.wav")
+        audio.podcast.title = "Unsaved title"
+        audio.markAsModified()
+        var opened: [URL] = []
+        func open() {
+            ContentView.openMix(mix, previousSidecar: nil, workspace: workspace, podcastAudioFile: audio) { url in
+                #expect(workspace.multitrack == nil)
+                #expect(!audio.hasUnsavedChanges)
+                opened.append(url)
+            }
+        }
+
+        open()
+        if let notice = DialogCenter.shared.current, notice.title == "This edit couldn't be saved" {
+            DialogCenter.shared.dismiss(notice.id)
+        }
+        #expect(workspace.multitrack === model)
+        #expect(model.reviewSaveError != nil)
+        #expect(audio.hasUnsavedChanges)
+        #expect(RemixCarryOver.take(for: mix) == nil)
+        #expect(opened.isEmpty)
+
+        model.reviewsFolder = folder.appendingPathComponent("Reviews", isDirectory: true)
+        audio.podcast.title = "Updated before retry"
+        open()
+        #expect(opened == [mix])
+        #expect(RemixCarryOver.take(for: mix)?.title == "Updated before retry")
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -644,6 +746,37 @@ struct EditorCloseTests {
     }
 
     #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func pendingTitleReachesExplicitAndBackgroundSaves() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, log) = try await loadedModel(dir, detaches: true)
+        defer { model.savesReviews = false }
+        model.addChapterAtPlayhead()
+        let id = try #require(model.selectedChapterID)
+        model.renameChapter(id, to: "Original")
+        model.pendingChapterTitle = (id, "  First revision  ")
+        model.saveNow()
+        let explicit = try ReviewLog.read(log).restoredChapters().first { $0.id == id }
+        #expect(explicit?.title == "First revision")
+        #expect(explicit?.titleSource == "typed")
+
+        let gap = Gap(atFrame: model.frame(5), lengthFrames: model.frame(2))
+        model.pendingChapterTitle = (id, "Second revision")
+        let beforePass = model.selectedChapter?.title
+        let pass = runHeldPass(model, adding: gap)
+        defer { pass.release.finish() }
+        try #require(model.isBusy)
+        model.saveReviewNow()   // the didEnterBackground observer writes synchronously
+        let background = try ReviewLog.read(log).restoredChapters().first { $0.id == id }
+        #expect(background?.title == "Second revision")
+        #expect(model.selectedChapter?.title == beforePass)
+        #expect(model.pendingChapterTitle?.id == id)
+        pass.release.finish()
+        try await waitReady(model)
+        #expect(model.selectedChapter?.title == "Second revision")
+        #expect(model.plan?.gaps == [gap])
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func pendingTitleSurvivesClosingDuringAPass(retry: Bool) async throws {
         let dir = try tempDir()
@@ -654,6 +787,7 @@ struct EditorCloseTests {
         let id = try #require(model.selectedChapterID)
         model.renameChapter(id, to: "Original")
         model.pendingChapterTitle = (id, "  Revised title  ")
+        model.pendingChapterURL = (id, "  www.example.org/story  ")
         let gap = Gap(atFrame: model.frame(5), lengthFrames: model.frame(2))
         let pass = runHeldPass(model, adding: gap)
         defer { pass.release.finish() }
@@ -665,17 +799,24 @@ struct EditorCloseTests {
             try Data("x".utf8).write(to: model.reviewsFolder)
             try #require(!model.close())
             #expect(model.pendingChapterTitle?.id == id)
+            #expect(model.pendingChapterURL?.id == id)
             #expect(model.selectedChapter?.title == "Original")
+            #expect(model.selectedChapter?.url == nil)
             model.reviewsFolder = folder
             pass.release.finish()
             try await waitReady(model)
             #expect(model.selectedChapter?.title == "Revised title")
+            #expect(model.selectedChapter?.url == "https://www.example.org/story")
         }
         try #require(model.close())
         #expect(model.pendingChapterTitle == nil)
+        #expect(model.pendingChapterURL == nil)
         if !retry { #expect(model.selectedChapter?.title == "Original") }
         let saved = try ReviewLog.read(log)
-        #expect(saved.restoredChapters().first { $0.id == id }?.title == "Revised title")
+        let chapter = try #require(saved.restoredChapters().first { $0.id == id })
+        #expect(chapter.title == "Revised title")
+        #expect(chapter.url == "https://www.example.org/story")
+        #expect(chapter.urlEdited == true)
         #expect(saved.gaps == (retry ? [gap] : []))
     }
     #endif

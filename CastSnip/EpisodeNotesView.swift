@@ -153,7 +153,15 @@ struct ChapterNotesSection: View {
                     }
                 }
                 HStack(spacing: 4) {
-                    TextField("Chapter link (URL)", text: $urlDraft)
+                    #if os(iOS)
+                    let urlText = Binding<String>(get: { urlDraft }, set: { text in
+                        urlDraft = text
+                        model.pendingChapterURL = (mark.id, text)
+                    })
+                    #else
+                    let urlText = $urlDraft
+                    #endif
+                    TextField("Chapter link (URL)", text: urlText)
                         .textFieldStyle(.roundedBorder)
                         .focused($urlFocused)
                         .onSubmit(commitURL)
@@ -208,6 +216,9 @@ struct ChapterNotesSection: View {
         }
         .onAppear {
             urlDraft = mark.url ?? ""
+            #if os(iOS)
+            if let pending = model.pendingChapterURL, pending.id == mark.id { urlDraft = pending.text }
+            #endif
             model.computeSpokenOptions(mark.id)
         }
         .onChange(of: model.chapters.map(\.anchorFrame)) { model.computeSpokenOptions(mark.id) }
@@ -215,6 +226,10 @@ struct ChapterNotesSection: View {
     }
 
     private func commitURL() {
+        #if os(iOS)
+        guard !model.isClosed, !model.isBusy, model.pendingChapterURL?.id == mark.id else { return }
+        model.pendingChapterURL = nil
+        #endif
         if urlDraft.trimmingCharacters(in: .whitespaces) != (mark.url ?? "") { model.setChapterURL(mark.id, to: urlDraft) }
     }
 }

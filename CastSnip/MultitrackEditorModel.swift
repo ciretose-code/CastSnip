@@ -201,9 +201,10 @@ final class MultitrackEditorModel {
     }
     var status: Status = .empty {
         didSet {
-            if case .busy = oldValue, !isBusy, detachesOnClose, !isClosed, pendingChapterTitle != nil {
-                _ = applyPendingChapterTitle()
+            if case .busy = oldValue, !isBusy, detachesOnClose, !isClosed {
+                commitPendingChapterEdits()
                 pendingChapterTitle = nil
+                pendingChapterURL = nil
             }
             // A scheduled match may have fired while the plan was locked.
             if case .busy = oldValue, !isBusy { scheduleTopicMatch() }
@@ -1932,13 +1933,17 @@ final class MultitrackEditorModel {
 
     /// Type the chapter's link ("" = no link). Undoable.
     func setChapterURL(_ id: UUID, to text: String) {
+        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
+            Self.applyChapterURL(text, to: &m)
+        }
+    }
+
+    private static func applyChapterURL(_ text: String, to m: inout ChapterMark) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = t.isEmpty ? "" : (NotesLinks.normalized(t) ?? t)
-        updateChapter(id, actionName: "Change Chapter Link") { m, _ in
-            guard normalized != (m.url ?? "") else { return }
-            m.url = normalized
-            m.urlEdited = true
-        }
+        guard normalized != (m.url ?? "") else { return }
+        m.url = normalized
+        m.urlEdited = true
     }
 
     /// Back to the topic's link.
@@ -2916,18 +2921,31 @@ final class MultitrackEditorModel {
     /// Set by `close()` when it detaches the edit.
     @ObservationIgnored private(set) var isClosed = false
     @ObservationIgnored var pendingChapterTitle: (id: UUID, text: String)?
+    @ObservationIgnored var pendingChapterURL: (id: UUID, text: String)?
     /// An export is rendering, as indicated by the status set by `export`.
     var isRendering: Bool { status == .busy("Rendering…") }
 
-    private func applyPendingChapterTitle() -> EditPlan? {
-        guard let pending = pendingChapterTitle, var copy = plan,
-              let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) else { return plan }
-        let title = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard title != copy.chapters[i].title else { return plan }
-        guard isBusy else { renameChapter(pending.id, to: title); return plan }
-        // A running pass owns the live plan. Change only the copy being saved.
-        Self.applyChapterTitle(title, to: &copy.chapters[i])
+    /// Save and export what is still in the fields without changing a running pass's plan
+    /// or adding undo steps while the user types.
+    private var planWithPendingChapterEdits: EditPlan? {
+        guard detachesOnClose, var copy = plan else { return plan }
+        if let pending = pendingChapterTitle, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            let title = pending.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if title != copy.chapters[i].title { Self.applyChapterTitle(title, to: &copy.chapters[i]) }
+        }
+        if let pending = pendingChapterURL, let i = copy.chapters.firstIndex(where: { $0.id == pending.id }) {
+            Self.applyChapterURL(pending.text, to: &copy.chapters[i])
+        }
         return copy
+    }
+
+    private func commitPendingChapterEdits() {
+        if let pending = pendingChapterTitle,
+           let mark = plan?.chapters.first(where: { $0.id == pending.id }),
+           mark.title != pending.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+            renameChapter(pending.id, to: pending.text)
+        }
+        if let pending = pendingChapterURL { setChapterURL(pending.id, to: pending.text) }
     }
 
     /// Save the edit and stop playback. Keep a detaching edit open during a render
@@ -2940,9 +2958,11 @@ final class MultitrackEditorModel {
         }
         if isRendering { return false }
         reviewSaveError = nil   // only this save decides
-        saveReview(applyPendingChapterTitle())
+        if !isBusy { commitPendingChapterEdits() }
+        saveReviewNow()
         if reviewSaveError != nil { return false }
         pendingChapterTitle = nil
+        pendingChapterURL = nil
         isClosed = true
         #if os(iOS)
         interruptionResume.withLock { $0 = false }
@@ -3012,7 +3032,8 @@ final class MultitrackEditorModel {
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
 
     func saveReviewNow() {
-        saveReview(plan)
+        guard !isClosed else { return }
+        saveReview(planWithPendingChapterEdits)
     }
 
     private func saveReview(_ plan: EditPlan?) {
@@ -3107,7 +3128,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
-        guard let session, let current = plan else { return }
+        guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
     }

@@ -335,6 +335,39 @@ struct PadMultitrackExportTests {
         while let waiting = center.current { center.dismiss(waiting.id) }
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func pendingChapterTitleIsIncludedWhenExportStarts(mix: Bool) async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let model = try await loadedModel(f, frequency: 270)
+        model.savesReviews = true
+        defer { model.savesReviews = false }
+        let id = try #require(model.chapters.first?.id)
+        let review = try #require(model.reviewFileName)
+        model.pendingChapterTitle = (id, "  Revised story  ")
+        let output = f.mixes.appendingPathComponent("mix.wav")
+        var files: [URL] = []
+        model.export(mix ? .mix(url: output) : .twoTracks(directory: f.mixes)) { report in
+            files = report.files.map { URL(fileURLWithPath: $0) }
+        }
+        try await waitReady(model)
+        #expect(files.count == (mix ? 1 : 2))
+        for file in files {
+            #expect(try WAVCueChunks.read(file).last?.title == "Revised story")
+        }
+        if mix {
+            let sidecar = try ChapterSidecar.read(ChapterSidecar.url(forMix: output))
+            #expect(sidecar.entry(near: 2)?.title == "Revised story")
+        } else {
+            let exported = try ReviewLog.read(f.mixes.appendingPathComponent(review))
+            let chapter = try #require(exported.restoredChapters().first { $0.id == id })
+            #expect(chapter.title == "Revised story")
+            #expect(chapter.titleSource == "typed")
+        }
+        let saved = try ReviewLog.read(model.reviewsFolder.appendingPathComponent(review))
+        #expect(saved.restoredChapters().first { $0.id == id }?.title == "Revised story")
+    }
+
     @Test(.timeLimit(.minutes(1))) func exportTracksSharesBothEditedTracks() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }

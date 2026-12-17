@@ -197,7 +197,12 @@ extension CastSnipApp {
     /// Save writes tags into an MP3 after the long-silence check. A Save before leaving
     /// waits for a tagged MP3 if the episode needs encoding first.
     func padSave(done: ((Bool) -> Void)? = nil) {
-        if let multitrack = workspace.multitrack { multitrack.saveNow(); done?(true); return }
+        if let multitrack = workspace.multitrack {
+            // Ordinary Save targets the review. The leave alert is asking about the episode behind it.
+            guard let done else { multitrack.saveNow(); return }
+            workspace.closeMultitrack(confirm: false)
+            guard workspace.multitrack == nil else { done(false); return }
+        }
         guard let url = fileURL ?? podcastAudioFile.podcast.url else { done?(false); return }
         guard podcastAudioFile.canSaveInPlace(to: url) else {
             showEncodeOptions(for: url, onSave: done)
