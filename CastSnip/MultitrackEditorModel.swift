@@ -942,10 +942,13 @@ final class MultitrackEditorModel {
         passRunning = true
         restoredDuringPass = false
         let started = Date()
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable(label) : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try await work()
                 await MainActor.run {
+                    // The job ends after the result, `after` or the Undo cleanup has run.
+                    defer { if let job { self.backgroundWork.end(job) } }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
                         self.setPlan(apply(current, result), actionName: actionName)
@@ -958,6 +961,7 @@ final class MultitrackEditorModel {
                 }
             } catch {
                 await MainActor.run {
+                    defer { if let job { self.backgroundWork.end(job, success: false) } }
                     if self.dropPassForUndo(actionName) { return }
                     let message = "\(error)"
                     self.status = .failed(message)
@@ -1433,7 +1437,11 @@ final class MultitrackEditorModel {
                                                swearWords: flaggedWords.flagsSwearWords)
     }
 
+    #if os(iOS)
+    static let transcribingLabel = "Transcribing both tracks on this iPad (about a minute)…"
+    #else
     static let transcribingLabel = "Transcribing both tracks on this Mac (about a minute)…"
+    #endif
 
     /// A transcript is in memory or saved for these sources (no transcription needed).
     func hasTranscript(_ sources: [SourceInfo]) -> Bool {
@@ -1442,6 +1450,14 @@ final class MultitrackEditorModel {
 
     /// Off in tests: tracks don't start transcribing when they load.
     @ObservationIgnored var transcribesInBackground = true
+
+    /// Keep the iPad awake and request background time during editor work. Off on the Mac.
+    #if os(iOS)
+    @ObservationIgnored var tracksBackgroundWork = true
+    #else
+    @ObservationIgnored var tracksBackgroundWork = false
+    #endif
+    @ObservationIgnored var backgroundWork: BackgroundWork = .shared
 
     /// Starts transcribing both tracks as soon as they load, so a pass that needs the
     /// transcript (false starts, repeats, chapters) usually finds it ready. Nothing waits
@@ -1457,17 +1473,20 @@ final class MultitrackEditorModel {
         }
         backgroundTranscribing = true
         let urls = session.urls
-        transcriptTask = Task.detached(priority: .utility) {
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable(Self.transcribingLabel) : nil
+        let task = Task.detached(priority: .utility) {
             let t = try await SpeechTranscription.transcribe(audio: session.audio)
             Self.saveTranscript(t, for: sources)
             return t
         }
-        Task { [weak self] in
-            let result = await self?.transcriptTask?.result
+        transcriptTask = task
+        Task { [weak self, work = backgroundWork] in
+            let transcript = try? await task.value
+            if let job { work.end(job, success: transcript != nil) }
             guard let self, self.trackURLs == urls else { return }   // other tracks were opened meanwhile
             self.backgroundTranscribing = false
-            if case .success(let t) = result {
-                self.transcript = t
+            if let transcript {
+                self.transcript = transcript
                 self.scheduleTopicMatch()
                 self.autoFlagIfNeeded()
             } else { self.transcriptTask = nil }
@@ -3028,8 +3047,20 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    /// Keeps a backup of an existing review log this session did not restore, including an unreadable log.
+    @ObservationIgnored var keepsUnrestoredReviewLog: Bool = {
+        #if os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }()
+
     /// Folder for loading and saving reviews. Tests can use a temporary folder.
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
+
+    /// Staging folders already swept for files left by an earlier run.
+    @ObservationIgnored private static var sweptStagingFolders: Set<String> = []
 
     func saveReviewNow() {
         guard !isClosed else { return }
@@ -3044,18 +3075,45 @@ final class MultitrackEditorModel {
                 || !plan.tightenOverrides.isEmpty else { return }
         let dir = reviewsFolder
         let url = dir.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        // The log is written whole into `.staging` and published with one rename.
+        let staging = dir.appendingPathComponent(".staging", isDirectory: true)
+        let stagingPath = staging.standardizedFileURL.path
+        let staged = staging.appendingPathComponent(UUID().uuidString + ".json")
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if !Self.sweptStagingFolders.contains(stagingPath) {
+                do {
+                    try FileManager.default.removeItem(at: staging)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                    // Confirm the folder itself is missing before counting the sweep as complete.
+                    var info = stat()
+                    guard lstat(staging.path, &info) != 0, errno == ENOENT else { throw error }
+                }
+                Self.sweptStagingFolders.insert(stagingPath)
+            }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
-            try log.write(to: url)
+            try log.write(to: staged)
+            if keepsUnrestoredReviewLog, reviewLogURL == nil, FileManager.default.fileExists(atPath: url.path) {
+                // Keep the original at its restore path until the staged log replaces it.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let backup = url.deletingPathExtension().appendingPathExtension("\(stamp).bak")
+                guard link(url.path, backup.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                note("The earlier saved edit for these tracks was kept as a backup")
+            }
+            guard rename(staged.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             reviewLogURL = url
             reviewSaveError = nil
         } catch {
+            try? FileManager.default.removeItem(at: staged)
             reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
         }
     }
@@ -3145,6 +3203,7 @@ final class MultitrackEditorModel {
         // The finished export writes the notes and Tighten state the export started with.
         let sourceNotes = notes
         let editorTightened = tightenActive
+        let job = tracksBackgroundWork ? backgroundWork.beginUncancellable("Rendering…") : nil
         Task.detached(priority: .userInitiated) {
             do {
                 let rendered = tighten.map { Self.tightenedForExport(plan, session: session, settings: $0) } ?? plan
@@ -3175,10 +3234,14 @@ final class MultitrackEditorModel {
                         }
                     }
                     self.status = .ready
+                    if let job { self.backgroundWork.end(job) }
                     then(report)
                 }
             } catch {
-                await MainActor.run { self.status = .failed("\(error)") }
+                await MainActor.run {
+                    if let job { self.backgroundWork.end(job, success: false) }
+                    self.status = .failed("\(error)")
+                }
             }
         }
     }

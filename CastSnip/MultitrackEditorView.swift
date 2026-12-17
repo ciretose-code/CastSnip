@@ -499,117 +499,28 @@ struct MultitrackEditorView: View {
         return false
     }
 
+    /// The editor stroke for a key-down event. Space, the arrows, Return/Enter,
+    /// Delete/Forward Delete and Escape are known by key code.
+    static func keyStroke(_ event: NSEvent) -> EditorKeyStroke {
+        let keys: [UInt16: EditorKeyStroke.Key] = [49: .space, 125: .down, 126: .up, 123: .left, 124: .right,
+                                                   36: .return, 76: .return, 51: .delete, 117: .delete, 53: .escape]
+        let flags = event.modifierFlags
+        return EditorKeyStroke(key: keys[event.keyCode], characters: event.characters ?? "",
+                               charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+                               command: flags.contains(.command), option: flags.contains(.option),
+                               control: flags.contains(.control), shift: flags.contains(.shift))
+    }
+
     /// True when the event was an editor shortcut (consumed).
     private func handleKey(_ event: NSEvent) -> Bool {
         guard model.plan != nil, let window = event.window, window.isKeyWindow,
               window.attachedSheet == nil else { return false }
-        if model.autoEditRun != nil || model.chapterFindRun != nil {
-            // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus.
-            if event.modifierFlags.contains(.command) { return false }
-            if overlayPassIsWorking {
-                return true
-            }
-            if event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 {
-                model.dismissAutoEditOverlay()
-                model.dismissChapterFindOverlay()
-            }
-            return true
-        }
-        // Leave typing in editor text fields to AppKit.
-        if window.firstResponder is NSText { return false }
-        if handleChapterKey(event) { return true }
-        let mods = event.modifierFlags.intersection([.command, .control, .option])
-        let cmd = mods == [.command]
-        if mods == [.option] {
-            let key = event.charactersIgnoringModifiers ?? ""
-            guard let kind = MultitrackEditorModel.muteAsKind(forKey: key) else { return false }
-            model.typeSelection(as: kind)
-            return true
-        }
-        if !mods.isEmpty && !cmd { return false }
-        if !cmd {
-            switch event.keyCode {
-            case 49: model.togglePlay(); return true                                      // space
-            case 125: model.step(1); return true                                         // down
-            case 126: model.step(-1); return true                                        // up
-            case 36, 76: if let id = model.selectedEditID { model.toggle(id) }; return true   // return / enter
-            case 51, 117:                                                                   // delete
-                if let id = model.selectedTightenOverrideID { model.removeTightenOverride(id) }
-                else if model.selectedTightenCut != nil { model.restoreSelectedTightenCut() }
-                else if let id = model.selectedMoveID { model.deleteMove(id) }
-                else if let id = model.selectedGapID { model.deleteGap(id) }
-                else if let id = model.selectedEditID { model.delete(id) }
-                else if let id = model.selectedChapterID { model.deleteChapter(id) }
-                return true
-            case 123: model.pan(by: -model.viewDuration * 0.25); return true             // left
-            case 124: model.pan(by: model.viewDuration * 0.25); return true              // right
-            default: break
-            }
-        }
-        let chars = (event.characters ?? "").lowercased()
-        if cmd { // only ⌘0 is ours; other ⌘ shortcuts go to the menus (⌘S, ⌘Z, …)
-            if chars == "0" { model.zoomToFit(); return true }
-            return false
-        }
-        switch chars {
-        case "j": model.step(1)
-        case "k": model.step(-1)
-        case "p":
-            if let m = model.selectedMove { model.auditionMove(m) }
-            else if let id = model.selectedChapterID { model.hearChapter(id) }
-            else { model.auditionSelected(original: false) }
-        case "u": model.untangleSelection()
-        case "g": model.insertGap()
-        case "o": model.auditionSelected(original: true)
-        case "y": if let id = model.selectedEditID { model.judge(id, isFiller: true) }
-        case "n": if let id = model.selectedEditID { model.judge(id, isFiller: false) }
-        case "f": model.addManual(cut: false, kind: .filler)
-        case "m": model.addManual(cut: false)
-        case "x": model.addManual(cut: true)
-        case "z": if let e = model.selectedEdit { model.reveal(e) } else if let c = model.selectedChapter { model.revealChapter(c) }
-        case "r": model.restoreSelectedTightenCut()
-        case "t": model.showTightened.toggle()
-        case "1": model.muteA.toggle(); model.updateSolo()
-        case "2": model.muteB.toggle(); model.updateSolo()
-        case "!": model.soloA.toggle(); model.updateSolo()
-        case "@": model.soloB.toggle(); model.updateSolo()
-        case "=", "+": model.zoom(by: 2)
-        case "-": model.zoom(by: 0.5)
-        default: return false
-        }
-        return true
-    }
-
-    /// Chapter shortcuts (⌘↩, ⌥⌘⌫, ⌥⌘[ / ], ⌥⌘← / →, ⌘N). They are handled here, before the
-    /// menus, so they work wherever focus is in the editor; the main menu has no item with
-    /// these keys while the editor is open.
-    private func handleChapterKey(_ event: NSEvent) -> Bool {
-        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        let key = event.charactersIgnoringModifiers ?? ""
-        let sel = model.selectedChapterID
-        if mods == [.command] {
-            if event.keyCode == 36 || event.keyCode == 76 {                       // ⌘↩ accept
-                guard let sel else { return false }
-                model.acceptChapter(sel); return true
-            }
-            if key == "n" { model.addChapterAtPlayhead(); return true }            // ⌘N add at playhead
-            return false
-        }
-        guard mods == [.command, .option] else { return false }
-        switch event.keyCode {
-        case 51, 117:                                                              // ⌥⌘⌫ reject
-            guard let sel else { return false }
-            model.rejectChapter(sel); return true
-        case 123, 124:                                                             // ⌥⌘← / → nudge
-            guard let sel else { return false }
-            model.nudgeChapter(sel, by: event.keyCode == 123 ? -0.5 : 0.5); return true
-        default: break
-        }
-        switch key {
-        case "[": model.stepChapter(-1); return true                               // ⌥⌘[ previous
-        case "]": model.stepChapter(1); return true                                // ⌥⌘] next
-        default: return false
-        }
+        let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
+        // Leave typing in editor text fields to AppKit. A showing results card takes keys first.
+        if !overlayShowing, window.firstResponder is NSText { return false }
+        guard let action = EditorKeyMap.action(for: Self.keyStroke(event), overlayShowing: overlayShowing,
+                                               overlayWorking: overlayPassIsWorking) else { return false }
+        return model.perform(action)
     }
 
     #endif
