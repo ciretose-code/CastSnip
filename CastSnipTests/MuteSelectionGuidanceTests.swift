@@ -830,7 +830,6 @@ struct ClickPassEditorTests {
         #expect(plan.outputFrames == plan.totalFrames, "a mute removes no time")
     }
 
-    #if os(macOS)
     @Test(.timeLimit(.minutes(1))) func clicksMenuSaysFoundForASkippedClickAndKeepsClear() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -847,7 +846,6 @@ struct ClickPassEditorTests {
         #expect(help.hasSuffix(" 1 found; use Run Again, or Clear."))
         #expect(!help.contains("1 applied"))
     }
-    #endif
 
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func clicksPreserveUndoAndRedoDuringTheScan(redo: Bool) async throws {

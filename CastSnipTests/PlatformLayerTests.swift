@@ -2,8 +2,8 @@
 //  PlatformLayerTests.swift
 //  CastSnipTests
 //
-//  The platform layer behaves the same on the Mac and iPad: image encoding, the pasteboard
-//  and colors.
+//  The platform layer behaves the same on the Mac and iPad: image encoding, the pasteboard,
+//  colors and modifier keys.
 //
 
 import Foundation
@@ -65,5 +65,21 @@ struct PlatformLayerTests {
         c.getRed(&r, green: &g, blue: &b, alpha: &a)
         #endif
         #expect(abs(r - 0x54 / 255.0) < 0.001 && abs(g - 0x7B / 255.0) < 0.001 && abs(b - 0xB5 / 255.0) < 0.001 && a == 1)
+    }
+
+    @Test func separatorIsTheSystemSeparator() {
+        #if os(macOS)
+        #expect(PlatformColor.platformSeparator == NSColor.separatorColor)
+        #else
+        #expect(PlatformColor.platformSeparator == UIColor.separator)
+        #endif
+    }
+
+    @Test func optionIsDownFollowsTheKeyboardOnTheMacOnly() {
+        #if os(macOS)
+        #expect(PlatformModifiers.optionIsDown == NSEvent.modifierFlags.contains(.option))
+        #else
+        #expect(!PlatformModifiers.optionIsDown)
+        #endif
     }
 }

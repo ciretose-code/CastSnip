@@ -73,6 +73,15 @@ extension PlatformColor {
         .systemBackground
         #endif
     }
+
+    /// Divider lines (`separatorColor` / `separator`).
+    static var platformSeparator: PlatformColor {
+        #if os(macOS)
+        .separatorColor
+        #else
+        .separator
+        #endif
+    }
 }
 
 extension Color {
