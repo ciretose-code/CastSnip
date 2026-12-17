@@ -864,17 +864,21 @@ struct EditorCloseTests {
             try await waitReady(model)
         }
 
+        let staging = model.reviewsFolder.appendingPathComponent(".staging", isDirectory: true)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
         let files = try FileManager.default.contentsOfDirectory(at: model.reviewsFolder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent != staging.lastPathComponent }
+        try #require(files.count == 1)
+        let remaining = files[0]
         if closeDuringImport {
-            #expect(files.map { $0.lastPathComponent } == [log.lastPathComponent])
-            let after = try Data(contentsOf: log)
-            #expect(after == before)
+            #expect(remaining.lastPathComponent == log.lastPathComponent)
         } else {
-            let backup = try #require(files.first)
-            #expect(files.count == 1 && backup.pathExtension == "bak")
-            let after = try Data(contentsOf: backup)
-            #expect(after == before)
+            let stamp = try #require(Int(remaining.deletingPathExtension().pathExtension))
+            let backup = log.deletingPathExtension().appendingPathExtension("\(stamp).bak")
+            #expect(remaining.lastPathComponent == backup.lastPathComponent)
         }
+        let after = try Data(contentsOf: remaining)
+        #expect(after == before)
     }
 
     @Test(.timeLimit(.minutes(1))) func anOldSaveErrorDoesNotKeepAnEditWithNothingToSaveOpen() async throws {
