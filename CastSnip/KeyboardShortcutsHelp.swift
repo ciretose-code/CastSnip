@@ -110,6 +110,12 @@ enum EditorKeyMap {
         if let chapter = chapterAction(for: s) { return chapter }
         // Shift does not count from here on.
         if s.option || s.control {
+            // Layouts that type brackets with Option (⌥5 / ⌥6 on a German keyboard) still mark a
+            // section. On a US layout ⌥[ and ⌥] type other characters, so nothing changes there.
+            if s.option, !s.control, !s.command {
+                if s.characters == "[" { return .markSectionStart }
+                if s.characters == "]" { return .markSectionEnd }
+            }
             guard s.option, !s.control, !s.command,
                   let kind = MultitrackEditorModel.muteAsKind(forKey: s.charactersIgnoringModifiers) else { return nil }
             return .typeSelection(kind)

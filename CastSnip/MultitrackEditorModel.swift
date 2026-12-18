@@ -469,7 +469,15 @@ final class MultitrackEditorModel {
         let lo = min(start, playhead), hi = max(start, playhead)
         guard hi - lo > 0.02 else { return }
         sectionMarkStart = nil
+        // The new range is the selection: clear every other one, so Delete and P can't act on a
+        // chapter, clip, gap, silence or pause that was selected before.
         selectedEditID = nil
+        selectedChapterID = nil
+        selectedMoveID = nil
+        selectedGapID = nil
+        selectedSilence = nil
+        selectedTightenCut = nil
+        selectedTightenOverrideID = nil
         rangeSelection = .init(track: nil, start: lo, end: hi)
     }
     var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases) {
