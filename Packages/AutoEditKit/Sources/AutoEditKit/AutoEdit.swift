@@ -441,11 +441,11 @@ public struct EditPlan: Codable, Sendable {
         return Double(covered) / Double(e.endFrame - e.startFrame)
     }
 
-    /// Whether the other track is already muted across (nearly) all of a single-track edit's span,
+    /// Whether the other track is already muted across all (100%) of a single-track edit's span,
     /// by Remove Silence, another enabled mute or a mute-both edit. Moved clips do not count: their
     /// audio plays elsewhere. Muting this track too would leave dead air on both, so the span
     /// should be cut instead. False for cuts and for edits too short to judge.
-    public func otherTrackMuted(for e: ReviewEdit, minimumCoverage: Double = 0.9) -> Bool {
+    public func otherTrackMuted(for e: ReviewEdit) -> Bool {
         guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return false }
         let other = 1 - t
         let spans = mutes
@@ -458,7 +458,7 @@ public struct EditPlan: Codable, Sendable {
             covered += f - max(s, reach)
             reach = f
         }
-        return Double(covered) / Double(e.endFrame - e.startFrame) >= minimumCoverage
+        return covered >= e.endFrame - e.startFrame
     }
 
     /// Turn an enabled single-track edit into a both-track cut when the other track is already
