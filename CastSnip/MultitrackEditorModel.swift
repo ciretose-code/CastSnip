@@ -902,6 +902,7 @@ final class MultitrackEditorModel {
            old.startFrame != p.edits[i].startFrame || old.endFrame != p.edits[i].endFrame || old.scope != p.edits[i].scope {
             p.edits[i].clearJoinWarnings()
         }
+        p.promotingMutesOverMutedTracks()   // a mute over a span the other track mutes is a cut
         p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
         p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
@@ -959,7 +960,10 @@ final class MultitrackEditorModel {
                     defer { if let job { self.backgroundWork.end(job) } }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
-                        self.setPlan(apply(current, result), actionName: actionName)
+                        // Remove Silence, fillers and the rest: mutes now over a muted track become cuts.
+                        var next = apply(current, result)
+                        if next.promotingMutesOverMutedTracks() { next.updateSegments() }
+                        self.setPlan(next, actionName: actionName)
                     }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))

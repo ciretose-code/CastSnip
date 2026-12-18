@@ -180,3 +180,45 @@ struct CutSelectedMuteBothTests {
         #expect(cut.isEnabled)
     }
 }
+
+@MainActor
+struct PromoteOnEditsChangedTests {
+    @Test(.timeLimit(.minutes(1))) func anEnabledMuteOverASilentTrackBecomesACutInOneUndoStep() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("promote-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone, rate: rate, to: b)
+        let model = MultitrackEditorModel(settings: .shared)
+        model.savesReviews = false; model.transcribesInBackground = false; model.playsAudio = false
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<200 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready)
+
+        // B is already muted 2–6 s.
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 1, startFrame: Int64(2 * rate), endFrame: Int64(6 * rate), fadeFrames: 0, kind: "silence")]
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Test Silence")
+        undo.endUndoGrouping()
+
+        // An enabled filler on A inside it, arriving the way a pass would add it.
+        plan = try #require(model.plan)
+        let filler = ReviewEdit(kind: .filler, scope: .track(0), startFrame: Int64(3 * rate), endFrame: Int64(4 * rate),
+                                fadeFrames: 0, isEnabled: true)
+        plan.edits.append(filler)
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Test Filler")
+        undo.endUndoGrouping()
+        #expect(model.plan?.edits.first { $0.id == filler.id }?.scope == .both)
+
+        undo.undo()
+        #expect(model.plan?.edits.contains { $0.id == filler.id } == false)   // one step took it all back
+    }
+}
