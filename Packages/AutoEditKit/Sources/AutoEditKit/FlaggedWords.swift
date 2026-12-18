@@ -240,7 +240,11 @@ public enum FlaggedWordDetector {
     /// nothing about the term is stored.
     public static func matchedTerm(for edit: ReviewEdit, rate: Double, transcript: Transcript, terms: [FlaggedTerm],
                                    swearWords: Bool = false) -> (term: String, heard: String, exact: Bool, swear: Bool)? {
-        guard case .track(let t) = edit.scope, t < transcript.tracks.count else { return nil }
+        // The speaker: the edit's track, or, once it was cut from both tracks, the detected track.
+        let flags = edit.proposal?.flags ?? []
+        let speaker: Int?
+        if case .track(let t) = edit.scope { speaker = t } else { speaker = flags.contains("track0") ? 0 : (flags.contains("track1") ? 1 : nil) }
+        guard let t = speaker, t < transcript.tracks.count else { return nil }
         let s = Double(edit.startFrame) / rate, e = Double(edit.endFrame) / rate
         let words = transcript.tracks[t]
         let matches = detect(tracks: [words], terms: terms, swearWords: swearWords).filter { $0.start < e && $0.end > s }
@@ -341,7 +345,13 @@ extension EditPlan {
             }
             fresh.append(ReviewEdit(flagged: m, start: s, end: e))
         }
-        func key(_ e: ReviewEdit) -> String { "\(e.scope)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)" }
+        // Keyed by the speaker the detector found (kept in the proposal), not the edit's scope: an
+        // edit turned into a both-track cut is still the same flag, and must not be replaced by
+        // a fresh, disabled suggestion that would bring the audio back.
+        func key(_ e: ReviewEdit) -> String {
+            let track = e.proposal?.flags.first { $0.hasPrefix("track") } ?? "\(e.scope)"
+            return "\(track)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)"
+        }
         let oldLive = Dictionary(edits.filter(\.isDetectedFlag).map { (key($0), $0) }, uniquingKeysWith: { a, _ in a })
         let oldDeleted = Set(deletedEdits.filter(\.isDetectedFlag).map(key))
         let freshKeys = Set(fresh.map(key))

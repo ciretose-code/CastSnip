@@ -55,6 +55,7 @@ struct EditorKeyMapTests {
             ("U", stroke(nil, "u"), .untangle),
             ("G", stroke(nil, "g"), .insertRoom),
             ("T", stroke(nil, "t"), .toggleShowTightened),
+            ("H", stroke(nil, "h"), .toggleShowMutes),
             ("R", stroke(nil, "r"), .restoreTightenCut),
             ("1", stroke(nil, "1"), .toggleMute(track: 0)),
             ("2", stroke(nil, "2"), .toggleMute(track: 1)),

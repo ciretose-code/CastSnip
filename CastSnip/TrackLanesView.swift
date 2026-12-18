@@ -203,6 +203,13 @@ struct TrackLanesView: View {
         return CGRect(x: x - 3, y: y - 12, width: 6, height: 24)
     }
 
+    /// With mutes hidden, an enabled mute draws nothing (unless selected). Cuts and skipped edits
+    /// are not mutes: they stay.
+    static func drawsEdit(_ e: ReviewEdit, showMutes: Bool, selectedID: UUID?) -> Bool {
+        if showMutes || e.id == selectedID || !e.isEnabled { return true }
+        return e.scope == .both
+    }
+
     private func playhead(width: CGFloat, height: CGFloat) -> some View {
         let px = x(model.displayPlayhead, width)
         return Rectangle()
@@ -224,6 +231,33 @@ struct TrackLanesView: View {
         let srcLo = model.sourceTime(start), srcHi = model.sourceTime(end)
         func visible(_ a: Int64, _ b: Int64) -> Bool { Double(b) / rate > srcLo && Double(a) / rate < srcHi }
 
+        // Removed time (both-track cuts, plus tightened pauses while shown), merged so overlapping
+        // ones are drawn once: one wash and one set of slashes, never doubled lines.
+        var removedSpans: [(start: Int64, end: Int64)] = []
+        var removedRaw: [(Int64, Int64)] = plan.edits.filter { $0.isEnabled && $0.scope == .both }.map { ($0.startFrame, $0.endFrame) }
+        if model.showTightened { removedRaw += plan.tightenCuts.map { ($0.startFrame, $0.endFrame) } }
+        for r in removedRaw.sorted(by: { $0.0 < $1.0 }) where r.1 > r.0 {
+            if let last = removedSpans.last, r.0 <= last.end {
+                removedSpans[removedSpans.count - 1].end = max(last.end, r.1)
+            } else {
+                removedSpans.append((r.0, r.1))
+            }
+        }
+        /// The parts of a muted span that no cut already covers (a cut's wash replaces the mute's).
+        func outsideRemoved(_ a: Int64, _ b: Int64) -> [(Int64, Int64)] {
+            var pieces: [(Int64, Int64)] = [(a, b)]
+            for r in removedSpans {
+                pieces = pieces.flatMap { p -> [(Int64, Int64)] in
+                    guard r.end > p.0, r.start < p.1 else { return [p] }
+                    var kept: [(Int64, Int64)] = []
+                    if r.start > p.0 { kept.append((p.0, r.start)) }
+                    if r.end < p.1 { kept.append((r.end, p.1)) }
+                    return kept
+                }
+            }
+            return pieces
+        }
+
         // Ruler
         drawRuler(ctx, width: width)
 
@@ -241,11 +275,18 @@ struct TrackLanesView: View {
             let level = CGFloat(plan.trackGains[t])          // draw at the leveled size
             let mid = top + laneHeight / 2, half = (laneHeight / 2 - 4) * level
             let cap = 1 / max(level, 0.001)
+            // Every span on this track where no audio plays: Remove Silence, an enabled mute of any
+            // type, mute-both, and the spot a clip was moved from. All show the one mute gray.
             var muteRects: [CGRect] = []
-            var spans: [(CGFloat, CGFloat)] = []
-            for m in plan.silenceMutes where m.track == t && visible(m.startFrame, m.endFrame) {
-                let x0 = xs(m.startFrame)
-                muteRects.append(CGRect(x: x0, y: top, width: max(1, xs(m.endFrame) - x0), height: laneHeight))
+            var spans: [(CGFloat, CGFloat)] = []      // fully silent: stroked black
+            var washed: [(CGFloat, CGFloat)] = []     // the whole mute, fades included
+            for m in plan.mutes where m.track == t && visible(m.startFrame, m.endFrame) {
+                for piece in outsideRemoved(m.startFrame, m.endFrame) {
+                    let x0 = xs(piece.0)
+                    let r = CGRect(x: x0, y: top, width: max(1, xs(piece.1) - x0), height: laneHeight)
+                    muteRects.append(r)
+                    washed.append((r.minX, r.maxX))
+                }
                 let silent = SilenceWaveform.fullySilentFrames(m)
                 guard !silent.isEmpty else { continue }
                 let ix0 = xs(silent.lowerBound), ix1 = xs(silent.upperBound)
@@ -253,39 +294,54 @@ struct TrackLanesView: View {
                 spans.append((ix0, ix1))
             }
             // Merge overlapping ranges so each column is tested against one span.
-            spans.sort { $0.0 < $1.0 }
-            var merged: [(CGFloat, CGFloat)] = []
-            for span in spans {
-                if let last = merged.last, span.0 <= last.1 {
-                    merged[merged.count - 1].1 = max(last.1, span.1)
-                } else {
-                    merged.append(span)
+            func mergedRanges(_ ranges: [(CGFloat, CGFloat)]) -> [(CGFloat, CGFloat)] {
+                var out: [(CGFloat, CGFloat)] = []
+                for span in ranges.sorted(by: { $0.0 < $1.0 }) {
+                    if let last = out.last, span.0 <= last.1 {
+                        out[out.count - 1].1 = max(last.1, span.1)
+                    } else {
+                        out.append(span)
+                    }
                 }
+                return out
             }
-            spans = merged
+            spans = mergedRanges(spans)
+            washed = mergedRanges(washed)
             var audible = Path()
+            var fading = Path()
             var muted = Path()
-            var s = 0
+            var s = 0, w = 0
             for c in 0..<min(columns, p.count / 2) {
                 let lo = CGFloat(p[2 * c]), hi = CGFloat(p[2 * c + 1])
                 let x = CGFloat(c) + 0.5
                 let y0 = mid - min(cap, hi) * half
                 let y1 = mid - max(-cap, lo) * half + 0.5
                 while s < spans.count && spans[s].1 <= x { s += 1 }
+                while w < washed.count && washed[w].1 <= x { w += 1 }
                 let silenced = s < spans.count && spans[s].0 <= x
+                let inMute = w < washed.count && washed[w].0 <= x
                 if silenced {
                     muted.move(to: CGPoint(x: x, y: y0))
                     muted.addLine(to: CGPoint(x: x, y: y1))
+                } else if inMute {
+                    fading.move(to: CGPoint(x: x, y: y0))
+                    fading.addLine(to: CGPoint(x: x, y: y1))
                 } else {
                     audible.move(to: CGPoint(x: x, y: y0))
                     audible.addLine(to: CGPoint(x: x, y: y1))
                 }
             }
             ctx.stroke(audible, with: .color(EditPalette.track(t).opacity(0.85)), lineWidth: 1)
-            for r in muteRects {
-                ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(0.28)))
+            // Inside a mute but not fully silent (a fade at each end): the track color, dimmed, so
+            // it reads as on its way down and the mute clearly wins over the audio.
+            if model.showMutes { ctx.stroke(fading, with: .color(EditPalette.track(t).opacity(0.3)), lineWidth: 1) }
+            // One gray wash over every mute, whatever its type; overlapping mutes fill once.
+            var wash = Path()
+            for r in muteRects { wash.addRect(r) }
+            if model.showMutes {
+                ctx.fill(wash, with: .color(EditPalette.silence.opacity(EditPalette.mutedWash)))
+                ctx.stroke(muted, with: .color(.black), lineWidth: 1)
             }
-            ctx.stroke(muted, with: .color(.black), lineWidth: 1)
             if let sel = model.selectedSilence, sel.track == t,
                let m = plan.silenceMutes.first(where: {
                    $0.track == t && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
@@ -317,39 +373,45 @@ struct TrackLanesView: View {
             }
         }
 
-        // Tightened pauses (time removed from both tracks): striped bands.
+        // Diagonal slashes over removed time, in grays: tightened pauses and every both-track cut.
+        func stripes(in r: CGRect, opacity: Double) {
+            var path = Path()
+            // Anchored to the screen grid, so neighbouring bands share one set of lines.
+            var sx = ((r.minX - r.height) / 8).rounded(.down) * 8
+            while sx < r.maxX {
+                path.move(to: CGPoint(x: sx, y: r.maxY))
+                path.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                sx += 8
+            }
+            ctx.drawLayer { layer in
+                layer.clip(to: Path(r))
+                layer.stroke(path, with: .color(EditPalette.slash.opacity(opacity)), lineWidth: 1)
+            }
+        }
+
+        // Removed time (time cut from both tracks): one gray wash with lighter diagonal slashes over
+        // it. Every both-track cut gets it; tightened pauses too while they are shown.
         // A pause the user restored is a dashed band over the audio that is back.
+        func band(_ start: Int64, _ end: Int64) -> CGRect? {
+            guard visible(start, end) else { return nil }
+            return CGRect(x: xs(start), y: lanesTop, width: max(1, xs(end) - xs(start)), height: lanesBottom - lanesTop)
+        }
+        let removed = removedSpans.compactMap { band($0.start, $0.end) }
+        var removedWash = Path()
+        for r in removed { removedWash.addRect(r) }
+        ctx.fill(removedWash, with: .color(EditPalette.silence.opacity(EditPalette.removedWash)))
+        for r in removed { stripes(in: r, opacity: 1) }
         if model.showTightened {
-            func band(_ start: Int64, _ end: Int64) -> CGRect? {
-                guard visible(start, end) else { return nil }
-                return CGRect(x: xs(start), y: lanesTop, width: max(1, xs(end) - xs(start)), height: lanesBottom - lanesTop)
-            }
-            func stripes(in r: CGRect, opacity: Double) {
-                var path = Path()
-                var sx = r.minX - r.height
-                while sx < r.maxX {
-                    path.move(to: CGPoint(x: sx, y: r.maxY))
-                    path.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
-                    sx += 8
+            for c in plan.tightenCuts where model.selectedTightenCut == c {
+                if let r = band(c.startFrame, c.endFrame) {
+                    ctx.stroke(Path(r), with: .color(EditPalette.silence), lineWidth: 1.5)
                 }
-                ctx.drawLayer { layer in
-                    layer.clip(to: Path(r))
-                    layer.stroke(path, with: .color(EditPalette.cut.opacity(opacity)), lineWidth: 1)
-                }
-            }
-            for c in plan.tightenCuts {
-                guard let r = band(c.startFrame, c.endFrame) else { continue }
-                let selected = model.selectedTightenCut == c
-                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.22 : 0.12)))
-                stripes(in: r, opacity: selected ? 0.45 : 0.25)
-                if selected { ctx.stroke(Path(r), with: .color(EditPalette.cut), lineWidth: 1.5) }
             }
             for o in plan.tightenOverrides {
                 guard let r = band(o.startFrame, o.endFrame) else { continue }
                 let selected = model.selectedTightenOverrideID == o.id
-                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.10 : 0.05)))
-                stripes(in: r, opacity: 0.12)
-                ctx.stroke(Path(r), with: .color(EditPalette.cut.opacity(selected ? 1 : 0.55)),
+                ctx.fill(Path(r), with: .color(EditPalette.silence.opacity(selected ? 0.12 : 0.06)))
+                ctx.stroke(Path(r), with: .color(EditPalette.silence.opacity(selected ? 1 : 0.7)),
                            style: StrokeStyle(lineWidth: selected ? 1.5 : 1, dash: [4, 3]))
             }
         }
@@ -384,7 +446,7 @@ struct TrackLanesView: View {
         for m in plan.moves {
             let top = rulerHeight + CGFloat(m.track) * laneHeight
             let selected = m.id == model.selectedMoveID
-            if visible(m.startFrame, m.endFrame) {
+            if model.showMutes, visible(m.startFrame, m.endFrame) {
                 // where it moved from: the waveform is already blank there (see peaks); outline the spot
                 let from = CGRect(x: xs(m.startFrame), y: top + 1, width: max(2, xs(m.endFrame) - xs(m.startFrame)), height: laneHeight - 2)
                 ctx.stroke(Path(roundedRect: from.insetBy(dx: 0, dy: 5), cornerRadius: 3), with: .color(EditPalette.moved.opacity(0.6)),
@@ -409,7 +471,7 @@ struct TrackLanesView: View {
         }
 
         // Individual edits
-        for e in plan.edits where visible(e.startFrame, e.endFrame) && model.showsEdit(e) {
+        for e in plan.edits where visible(e.startFrame, e.endFrame) && model.showsEdit(e) && Self.drawsEdit(e, showMutes: model.showMutes, selectedID: model.selectedEditID) {
             let x0 = xs(e.startFrame), x1 = max(xs(e.startFrame) + 2, xs(e.endFrame))
             let rect: CGRect
             switch e.scope {
@@ -421,7 +483,8 @@ struct TrackLanesView: View {
             let selected = e.id == model.selectedEditID
             let shape = Path(roundedRect: rect, cornerRadius: 3)
             if e.isEnabled {
-                ctx.fill(shape, with: .color(color.opacity(selected ? 0.38 : 0.25)))
+                // No fill: the gray (mute) or gray with slashes (cut) is already behind this, so
+                // the type color only outlines it. Where no audio plays the fill is always that gray.
                 ctx.stroke(shape, with: .color(color), lineWidth: selected ? 2.5 : 1.2)
             } else {
                 ctx.stroke(shape, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: selected ? 2.5 : 1.2, dash: [4, 3]))

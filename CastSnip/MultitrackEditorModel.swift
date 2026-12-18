@@ -497,6 +497,14 @@ final class MultitrackEditorModel {
     }
     @ObservationIgnored private var pendingCenter: Double = 0
 
+    /// Draw muted spans: the gray wash, the dimmed and black waveform inside them, and the outlines
+    /// of mute edits. Off: they disappear, leaving only the audible waveform in each track (the
+    /// selected edit stays outlined). Display only, so the timeline and the audio don't change.
+    /// On by default; remembered.
+    var showMutes: Bool = UserDefaults.standard.object(forKey: "autoEditShowMutes") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showMutes, forKey: "autoEditShowMutes") }
+    }
+
     // MARK: Display timeline (edited or original)
 
     /// The view shows the edited timeline (cuts collapsed).
@@ -894,6 +902,7 @@ final class MultitrackEditorModel {
            old.startFrame != p.edits[i].startFrame || old.endFrame != p.edits[i].endFrame || old.scope != p.edits[i].scope {
             p.edits[i].clearJoinWarnings()
         }
+        p.promotingMutesOverMutedTracks()   // a mute over a span the other track mutes is a cut
         p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
         p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
@@ -951,7 +960,10 @@ final class MultitrackEditorModel {
                     defer { if let job { self.backgroundWork.end(job) } }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
-                        self.setPlan(apply(current, result), actionName: actionName)
+                        // Remove Silence, fillers and the rest: mutes now over a muted track become cuts.
+                        var next = apply(current, result)
+                        if next.promotingMutesOverMutedTracks() { next.updateSegments() }
+                        self.setPlan(next, actionName: actionName)
                     }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
@@ -2087,7 +2099,9 @@ final class MultitrackEditorModel {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled.toggle()
         p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
-        editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
+        // The other track is already muted here: cut both rather than leave dead air on each.
+        let cut = p.cutIfOtherTrackMuted(at: i)
+        editsChanged(p, actionName: cut ? "Cut Edit" : p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
     /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
@@ -2115,6 +2129,8 @@ final class MultitrackEditorModel {
             p.edits[i].endFrame = end
             p.edits[i].fadeFrames = max(0, min(p.edits[i].fadeFrames, (end - start) / 2 - 1))
         }
+        // Y on a mute whose other track is already muted cuts both tracks.
+        if isFiller { p.cutIfOtherTrackMuted(at: i) }
         let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
             : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
@@ -2395,9 +2411,29 @@ final class MultitrackEditorModel {
         }
         p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
-        editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
+        // A one-track mute over a span the other track already mutes becomes a cut of both. A
+        // both-lane selection is deliberately left as two mutes: it says "mute A and B", not cut.
+        var cutBoth = cut
+        if !cut, scopes.count == 1, let i = p.edits.firstIndex(where: { $0.id == added[0].id }) {
+            cutBoth = p.cutIfOtherTrackMuted(at: i)
+        }
+        editsChanged(p, actionName: cutBoth ? "Cut Selection" : "Mute Selection")
         selectedEditID = added.first?.id
         rangeSelection = nil
+    }
+
+    /// X: cut the dragged range from both tracks, or, with no range, turn the selected mute into a
+    /// cut of both tracks (so a filter, or an auto-filtered item, can become a cut). Skipped
+    /// edits are applied. Nothing happens for a cut that is already both-track or a detected click.
+    func cutSelection() {
+        if rangeSelection != nil { addManual(cut: true); return }
+        guard !isBusy, var p = plan, let id = selectedEditID,
+              let i = p.edits.firstIndex(where: { $0.id == id }),
+              p.edits[i].scope != .both, !p.edits[i].isDetectedClick else { return }
+        p.edits[i].scope = .both
+        p.edits[i].isEnabled = true
+        p.edits[i].decision = .accepted
+        editsChanged(p, actionName: "Cut Edit", changedEditID: id)
     }
 
     // MARK: Navigation and audition
