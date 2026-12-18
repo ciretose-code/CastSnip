@@ -317,6 +317,21 @@ struct TrackLanesView: View {
             }
         }
 
+        // Diagonal slashes over removed time, in grays: tightened pauses and every both-track cut.
+        func stripes(in r: CGRect, opacity: Double) {
+            var path = Path()
+            var sx = r.minX - r.height
+            while sx < r.maxX {
+                path.move(to: CGPoint(x: sx, y: r.maxY))
+                path.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
+                sx += 8
+            }
+            ctx.drawLayer { layer in
+                layer.clip(to: Path(r))
+                layer.stroke(path, with: .color(EditPalette.slash.opacity(opacity)), lineWidth: 1)
+            }
+        }
+
         // Tightened pauses (time removed from both tracks): striped bands.
         // A pause the user restored is a dashed band over the audio that is back.
         if model.showTightened {
@@ -324,32 +339,19 @@ struct TrackLanesView: View {
                 guard visible(start, end) else { return nil }
                 return CGRect(x: xs(start), y: lanesTop, width: max(1, xs(end) - xs(start)), height: lanesBottom - lanesTop)
             }
-            func stripes(in r: CGRect, opacity: Double) {
-                var path = Path()
-                var sx = r.minX - r.height
-                while sx < r.maxX {
-                    path.move(to: CGPoint(x: sx, y: r.maxY))
-                    path.addLine(to: CGPoint(x: sx + r.height, y: r.minY))
-                    sx += 8
-                }
-                ctx.drawLayer { layer in
-                    layer.clip(to: Path(r))
-                    layer.stroke(path, with: .color(EditPalette.cut.opacity(opacity)), lineWidth: 1)
-                }
-            }
             for c in plan.tightenCuts {
                 guard let r = band(c.startFrame, c.endFrame) else { continue }
                 let selected = model.selectedTightenCut == c
-                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.22 : 0.12)))
-                stripes(in: r, opacity: selected ? 0.45 : 0.25)
-                if selected { ctx.stroke(Path(r), with: .color(EditPalette.cut), lineWidth: 1.5) }
+                ctx.fill(Path(r), with: .color(EditPalette.slash.opacity(selected ? 0.22 : 0.12)))
+                stripes(in: r, opacity: selected ? 0.55 : 0.35)
+                if selected { ctx.stroke(Path(r), with: .color(EditPalette.slash), lineWidth: 1.5) }
             }
             for o in plan.tightenOverrides {
                 guard let r = band(o.startFrame, o.endFrame) else { continue }
                 let selected = model.selectedTightenOverrideID == o.id
-                ctx.fill(Path(r), with: .color(EditPalette.cut.opacity(selected ? 0.10 : 0.05)))
-                stripes(in: r, opacity: 0.12)
-                ctx.stroke(Path(r), with: .color(EditPalette.cut.opacity(selected ? 1 : 0.55)),
+                ctx.fill(Path(r), with: .color(EditPalette.slash.opacity(selected ? 0.10 : 0.05)))
+                stripes(in: r, opacity: 0.16)
+                ctx.stroke(Path(r), with: .color(EditPalette.slash.opacity(selected ? 1 : 0.55)),
                            style: StrokeStyle(lineWidth: selected ? 1.5 : 1, dash: [4, 3]))
             }
         }
@@ -422,6 +424,8 @@ struct TrackLanesView: View {
             let shape = Path(roundedRect: rect, cornerRadius: 3)
             if e.isEnabled {
                 ctx.fill(shape, with: .color(color.opacity(selected ? 0.38 : 0.25)))
+                // A cut removes time from both tracks: slash it like a tightened pause.
+                if e.scope == .both { stripes(in: rect, opacity: selected ? 0.55 : 0.4) }
                 ctx.stroke(shape, with: .color(color), lineWidth: selected ? 2.5 : 1.2)
             } else {
                 ctx.stroke(shape, with: .color(color.opacity(0.8)), style: StrokeStyle(lineWidth: selected ? 2.5 : 1.2, dash: [4, 3]))

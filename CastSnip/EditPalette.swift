@@ -60,6 +60,9 @@ enum EditPalette {
 
     /// Removed time (tightened pauses, joins) and rejections: brick, from the chapter red.
     static let cut = dynamic(light: 0xA74639, dark: 0xDD7767)
+    /// The diagonal slashes over removed time (tightened pauses and cuts): neutral grays, so the
+    /// stripes read as "gone" and stay clear of the brick that marks rejections and joins.
+    static let slash = dynamic(light: 0x5C5C5C, dark: 0xB4B4B4)
     static let silence = dynamic(light: 0x717171, dark: 0x868686)
     /// Drag selection: a muted CastSnip blue, like the overview's viewport frame.
     static let selection = dynamic(light: 0x547BB5, dark: 0x77A0DC)
