@@ -114,6 +114,12 @@ struct CastSnipApp: App {
         AircheckExporter.removeAbandonedAttempts()
     }
     #endif
+    #if os(macOS)
+    init() {
+        // NSApp exists once launching finishes; apply the saved Settings → Appearance then.
+        DispatchQueue.main.async { AppearanceMode.applyStored() }
+    }
+    #endif
     
     @SceneBuilder
     private var documentWindows: some Scene {
@@ -360,6 +366,10 @@ struct CastSnipApp: App {
                 ChapterArtSettingsView()
                     .tabItem {
                         Label("Chapter Art", systemImage: "photo.on.rectangle")
+                    }
+                AppearanceSettingsView()
+                    .tabItem {
+                        Label("Appearance", systemImage: "circle.lefthalf.filled")
                     }
                 #if OPEN_SOURCE
                 UpdateSettingsView(releaseChecks: releaseChecks)
