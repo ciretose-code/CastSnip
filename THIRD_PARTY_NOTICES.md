@@ -14,7 +14,7 @@ other material you should know about when you redistribute it.
 
 - **Used for:** encoding the final mix to MP3 (`CastSnip/LameEncoder.swift`).
 - **Source:** the LAME MP3 encoder, packaged for Swift Package Manager as
-  <https://github.com/ciretose-code/LAME> (version 4.0.0 or later, a binary,
+  <https://github.com/ciretose-code/LAME> (version 4.1.0 or later, a binary,
   arm64-only package; see `project.yml`).
 - **License:** GNU Lesser General Public License (LGPL), version 2 or later.
   Upstream project: <https://lame.sourceforge.io/>.

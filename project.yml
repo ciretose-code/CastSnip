@@ -23,7 +23,7 @@ options:
 packages:
   LAME:
     url: https://github.com/ciretose-code/LAME.git
-    from: 4.0.0
+    from: 4.1.0
   # Auto-editing libraries (in-repo Swift package; Apple frameworks only).
   AutoEditKit:
     path: Packages/AutoEditKit

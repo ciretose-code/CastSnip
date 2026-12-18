@@ -28,7 +28,7 @@ final class LaneTouchSurface: UIView {
     struct Press {
         fileprivate enum Target {
             case chapter(UUID), clip(UUID), edit(UUID), silence(MultitrackEditorModel.SilenceSelection)
-            case gap(UUID), tightenCut(Cut), tightenOverride(UUID), empty
+            case gap(UUID), tightenCut(Cut), tightenOverride(UUID), audible(MultitrackEditorModel.AudibleSelection), empty
         }
         fileprivate let lanes: LaneInteractionController
         fileprivate let sourceTime: Double
@@ -44,9 +44,11 @@ final class LaneTouchSurface: UIView {
         override func reset() { super.reset(); hit = nil }
     }
 
-    /// A pending grab keeps the silence mute selected when the finger landed because a silence grab names only an edge.
+    /// A pending grab keeps the silence mute and audible section selected when the finger landed, because their grabs
+    /// name only an edge.
     private enum Touch {
-        case idle, pending(CGPoint, LaneInteractionController.Grab, MultitrackEditorModel.SilenceSelection?)
+        case idle, pending(CGPoint, LaneInteractionController.Grab, MultitrackEditorModel.SilenceSelection?,
+                           MultitrackEditorModel.AudibleSelection?)
         case dragging(Double), panning(CGFloat)
     }
     private var lanes: LaneInteractionController?
@@ -107,24 +109,25 @@ final class LaneTouchSurface: UIView {
     func dragTarget(at p: CGPoint) -> LaneInteractionController.Grab? {
         guard let lanes, let grab = lanes.grab(at: p) else { return nil }
         switch grab {
-        case .handle, .silence, .selection: return grab
+        case .handle, .silence, .audible, .audibleMove, .selection: return grab
         case .chapter: return p.y < lanes.geometry.rulerHeight ? grab : nil
         case .clip(let id, _): return id == lanes.model.selectedMoveID ? grab : nil
         }
     }
     func touchBegan(at p: CGPoint) {
-        touch = dragTarget(at: p).map { Touch.pending(p, $0, lanes?.model.selectedSilence) } ?? .panning(p.x)
+        touch = dragTarget(at: p).map { Touch.pending(p, $0, lanes?.model.selectedSilence, lanes?.model.selectedAudible) } ?? .panning(p.x)
     }
     /// The finger moved to `p`. A drag begins only past the slop, and only on what the finger landed on.
     func touchMoved(to p: CGPoint) {
         guard let lanes else { return }
         let t = lanes.time(p.x)
         switch touch {
-        case .pending(let start, let landed, let silence):
+        case .pending(let start, let landed, let silence, let audible):
             guard abs(p.x - start.x) > lanes.reach.slop else { return }
             guard sameTarget(landed, dragTarget(at: start)) else { touch = .idle; return }
-            // A silence edge belongs to the mute that was selected when the finger landed.
+            // A silence or audible edge belongs to the mute or section that was selected when the finger landed.
             if case .silence = landed, lanes.model.selectedSilence != silence { touch = .idle; return }
+            if case .audible = landed, lanes.model.selectedAudible != audible { touch = .idle; return }
             lanes.begin(at: start, bothTracks: false)
             // Commit the drag where it is before a pass or export starts. Finger drags ignore the cancel point.
             lanes.model.endTouchDrag = { [weak self] in self?.touchCancelled(at: .zero) }
@@ -190,6 +193,8 @@ final class LaneTouchSurface: UIView {
             target = .tightenCut(cut)
         } else if model.showTightened, let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
             target = .tightenOverride(kept.id)
+        } else if let lane, let section = plan.audibleSection(track: lane, at: f) {
+            target = .audible(.init(track: lane, startFrame: section.lowerBound, endFrame: section.upperBound))
         } else {
             target = .empty
         }
@@ -240,12 +245,21 @@ final class LaneTouchSurface: UIView {
             model.rangeSelection = nil
             model.selectedTightenOverrideID = id
             model.seek(to: press.sourceTime)
+        case .audible(let sel):
+            guard plan.audibleSection(track: sel.track, at: sel.startFrame) == sel.startFrame..<sel.endFrame else {
+                return   // reshaped or muted since the finger landed
+            }
+            model.rangeSelection = nil
+            model.selectedAudible = sel
+            model.seek(to: press.sourceTime)
+            if count >= 2 { model.play(from: press.sourceTime) }
         case .empty:
             model.rangeSelection = nil
             model.selectedEditID = nil
             model.selectedMoveID = nil
             model.selectedGapID = nil
             model.selectedSilence = nil
+            model.selectedAudible = nil
             model.selectedTightenCut = nil
             model.selectedTightenOverrideID = nil
             model.seek(to: press.sourceTime)

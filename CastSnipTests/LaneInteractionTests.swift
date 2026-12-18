@@ -199,6 +199,44 @@ struct LaneInteractionTests {
         #expect(model.playhead == 15)
     }
 
+    @Test(.timeLimit(.minutes(1))) func tapOnAudibleAudioSelectsTheSectionBetweenMutes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        let lanes = controller(model)
+        model.rangeSelection = .init(track: 1, start: 14, end: 15)
+        model.selectedSilence = .init(track: 0, startFrame: first.startFrame, endFrame: first.endFrame)
+
+        // 7 s on track A, between the mutes: that stretch is selected.
+        lanes.tap(at: CGPoint(x: 350, y: 50), count: 1)
+        #expect(model.selectedAudible == .init(track: 0, startFrame: model.frame(5), endFrame: model.frame(10)))
+        #expect(model.selectedSilence == nil)
+        #expect(model.rangeSelection == nil)
+        #expect(model.playhead == 7)
+        #expect(!model.isPlaying, "a single tap does not start playback")
+
+        // A tap inside a mute selects the mute.
+        lanes.tap(at: CGPoint(x: 175, y: 50), count: 1)   // 3.5 s
+        #expect(model.selectedSilence == .init(track: 0, startFrame: first.startFrame, endFrame: first.endFrame))
+        #expect(model.selectedAudible == nil)
+
+        // Track B has no mutes: its section starts at the start of the track.
+        lanes.tap(at: CGPoint(x: 350, y: 150), count: 1)  // 7 s on track B
+        #expect(model.selectedAudible?.track == 1)
+        #expect(model.selectedAudible?.startFrame == 0)
+        #expect(model.selectedAudible?.endFrame == model.plan?.audibleSection(track: 1, at: model.frame(7))?.upperBound)
+
+        // A tap in the ruler clears the selection.
+        lanes.tap(at: CGPoint(x: 750, y: 10), count: 1)   // 15 s
+        #expect(model.selectedAudible == nil)
+        #expect(model.playhead == 15)
+    }
+
     @Test(.timeLimit(.minutes(1))) func chapterHitFindsTheFlagInTheRulerAndTheLineWithinReach() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -364,6 +402,87 @@ struct LaneInteractionTests {
         let p = CGPoint(x: 405, y: 50)   // 5 pt from the start, 3 from the end
         #expect(controller(model).grab(at: p) == .silence(isStart: true))
         #expect(controller(model, reach: .touch).grab(at: p) == .silence(isStart: false))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func audibleEdgeDragMovesTheMuteBesideItAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Remove Silence")
+        undo.endUndoGrouping()
+        model.rangeSelection = nil
+
+        let lanes = controller(model)
+        let startEdge = CGPoint(x: 250, y: 70)   // 5 s on track A, below the move handle
+        #expect(lanes.grab(at: startEdge) == nil, "an unselected section has no edges to drag")
+        lanes.begin(at: CGPoint(x: 350, y: 70), bothTracks: false)   // a click at 7 s selects the section
+        lanes.end(at: CGPoint(x: 350, y: 70), count: 1)
+        try #require(model.selectedAudible == .init(track: 0, startFrame: first.endFrame, endFrame: second.startFrame))
+        #expect(lanes.grab(at: CGPoint(x: 252, y: 70)) == .audible(isStart: true))
+        #expect(lanes.grab(at: CGPoint(x: 504, y: 70)) == .audible(isStart: false))
+        #expect(lanes.grab(at: CGPoint(x: 250, y: 150)) == nil, "the edges are on the section's own track")
+
+        lanes.begin(at: startEdge, bothTracks: false)
+        lanes.move(to: CGPoint(x: 225, y: 70))
+        lanes.move(to: CGPoint(x: 200, y: 70))   // 4 s
+        undo.beginUndoGrouping()
+        lanes.end(at: CGPoint(x: 200, y: 70), count: 1)
+        undo.endUndoGrouping()
+
+        let mutes = try #require(model.plan?.silenceMutes)
+        #expect(mutes.count == 2)
+        #expect(mutes.first?.startFrame == first.startFrame)
+        #expect(abs((mutes.first?.endFrame ?? 0) - model.frame(4)) <= 1, "the mute before the edge gave way")
+        #expect(mutes.last == second)
+        #expect(model.selectedAudible?.startFrame == mutes.first?.endFrame)
+        #expect(model.selectedAudible?.endFrame == second.startFrame, "the section stays selected at its new edges")
+        #expect(model.rangeSelection == nil, "the press did not start a selection")
+        #expect(undo.undoActionName == "Adjust Audio Section")
+
+        undo.undo()
+        #expect(model.plan?.silenceMutes == [first, second])
+        #expect(undo.undoActionName == "Remove Silence", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func audibleMoveHandleDragMovesTheWholeClip() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence"),
+                             Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        model.rangeSelection = nil
+        let lanes = controller(model)
+        lanes.tap(at: CGPoint(x: 350, y: 70), count: 1)   // select 5-10 s on track A
+        let sel = try #require(model.selectedAudible)
+
+        // The handle sits in the section's top right corner: 474-496 pt across, 27-43 down.
+        let handle = CGPoint(x: 485, y: 35)
+        #expect(lanes.grab(at: handle) == .audibleMove(sel))
+        #expect(lanes.grab(at: CGPoint(x: 485, y: 70)) == nil, "below the handle is the section itself")
+
+        lanes.begin(at: handle, bothTracks: false)
+        #expect(model.selectedAudible == nil)
+        #expect(selection(model, is: 0, 5, 10), "the press turns the section into a range selection")
+        lanes.move(to: CGPoint(x: 935, y: 35))   // 9 s later
+        #expect(abs((model.moveGhost?.start ?? 0) - 14) < 0.001)
+        lanes.end(at: CGPoint(x: 935, y: 35), count: 1)
+
+        #expect(model.moveGhost == nil)
+        let after = try #require(model.plan)
+        let move = try #require(after.moves.first)
+        #expect(move.track == 0 && move.startFrame == sel.startFrame && move.endFrame == sel.endFrame)
+        #expect(abs(after.destination(move) - model.frame(14)) <= 2)
+        #expect(model.selectedMoveID == move.id)
     }
 
     @Test(.timeLimit(.minutes(1))) func chapterDragMovesItAndATapSelectsItWithoutMoving() async throws {
@@ -643,6 +762,41 @@ struct LaneInteractionTests {
         lanes.cancel(at: CGPoint(x: 800, y: 50))
         #expect(selection(model, is: 1, 2, 6))
         #expect(model.playhead == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cancellingAnAudibleEdgeDragKeepsItAtItsLastMoveAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Remove Silence")
+        undo.endUndoGrouping()
+        model.rangeSelection = nil
+
+        let lanes = controller(model)
+        lanes.tap(at: CGPoint(x: 350, y: 70), count: 1)   // select 5-10 s on track A
+        try #require(model.selectedAudible == .init(track: 0, startFrame: first.endFrame, endFrame: second.startFrame))
+        lanes.begin(at: CGPoint(x: 252, y: 70), bothTracks: false)   // its start edge
+        lanes.move(to: CGPoint(x: 200, y: 70))   // 4 s
+        undo.beginUndoGrouping()
+        lanes.cancel(at: CGPoint(x: 100, y: 70))
+        undo.endUndoGrouping()
+
+        let kept = try #require(model.plan?.silenceMutes.first)
+        #expect(abs(kept.endFrame - model.frame(4)) <= 1, "the edge stays at its last move")
+        #expect(undo.undoActionName == "Adjust Audio Section", "the drag was committed")
+        lanes.move(to: CGPoint(x: 150, y: 70))
+        #expect(model.plan?.silenceMutes.first == kept, "the drag is over")
+        undo.undo()
+        #expect(model.plan?.silenceMutes == [first, second])
+        #expect(undo.undoActionName == "Remove Silence", "the whole drag was one step")
     }
 
     #if os(iOS)
@@ -1147,7 +1301,7 @@ struct LaneInteractionTests {
         let touch = surface(model)
         model.viewDuration = 10
         let editPress = try #require(touch.capturePress(at: CGPoint(x: 500, y: 50)))
-        let emptyPress = try #require(touch.capturePress(at: CGPoint(x: 500, y: 150)))
+        let emptyPress = try #require(touch.capturePress(at: CGPoint(x: 500, y: 10)))
 
         model.viewStart = 8.5
         touch.press(editPress, count: 1)
@@ -1161,6 +1315,7 @@ struct LaneInteractionTests {
         touch.press(emptyPress, count: 1)
         #expect(model.selectedEditID == nil)
         #expect(model.selectedChapterID == nil)
+        #expect(model.selectedAudible == nil)
         #expect(abs(model.playhead - 5) < 0.001)
     }
 
@@ -1269,6 +1424,143 @@ struct LaneInteractionTests {
         #expect(model.plan?.silenceMutes == before, "neither mute is resized")
         #expect(model.selectedSilence == secondSel)
         #expect(model.viewStart == 0 && model.viewDuration == 20, "the finger does nothing")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFingerTapSelectsAudibleAudioAndDragsItsEdgeAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        undo.beginUndoGrouping()
+        model.editsChanged(plan, actionName: "Remove Silence")
+        undo.endUndoGrouping()
+        model.rangeSelection = nil
+
+        let touch = surface(model)
+        let edge = CGPoint(x: 260, y: 70)
+        #expect(touch.dragTarget(at: edge) == nil, "an unselected section pans")
+        tap(touch, at: CGPoint(x: 350, y: 70))
+        #expect(model.selectedAudible == .init(track: 0, startFrame: first.endFrame, endFrame: second.startFrame))
+        #expect(model.selectedSilence == nil)
+        #expect(abs(model.playhead - 7) < 0.001)
+        #expect(touch.dragTarget(at: edge) == .audible(isStart: true))
+        #expect(touch.dragTarget(at: CGPoint(x: 260, y: 170)) == nil, "the edges are on the section's own track")
+
+        touch.touchBegan(at: edge)
+        touch.touchMoved(to: CGPoint(x: 225, y: 70))
+        undo.beginUndoGrouping()
+        touch.touchEnded(at: CGPoint(x: 200, y: 70))
+        undo.endUndoGrouping()
+
+        let mutes = try #require(model.plan?.silenceMutes)
+        #expect(mutes.count == 2)
+        let resized = try #require(mutes.first)
+        #expect(abs(resized.endFrame - model.frame(4)) <= 1, "the edge ends at the release point")
+        #expect(mutes.last == second)
+        #expect(model.selectedAudible?.startFrame == resized.endFrame)
+        #expect(model.viewStart == 0 && model.viewDuration == 20, "a drag does not pan")
+        #expect(undo.undoActionName == "Adjust Audio Section")
+
+        tap(touch, at: CGPoint(x: 750, y: 10))
+        #expect(model.selectedAudible == nil)
+        #expect(abs(model.playhead - 15) < 0.001)
+
+        undo.undo()
+        #expect(model.plan?.silenceMutes == [first, second])
+        #expect(undo.undoActionName == "Remove Silence", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFingerDragsTheMoveHandleOfASelectedAudibleSectionToMoveTheWholeClip() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence"),
+                             Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        model.rangeSelection = nil
+
+        let touch = surface(model)
+        tap(touch, at: CGPoint(x: 350, y: 70))
+        let sel = try #require(model.selectedAudible)
+        let handle = CGPoint(x: 485, y: 35)
+        #expect(touch.dragTarget(at: handle) == .audibleMove(sel))
+
+        touch.touchBegan(at: handle)
+        touch.touchMoved(to: CGPoint(x: 935, y: 35))
+        #expect(model.selectedAudible == nil)
+        #expect(selection(model, is: 0, 5, 10))
+        #expect(abs((model.moveGhost?.start ?? 0) - 14) < 0.001)
+
+        touch.touchEnded(at: CGPoint(x: 935, y: 35))
+        #expect(model.moveGhost == nil)
+        let after = try #require(model.plan)
+        let move = try #require(after.moves.first)
+        #expect(move.track == 0 && move.startFrame == sel.startFrame && move.endFrame == sel.endFrame)
+        #expect(abs(after.destination(move) - model.frame(14)) <= 2)
+        #expect(model.selectedMoveID == move.id)
+        #expect(model.viewStart == 0 && model.viewDuration == 20)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPendingAudibleGrabDoesNotResizeASectionSelectedAfterTheFingerLanded() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(8), endFrame: model.frame(10), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10.2), endFrame: model.frame(10.4), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        model.rangeSelection = nil
+        let before = try #require(model.plan?.silenceMutes)
+        let firstSection = MultitrackEditorModel.AudibleSelection(track: 0, startFrame: first.endFrame, endFrame: second.startFrame)
+        let later = try #require(model.plan?.audibleSection(track: 0, at: model.frame(15)))
+        let secondSection = MultitrackEditorModel.AudibleSelection(track: 0, startFrame: later.lowerBound, endFrame: later.upperBound)
+        let touch = surface(model)
+        let p = CGPoint(x: 503, y: 70)   // 3 pt from the first section's start and 17 pt from the second's
+        model.selectedAudible = firstSection
+        try #require(touch.dragTarget(at: p) == .audible(isStart: true))
+
+        touch.touchBegan(at: p)
+        model.selectedAudible = secondSection
+        try #require(touch.dragTarget(at: p) == .audible(isStart: true), "the same grab for either section")
+        touch.touchMoved(to: CGPoint(x: 560, y: 70))
+        touch.touchEnded(at: CGPoint(x: 600, y: 70))
+
+        #expect(model.plan?.silenceMutes == before, "neither section is resized")
+        #expect(model.selectedAudible == secondSection)
+        #expect(model.viewStart == 0 && model.viewDuration == 20, "the finger does nothing")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aDelayedTapOnAudibleAudioReshapedSinceSelectsNothing() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence"),
+                             Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")]
+        model.editsChanged(plan, actionName: "Remove Silence")
+
+        let touch = surface(model)
+        let p = CGPoint(x: 350, y: 70)
+        let press = try #require(touch.capturePress(at: p))
+        var reshaped = try #require(model.plan)
+        reshaped.silenceMutes[1].startFrame = model.frame(9)
+        model.editsChanged(reshaped, actionName: "Adjust Silence")
+        model.playhead = 1
+        touch.press(press, count: 1)
+
+        #expect(model.selectedAudible == nil)
+        #expect(model.playhead == 1, "the tap does nothing else")
+
+        tap(touch, at: p)
+        #expect(model.selectedAudible == .init(track: 0, startFrame: model.frame(5), endFrame: model.frame(9)))
     }
 
     /// A finger drags the end edge of a mute on track A from 6 s to 7 s. `start` runs while the finger is still down.
