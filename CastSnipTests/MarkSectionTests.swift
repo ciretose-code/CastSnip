@@ -138,6 +138,12 @@ struct MarkSectionInRoomTests {
         try AutoEditSession.writeWAV(tone, rate: rate, to: b)
         let model = MultitrackEditorModel(settings: .shared)
         model.savesReviews = false; model.transcribesInBackground = false; model.playsAudio = false
+        // A new model reads Tightened from the saved setting, which another suite running Tightened may have on
+        // right now. These tests need the edited timeline: turn it off here and put the saved setting back.
+        let savedTightened = UserDefaults.standard.object(forKey: "autoEditShowTightened")
+        model.showTightened = false
+        if let savedTightened { UserDefaults.standard.set(savedTightened, forKey: "autoEditShowTightened") }
+        else { UserDefaults.standard.removeObject(forKey: "autoEditShowTightened") }
         model.undoManager = UndoManager()
         model.importTracks([a, b], restore: false)
         for _ in 0..<200 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
