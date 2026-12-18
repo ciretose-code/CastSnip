@@ -917,6 +917,7 @@ final class MultitrackEditorModel {
              after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
         // A results card is still up. Another pass would replace the plan under it.
         guard autoEditRun == nil, chapterFindRun == nil else { return }
+        endTouchDrag?()
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
             || plan.settings.levelTargetDB != settings.settings.levelTargetDB
@@ -947,6 +948,7 @@ final class MultitrackEditorModel {
         apply: @escaping @MainActor (EditPlan, Result) -> EditPlan,
         after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
     ) {
+        endTouchDrag?()
         status = .busy(label)
         passRunning = true
         restoredDuringPass = false
@@ -2304,6 +2306,9 @@ final class MultitrackEditorModel {
     }
 
     private var dragOrigin: EditPlan?
+    /// Ends a finger drag in the lanes where it is, as its own undo step. Set by the iPad lanes only while
+    /// a finger drags, so a pass or export started meanwhile reads the plan with the drag committed.
+    @ObservationIgnored var endTouchDrag: (@MainActor () -> Void)?
 
     /// Capture the undo snapshot for a drag that starts while editing is available.
     @discardableResult
@@ -3222,6 +3227,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        endTouchDrag?()
         guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
