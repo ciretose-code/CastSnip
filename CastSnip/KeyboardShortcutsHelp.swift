@@ -46,6 +46,15 @@ enum KeyboardShortcutsHelp {
     ⌘N     Add chapter at playhead
     ⌥⌘A    Attach (or replace) the episode notes
 
+    Multitrack editor: view
+    T      Show / hide tightened pauses
+    H      Show / hide mutes (leaves only the audible waveform)
+
+    Multitrack editor: mark a section while playing
+    [      Mark the start of a section at the playhead
+    ]      Mark the end: selects the section on both tracks
+    X      Cut the selection (or the selected mute) from both tracks
+
     Multitrack editor: edit type (mutes a dragged selection, or retypes the selected edit)
     ⌥F     Filler
     ⌥N     Noise
@@ -82,7 +91,8 @@ enum EditorKeyAction: Equatable {
     case zoomToFit, zoom(Double), revealSelected
     case playSelected, playOriginal, untangle, insertRoom
     case judge(isFiller: Bool), markFiller, mute, cut
-    case restoreTightenCut, toggleShowTightened
+    case markSectionStart, markSectionEnd
+    case restoreTightenCut, toggleShowTightened, toggleShowMutes
     case toggleMute(track: Int), toggleSolo(track: Int)
 }
 
@@ -100,6 +110,12 @@ enum EditorKeyMap {
         if let chapter = chapterAction(for: s) { return chapter }
         // Shift does not count from here on.
         if s.option || s.control {
+            // Layouts that type brackets with Option (⌥5 / ⌥6 on a German keyboard) still mark a
+            // section. On a US layout ⌥[ and ⌥] type other characters, so nothing changes there.
+            if s.option, !s.control, !s.command {
+                if s.characters == "[" { return .markSectionStart }
+                if s.characters == "]" { return .markSectionEnd }
+            }
             guard s.option, !s.control, !s.command,
                   let kind = MultitrackEditorModel.muteAsKind(forKey: s.charactersIgnoringModifiers) else { return nil }
             return .typeSelection(kind)
@@ -131,9 +147,12 @@ enum EditorKeyMap {
         case "f": return .markFiller
         case "m": return .mute
         case "x": return .cut
+        case "[": return .markSectionStart
+        case "]": return .markSectionEnd
         case "z": return .revealSelected
         case "r": return .restoreTightenCut
         case "t": return .toggleShowTightened
+        case "h": return .toggleShowMutes
         case "1": return .toggleMute(track: 0)
         case "2": return .toggleMute(track: 1)
         case "!": return .toggleSolo(track: 0)
@@ -212,9 +231,12 @@ extension MultitrackEditorModel {
         case .judge(let isFiller): if let id = selectedEditID { judge(id, isFiller: isFiller) }
         case .markFiller: addManual(cut: false, kind: .filler)
         case .mute: addManual(cut: false)
-        case .cut: addManual(cut: true)
+        case .cut: cutSelection()
+        case .markSectionStart: markSectionStart()
+        case .markSectionEnd: markSectionEnd()
         case .restoreTightenCut: restoreSelectedTightenCut()
         case .toggleShowTightened: showTightened.toggle()
+        case .toggleShowMutes: showMutes.toggle()
         case .toggleMute(let track):
             if track == 0 { muteA.toggle() } else { muteB.toggle() }
             updateSolo()

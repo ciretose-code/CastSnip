@@ -190,6 +190,44 @@ struct LaneInteractionTests {
         #expect(model.playhead == 15)
     }
 
+    @Test(.timeLimit(.minutes(1))) func tapOnAudibleAudioSelectsTheSectionBetweenMutes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        var plan = try #require(model.plan)
+        let first = Mute(track: 0, startFrame: model.frame(2), endFrame: model.frame(5), fadeFrames: 0, kind: "silence")
+        let second = Mute(track: 0, startFrame: model.frame(10), endFrame: model.frame(12), fadeFrames: 0, kind: "silence")
+        plan.silenceMutes = [first, second]
+        model.editsChanged(plan, actionName: "Remove Silence")
+        let lanes = controller(model)
+        model.rangeSelection = .init(track: 1, start: 14, end: 15)
+        model.selectedSilence = .init(track: 0, startFrame: first.startFrame, endFrame: first.endFrame)
+
+        // 7 s on track A, between the mutes: that stretch is selected.
+        lanes.tap(at: CGPoint(x: 350, y: 50), count: 1)
+        #expect(model.selectedAudible == .init(track: 0, startFrame: model.frame(5), endFrame: model.frame(10)))
+        #expect(model.selectedSilence == nil)
+        #expect(model.rangeSelection == nil)
+        #expect(model.playhead == 7)
+        #expect(!model.isPlaying, "a single tap does not start playback")
+
+        // A tap inside a mute selects the mute.
+        lanes.tap(at: CGPoint(x: 175, y: 50), count: 1)   // 3.5 s
+        #expect(model.selectedSilence == .init(track: 0, startFrame: first.startFrame, endFrame: first.endFrame))
+        #expect(model.selectedAudible == nil)
+
+        // Track B has no mutes: its section starts at the start of the track.
+        lanes.tap(at: CGPoint(x: 350, y: 150), count: 1)  // 7 s on track B
+        #expect(model.selectedAudible?.track == 1)
+        #expect(model.selectedAudible?.startFrame == 0)
+        #expect(model.selectedAudible?.endFrame == model.plan?.audibleSection(track: 1, at: model.frame(7))?.upperBound)
+
+        // A tap in the ruler clears the selection.
+        lanes.tap(at: CGPoint(x: 750, y: 10), count: 1)   // 15 s
+        #expect(model.selectedAudible == nil)
+        #expect(model.playhead == 15)
+    }
+
     @Test(.timeLimit(.minutes(1))) func chapterHitFindsTheFlagInTheRulerAndTheLineWithinReach() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
