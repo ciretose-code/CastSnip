@@ -448,6 +448,38 @@ final class MultitrackEditorModel {
     /// While dragging a selection to move it: where it would land (seconds, displayed timeline).
     var moveGhost: (track: Int, start: Double, end: Double)?
     var rangeSelection: RangeSelection?
+
+    /// Where a section being marked from the keyboard starts (`[`), in source seconds. Cleared
+    /// when the end is marked (`]`), which turns the section into a both-track selection.
+    var sectionMarkStart: Double?
+
+    /// `[`: remember the playhead as the start of a section, so a minute or two can be marked
+    /// while it plays. Marking again moves the start.
+    func markSectionStart() {
+        guard !isBusy, plan != nil else { return }
+        rangeSelection = nil
+        sectionMarkStart = playhead
+    }
+
+    /// `]`: select the span from the marked start to the playhead on both tracks (X cuts it, F or
+    /// M mutes it). A mark placed after the playhead still works. Does nothing without a start,
+    /// or for a span too short to cut.
+    func markSectionEnd() {
+        guard !isBusy, plan != nil, let start = sectionMarkStart else { return }
+        let lo = min(start, playhead), hi = max(start, playhead)
+        guard hi - lo > 0.02 else { return }
+        sectionMarkStart = nil
+        // The new range is the selection: clear every other one, so Delete and P can't act on a
+        // chapter, clip, gap, silence or pause that was selected before.
+        selectedEditID = nil
+        selectedChapterID = nil
+        selectedMoveID = nil
+        selectedGapID = nil
+        selectedSilence = nil
+        selectedTightenCut = nil
+        selectedTightenOverrideID = nil
+        rangeSelection = .init(track: nil, start: lo, end: hi)
+    }
     var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases) {
         didSet { if kindFilter != oldValue { cachedVisibleEdits = nil } }
     }
@@ -762,6 +794,7 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        sectionMarkStart = nil
         selectedSilence = nil
         selectedTightenCut = nil
         selectedTightenOverrideID = nil
