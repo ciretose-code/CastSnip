@@ -182,6 +182,9 @@ private struct PlayableAudioFixture {
         try? FileManager.default.removeItem(at: url)
     }
 
+    /// A 2 s request returns the bundled sample, so only tests that load, seek or jump may use the
+    /// default duration. A test that calls `play()` must pass another duration: those get a
+    /// synthesized silent WAV, so a test run is never audible.
     static func make(duration: TimeInterval = 2) throws -> PlayableAudioFixture {
         if duration == 2 {
             if let bundled = Bundle(for: AudioFile.self).url(forResource: "intro", withExtension: "mp3") {
@@ -212,9 +215,7 @@ private func writePlayableWAV(to url: URL, duration: TimeInterval, sampleRate: D
     let frameCount = AVAudioFrameCount(duration * sampleRate)
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
     buffer.frameLength = frameCount
-    let channel = buffer.floatChannelData![0]
-    for index in 0..<Int(frameCount) {
-        channel[index] = Float(sin(2 * Double.pi * 440 * Double(index) / sampleRate)) * 0.25
-    }
+    // Silence: these tests really play the file, and a tone is audible on every run.
+    buffer.floatChannelData![0].update(repeating: 0, count: Int(frameCount))
     try file.write(from: buffer)
 }

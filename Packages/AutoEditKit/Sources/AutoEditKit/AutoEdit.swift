@@ -441,6 +441,113 @@ public struct EditPlan: Codable, Sendable {
         return Double(covered) / Double(e.endFrame - e.startFrame)
     }
 
+    /// Whether the other track is already muted across all (100%) of a single-track edit's span,
+    /// by Remove Silence, another enabled mute or a mute-both edit. Muting this track too would
+    /// leave dead air on both, so the span should be cut instead. False for cuts and for edits
+    /// too short to judge.
+    ///
+    /// Fades are audible, so only a mute's silent interior (inside its fades) counts, and it must
+    /// cover the edit's own silent interior (inside the edit's fades). A short mute that sits in the
+    /// other track's fade is therefore not cut, which would delete that audible fade. Moved clips
+    /// do not count as mutes, and a clip moved onto the other track plays over it.
+    public func otherTrackMuted(for e: ReviewEdit) -> Bool {
+        otherTrackMuted(for: e, among: mutes, ignoringSameSpanMutes: false)
+    }
+
+    /// `ignoringSameSpanMutes`: a mute of an edit on exactly the same span doesn't count (not
+    /// Remove Silence). Two mutes added together across both lanes stay a pair of mutes.
+    func otherTrackMuted(for e: ReviewEdit, among allMutes: [Mute], ignoringSameSpanMutes: Bool) -> Bool {
+        guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return false }
+        let other = 1 - t
+        // A clip moved onto the other track plays over it (it is added after the mutes), so that
+        // span is audible however it is muted. Map the clip's output frames back to source frames.
+        for m in moves where m.track == other && m.lengthFrames > 0 {
+            let dest = destination(m)
+            let from = sourceFrame(ofOutput: dest), to = sourceFrame(ofOutput: dest + m.lengthFrames - 1) + 1
+            if to > e.startFrame && from < e.endFrame { return false }
+        }
+        let fade = min(e.fadeFrames, (e.endFrame - e.startFrame) / 2)
+        var lo = e.startFrame + fade, hi = e.endFrame - fade
+        if hi <= lo { lo = e.startFrame; hi = e.endFrame }
+        let spans: [(Int64, Int64)] = allMutes
+            .filter { m in
+                guard m.track == other, m.kind != "moved" else { return false }
+                return !(ignoringSameSpanMutes && m.kind != "silence" && m.startFrame == e.startFrame && m.endFrame == e.endFrame)
+            }
+            .compactMap { m in
+                let f = min(m.fadeFrames, (m.endFrame - m.startFrame) / 2)
+                let s = max(m.startFrame + f, lo), end = min(m.endFrame - f, hi)
+                return end > s ? (s, end) : nil
+            }
+            .sorted { $0.0 < $1.0 }
+        var covered: Int64 = 0
+        var reach = lo
+        for (s, f) in spans where f > reach {
+            covered += f - max(s, reach)
+            reach = f
+        }
+        return covered >= hi - lo
+    }
+
+    /// The stretch of `track` around source frame `frame` that nothing mutes or cuts: where that
+    /// track's audio actually plays. Bounded by the track's own start and end and by every mute
+    /// (Remove Silence, enabled edits, the spot a clip was moved from) and cut. Nil when the frame
+    /// is inside one of those, or outside the track.
+    public func audibleSection(track: Int, at frame: Int64) -> Range<Int64>? {
+        guard sources.indices.contains(track) else { return nil }
+        let lo = shiftFrames(track), hi = min(totalFrames, lo + sources[track].frames)
+        guard frame >= lo, frame < hi else { return nil }
+        var spans: [(Int64, Int64)] = mutes.filter { $0.track == track }.map { ($0.startFrame, $0.endFrame) }
+        spans += cuts.map { ($0.startFrame, $0.endFrame) }
+        var start = lo, end = hi
+        for (s, e) in spans where e > s {
+            if frame >= s && frame < e { return nil }
+            if e <= frame { start = max(start, e) } else if s > frame { end = min(end, s) }
+        }
+        return start < end ? start..<end : nil
+    }
+
+    /// Cut both tracks wherever an enabled single-track mute sits over a span the other track
+    /// already mutes (detected clicks excluded). Run when edits or mutes change, so a filler
+    /// that Auto Edit finds on A over B's silence is a cut like one you filter yourself, and
+    /// Remove Silence or an adjusted silence promotes mutes it now covers. One way: a cut stays
+    /// a cut. Returns whether anything changed.
+    @discardableResult
+    public mutating func promotingMutesOverMutedTracks() -> Bool {
+        let all = mutes
+        var changed = false
+        for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick {
+            guard case .track = edits[i].scope,
+                  otherTrackMuted(for: edits[i], among: all, ignoringSameSpanMutes: true) else { continue }
+            edits[i].scope = .both
+            changed = true
+        }
+        return changed
+    }
+
+    /// The plan with its filler edits replaced by `fresh` (a new detection). A filler already cut
+    /// from both tracks stays, and a fresh one over it is dropped, so a rerun can't bring it back.
+    public func replacingFillers(with fresh: [ReviewEdit]) -> EditPlan {
+        var p = self
+        let kept = edits.filter { $0.kind == .filler && $0.scope == .both && $0.isEnabled }
+        p.edits = edits.filter { $0.kind != .filler || kept.contains($0) }
+            + fresh.filter { f in !kept.contains { $0.startFrame < f.endFrame && f.startFrame < $0.endFrame } }
+        p.deletedEdits.removeAll { $0.kind == .filler }
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        return p
+    }
+
+    /// Turn an enabled single-track edit into a both-track cut when the other track is already
+    /// muted over it. Returns whether it did.
+    @discardableResult
+    public mutating func cutIfOtherTrackMuted(at index: Int) -> Bool {
+        // A detected click keeps its single-track mute so it can be restored on its own track.
+        guard edits.indices.contains(index), edits[index].isEnabled, !edits[index].isDetectedClick,
+              otherTrackMuted(for: edits[index]) else { return false }
+        edits[index].scope = .both
+        return true
+    }
+
     /// Cuts that do not overlap a pause the user asked to keep.
     /// Touching at one frame is not an overlap: ranges are half-open.
     func applyingTightenOverrides(to cuts: [Cut]) -> [Cut] {
@@ -703,13 +810,10 @@ public final class AutoEditSession: @unchecked Sendable {
         }
         timing.edits = Date().timeIntervalSince(t0)
         progress(1)
-        var p = plan
-        p.modelID = m.modelID
-        p.edits = p.edits.filter { $0.kind != .filler } + fillers.map { f in
+        var p = plan.replacingFillers(with: fillers.map { f in
             var e = ReviewEdit(f); e.proposal?.modelID = m.modelID; return e
-        }
-        p.deletedEdits.removeAll { $0.kind == .filler }
-        p.edits.sort { $0.startFrame < $1.startFrame }
+        })
+        p.modelID = m.modelID
         p.updateSegments()
         return p
     }

@@ -166,6 +166,14 @@ final class MultitrackEditorModel {
         var endFrame: Int64
     }
 
+    /// One audible stretch of a track (between its mutes and cuts), selected so its edges can be
+    /// dragged and the whole clip moved.
+    struct AudibleSelection: Equatable {
+        var track: Int
+        var startFrame: Int64
+        var endFrame: Int64
+    }
+
     /// A range the user dragged on a lane (track) or across both lanes (track == nil).
     struct RangeSelection: Equatable {
         var track: Int?
@@ -305,7 +313,7 @@ final class MultitrackEditorModel {
     /// source playhead alone would park at the gap's end while a moved clip plays there.
     /// Ignored once `playhead` is changed by anything else. Observed: inside a gap
     /// `playhead` doesn't change, and an unchanged value doesn't redraw the view.
-    private var playheadOutput: (frame: Int64, source: Double)?
+    var playheadOutput: (frame: Int64, source: Double)?
 
     /// The playhead on the displayed timeline (follows playback through inserted gaps).
     var displayPlayhead: Double {
@@ -351,6 +359,7 @@ final class MultitrackEditorModel {
             selectedMoveID = nil
             selectedGapID = nil
             selectedSilence = nil
+            selectedAudible = nil
             selectedChapterID = nil
             selectedTightenCut = nil
             selectedTightenOverrideID = nil
@@ -358,10 +367,10 @@ final class MultitrackEditorModel {
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? {
-        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     var selectedGapID: UUID? {
-        didSet { if selectedGapID != nil { selectedSilence = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet { if selectedGapID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
     }
     /// A tightened pause (source range) selected on the lanes while Tightened is on.
     var selectedTightenCut: Cut? {
@@ -372,6 +381,7 @@ final class MultitrackEditorModel {
             selectedMoveID = nil
             selectedGapID = nil
             selectedSilence = nil
+            selectedAudible = nil
             selectedChapterID = nil
         }
     }
@@ -384,6 +394,7 @@ final class MultitrackEditorModel {
             selectedMoveID = nil
             selectedGapID = nil
             selectedSilence = nil
+            selectedAudible = nil
             selectedChapterID = nil
         }
     }
@@ -395,15 +406,31 @@ final class MultitrackEditorModel {
                 selectedMoveID = nil
                 selectedGapID = nil
                 selectedSilence = nil
+                selectedAudible = nil
                 selectedTightenCut = nil
                 selectedTightenOverrideID = nil
             }
+        }
+    }
+    /// An audible stretch of a track selected on the lanes, so its edges can be dragged and the
+    /// clip moved.
+    var selectedAudible: AudibleSelection? {
+        didSet {
+            guard selectedAudible != nil else { return }
+            selectedEditID = nil
+            selectedMoveID = nil
+            selectedGapID = nil
+            selectedSilence = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
         }
     }
     /// A Remove Silence mute selected on the lanes, so its edges can be dragged.
     var selectedSilence: SilenceSelection? {
         didSet {
             guard selectedSilence != nil else { return }
+            selectedAudible = nil
             selectedEditID = nil
             selectedMoveID = nil
             selectedGapID = nil
@@ -448,6 +475,73 @@ final class MultitrackEditorModel {
     /// While dragging a selection to move it: where it would land (seconds, displayed timeline).
     var moveGhost: (track: Int, start: Double, end: Double)?
     var rangeSelection: RangeSelection?
+
+    /// Where a section being marked from the keyboard starts (`[`), in source seconds. Cleared
+    /// when the end is marked (`]`), which turns the section into a both-track selection.
+    var sectionMarkStart: Double? { didSet { if sectionMarkStart == nil { sectionMarkOutputFrame = nil } } }
+    /// When the start was marked inside an inserted gap: the output frame it was marked at.
+    /// `sectionMarkStart` then holds the gap's anchor source time, since a gap has no audio.
+    private(set) var sectionMarkOutputFrame: Int64?
+
+    /// The inserted gap the playhead is in right now (collapsed view only), with the output
+    /// frame it is at, or nil in audio.
+    private var gapAtPlayhead: (segment: Segment, frame: Int64)? {
+        guard collapsed, let o = playheadOutput, o.source == playhead, let p = plan,
+              let g = p.gapSegment(atOutput: o.frame) else { return nil }
+        return (g, o.frame)
+    }
+
+    /// Where the saved section start is drawn, in seconds on the displayed timeline.
+    var sectionMarkDisplayTime: Double? {
+        guard let mark = sectionMarkStart else { return nil }
+        if collapsed, let f = sectionMarkOutputFrame, let p = plan { return Double(f) / p.sampleRate }
+        return displayTime(mark)
+    }
+
+    /// `[`: remember the playhead as the start of a section, so a minute or two can be marked
+    /// while it plays. Marking again moves the start.
+    func markSectionStart() {
+        guard !isBusy, plan != nil else { return }
+        rangeSelection = nil
+        if let g = gapAtPlayhead, let p = plan {
+            // inside inserted room: remember the output position, and use the gap's anchor as the source start
+            sectionMarkStart = Double(g.segment.sourceStart) / p.sampleRate
+            sectionMarkOutputFrame = g.frame
+        } else {
+            sectionMarkStart = playhead
+        }
+    }
+
+    /// `]`: select the span from the marked start to the playhead on both tracks (X cuts it, F or
+    /// M mutes it). A mark placed after the playhead still works. Does nothing without a start,
+    /// or for a span too short to cut.
+    func markSectionEnd() {
+        guard !isBusy, plan != nil, let start = sectionMarkStart else { return }
+        let lo = min(start, playhead), hi = max(start, playhead)
+        // A mark inside inserted room has no source audio of its own: it clamps to the gap's anchor.
+        // Both marks in the same gap leave nothing to select, so drop the mark rather than keep a stale one.
+        if let from = sectionMarkOutputFrame, let p = plan, let startGap = p.gapSegment(atOutput: from),
+           let endGap = gapAtPlayhead?.segment, startGap.outputStart == endGap.outputStart {
+            sectionMarkStart = nil
+            return
+        }
+        if hi - lo <= 0.02 {
+            if sectionMarkOutputFrame != nil || gapAtPlayhead != nil { sectionMarkStart = nil }
+            return
+        }
+        sectionMarkStart = nil
+        // The new range is the selection: clear every other one, so Delete and P can't act on a
+        // chapter, clip, gap, silence or pause that was selected before.
+        selectedEditID = nil
+        selectedChapterID = nil
+        selectedMoveID = nil
+        selectedGapID = nil
+        selectedSilence = nil
+        selectedAudible = nil
+        selectedTightenCut = nil
+        selectedTightenOverrideID = nil
+        rangeSelection = .init(track: nil, start: lo, end: hi)
+    }
     var kindFilter: Set<ReviewEdit.Kind> = Set(ReviewEdit.Kind.allCases) {
         didSet { if kindFilter != oldValue { cachedVisibleEdits = nil } }
     }
@@ -496,6 +590,14 @@ final class MultitrackEditorModel {
         }
     }
     @ObservationIgnored private var pendingCenter: Double = 0
+
+    /// Draw muted spans: the gray wash, the dimmed and black waveform inside them, and the outlines
+    /// of mute edits. Off: they disappear, leaving only the audible waveform in each track (the
+    /// selected edit stays outlined). Display only, so the timeline and the audio don't change.
+    /// On by default; remembered.
+    var showMutes: Bool = UserDefaults.standard.object(forKey: "autoEditShowMutes") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showMutes, forKey: "autoEditShowMutes") }
+    }
 
     // MARK: Display timeline (edited or original)
 
@@ -754,7 +856,9 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        sectionMarkStart = nil
         selectedSilence = nil
+        selectedAudible = nil
         selectedTightenCut = nil
         selectedTightenOverrideID = nil
         tightenActive = false
@@ -894,6 +998,7 @@ final class MultitrackEditorModel {
            old.startFrame != p.edits[i].startFrame || old.endFrame != p.edits[i].endFrame || old.scope != p.edits[i].scope {
             p.edits[i].clearJoinWarnings()
         }
+        p.promotingMutesOverMutedTracks()   // a mute over a span the other track mutes is a cut
         p.linkFlaggedWords()   // a flag inside a false start or repeat stays tied to it
         p.linkContentEdits()   // short edits inside a long restart or content trim say so
         p.updateSegments()
@@ -951,7 +1056,10 @@ final class MultitrackEditorModel {
                     defer { if let job { self.backgroundWork.end(job) } }
                     if self.dropPassForUndo(actionName) { return }
                     if let current = self.plan {
-                        self.setPlan(apply(current, result), actionName: actionName)
+                        // Remove Silence, fillers and the rest: mutes now over a muted track become cuts.
+                        var next = apply(current, result)
+                        if next.promotingMutesOverMutedTracks() { next.updateSegments() }
+                        self.setPlan(next, actionName: actionName)
                     }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
@@ -1003,6 +1111,7 @@ final class MultitrackEditorModel {
         guard var p = plan else { return }
         p.silenceMutes = []
         selectedSilence = nil
+        selectedAudible = nil
         editsChanged(p, actionName: "Clear Silence")
     }
 
@@ -2087,7 +2196,9 @@ final class MultitrackEditorModel {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled.toggle()
         p.edits[i].decision = p.edits[i].isEnabled ? .accepted : .rejected
-        editsChanged(p, actionName: p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
+        // The other track is already muted here: cut both rather than leave dead air on each.
+        let cut = p.cutIfOtherTrackMuted(at: i)
+        editsChanged(p, actionName: cut ? "Cut Edit" : p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
     /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
@@ -2115,6 +2226,8 @@ final class MultitrackEditorModel {
             p.edits[i].endFrame = end
             p.edits[i].fadeFrames = max(0, min(p.edits[i].fadeFrames, (end - start) / 2 - 1))
         }
+        // Y on a mute whose other track is already muted cuts both tracks.
+        if isFiller { p.cutIfOtherTrackMuted(at: i) }
         let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
             : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
@@ -2337,6 +2450,85 @@ final class MultitrackEditorModel {
         editsChanged(current, actionName: "Adjust Silence")
     }
 
+    /// The mute that ends (`atEnd == false`) or starts (`atEnd == true`) exactly at `frame` on
+    /// `track`: a Remove Silence mute first, else an enabled mute edit.
+    private enum EdgeNeighbour { case silence(Int), edit(Int) }
+    private func edgeNeighbour(of p: EditPlan, track: Int, at frame: Int64, startsHere: Bool) -> EdgeNeighbour? {
+        if let i = p.silenceMutes.firstIndex(where: { $0.track == track && (startsHere ? $0.startFrame : $0.endFrame) == frame }) {
+            return .silence(i)
+        }
+        if let i = p.edits.firstIndex(where: { e in
+            guard e.isEnabled, (startsHere ? e.startFrame : e.endFrame) == frame else { return false }
+            return e.scope == .track(track) || e.scope == .muteBoth
+        }) { return .edit(i) }
+        return nil
+    }
+
+    /// Resize the selected audible stretch (seconds, source time) by moving the mute beside the
+    /// edge: pulling the edge out shrinks that mute, pushing it in grows it, and where nothing was
+    /// muting it adds a Remove Silence mute. An edge with nothing to give way can only move in.
+    /// Live while dragging; `endAudibleDrag` makes one undo step.
+    func setAudibleBounds(start: Double? = nil, end: Double? = nil) {
+        guard !isBusy, var sel = selectedAudible, var p = plan, p.sources.indices.contains(sel.track) else { return }
+        let t = sel.track
+        let lo = p.shiftFrames(t), hi = min(p.totalFrames, lo + p.sources[t].frames)
+        let fade = max(0, Int64((p.settings.silenceFadeSeconds * p.sampleRate).rounded()))
+
+        if let start {
+            let near = edgeNeighbour(of: p, track: t, at: sel.startFrame, startsHere: false)
+            var newStart = min(max(frame(start), lo), sel.endFrame - 1)
+            switch near {
+            case .silence(let i)?:
+                newStart = max(newStart, p.silenceMutes[i].startFrame)
+                if newStart <= p.silenceMutes[i].startFrame { p.silenceMutes.remove(at: i) }   // nothing left of it
+                else { p.silenceMutes[i].endFrame = newStart }
+            case .edit(let i)?:
+                newStart = max(newStart, p.edits[i].startFrame + 1)
+                p.edits[i].endFrame = newStart
+            case nil:
+                newStart = max(newStart, sel.startFrame)
+                if newStart > sel.startFrame {
+                    p.silenceMutes.append(Mute(track: t, startFrame: sel.startFrame, endFrame: newStart, fadeFrames: fade, kind: "silence"))
+                }
+            }
+            sel.startFrame = newStart
+        }
+        if let end {
+            let near = edgeNeighbour(of: p, track: t, at: sel.endFrame, startsHere: true)
+            var newEnd = max(min(frame(end), hi), sel.startFrame + 1)
+            switch near {
+            case .silence(let i)?:
+                newEnd = min(newEnd, p.silenceMutes[i].endFrame)
+                if newEnd >= p.silenceMutes[i].endFrame { p.silenceMutes.remove(at: i) }
+                else { p.silenceMutes[i].startFrame = newEnd }
+            case .edit(let i)?:
+                newEnd = min(newEnd, p.edits[i].endFrame - 1)
+                p.edits[i].startFrame = newEnd
+            case nil:
+                newEnd = min(newEnd, sel.endFrame)
+                if newEnd < sel.endFrame {
+                    p.silenceMutes.append(Mute(track: t, startFrame: newEnd, endFrame: sel.endFrame, fadeFrames: fade, kind: "silence"))
+                }
+            }
+            sel.endFrame = newEnd
+        }
+        guard sel != selectedAudible else { return }
+        plan = p
+        selectedAudible = sel
+        player?.update(p)
+    }
+
+    /// One undo step for an audible-edge drag. A click that did not move is not undoable.
+    func endAudibleDrag() {
+        guard !isBusy, let origin = dragOrigin, let current = plan else { return }
+        dragOrigin = nil
+        guard current.silenceMutes != origin.silenceMutes || current.edits != origin.edits else { return }
+        let keep = selectedAudible
+        plan = origin
+        editsChanged(current, actionName: "Adjust Audio Section")
+        selectedAudible = keep
+    }
+
     func endDrag(_ id: UUID) {
         guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
@@ -2395,9 +2587,29 @@ final class MultitrackEditorModel {
         }
         p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
-        editsChanged(p, actionName: cut ? "Cut Selection" : "Mute Selection")
+        // A one-track mute over a span the other track already mutes becomes a cut of both. A
+        // both-lane selection is deliberately left as two mutes: it says "mute A and B", not cut.
+        var cutBoth = cut
+        if !cut, scopes.count == 1, let i = p.edits.firstIndex(where: { $0.id == added[0].id }) {
+            cutBoth = p.cutIfOtherTrackMuted(at: i)
+        }
+        editsChanged(p, actionName: cutBoth ? "Cut Selection" : "Mute Selection")
         selectedEditID = added.first?.id
         rangeSelection = nil
+    }
+
+    /// X: cut the dragged range from both tracks, or, with no range, turn the selected mute into a
+    /// cut of both tracks (so a filter, or an auto-filtered item, can become a cut). Skipped
+    /// edits are applied. Nothing happens for a cut that is already both-track or a detected click.
+    func cutSelection() {
+        if rangeSelection != nil { addManual(cut: true); return }
+        guard !isBusy, var p = plan, let id = selectedEditID,
+              let i = p.edits.firstIndex(where: { $0.id == id }),
+              p.edits[i].scope != .both, !p.edits[i].isDetectedClick else { return }
+        p.edits[i].scope = .both
+        p.edits[i].isEnabled = true
+        p.edits[i].decision = .accepted
+        editsChanged(p, actionName: "Cut Edit", changedEditID: id)
     }
 
     // MARK: Navigation and audition

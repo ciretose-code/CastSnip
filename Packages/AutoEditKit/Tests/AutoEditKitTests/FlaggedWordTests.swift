@@ -153,6 +153,22 @@ final class FlaggedWordTests: XCTestCase {
         XCTAssertEqual(again.clearingFlaggedWords().edits.map(\.id), [mine.id])
     }
 
+    func testRerunKeepsAFlagTurnedIntoABothTrackCut() {
+        let t = Transcript(engine: "t", locale: "en", tracks: [[], words("and then Zorblax said")])
+        var p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])
+        XCTAssertEqual(p.edits.count, 1)
+        // X on the flag: cut it from both tracks.
+        p.edits[0].scope = .both
+        p.edits[0].isEnabled = true
+        p.edits[0].decision = .accepted
+        let again = p.applyingFlaggedWords(transcript: t, terms: [zorblax])
+        XCTAssertEqual(again.edits.count, 1)
+        XCTAssertEqual(again.edits[0].scope, .both)
+        XCTAssertTrue(again.edits[0].isEnabled)
+        // The inspector still shows which term it matched.
+        XCTAssertNotNil(FlaggedWordDetector.matchedTerm(for: again.edits[0], rate: rate, transcript: t, terms: [zorblax]))
+    }
+
     func testAdjacentFlagsOnOneTrackMerge() {
         let t = Transcript(engine: "test", locale: "en-US", tracks: [words("Zorblax Zorblax hi")])
         let p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])

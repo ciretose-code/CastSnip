@@ -1,13 +1,13 @@
 {
-  "originHash" : "fb37d43b4c63faddb5c40b4c79baa959351895f67a5d3eece2210fd4660dd5cf",
+  "originHash" : "f4efffd06f514c39e36f1e6d6afd8c7fdf756920c9130b9f872147612f9864b8",
   "pins" : [
     {
       "identity" : "lame",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ciretose-code/LAME.git",
       "state" : {
-        "revision" : "5703664900458b1168505cebe7224c6f292ae561",
-        "version" : "4.0.0"
+        "revision" : "fe60a591616abdaa111b999f20f79885c9a57787",
+        "version" : "4.1.0"
       }
     }
   ],
