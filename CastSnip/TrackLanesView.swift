@@ -197,6 +197,11 @@ struct TrackLanesView: View {
     }
 
     /// Edge handle. One lane sits three-quarters down so the waveform stays clear.
+    /// The move handle in the top right corner of a selected audible section.
+    static func moveHandle(in rect: CGRect) -> CGRect {
+        CGRect(x: max(rect.minX + 2, rect.maxX - 26), y: rect.minY + 5, width: 22, height: 16)
+    }
+
     /// A selection across both tracks is centered, in the gap where there is no waveform.
     private static func edgeHandle(at x: CGFloat, in rect: CGRect, centered: Bool = false) -> CGRect {
         let y = centered ? rect.midY : rect.minY + rect.height * 0.75
@@ -353,6 +358,20 @@ struct TrackLanesView: View {
                     let handle = Self.edgeHandle(at: hx, in: r)
                     ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(Color.primary))
                 }
+            }
+            // A selected audible stretch: the same surround and edge bars as a mute, plus a move
+            // handle in its top right corner.
+            if let sel = model.selectedAudible, sel.track == t, visible(sel.startFrame, sel.endFrame) {
+                let x0 = xs(sel.startFrame)
+                let r = CGRect(x: x0, y: top, width: max(1, xs(sel.endFrame) - x0), height: laneHeight)
+                ctx.stroke(Path(r), with: .color(Color.primary), lineWidth: 1.5)
+                for hx in [r.minX, r.maxX] {
+                    ctx.fill(Path(roundedRect: Self.edgeHandle(at: hx, in: r), cornerRadius: 2), with: .color(Color.primary))
+                }
+                let mh = Self.moveHandle(in: r)
+                ctx.fill(Path(roundedRect: mh, cornerRadius: 3), with: .color(Color.primary))
+                ctx.draw(Text("⇄").font(.caption.bold()).foregroundStyle(Color(platformColor: .platformWindowBackground)),
+                         at: CGPoint(x: mh.midX, y: mh.midY))
             }
         }
         let lanesTop = rulerHeight, lanesBottom = rulerHeight + 2 * laneHeight
@@ -592,6 +611,7 @@ private struct LaneInteraction: NSViewRepresentable {
             case select(start: Double, track: Int?)
             case handle(id: UUID, isStart: Bool)
             case silence(isStart: Bool)                                         // a silence mute's edge
+            case audible(isStart: Bool)                                         // an audible section's edge
             case clip(id: UUID, grab: Int64)                                    // a moved clip
             case moveSelection(selection: MultitrackEditorModel.RangeSelection, start: Double)  // drag the selection
             case chapter(id: UUID, moved: Bool)                                 // a chapter mark
@@ -632,6 +652,26 @@ private struct LaneInteraction: NSViewRepresentable {
                             drag = .handle(id: e.id, isStart: isStart)
                             return
                         }
+                    }
+                }
+                if !model.isBusy, let sel = model.selectedAudible, lane(p.y) == sel.track {
+                    let x0 = xFor(model.displayTime(model.seconds(sel.startFrame)))
+                    let x1 = xFor(model.displayTime(model.seconds(sel.endFrame)))
+                    let top = owner.rulerHeight + CGFloat(sel.track) * owner.laneHeight
+                    let r = CGRect(x: x0, y: top, width: max(1, x1 - x0), height: owner.laneHeight)
+                    // the move handle: drag the whole clip (the same move as dragging a selection)
+                    if TrackLanesView.moveHandle(in: r).insetBy(dx: -2, dy: -2).contains(p) {
+                        let range = MultitrackEditorModel.RangeSelection(track: sel.track, start: model.seconds(sel.startFrame),
+                                                                         end: model.seconds(sel.endFrame))
+                        model.selectedAudible = nil
+                        model.rangeSelection = range
+                        drag = .moveSelection(selection: range, start: time(p.x))
+                        return
+                    }
+                    for (isStart, x) in [(true, x0), (false, x1)] where abs(x - p.x) <= 6 {
+                        guard model.beginDrag() else { return }
+                        drag = .audible(isStart: isStart)
+                        return
                     }
                 }
                 if !model.isBusy, let m = model.selectedSilenceMute, lane(p.y) == m.track {
@@ -716,6 +756,9 @@ private struct LaneInteraction: NSViewRepresentable {
                 case .silence(let isStart):
                     let st = model.sourceTime(time(p.x))
                     model.setSilenceBounds(start: isStart ? st : nil, end: isStart ? nil : st)
+                case .audible(let isStart):
+                    let st = model.sourceTime(time(p.x))
+                    model.setAudibleBounds(start: isStart ? st : nil, end: isStart ? nil : st)
                 case .clip(let id, let grab):
                     model.setMoveDestination(id, toOutput: model.outputFrame(ofDisplay: time(p.x)) - grab, commit: false)
                 case .moveSelection(let sel, let start):
@@ -743,6 +786,8 @@ private struct LaneInteraction: NSViewRepresentable {
                     model.endDrag(id)
                 case .silence:
                     model.endSilenceDrag()
+                case .audible:
+                    model.endAudibleDrag()
                 case .clip:
                     model.endMoveDrag()
                 case .chapter(let id, let moved):
@@ -803,11 +848,17 @@ model.select(hit.id, audition: event.clickCount >= 2, keepsView: event.clickCoun
                       let kept = plan.tightenOverrides.last(where: { f >= $0.startFrame && f < $0.endFrame }) {
                 model.selectedTightenOverrideID = kept.id
                 model.seek(to: t)
+            } else if let l = lane(p.y), let plan = model.plan, let section = plan.audibleSection(track: l, at: f) {
+                // audible audio: select it, with edge bars and a move handle
+                model.selectedAudible = .init(track: l, startFrame: section.lowerBound, endFrame: section.upperBound)
+                model.seek(to: t)
+                if event.clickCount >= 2 { model.play(from: t) }
             } else {
                 model.selectedEditID = nil
                 model.selectedMoveID = nil
                 model.selectedGapID = nil
                 model.selectedSilence = nil
+                model.selectedAudible = nil
                 model.selectedTightenCut = nil
                 model.selectedTightenOverrideID = nil
                 model.seek(to: t)

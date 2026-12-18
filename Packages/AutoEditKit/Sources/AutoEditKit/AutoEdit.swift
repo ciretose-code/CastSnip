@@ -489,6 +489,24 @@ public struct EditPlan: Codable, Sendable {
         return covered >= hi - lo
     }
 
+    /// The stretch of `track` around source frame `frame` that nothing mutes or cuts: where that
+    /// track's audio actually plays. Bounded by the track's own start and end and by every mute
+    /// (Remove Silence, enabled edits, the spot a clip was moved from) and cut. Nil when the frame
+    /// is inside one of those, or outside the track.
+    public func audibleSection(track: Int, at frame: Int64) -> Range<Int64>? {
+        guard sources.indices.contains(track) else { return nil }
+        let lo = shiftFrames(track), hi = min(totalFrames, lo + sources[track].frames)
+        guard frame >= lo, frame < hi else { return nil }
+        var spans: [(Int64, Int64)] = mutes.filter { $0.track == track }.map { ($0.startFrame, $0.endFrame) }
+        spans += cuts.map { ($0.startFrame, $0.endFrame) }
+        var start = lo, end = hi
+        for (s, e) in spans where e > s {
+            if frame >= s && frame < e { return nil }
+            if e <= frame { start = max(start, e) } else if s > frame { end = min(end, s) }
+        }
+        return start < end ? start..<end : nil
+    }
+
     /// Cut both tracks wherever an enabled single-track mute sits over a span the other track
     /// already mutes (detected clicks excluded). Run when edits or mutes change, so a filler
     /// that Auto Edit finds on A over B's silence is a cut like one you filter yourself, and
