@@ -1,0 +1,100 @@
+//
+//  ShortcutsOverlayTests.swift
+//  CastSnipTests
+//
+//  ⌘K shows a card listing the editor's keys. The list must match what the keys do, ⌘K and Esc
+//  close the card, and the filter narrows it.
+//
+
+import Foundation
+import Testing
+@_spi(Testing) import AutoEditKit
+@testable import CastSnip
+
+@MainActor
+struct ShortcutsOverlayTests {
+    private func stroke(_ key: EditorKeyStroke.Key? = nil, _ characters: String = "", cmd: Bool = false,
+                        opt: Bool = false, shift: Bool = false) -> EditorKeyStroke {
+        EditorKeyStroke(key: key, characters: characters, charactersIgnoringModifiers: characters,
+                        command: cmd, option: opt, shift: shift)
+    }
+
+    @Test func everyRowDoesWhatTheCardSaysOrIsOwnedByAMenu() {
+        for group in ShortcutCatalog.groups {
+            for row in group.rows {
+                #expect(row.check != nil || row.menuOnly, "\(group.title) · \(row.label) has no check and is not menu-only")
+                guard let check = row.check else { continue }
+                #expect(EditorKeyMap.action(for: check.stroke, overlayShowing: false, overlayWorking: false) == check.action,
+                        "\(group.title) · \(row.label)")
+            }
+        }
+    }
+
+    @Test func rowsAreUniqueAndEveryRowShowsAKey() {
+        let labels = ShortcutCatalog.groups.flatMap { $0.rows.map { "\($0.label)" } }
+        #expect(Set(labels).count == labels.count)
+        #expect(ShortcutCatalog.groups.allSatisfy { !$0.rows.isEmpty && $0.rows.allSatisfy { !$0.keys.isEmpty } })
+    }
+
+    @Test func everyRowExplainsItself() {
+        for group in ShortcutCatalog.groups {
+            for row in group.rows {
+                #expect(row.detail.count > 20 && row.detail.hasSuffix("."), "\(group.title) · \(row.label)")
+            }
+        }
+    }
+
+    @Test func commandKTogglesAndEscapeCloses() {
+        #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true), overlayShowing: false, overlayWorking: false) == .toggleShortcuts)
+        // Plain K still steps to the previous edit; ⌥⌘K and ⇧⌘K are not the card.
+        #expect(EditorKeyMap.action(for: stroke(nil, "k"), overlayShowing: false, overlayWorking: false) == .stepEdit(-1))
+        #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true, shift: true), overlayShowing: false, overlayWorking: false) != .toggleShortcuts)
+        // With the card showing: ⌘K and Esc close it, other ⌘ keys reach the menus, the rest is swallowed.
+        func showing(_ s: EditorKeyStroke) -> EditorKeyAction? {
+            EditorKeyMap.action(for: s, overlayShowing: false, overlayWorking: false, shortcutsShowing: true)
+        }
+        #expect(showing(stroke(nil, "k", cmd: true)) == .toggleShortcuts)
+        #expect(showing(stroke(.escape)) == .dismissShortcuts)
+        #expect(showing(stroke(nil, "s", cmd: true)) == nil)
+        #expect(showing(stroke(.space, " ")) == .swallow)
+        #expect(showing(stroke(nil, "x")) == .swallow)
+        // A results card's ⌘K is left to the menus.
+        #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true), overlayShowing: true, overlayWorking: false) == nil)
+    }
+
+    @Test func iPadKeysCloseTheCardEvenInItsFilterField() {
+        #if os(iOS)
+        func pad(_ s: EditorKeyStroke, typing: Bool) -> EditorKeyAction? {
+            PadEditorKeys.action(for: s, overlayShowing: false, overlayWorking: false,
+                                 textInputFocused: typing, shortcutsShowing: true)
+        }
+        #expect(pad(stroke(.escape), typing: true) == .dismissShortcuts)
+        #expect(pad(stroke(nil, "k", cmd: true), typing: true) == .toggleShortcuts)
+        #expect(pad(stroke(nil, "x"), typing: true) == nil)       // typing goes to the field
+        #expect(pad(stroke(nil, "x"), typing: false) == .swallow) // editor keys do nothing behind the card
+        #endif
+    }
+
+    @Test func performTogglesTheCard() {
+        let m = MultitrackEditorModel(settings: .shared)
+        #expect(!m.showsShortcuts)
+        #expect(m.perform(.toggleShortcuts) && m.showsShortcuts)
+        #expect(m.perform(.dismissShortcuts) && !m.showsShortcuts)
+        #expect(m.perform(.toggleShortcuts)); #expect(m.perform(.toggleShortcuts) && !m.showsShortcuts)
+    }
+
+    @Test func filterMatchesLabelsKeysAndGroups() {
+        let cut = ShortcutCatalog.filtered("cut").flatMap { $0.rows.map(\.label) }
+        #expect(cut.contains("Cut from both tracks"))
+        #expect(ShortcutCatalog.filtered("x").flatMap { $0.rows.map(\.label) }.contains("Cut from both tracks"))   // a key cap
+        #expect(ShortcutCatalog.filtered("chapters").first?.title == "Chapters")                                   // a group name
+        #expect(ShortcutCatalog.filtered("zzzz").isEmpty)
+        #expect(ShortcutCatalog.filtered("  ") == ShortcutCatalog.groups)
+    }
+
+    @Test func columnsKeepEveryGroupInOrder() {
+        let cols = ShortcutsOverlayCard.split(ShortcutCatalog.groups, into: 3)
+        #expect(cols.count <= 3 && cols.count >= 2)
+        #expect(cols.flatMap { $0 }.map(\.title) == ShortcutCatalog.groups.map(\.title))
+    }
+}

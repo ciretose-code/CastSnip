@@ -104,11 +104,15 @@ struct MultitrackEditorView: View {
                 } else if let run = model.chapterFindRun {
                     ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
                         .transition(.opacity)
+                } else if model.showsShortcuts {
+                    ShortcutsOverlayCard(dismiss: { model.showsShortcuts = false })
+                        .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil)
-            .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
+            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts)
+            .animation(.easeOut(duration: 0.18),
+                       value: model.autoEditRun == nil && model.chapterFindRun == nil && !model.showsShortcuts)
         }
         #if os(macOS)
         .focusedSceneValue(\.editorCommands, EditorCommands(
@@ -384,7 +388,7 @@ struct MultitrackEditorView: View {
     }
 
     /// True while a pass runs, or while the Auto Edit or Find Chapters card is still up.
-    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil }
+    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts }
 
     private var footer: some View {
         HStack {
@@ -523,9 +527,14 @@ struct MultitrackEditorView: View {
               window.attachedSheet == nil else { return false }
         let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
         // Leave typing in editor text fields to AppKit. A showing results card takes keys first.
-        if !overlayShowing, window.firstResponder is NSText { return false }
         guard let action = EditorKeyMap.action(for: Self.keyStroke(event), overlayShowing: overlayShowing,
-                                               overlayWorking: overlayPassIsWorking) else { return false }
+                                               overlayWorking: overlayPassIsWorking,
+                                               shortcutsShowing: model.showsShortcuts) else { return false }
+        // Leave typing in a text field to AppKit. The shortcuts card's filter field is one, but the
+        // map still closes the card on ⌘K and Esc there.
+        if !overlayShowing, window.firstResponder is NSText, action != .toggleShortcuts, action != .dismissShortcuts {
+            return false
+        }
         return model.perform(action)
     }
 
