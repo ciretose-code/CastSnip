@@ -341,7 +341,13 @@ extension EditPlan {
             }
             fresh.append(ReviewEdit(flagged: m, start: s, end: e))
         }
-        func key(_ e: ReviewEdit) -> String { "\(e.scope)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)" }
+        // Keyed by the speaker the detector found (kept in the proposal), not the edit's scope: an
+        // edit turned into a both-track cut is still the same flag, and must not be replaced by
+        // a fresh, disabled suggestion that would bring the audio back.
+        func key(_ e: ReviewEdit) -> String {
+            let track = e.proposal?.flags.first { $0.hasPrefix("track") } ?? "\(e.scope)"
+            return "\(track)-\(e.proposal?.startFrame ?? -1)-\(e.proposal?.endFrame ?? -1)"
+        }
         let oldLive = Dictionary(edits.filter(\.isDetectedFlag).map { (key($0), $0) }, uniquingKeysWith: { a, _ in a })
         let oldDeleted = Set(deletedEdits.filter(\.isDetectedFlag).map(key))
         let freshKeys = Set(fresh.map(key))

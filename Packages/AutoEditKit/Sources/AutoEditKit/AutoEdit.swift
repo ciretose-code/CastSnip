@@ -448,6 +448,13 @@ public struct EditPlan: Codable, Sendable {
     public func otherTrackMuted(for e: ReviewEdit) -> Bool {
         guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return false }
         let other = 1 - t
+        // A clip moved onto the other track plays over it (it is added after the mutes), so that
+        // span is audible however it is muted. Map the clip's output frames back to source frames.
+        for m in moves where m.track == other && m.lengthFrames > 0 {
+            let dest = destination(m)
+            let from = sourceFrame(ofOutput: dest), to = sourceFrame(ofOutput: dest + m.lengthFrames - 1) + 1
+            if to > e.startFrame && from < e.endFrame { return false }
+        }
         let spans = mutes
             .filter { $0.track == other && $0.kind != "moved" && $0.endFrame > e.startFrame && $0.startFrame < e.endFrame }
             .map { (max($0.startFrame, e.startFrame), min($0.endFrame, e.endFrame)) }

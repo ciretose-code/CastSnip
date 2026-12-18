@@ -149,3 +149,34 @@ struct HideMutesTests {
         #expect(draws(mute, show: false, selected: mute.id))
     }
 }
+
+@MainActor
+struct CutSelectedMuteBothTests {
+    @Test func xTurnsAMuteBothEditIntoABothTrackCut() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cut-mb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 8000.0
+        let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
+        try AutoEditSession.writeWAV(tone, rate: rate, to: a)
+        try AutoEditSession.writeWAV(tone, rate: rate, to: b)
+        let model = MultitrackEditorModel(settings: .shared)
+        model.savesReviews = false; model.transcribesInBackground = false; model.playsAudio = false
+        model.undoManager = UndoManager()
+        model.importTracks([a, b], restore: false)
+        for _ in 0..<200 where model.status != .ready { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready)
+
+        var plan = try #require(model.plan)
+        let mb = ReviewEdit(kind: .contentTrim, scope: .muteBoth, startFrame: Int64(2 * rate), endFrame: Int64(4 * rate),
+                            fadeFrames: 0, isEnabled: false)
+        plan.edits.append(mb)
+        model.editsChanged(plan, actionName: "Test Add")
+        model.selectedEditID = mb.id
+        model.cutSelection()
+        let cut = try #require(model.plan?.edits.first { $0.id == mb.id })
+        #expect(cut.scope == .both)
+        #expect(cut.isEnabled)
+    }
+}

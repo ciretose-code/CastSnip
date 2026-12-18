@@ -2424,7 +2424,7 @@ final class MultitrackEditorModel {
         if rangeSelection != nil { addManual(cut: true); return }
         guard !isBusy, var p = plan, let id = selectedEditID,
               let i = p.edits.firstIndex(where: { $0.id == id }),
-              case .track = p.edits[i].scope, !p.edits[i].isDetectedClick else { return }
+              p.edits[i].scope != .both, !p.edits[i].isDetectedClick else { return }
         p.edits[i].scope = .both
         p.edits[i].isEnabled = true
         p.edits[i].decision = .accepted
