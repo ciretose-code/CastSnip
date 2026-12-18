@@ -739,7 +739,10 @@ public final class AutoEditSession: @unchecked Sendable {
             : binRMS(other, mutes: plan.mutes)
         let threshold = pow(10, plan.settings.silenceThresholdDB[other] / 20)
         let quietBins = Int((0.15 * rate).rounded()) / Int(w)
-        let selection = Int(start / w)..<min(rms.count, Int(end / w) + 1)
+        // Limit the search to the RMS bins available for the other track.
+        let firstBin = max(0, Int(start / w)), endBin = min(rms.count, Int(end / w) + 1)
+        guard firstBin < endBin else { return nil }
+        let selection = firstBin..<endBin
         // the other host must be talking during the selection; start looking for their
         // pause after the last moment they talk inside it
         guard let lastLoud = selection.last(where: { rms[$0] > threshold }) else { return nil }

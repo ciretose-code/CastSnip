@@ -567,4 +567,53 @@ final class MoveTests: XCTestCase {
         XCTAssertEqual(back.moves, r.plan.moves); XCTAssertEqual(back.gaps, r.plan.gaps)
         XCTAssertEqual(back.outputFrames, r.plan.outputFrames)
     }
+
+    /// A talks from 0 to 0.75 s and ends at 1.5 s. B talks from 1 to 2 s and ends at 4 s.
+    private func unequalSession() throws -> AutoEditSession {
+        let a = tone(12000, 200) + [Float](repeating: 0, count: 12000)
+        let b = [Float](repeating: 0, count: 16000) + tone(16000, 500) + [Float](repeating: 0, count: 32000)
+        return try session(a, b)
+    }
+
+    func testUntangleSelectionPastOtherTrackEnd() throws {
+        let s = try unequalSession()
+        let plan = s.rawPlan(AutoEditSettings())
+        let w = Int64(s.window(rate))
+        let bins = s.binRMS(0, mutes: plan.mutes).count
+        XCTAssertFalse(plan.hasTrackShift)
+        XCTAssertEqual(plan.totalFrames, 64000)
+        XCTAssertEqual(bins, 150)
+
+        let start: Int64 = 32000, end: Int64 = 40000
+        XCTAssertGreaterThan(Int(start / w), bins)
+        XCTAssertNil(s.untangle(plan, track: 1, start: start, end: end))
+
+        // Partial overlap finds the same pause and moves the full selection.
+        let inside: Int64 = 8000
+        XCTAssertLessThan(Int(inside / w), bins)
+        XCTAssertGreaterThan(Int(end / w) + 1, bins)
+        let clamped = try XCTUnwrap(s.untangle(plan, track: 1, start: inside, end: 24000))
+        let r = try XCTUnwrap(s.untangle(plan, track: 1, start: inside, end: end))
+        XCTAssertEqual(Double(r.insertAt) / rate, 0.75, accuracy: 0.02)
+        XCTAssertEqual(r.insertAt, clamped.insertAt)
+        XCTAssertEqual(r.gap.atFrame, clamped.gap.atFrame)
+        XCTAssertEqual(r.move.startFrame, inside)
+        XCTAssertEqual(r.move.endFrame, end)
+    }
+
+    func testUntangleSelectionBeforeTimelineStart() throws {
+        let s = try unequalSession()
+        let plan = s.rawPlan(AutoEditSettings())
+        let w = Int64(s.window(rate))
+        let start: Int64 = -1600, end: Int64 = 4000
+        let rms = s.binRMS(1, mutes: plan.mutes)
+        let endBin = Int(end / w) + 1
+        let threshold = pow(10, plan.settings.silenceThresholdDB[1] / 20)
+        XCTAssertFalse(plan.hasTrackShift)
+        XCTAssertLessThan(Int(start / w), 0)
+        XCTAssertLessThanOrEqual(endBin, rms.count)
+        // The search reaches the lowest bin because B is quiet throughout the selection.
+        XCTAssertTrue(rms.prefix(endBin).allSatisfy { $0 <= threshold })
+        XCTAssertNil(s.untangle(plan, track: 0, start: start, end: end))
+    }
 }
