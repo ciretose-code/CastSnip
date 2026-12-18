@@ -739,6 +739,9 @@ public final class AutoEditSession: @unchecked Sendable {
             : binRMS(other, mutes: plan.mutes)
         let threshold = pow(10, plan.settings.silenceThresholdDB[other] / 20)
         let quietBins = Int((0.15 * rate).rounded()) / Int(w)
+        // `end` is exclusive. Truncating division maps ends in -(w-1)...0 to bin 0
+        // even though those selections cover no recorded frame.
+        guard end > 0 else { return nil }
         // Limit the search to the RMS bins available for the other track.
         let firstBin = max(0, Int(start / w)), endBin = min(rms.count, Int(end / w) + 1)
         guard firstBin < endBin else { return nil }
