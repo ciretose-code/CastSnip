@@ -525,6 +525,15 @@ struct TrackLanesView: View {
             }
         }
 
+        // A section start marked with [ while playing, waiting for ]
+        if let mark = model.sectionMarkStart {
+            let mx = x(model.displayTime(mark), width)
+            var line = Path()
+            line.move(to: CGPoint(x: mx, y: lanesTop))
+            line.addLine(to: CGPoint(x: mx, y: lanesBottom))
+            ctx.stroke(line, with: .color(EditPalette.selection), style: StrokeStyle(lineWidth: 2, dash: [5, 3]))
+        }
+
         // Drag selection
         if let sel = model.rangeSelection {
             let x0 = x(model.displayTime(sel.start), width), x1 = x(model.displayTime(sel.end), width)

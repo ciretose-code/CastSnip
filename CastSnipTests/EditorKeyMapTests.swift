@@ -52,6 +52,8 @@ struct EditorKeyMapTests {
             ("⌥P", stroke(nil, "π", ignoring: "p", opt: true), .typeSelection(.pop)),
             ("⌥M", stroke(nil, "µ", ignoring: "m", opt: true), .typeSelection(.manual)),
             ("X", stroke(nil, "x"), .cut),
+            ("[", stroke(nil, "["), .markSectionStart),
+            ("]", stroke(nil, "]"), .markSectionEnd),
             ("U", stroke(nil, "u"), .untangle),
             ("G", stroke(nil, "g"), .insertRoom),
             ("T", stroke(nil, "t"), .toggleShowTightened),
