@@ -35,6 +35,14 @@ struct ShortcutsOverlayTests {
         #expect(ShortcutCatalog.groups.allSatisfy { !$0.rows.isEmpty && $0.rows.allSatisfy { !$0.keys.isEmpty } })
     }
 
+    @Test func everyRowExplainsItself() {
+        for group in ShortcutCatalog.groups {
+            for row in group.rows {
+                #expect(row.detail.count > 20 && row.detail.hasSuffix("."), "\(group.title) · \(row.label)")
+            }
+        }
+    }
+
     @Test func commandKTogglesAndEscapeCloses() {
         #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true), overlayShowing: false, overlayWorking: false) == .toggleShortcuts)
         // Plain K still steps to the previous edit; ⌥⌘K and ⇧⌘K are not the card.
