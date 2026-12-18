@@ -27,13 +27,18 @@ struct EditorPaletteRenderTests {
     /// Two 30 s "speech" tracks: noise bursts shaped like phrases, with pauses between.
     private func loadedModel(_ dir: URL) async throws -> MultitrackEditorModel {
         let rate = 8000.0
-        var rng = SystemRandomNumberGenerator()
+        // Fixed seed, so two runs render identical pixels (lets a refactor be diffed).
+        var state: UInt64 = 0x9E3779B97F4A7C15
+        func noise() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(Int64(bitPattern: state) >> 11) / Float(1 << 52)
+        }
         func speech(seed: Double, level: Float) -> [Float] {
             (0..<Int(rate * 30)).map { i in
                 let t = Double(i) / rate
                 let phrase = max(0, sin(2 * .pi * t / (2.6 + seed)) + 0.25 * sin(2 * .pi * t * 3.1 + seed))
                 let syllable = 0.55 + 0.45 * abs(sin(2 * .pi * t * 4.3 + seed))
-                return level * Float(phrase * syllable) * Float.random(in: -1...1, using: &rng)
+                return level * Float(phrase * syllable) * noise()
             }
         }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
