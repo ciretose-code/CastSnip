@@ -212,9 +212,7 @@ private func writePlayableWAV(to url: URL, duration: TimeInterval, sampleRate: D
     let frameCount = AVAudioFrameCount(duration * sampleRate)
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
     buffer.frameLength = frameCount
-    let channel = buffer.floatChannelData![0]
-    for index in 0..<Int(frameCount) {
-        channel[index] = Float(sin(2 * Double.pi * 440 * Double(index) / sampleRate)) * 0.25
-    }
+    // Silence: these tests really play the file, and a tone is audible on every run.
+    buffer.floatChannelData![0].update(repeating: 0, count: Int(frameCount))
     try file.write(from: buffer)
 }
