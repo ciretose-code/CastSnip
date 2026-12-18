@@ -2193,7 +2193,7 @@
 			repositoryURL = "https://github.com/ciretose-code/LAME.git";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 4.0.0;
+				minimumVersion = 4.1.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
