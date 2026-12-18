@@ -80,6 +80,9 @@ final class LaneTouchSurface: UIView {
     private var twoFinger = TwoFingerIntent.undecided
     private var twoFingerStart = CGPoint.zero   // centroid at the start of the pan
     private var twoFingerHasZoomed = false
+    /// Whether the pinch and the two-finger pan have begun and not yet reported their end. Both can end in one
+    /// event, before either callback runs, so their states cannot show which end is still to come.
+    private var pinchOpen = false, panOpen = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -141,11 +144,14 @@ final class LaneTouchSurface: UIView {
         let pinchActive = active(pinch)
         let scale = twoFingerPan.measuredScale ?? (pinchActive ? pinch.scale : 1)
         guard active(g) else {
-            if g === twoFingerPan { twoFingerEnded(by: d, scale: scale, cancelled: g.state != .ended, pinchActive: pinchActive) }
-            else { pinchEnded(panActive: active(twoFingerPan)) }
+            if g === twoFingerPan { twoFingerEnded(by: d, scale: scale, cancelled: g.state != .ended) }
+            else { pinchEnded() }
             return
         }
-        if g.state == .began, !active(other) { resetTwoFinger() }
+        if g.state == .began {
+            if !active(other) { resetTwoFinger() }
+            twoFingerBegan(pinch: g === pinch)
+        }
         let centroid = twoFingerPan.location(in: self)
         let anchor = pinchActive ? pinch.location(in: self).x : centroid.x
         if twoFingerMoved(from: CGPoint(x: centroid.x - d.x, y: centroid.y - d.y), by: d,
@@ -221,6 +227,13 @@ final class LaneTouchSurface: UIView {
         guard let model = lanes?.model, model.plan != nil, model.autoEditRun == nil, model.chapterFindRun == nil else { return }
         model.togglePlay()
     }
+
+    /// The pinch (`pinch`) or the two-finger pan began. The gesture's shared state is reset only once each one that
+    /// began has reported its end.
+    func twoFingerBegan(pinch: Bool) {
+        if pinch { pinchOpen = true } else { panOpen = true }
+    }
+
     /// Two fingers have moved their centroid by `d` from `start`, and their spread has changed by `scale` since it
     /// was last applied. The first clear movement starts a selection at `start` or zooms around `x`.
     /// Returns whether `scale` was applied, so subsequent changes use a fresh reference.
@@ -229,28 +242,31 @@ final class LaneTouchSurface: UIView {
         guard let lanes else { return false }
         if twoFinger == .undecided { twoFingerStart = start }
         resolveTwoFinger(by: d, scale: scale)
-        if twoFinger == .select { lanes.move(to: CGPoint(x: twoFingerStart.x + d.x, y: twoFingerStart.y + d.y)) }
+        if twoFinger == .select { lanes.extendSelection(to: CGPoint(x: twoFingerStart.x + d.x, y: twoFingerStart.y + d.y)) }
         guard twoFinger == .zoom, scale != 1,
               twoFingerHasZoomed || TwoFingerIntent.spreadChanged(scale) else { return false }
         lanes.model.zoom(by: Double(scale), around: lanes.time(x))
         twoFingerHasZoomed = true
         return true
     }
-    /// Finishes the selection at the translated centroid. Cancellation keeps the last drawn range.
-    func twoFingerEnded(by d: CGPoint, scale: CGFloat = 1, cancelled: Bool, pinchActive: Bool = false) {
+    /// The two-finger pan ended: finishes the selection at the translated centroid. Cancellation keeps the last drawn
+    /// range. Once the pinch has reported its end too, or never began, the next gesture can decide afresh.
+    func twoFingerEnded(by d: CGPoint, scale: CGFloat = 1, cancelled: Bool) {
         if !cancelled { resolveTwoFinger(by: d, scale: scale) }
         if twoFinger == .select {
             let p = CGPoint(x: twoFingerStart.x + d.x, y: twoFingerStart.y + d.y)
             if cancelled { lanes?.cancel(at: p) }
             else { lanes?.endSelection(at: p) }
         }
-        if !pinchActive { resetTwoFinger() }
+        panOpen = false
+        if !pinchOpen { resetTwoFinger() }
     }
 
-    /// The pinch ended, failed or was cancelled. Once the two-finger pan is inactive too, the next gesture can
-    /// decide afresh between selecting and zooming.
-    func pinchEnded(panActive: Bool) {
-        if !panActive { resetTwoFinger() }
+    /// The pinch ended or was cancelled. Once the two-finger pan has reported its end too, or never began, the next
+    /// gesture can decide afresh between selecting and zooming.
+    func pinchEnded() {
+        pinchOpen = false
+        if !panOpen { resetTwoFinger() }
     }
 
     private func resolveTwoFinger(by d: CGPoint, scale: CGFloat) {
@@ -261,6 +277,8 @@ final class LaneTouchSurface: UIView {
     private func resetTwoFinger() {
         twoFinger = .undecided
         twoFingerHasZoomed = false
+        pinchOpen = false
+        panOpen = false
     }
 
     func capturePress(at p: CGPoint) -> Press? {

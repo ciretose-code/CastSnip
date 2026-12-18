@@ -1437,10 +1437,12 @@ struct LaneInteractionTests {
         let touch = surface(model)
         let centre = CGPoint(x: 500, y: 100)
 
+        touch.twoFingerBegan(pinch: true)
         #expect(touch.twoFingerMoved(from: centre, by: .zero, scale: 1.1, around: 500), "a pinch alone zooms")
-        touch.pinchEnded(panActive: true)
-        #expect(touch.twoFingerMoved(from: centre, by: .zero, scale: 1.02, around: 500), "while the pan is still down the gesture keeps zooming")
-        touch.pinchEnded(panActive: false)
+        touch.twoFingerBegan(pinch: false)
+        touch.twoFingerEnded(by: .zero, cancelled: false)   // the pan ends first
+        #expect(touch.twoFingerMoved(from: centre, by: .zero, scale: 1.02, around: 500), "while the pinch is still down the gesture keeps zooming")
+        touch.pinchEnded()
 
         model.viewStart = 0
         model.viewDuration = 20
@@ -1449,6 +1451,46 @@ struct LaneInteractionTests {
         #expect(model.viewStart == 0 && model.viewDuration == 20)
         touch.twoFingerMoved(from: start, by: CGPoint(x: 40, y: 0), scale: 1, around: 250)
         #expect(selection(model, is: 0, 5, 5.8), "a rightward drag selects")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPinchAndPanEndingTogetherNeverTurnAZoomIntoASelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let centre = CGPoint(x: 500, y: 100)
+        let drift = CGPoint(x: 60, y: 0)
+        try #require(TwoFingerIntent.resolve(translation: drift, scale: 1) == .select, "the closing travel would select if the gesture were undecided")
+
+        for pinchEndsFirst in [true, false] {
+            let touch = surface(model)   // 0 to 20 s
+            touch.twoFingerBegan(pinch: true)
+            try #require(touch.twoFingerMoved(from: centre, by: .zero, scale: 1.1, around: 500))
+            touch.twoFingerBegan(pinch: false)
+            #expect(touch.twoFingerMoved(from: centre, by: drift, scale: 1.05, around: 500))
+            let zoomed = model.viewDuration
+
+            // Both recognizers end in one event. The pan reports its whole travel and the spread since the last zoom.
+            if pinchEndsFirst {
+                touch.pinchEnded()
+                touch.twoFingerEnded(by: drift, scale: 1, cancelled: false)
+            } else {
+                touch.twoFingerEnded(by: drift, scale: 1, cancelled: false)
+                touch.pinchEnded()
+            }
+            #expect(model.rangeSelection == nil, "the finished zoom is not replaced by a selection (pinch first: \(pinchEndsFirst))")
+            #expect(model.viewDuration == zoomed)
+
+            // Both ends have been handled, so the next gesture decides afresh.
+            model.viewStart = 0
+            model.viewDuration = 20
+            let start = CGPoint(x: 250, y: 50)
+            #expect(!touch.twoFingerMoved(from: start, by: CGPoint(x: 5, y: 0), scale: 1.02, around: 250), "undecided again")
+            #expect(model.viewDuration == 20)
+            touch.twoFingerMoved(from: start, by: CGPoint(x: 40, y: 0), scale: 1, around: 250)
+            #expect(selection(model, is: 0, 5, 5.8), "a rightward drag selects")
+            touch.twoFingerEnded(by: CGPoint(x: 40, y: 0), cancelled: false)
+            model.rangeSelection = nil
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func anExactEightPercentSpreadChangeAppliesTheFirstZoom() async throws {
@@ -1481,6 +1523,23 @@ struct LaneInteractionTests {
         #expect(selection(model, is: 0, 5, 5.1))
         #expect(model.playhead == 1)
         #expect(model.isPlaying)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTwoFingerSelectionFollowsTheFingersBackInsideTheSlop() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let start = CGPoint(x: 250, y: 50)   // 5 s on track A
+
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 40, y: 0), scale: 1, around: 250)
+        try #require(selection(model, is: 0, 5, 5.8))
+        touch.twoFingerMoved(from: start, by: CGPoint(x: 5, y: 0), scale: 1, around: 250)   // inside the 10 pt slop
+        #expect(selection(model, is: 0, 5, 5.1), "the range follows the fingers back toward the start")
+        touch.twoFingerMoved(from: start, by: CGPoint(x: -5, y: 0), scale: 1, around: 250)
+        #expect(selection(model, is: 0, 4.9, 5), "and past it")
+        touch.twoFingerEnded(by: CGPoint(x: -5, y: 0), cancelled: true)
+        #expect(selection(model, is: 0, 4.9, 5), "cancellation keeps the range last drawn")
     }
 
     @Test(.timeLimit(.minutes(1))) func aTwoFingerSelectionPastEitherEndStopsAtTheAudio() async throws {

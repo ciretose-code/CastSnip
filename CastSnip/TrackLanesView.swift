@@ -762,6 +762,12 @@ final class LaneInteractionController {
         drag = .none
     }
 
+    /// Moves the free end of a recognized selection to `p`, including within the press slop.
+    func extendSelection(to p: CGPoint) {
+        guard case .select(let start, let track) = drag else { return }
+        updateSelection(start: start, startLane: track, at: p)
+    }
+
     /// Finishes a recognized selection at `p`, including within the press slop.
     func endSelection(at p: CGPoint) {
         guard case .select(let start, let track) = drag else { return }
