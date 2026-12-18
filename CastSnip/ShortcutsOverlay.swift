@@ -60,15 +60,17 @@ enum ShortcutCatalog {
             Row(label: "Delete selected", keys: ["⌫"], check: pos(.delete, .deleteSelected)),
             Row(label: "Reveal selected", keys: ["Z"], check: ch("z", .revealSelected)),
             Row(label: "Restore tightened pause", keys: ["R"], check: ch("r", .restoreTightenCut)),
+            Row(label: "Undo / redo", keys: ["⌘Z", "⇧⌘Z"], check: nil),
         ]),
         Group(title: "View", rows: [
-            Row(label: "Zoom in", keys: ["="], check: ch("=", .zoom(2))),
-            Row(label: "Zoom out", keys: ["-"], check: ch("-", .zoom(0.5))),
+            Row(label: "Zoom in", keys: ["=", "⌘="], check: ch("=", .zoom(2))),
+            Row(label: "Zoom out", keys: ["-", "⌘-"], check: ch("-", .zoom(0.5))),
             Row(label: "Zoom to fit", keys: ["⌘0"], check: cmd("0", .zoomToFit)),
             Row(label: "Pan", keys: ["←", "→"], check: pos(.left, .pan(-0.25))),
             Row(label: "Tightened pauses", keys: ["T"], check: ch("t", .toggleShowTightened)),
             Row(label: "Show / hide mutes", keys: ["H"], check: ch("h", .toggleShowMutes)),
             Row(label: "Edit list", keys: ["⌥⌘I"], check: nil),
+            Row(label: "This shortcuts card", keys: ["⌘K"], check: cmd("k", .toggleShortcuts)),
         ]),
         Group(title: "Edit type", rows: [
             Row(label: "Filler", keys: ["⌥F"], check: nil),
@@ -86,14 +88,9 @@ enum ShortcutCatalog {
             Row(label: "Accept suggested", keys: ["⌘↩"], check: nil),
             Row(label: "Reject suggested", keys: ["⌥⌘⌫"], check: nil),
             Row(label: "Nudge 0.5 s", keys: ["⌥⌘←", "⌥⌘→"], check: nil),
-            Row(label: "Previous / next", keys: ["⌥⌘[", "⌥⌘]"], check: nil),
+            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil),
+            Row(label: "Previous / next, then play", keys: ["⌥⌘[", "⌥⌘]"], check: nil),
             Row(label: "Episode notes", keys: ["⌥⌘A"], check: nil),
-        ]),
-        Group(title: "File", rows: [
-            Row(label: "Open", keys: ["⌘O"], check: nil),
-            Row(label: "Save", keys: ["⌘S"], check: nil),
-            Row(label: "Save As", keys: ["⇧⌘S"], check: nil),
-            Row(label: "Close window", keys: ["⌘W"], check: nil),
         ]),
     ]
 
@@ -120,7 +117,7 @@ struct ShortcutsOverlayCard: View {
     var body: some View {
         let groups = ShortcutCatalog.filtered(query)
         ZStack {
-            Color.black.opacity(0.35)
+            Color.black.opacity(0.18)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: dismiss)
             VStack(alignment: .leading, spacing: 16) {
@@ -144,6 +141,7 @@ struct ShortcutsOverlayCard: View {
                 } else {
                     ScrollView {
                         columns(groups)
+                            .padding(.trailing, 18)   // keep the scroller off the text
                     }
                 }
                 Divider()
@@ -157,7 +155,7 @@ struct ShortcutsOverlayCard: View {
             }
             .padding(26)
             .frame(maxWidth: 1000, maxHeight: 640)
-            .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            .background(.ultraThinMaterial.opacity(0.75), in: .rect(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
             .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
             .padding(30)
@@ -211,12 +209,22 @@ struct ShortcutsOverlayCard: View {
 
 private struct KeyCap: View {
     let text: String
+    /// A raised keyboard key: a lit top face over a darker base that shows as a thick lower edge.
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
         Text(text)
-            .font(.system(.caption, design: .monospaced).weight(.semibold))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .frame(minWidth: 22)
-            .background(.quaternary.opacity(0.7), in: .rect(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.secondary.opacity(0.35)))
+            .font(.system(.callout, design: .rounded).weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 7).padding(.top, 2).padding(.bottom, 3)
+            .frame(minWidth: 26, minHeight: 24)
+            .background(
+                shape.fill(LinearGradient(colors: [.white.opacity(0.30), .white.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+            )
+            .overlay(shape.strokeBorder(.white.opacity(0.35), lineWidth: 0.75))
+            .background(
+                shape.fill(.black.opacity(0.45)).offset(y: 2.5)      // the key's side, below the face
+            )
+            .shadow(color: .black.opacity(0.25), radius: 1.5, y: 2)
+            .padding(.bottom, 2.5)
     }
 }
