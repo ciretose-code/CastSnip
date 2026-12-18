@@ -212,7 +212,7 @@ extension MultitrackEditorModel {
         case .judge(let isFiller): if let id = selectedEditID { judge(id, isFiller: isFiller) }
         case .markFiller: addManual(cut: false, kind: .filler)
         case .mute: addManual(cut: false)
-        case .cut: addManual(cut: true)
+        case .cut: cutSelection()
         case .restoreTightenCut: restoreSelectedTightenCut()
         case .toggleShowTightened: showTightened.toggle()
         case .toggleMute(let track):

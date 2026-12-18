@@ -441,6 +441,37 @@ public struct EditPlan: Codable, Sendable {
         return Double(covered) / Double(e.endFrame - e.startFrame)
     }
 
+    /// Whether the other track is already muted across (nearly) all of a single-track edit's span,
+    /// by Remove Silence, another enabled mute or a mute-both edit. Moved clips do not count: their
+    /// audio plays elsewhere. Muting this track too would leave dead air on both, so the span
+    /// should be cut instead. False for cuts and for edits too short to judge.
+    public func otherTrackMuted(for e: ReviewEdit, minimumCoverage: Double = 0.9) -> Bool {
+        guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return false }
+        let other = 1 - t
+        let spans = mutes
+            .filter { $0.track == other && $0.kind != "moved" && $0.endFrame > e.startFrame && $0.startFrame < e.endFrame }
+            .map { (max($0.startFrame, e.startFrame), min($0.endFrame, e.endFrame)) }
+            .sorted { $0.0 < $1.0 }
+        var covered: Int64 = 0
+        var reach = e.startFrame
+        for (s, f) in spans where f > reach {
+            covered += f - max(s, reach)
+            reach = f
+        }
+        return Double(covered) / Double(e.endFrame - e.startFrame) >= minimumCoverage
+    }
+
+    /// Turn an enabled single-track edit into a both-track cut when the other track is already
+    /// muted over it. Returns whether it did.
+    @discardableResult
+    public mutating func cutIfOtherTrackMuted(at index: Int) -> Bool {
+        // A detected click keeps its single-track mute so it can be restored on its own track.
+        guard edits.indices.contains(index), edits[index].isEnabled, !edits[index].isDetectedClick,
+              otherTrackMuted(for: edits[index]) else { return false }
+        edits[index].scope = .both
+        return true
+    }
+
     /// Cuts that do not overlap a pause the user asked to keep.
     /// Touching at one frame is not an overlap: ranges are half-open.
     func applyingTightenOverrides(to cuts: [Cut]) -> [Cut] {
