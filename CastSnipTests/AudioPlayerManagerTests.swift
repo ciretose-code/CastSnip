@@ -182,6 +182,9 @@ private struct PlayableAudioFixture {
         try? FileManager.default.removeItem(at: url)
     }
 
+    /// A 2 s request returns the bundled sample, so only tests that load, seek or jump may use the
+    /// default duration. A test that calls `play()` must pass another duration: those get a
+    /// synthesized silent WAV, so a test run is never audible.
     static func make(duration: TimeInterval = 2) throws -> PlayableAudioFixture {
         if duration == 2 {
             if let bundled = Bundle(for: AudioFile.self).url(forResource: "intro", withExtension: "mp3") {
