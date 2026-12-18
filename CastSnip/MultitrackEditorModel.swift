@@ -497,6 +497,14 @@ final class MultitrackEditorModel {
     }
     @ObservationIgnored private var pendingCenter: Double = 0
 
+    /// Draw muted spans: the gray wash, the dimmed and black waveform inside them, and the outlines
+    /// of mute edits. Off: they disappear, leaving only the audible waveform in each track (the
+    /// selected edit stays outlined). Display only, so the timeline and the audio don't change.
+    /// On by default; remembered.
+    var showMutes: Bool = UserDefaults.standard.object(forKey: "autoEditShowMutes") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showMutes, forKey: "autoEditShowMutes") }
+    }
+
     // MARK: Display timeline (edited or original)
 
     /// The view shows the edited timeline (cuts collapsed).

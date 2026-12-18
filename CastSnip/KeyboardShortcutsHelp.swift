@@ -46,6 +46,10 @@ enum KeyboardShortcutsHelp {
     ⌘N     Add chapter at playhead
     ⌥⌘A    Attach (or replace) the episode notes
 
+    Multitrack editor: view
+    T      Show / hide tightened pauses
+    H      Show / hide mutes (leaves only the audible waveform)
+
     Multitrack editor: edit type (mutes a dragged selection, or retypes the selected edit)
     ⌥F     Filler
     ⌥N     Noise
@@ -82,7 +86,7 @@ enum EditorKeyAction: Equatable {
     case zoomToFit, zoom(Double), revealSelected
     case playSelected, playOriginal, untangle, insertRoom
     case judge(isFiller: Bool), markFiller, mute, cut
-    case restoreTightenCut, toggleShowTightened
+    case restoreTightenCut, toggleShowTightened, toggleShowMutes
     case toggleMute(track: Int), toggleSolo(track: Int)
 }
 
@@ -134,6 +138,7 @@ enum EditorKeyMap {
         case "z": return .revealSelected
         case "r": return .restoreTightenCut
         case "t": return .toggleShowTightened
+        case "h": return .toggleShowMutes
         case "1": return .toggleMute(track: 0)
         case "2": return .toggleMute(track: 1)
         case "!": return .toggleSolo(track: 0)
@@ -215,6 +220,7 @@ extension MultitrackEditorModel {
         case .cut: cutSelection()
         case .restoreTightenCut: restoreSelectedTightenCut()
         case .toggleShowTightened: showTightened.toggle()
+        case .toggleShowMutes: showMutes.toggle()
         case .toggleMute(let track):
             if track == 0 { muteA.toggle() } else { muteB.toggle() }
             updateSolo()

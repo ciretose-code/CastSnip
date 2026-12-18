@@ -129,3 +129,23 @@ struct CutBothTracksTests {
         #expect(model.selectedEdit?.scope == .both)
     }
 }
+
+@MainActor
+struct HideMutesTests {
+    private func edit(_ scope: ReviewEdit.Scope, enabled: Bool = true) -> ReviewEdit {
+        ReviewEdit(kind: .filler, scope: scope, startFrame: 0, endFrame: 100, fadeFrames: 0, isEnabled: enabled)
+    }
+
+    @Test func hidingMutesKeepsOnlyCutsSkippedEditsAndTheSelection() {
+        let mute = edit(.track(0)), muteBoth = edit(.muteBoth), cut = edit(.both), skipped = edit(.track(1), enabled: false)
+        func draws(_ e: ReviewEdit, show: Bool, selected: UUID? = nil) -> Bool {
+            TrackLanesView.drawsEdit(e, showMutes: show, selectedID: selected)
+        }
+        for e in [mute, muteBoth, cut, skipped] { #expect(draws(e, show: true)) }
+        #expect(!draws(mute, show: false))
+        #expect(!draws(muteBoth, show: false))
+        #expect(draws(cut, show: false))
+        #expect(draws(skipped, show: false))
+        #expect(draws(mute, show: false, selected: mute.id))
+    }
+}

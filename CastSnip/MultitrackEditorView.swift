@@ -345,6 +345,12 @@ struct MultitrackEditorView: View {
                 trackControls(1, color: EditPalette.trackText(1), icon: "b.circle", mute: $model.muteB, solo: $model.soloB)
             }
             Spacer()
+            Toggle(isOn: $model.showMutes) {
+                Label("Mutes", systemImage: model.showMutes ? "eye" : "eye.slash")
+            }
+            .toggleStyle(.button).controlSize(.small)
+            .focusable(false)
+            .help("Muted spans (H). Off: the gray wash, muted waveform and mute outlines disappear, leaving only the audible waveform in each track.")
             Toggle(isOn: $model.showTightened) {
                 Label("Tightened", systemImage: model.showTightened ? "eye" : "eye.slash")
             }
