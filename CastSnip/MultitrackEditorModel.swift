@@ -305,7 +305,7 @@ final class MultitrackEditorModel {
     /// source playhead alone would park at the gap's end while a moved clip plays there.
     /// Ignored once `playhead` is changed by anything else. Observed: inside a gap
     /// `playhead` doesn't change, and an unchanged value doesn't redraw the view.
-    private var playheadOutput: (frame: Int64, source: Double)?
+    var playheadOutput: (frame: Int64, source: Double)?
 
     /// The playhead on the displayed timeline (follows playback through inserted gaps).
     var displayPlayhead: Double {
@@ -451,14 +451,38 @@ final class MultitrackEditorModel {
 
     /// Where a section being marked from the keyboard starts (`[`), in source seconds. Cleared
     /// when the end is marked (`]`), which turns the section into a both-track selection.
-    var sectionMarkStart: Double?
+    var sectionMarkStart: Double? { didSet { if sectionMarkStart == nil { sectionMarkOutputFrame = nil } } }
+    /// When the start was marked inside an inserted gap: the output frame it was marked at.
+    /// `sectionMarkStart` then holds the gap's anchor source time, since a gap has no audio.
+    private(set) var sectionMarkOutputFrame: Int64?
+
+    /// The inserted gap the playhead is in right now (collapsed view only), with the output
+    /// frame it is at, or nil in audio.
+    private var gapAtPlayhead: (segment: Segment, frame: Int64)? {
+        guard collapsed, let o = playheadOutput, o.source == playhead, let p = plan,
+              let g = p.gapSegment(atOutput: o.frame) else { return nil }
+        return (g, o.frame)
+    }
+
+    /// Where the saved section start is drawn, in seconds on the displayed timeline.
+    var sectionMarkDisplayTime: Double? {
+        guard let mark = sectionMarkStart else { return nil }
+        if collapsed, let f = sectionMarkOutputFrame, let p = plan { return Double(f) / p.sampleRate }
+        return displayTime(mark)
+    }
 
     /// `[`: remember the playhead as the start of a section, so a minute or two can be marked
     /// while it plays. Marking again moves the start.
     func markSectionStart() {
         guard !isBusy, plan != nil else { return }
         rangeSelection = nil
-        sectionMarkStart = playhead
+        if let g = gapAtPlayhead, let p = plan {
+            // inside inserted room: remember the output position, and use the gap's anchor as the source start
+            sectionMarkStart = Double(g.segment.sourceStart) / p.sampleRate
+            sectionMarkOutputFrame = g.frame
+        } else {
+            sectionMarkStart = playhead
+        }
     }
 
     /// `]`: select the span from the marked start to the playhead on both tracks (X cuts it, F or
@@ -467,7 +491,17 @@ final class MultitrackEditorModel {
     func markSectionEnd() {
         guard !isBusy, plan != nil, let start = sectionMarkStart else { return }
         let lo = min(start, playhead), hi = max(start, playhead)
-        guard hi - lo > 0.02 else { return }
+        // A mark inside inserted room has no source audio of its own: it clamps to the gap's anchor.
+        // Both marks in the same gap leave nothing to select, so drop the mark rather than keep a stale one.
+        if let from = sectionMarkOutputFrame, let p = plan, let startGap = p.gapSegment(atOutput: from),
+           let endGap = gapAtPlayhead?.segment, startGap.outputStart == endGap.outputStart {
+            sectionMarkStart = nil
+            return
+        }
+        if hi - lo <= 0.02 {
+            if sectionMarkOutputFrame != nil || gapAtPlayhead != nil { sectionMarkStart = nil }
+            return
+        }
         sectionMarkStart = nil
         // The new range is the selection: clear every other one, so Delete and P can't act on a
         // chapter, clip, gap, silence or pause that was selected before.
