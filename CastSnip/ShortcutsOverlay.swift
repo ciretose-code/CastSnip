@@ -16,6 +16,8 @@ enum ShortcutCatalog {
         var keys: [String]
         /// A stroke and the action the editor should run for it.
         var check: (stroke: EditorKeyStroke, action: EditorKeyAction)?
+        /// A key only a menu command owns (the editor's key map never sees it), so there is nothing to check.
+        var menuOnly = false
         /// What the key does, in plain words (shown when the pointer is over the row).
         var detail: String
         var id: String { label }
@@ -33,6 +35,9 @@ enum ShortcutCatalog {
     }
     private static func pos(_ k: EditorKeyStroke.Key, _ a: EditorKeyAction) -> (EditorKeyStroke, EditorKeyAction) {
         (EditorKeyStroke(key: k), a)
+    }
+    private static func opt(_ c: String, _ a: EditorKeyAction) -> (EditorKeyStroke, EditorKeyAction) {
+        (EditorKeyStroke(key: nil, characters: c, charactersIgnoringModifiers: c, option: true), a)
     }
     private static func cmd(_ c: String, _ a: EditorKeyAction) -> (EditorKeyStroke, EditorKeyAction) {
         (EditorKeyStroke(key: nil, characters: c, charactersIgnoringModifiers: c, command: true), a)
@@ -80,7 +85,7 @@ enum ShortcutCatalog {
                 detail: "Scrolls the lanes so the selected edit or chapter and a few seconds around it are visible, and parks the playhead on it."),
             Row(label: "Restore tightened pause", keys: ["R"], check: ch("r", .restoreTightenCut),
                 detail: "With Tightened showing, select a shortened pause and press R to put its original length back."),
-            Row(label: "Undo / redo", keys: ["⌘Z", "⇧⌘Z"], check: nil,
+            Row(label: "Undo / redo", keys: ["⌘Z", "⇧⌘Z"], check: nil, menuOnly: true,
                 detail: "Steps back through your changes, or forward again. A drag of a handle or clip counts as one step."),
         ]),
         Group(title: "View", rows: [
@@ -96,21 +101,21 @@ enum ShortcutCatalog {
                 detail: "Shows or hides the long pauses that Tighten shortened, so you can see them on the lanes and select one to restore."),
             Row(label: "Show / hide mutes", keys: ["H"], check: ch("h", .toggleShowMutes),
                 detail: "Hides the gray mute areas so only the audible waveform shows. Press it again to bring them back."),
-            Row(label: "Edit list", keys: ["⌥⌘I"], check: nil,
+            Row(label: "Edit list", keys: ["⌥⌘I"], check: nil, menuOnly: true,
                 detail: "Shows or hides the edit list on the right."),
             Row(label: "This shortcuts card", keys: ["⌘K"], check: cmd("k", .toggleShortcuts),
                 detail: "Opens or closes this card. Esc closes it too."),
         ]),
         Group(title: "Edit type", rows: [
-            Row(label: "Filler", keys: ["⌥F"], check: nil,
+            Row(label: "Filler", keys: ["⌥F"], check: opt("f", .typeSelection(.filler)),
                 detail: "Mutes the selected range as a filler word (um, uh). With nothing dragged, it changes the selected edit's type instead, so F then ⌥P turns a new filler into a pop."),
-            Row(label: "Noise", keys: ["⌥N"], check: nil,
+            Row(label: "Noise", keys: ["⌥N"], check: opt("n", .typeSelection(.noise)),
                 detail: "Mutes the selected range as background noise, or changes the selected edit to that type."),
-            Row(label: "Cough / sneeze", keys: ["⌥C"], check: nil,
+            Row(label: "Cough / sneeze", keys: ["⌥C"], check: opt("c", .typeSelection(.cough)),
                 detail: "Mutes the selected range as a cough or sneeze, or changes the selected edit to that type."),
-            Row(label: "Pop", keys: ["⌥P"], check: nil,
+            Row(label: "Pop", keys: ["⌥P"], check: opt("p", .typeSelection(.pop)),
                 detail: "Mutes the selected range as a mouth or microphone pop, or changes the selected edit to that type."),
-            Row(label: "Other", keys: ["⌥M"], check: nil,
+            Row(label: "Other", keys: ["⌥M"], check: opt("m", .typeSelection(.manual)),
                 detail: "Mutes the selected range as something else, or changes the selected edit to that type."),
         ]),
         Group(title: "Tracks", rows: [
@@ -122,17 +127,17 @@ enum ShortcutCatalog {
         Group(title: "Chapters", rows: [
             Row(label: "Add at playhead", keys: ["⌘N"], check: cmd("n", .addChapter),
                 detail: "Adds a chapter at the playhead and selects it."),
-            Row(label: "Accept suggested", keys: ["⌘↩"], check: nil,
+            Row(label: "Accept suggested", keys: ["⌘↩"], check: (EditorKeyStroke(key: .return, command: true), .acceptChapter),
                 detail: "Accepts the selected suggested chapter so it is exported, then moves to the next one waiting for review."),
-            Row(label: "Reject suggested", keys: ["⌥⌘⌫"], check: nil,
+            Row(label: "Reject suggested", keys: ["⌥⌘⌫"], check: (EditorKeyStroke(key: .delete, command: true, option: true), .rejectChapter),
                 detail: "Marks the selected suggestion as not a chapter start. It is kept as a label for the detector but not exported. Then moves to the next suggestion."),
-            Row(label: "Nudge 0.5 s", keys: ["⌥⌘←", "⌥⌘→"], check: nil,
+            Row(label: "Nudge 0.5 s", keys: ["⌥⌘←", "⌥⌘→"], check: (EditorKeyStroke(key: .left, command: true, option: true), .nudgeChapter(-0.5)),
                 detail: "Moves the selected chapter half a second earlier or later."),
-            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil,
+            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil, menuOnly: true,
                 detail: "Selects the previous or next chapter."),
-            Row(label: "Previous / next, then play", keys: ["⌥⌘[", "⌥⌘]"], check: nil,
+            Row(label: "Previous / next, then play", keys: ["⌥⌘[", "⌥⌘]"], check: (EditorKeyStroke(key: nil, characters: "[", charactersIgnoringModifiers: "[", command: true, option: true), .stepChapter(-1)),
                 detail: "Selects the previous or next chapter and plays a few seconds around it."),
-            Row(label: "Episode notes", keys: ["⌥⌘A"], check: nil,
+            Row(label: "Episode notes", keys: ["⌥⌘A"], check: nil, menuOnly: true,
                 detail: "Attaches or replaces the show's notes document. Its topics are matched to chapters and offered as titles and links. The file itself is never changed."),
         ]),
     ]

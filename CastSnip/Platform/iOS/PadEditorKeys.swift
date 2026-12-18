@@ -43,7 +43,8 @@ struct PadEditorKeys: ViewModifier {
         guard model.plan != nil else { return .ignored }
         let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
         guard let action = Self.action(for: Self.stroke(press), overlayShowing: overlayShowing,
-                                       overlayWorking: overlayWorking, textInputFocused: Self.textInputIsFocused)
+                                       overlayWorking: overlayWorking, textInputFocused: Self.textInputIsFocused,
+                                       shortcutsShowing: model.showsShortcuts)
         else { return .ignored }
         return model.perform(action) ? .handled : .ignored
     }
@@ -107,9 +108,16 @@ struct PadEditorKeys: ViewModifier {
 
     /// Nil leaves the stroke available for text input, a playback shortcut, or the menus.
     static func action(for s: EditorKeyStroke, overlayShowing: Bool, overlayWorking: Bool,
-                       textInputFocused: Bool) -> EditorKeyAction? {
-        guard !textInputFocused, s.key != .space, !menuOwns(s) else { return nil }
-        return EditorKeyMap.action(for: s, overlayShowing: overlayShowing, overlayWorking: overlayWorking)
+                       textInputFocused: Bool, shortcutsShowing: Bool = false) -> EditorKeyAction? {
+        let mapped = { EditorKeyMap.action(for: s, overlayShowing: overlayShowing, overlayWorking: overlayWorking,
+                                           shortcutsShowing: shortcutsShowing) }
+        // The card's filter field takes typing, but the map still closes the card on ⌘K and Esc.
+        if textInputFocused {
+            guard shortcutsShowing, let a = mapped(), a == .toggleShortcuts || a == .dismissShortcuts else { return nil }
+            return a
+        }
+        guard s.key != .space || shortcutsShowing, !menuOwns(s) else { return nil }
+        return mapped()
     }
 
     // MARK: Text input

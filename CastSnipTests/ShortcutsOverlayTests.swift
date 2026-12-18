@@ -19,9 +19,10 @@ struct ShortcutsOverlayTests {
                         command: cmd, option: opt, shift: shift)
     }
 
-    @Test func everyCheckedRowDoesWhatTheCardSays() {
+    @Test func everyRowDoesWhatTheCardSaysOrIsOwnedByAMenu() {
         for group in ShortcutCatalog.groups {
             for row in group.rows {
+                #expect(row.check != nil || row.menuOnly, "\(group.title) · \(row.label) has no check and is not menu-only")
                 guard let check = row.check else { continue }
                 #expect(EditorKeyMap.action(for: check.stroke, overlayShowing: false, overlayWorking: false) == check.action,
                         "\(group.title) · \(row.label)")
@@ -59,6 +60,19 @@ struct ShortcutsOverlayTests {
         #expect(showing(stroke(nil, "x")) == .swallow)
         // A results card's ⌘K is left to the menus.
         #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true), overlayShowing: true, overlayWorking: false) == nil)
+    }
+
+    @Test func iPadKeysCloseTheCardEvenInItsFilterField() {
+        #if os(iOS)
+        func pad(_ s: EditorKeyStroke, typing: Bool) -> EditorKeyAction? {
+            PadEditorKeys.action(for: s, overlayShowing: false, overlayWorking: false,
+                                 textInputFocused: typing, shortcutsShowing: true)
+        }
+        #expect(pad(stroke(.escape), typing: true) == .dismissShortcuts)
+        #expect(pad(stroke(nil, "k", cmd: true), typing: true) == .toggleShortcuts)
+        #expect(pad(stroke(nil, "x"), typing: true) == nil)       // typing goes to the field
+        #expect(pad(stroke(nil, "x"), typing: false) == .swallow) // editor keys do nothing behind the card
+        #endif
     }
 
     @Test func performTogglesTheCard() {

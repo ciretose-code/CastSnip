@@ -388,7 +388,7 @@ struct MultitrackEditorView: View {
     }
 
     /// True while a pass runs, or while the Auto Edit or Find Chapters card is still up.
-    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil }
+    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts }
 
     private var footer: some View {
         HStack {
@@ -527,15 +527,14 @@ struct MultitrackEditorView: View {
               window.attachedSheet == nil else { return false }
         let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
         // Leave typing in editor text fields to AppKit. A showing results card takes keys first.
-        let stroke = Self.keyStroke(event)
-        if !overlayShowing, window.firstResponder is NSText {
-            // The shortcuts card's filter field takes typing, but ⌘K and Esc still close the card.
-            guard model.showsShortcuts, stroke.key == .escape
-                    || (stroke.command && stroke.charactersIgnoringModifiers.lowercased() == "k") else { return false }
-        }
-        guard let action = EditorKeyMap.action(for: stroke, overlayShowing: overlayShowing,
+        guard let action = EditorKeyMap.action(for: Self.keyStroke(event), overlayShowing: overlayShowing,
                                                overlayWorking: overlayPassIsWorking,
                                                shortcutsShowing: model.showsShortcuts) else { return false }
+        // Leave typing in a text field to AppKit. The shortcuts card's filter field is one, but the
+        // map still closes the card on ⌘K and Esc there.
+        if !overlayShowing, window.firstResponder is NSText, action != .toggleShortcuts, action != .dismissShortcuts {
+            return false
+        }
         return model.perform(action)
     }
 

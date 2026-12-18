@@ -223,9 +223,13 @@ final class MultitrackEditorModel {
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
     var lastAction: String?
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var autoEditRun: AutoEditRun?
+    private(set) var autoEditRun: AutoEditRun? {
+        didSet { if autoEditRun != nil { showsShortcuts = false } }   // one overlay at a time
+    }
     /// The Find Chapters card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var chapterFindRun: ChapterFindRun?
+    private(set) var chapterFindRun: ChapterFindRun? {
+        didSet { if chapterFindRun != nil { showsShortcuts = false } }
+    }
     @ObservationIgnored private var autoEditStarted: Date?
     @ObservationIgnored private var chapterFindStarted: Date?
     /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
