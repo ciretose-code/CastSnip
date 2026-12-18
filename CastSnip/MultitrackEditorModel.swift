@@ -446,6 +446,8 @@ final class MultitrackEditorModel {
             $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
         }
     }
+    /// The ⌘K shortcuts card is showing.
+    var showsShortcuts = false
     /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
     var showChapters = true
 

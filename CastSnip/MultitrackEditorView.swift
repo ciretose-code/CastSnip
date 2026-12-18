@@ -104,11 +104,15 @@ struct MultitrackEditorView: View {
                 } else if let run = model.chapterFindRun {
                     ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
                         .transition(.opacity)
+                } else if model.showsShortcuts {
+                    ShortcutsOverlayCard(dismiss: { model.showsShortcuts = false })
+                        .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil)
-            .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
+            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts)
+            .animation(.easeOut(duration: 0.18),
+                       value: model.autoEditRun == nil && model.chapterFindRun == nil && !model.showsShortcuts)
         }
         #if os(macOS)
         .focusedSceneValue(\.editorCommands, EditorCommands(
@@ -523,9 +527,15 @@ struct MultitrackEditorView: View {
               window.attachedSheet == nil else { return false }
         let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
         // Leave typing in editor text fields to AppKit. A showing results card takes keys first.
-        if !overlayShowing, window.firstResponder is NSText { return false }
-        guard let action = EditorKeyMap.action(for: Self.keyStroke(event), overlayShowing: overlayShowing,
-                                               overlayWorking: overlayPassIsWorking) else { return false }
+        let stroke = Self.keyStroke(event)
+        if !overlayShowing, window.firstResponder is NSText {
+            // The shortcuts card's filter field takes typing, but ⌘K and Esc still close the card.
+            guard model.showsShortcuts, stroke.key == .escape
+                    || (stroke.command && stroke.charactersIgnoringModifiers.lowercased() == "k") else { return false }
+        }
+        guard let action = EditorKeyMap.action(for: stroke, overlayShowing: overlayShowing,
+                                               overlayWorking: overlayPassIsWorking,
+                                               shortcutsShowing: model.showsShortcuts) else { return false }
         return model.perform(action)
     }
 
