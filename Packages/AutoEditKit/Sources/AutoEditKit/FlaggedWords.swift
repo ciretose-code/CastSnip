@@ -240,7 +240,11 @@ public enum FlaggedWordDetector {
     /// nothing about the term is stored.
     public static func matchedTerm(for edit: ReviewEdit, rate: Double, transcript: Transcript, terms: [FlaggedTerm],
                                    swearWords: Bool = false) -> (term: String, heard: String, exact: Bool, swear: Bool)? {
-        guard case .track(let t) = edit.scope, t < transcript.tracks.count else { return nil }
+        // The speaker: the edit's track, or, once it was cut from both tracks, the detected track.
+        let flags = edit.proposal?.flags ?? []
+        let speaker: Int?
+        if case .track(let t) = edit.scope { speaker = t } else { speaker = flags.contains("track0") ? 0 : (flags.contains("track1") ? 1 : nil) }
+        guard let t = speaker, t < transcript.tracks.count else { return nil }
         let s = Double(edit.startFrame) / rate, e = Double(edit.endFrame) / rate
         let words = transcript.tracks[t]
         let matches = detect(tracks: [words], terms: terms, swearWords: swearWords).filter { $0.start < e && $0.end > s }

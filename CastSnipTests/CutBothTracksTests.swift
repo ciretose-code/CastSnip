@@ -72,8 +72,8 @@ struct CutBothTracksTests {
         // Only partly covered by the silence (ends at 5 s): stays a one-track mute.
         let partial = try #require(mute(model, track: 0, 4.5, 6.5))
         #expect(partial.scope == .track(0))
-        // Even a sliver uncovered is not enough: 4.0 to 5.01 s.
-        let sliver = try #require(mute(model, track: 0, 4.0, 5.01))
+        // Even a sliver of audible B beyond A's own 10 ms fade is not enough: 4.0 to 5.05 s.
+        let sliver = try #require(mute(model, track: 0, 4.0, 5.05))
         #expect(sliver.scope == .track(0))
         // Exactly the muted span is.
         let exact = try #require(mute(model, track: 0, 1, 5))

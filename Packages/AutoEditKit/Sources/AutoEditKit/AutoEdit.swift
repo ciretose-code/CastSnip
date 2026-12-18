@@ -442,9 +442,14 @@ public struct EditPlan: Codable, Sendable {
     }
 
     /// Whether the other track is already muted across all (100%) of a single-track edit's span,
-    /// by Remove Silence, another enabled mute or a mute-both edit. Moved clips do not count: their
-    /// audio plays elsewhere. Muting this track too would leave dead air on both, so the span
-    /// should be cut instead. False for cuts and for edits too short to judge.
+    /// by Remove Silence, another enabled mute or a mute-both edit. Muting this track too would
+    /// leave dead air on both, so the span should be cut instead. False for cuts and for edits
+    /// too short to judge.
+    ///
+    /// Fades are audible, so only a mute's silent interior (inside its fades) counts, and it must
+    /// cover the edit's own silent interior (inside the edit's fades). A short mute that sits in the
+    /// other track's fade is therefore not cut, which would delete that audible fade. Moved clips
+    /// do not count as mutes, and a clip moved onto the other track plays over it.
     public func otherTrackMuted(for e: ReviewEdit) -> Bool {
         guard case .track(let t) = e.scope, e.endFrame > e.startFrame else { return false }
         let other = 1 - t
@@ -455,17 +460,24 @@ public struct EditPlan: Codable, Sendable {
             let from = sourceFrame(ofOutput: dest), to = sourceFrame(ofOutput: dest + m.lengthFrames - 1) + 1
             if to > e.startFrame && from < e.endFrame { return false }
         }
-        let spans = mutes
-            .filter { $0.track == other && $0.kind != "moved" && $0.endFrame > e.startFrame && $0.startFrame < e.endFrame }
-            .map { (max($0.startFrame, e.startFrame), min($0.endFrame, e.endFrame)) }
+        let fade = min(e.fadeFrames, (e.endFrame - e.startFrame) / 2)
+        var lo = e.startFrame + fade, hi = e.endFrame - fade
+        if hi <= lo { lo = e.startFrame; hi = e.endFrame }
+        let spans: [(Int64, Int64)] = mutes
+            .filter { $0.track == other && $0.kind != "moved" }
+            .compactMap { m in
+                let f = min(m.fadeFrames, (m.endFrame - m.startFrame) / 2)
+                let s = max(m.startFrame + f, lo), end = min(m.endFrame - f, hi)
+                return end > s ? (s, end) : nil
+            }
             .sorted { $0.0 < $1.0 }
         var covered: Int64 = 0
-        var reach = e.startFrame
+        var reach = lo
         for (s, f) in spans where f > reach {
             covered += f - max(s, reach)
             reach = f
         }
-        return covered >= e.endFrame - e.startFrame
+        return covered >= hi - lo
     }
 
     /// Turn an enabled single-track edit into a both-track cut when the other track is already

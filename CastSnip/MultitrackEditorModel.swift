@@ -2407,7 +2407,8 @@ final class MultitrackEditorModel {
         }
         p.edits.append(contentsOf: added)
         p.edits.sort { $0.startFrame < $1.startFrame }
-        // A one-track mute over a span the other track already mutes becomes a cut of both.
+        // A one-track mute over a span the other track already mutes becomes a cut of both. A
+        // both-lane selection is deliberately left as two mutes: it says "mute A and B", not cut.
         var cutBoth = cut
         if !cut, scopes.count == 1, let i = p.edits.firstIndex(where: { $0.id == added[0].id }) {
             cutBoth = p.cutIfOtherTrackMuted(at: i)

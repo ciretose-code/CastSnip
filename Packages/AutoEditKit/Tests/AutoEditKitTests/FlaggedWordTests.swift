@@ -165,6 +165,8 @@ final class FlaggedWordTests: XCTestCase {
         XCTAssertEqual(again.edits.count, 1)
         XCTAssertEqual(again.edits[0].scope, .both)
         XCTAssertTrue(again.edits[0].isEnabled)
+        // The inspector still shows which term it matched.
+        XCTAssertNotNil(FlaggedWordDetector.matchedTerm(for: again.edits[0], rate: rate, transcript: t, terms: [zorblax]))
     }
 
     func testAdjacentFlagsOnOneTrackMerge() {

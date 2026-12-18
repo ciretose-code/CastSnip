@@ -40,4 +40,21 @@ final class CutBothTracksPlanTests: XCTestCase {
         XCTAssertTrue(p.cutIfOtherTrackMuted(at: 0))
         XCTAssertEqual(p.edits[0].scope, .both)
     }
+
+    func testAMuteInsideTheOtherTracksFadeIsNotCut() {
+        var p = plan()
+        // B's silence mute 32000–64000 fades over 1760 frames (0.11 s) at each end.
+        p.silenceMutes = [Mute(track: 1, startFrame: 32000, endFrame: 64000, fadeFrames: 1760, kind: "silence")]
+        // A short mute entirely inside B's fade-in: B is audible there.
+        let inFade = ReviewEdit(kind: .filler, scope: .track(0), startFrame: 32100, endFrame: 32420, fadeFrames: 80, isEnabled: true)
+        XCTAssertFalse(p.otherTrackMuted(for: inFade))
+        // One inside the silent interior is.
+        let inside = ReviewEdit(kind: .filler, scope: .track(0), startFrame: 40000, endFrame: 40320, fadeFrames: 80, isEnabled: true)
+        XCTAssertTrue(p.otherTrackMuted(for: inside))
+        // A manual mute matching another manual mute (both with the small fade) is.
+        p.silenceMutes = []
+        p.edits = [ReviewEdit(kind: .filler, scope: .track(1), startFrame: 32000, endFrame: 64000, fadeFrames: 160, isEnabled: true)]
+        XCTAssertTrue(p.otherTrackMuted(for: ReviewEdit(kind: .filler, scope: .track(0), startFrame: 32000, endFrame: 64000,
+                                                         fadeFrames: 160, isEnabled: true)))
+    }
 }
