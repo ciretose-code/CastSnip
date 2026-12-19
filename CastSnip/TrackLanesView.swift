@@ -574,7 +574,7 @@ struct TrackLanesView: View {
     /// Chapter marks: a line across both lanes and a flag in the ruler.
     private func drawChapterMarks(_ ctx: GraphicsContext, _ f: Frame, colors chapterColors: [UUID: Int]) {
         let width = f.width
-        for c in model.visibleChapters {
+        for c in model.chapters {
             let cx = x(model.displayTime(c), width)
             guard cx >= -200, cx <= width + 2 else { continue }
             let selected = c.id == model.selectedChapterID
@@ -777,7 +777,7 @@ private struct LaneInteraction: NSViewRepresentable {
 
         /// The chapter mark under `p`: anywhere on its flag in the ruler, or within 3 pt of its line.
         @MainActor private func chapterHit(_ p: CGPoint) -> ChapterMark? {
-            let marks = model.visibleChapters
+            let marks = model.chapters
             if p.y < owner.rulerHeight {
                 // flags extend right of the line; the latest one starting left of the pointer wins
                 return marks.last { m in
@@ -973,7 +973,7 @@ struct OverviewStrip: View {
 
     /// The model's chapter marks on the displayed timeline, for `WaveformOverviewStyle.editorChapters`.
     @MainActor static func placedMarks(_ model: MultitrackEditorModel) -> [WaveformOverviewStyle.PlacedMark] {
-        model.visibleChapters.map { .init(id: $0.id, time: model.displayTime($0), status: $0.status) }
+        model.chapters.map { .init(id: $0.id, time: model.displayTime($0), status: $0.status) }
     }
 }
 
