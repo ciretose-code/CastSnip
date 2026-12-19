@@ -1753,6 +1753,17 @@ final class MultitrackEditorModel {
         stepChapter(1, pendingOnly: true)
     }
 
+    /// Click on the status circle: a suggestion flips between accepted and proposed, without
+    /// moving the selection on. Your own marks are always chapters, so they stay as they are.
+    func toggleChapterAccepted(_ id: UUID) {
+        guard !isBusy, let m = plan?.chapters.first(where: { $0.id == id }), m.isDetected else { return }
+        if m.status == .accepted {
+            updateChapter(id, actionName: "Undo Chapter Decision") { m, _ in m.status = .pending }
+        } else {
+            updateChapter(id, actionName: "Accept Chapter") { m, _ in m.status = .accepted }
+        }
+    }
+
     /// Back to undecided.
     func reopenChapter(_ id: UUID) {
         updateChapter(id, actionName: "Undo Chapter Decision") { m, _ in if m.isDetected { m.status = .pending } }

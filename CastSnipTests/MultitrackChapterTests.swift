@@ -273,6 +273,7 @@ struct MultitrackChapterTests {
             }),
             ("accept chapter", { model.acceptChapter(pending) }),
             ("reopen chapter", { model.reopenChapter(pending) }),
+            ("toggle chapter", { model.toggleChapterAccepted(pending) }),
             ("reject chapter", { model.rejectChapter(pending) }),
             ("add chapter", {
                 model.playhead = 6
@@ -382,6 +383,25 @@ struct MultitrackChapterTests {
     }
 
     /// The export writes accepted chapters as WAV markers; Mix & Finish reads them back as chapters.
+    @Test(.timeLimit(.minutes(1))) func clickingTheCircleTogglesAcceptedAndProposed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir)
+        step(undo) { model.addChapterSuggestions([suggestion(model, at: 4, keywords: "Bees")]) }
+        let id = model.chapters[0].id
+        model.selectedChapterID = nil
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .accepted)
+        #expect(model.selectedChapterID == nil)   // a click on the circle doesn't move the selection
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .pending)
+        // a rejected suggestion can be brought back by clicking too
+        step(undo) { model.rejectChapter(id) }
+        #expect(model.chapters[0].status == .rejected)
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .accepted)
+    }
+
     @Test(.timeLimit(.minutes(1))) func exportedMarkersOpenAsChapters() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

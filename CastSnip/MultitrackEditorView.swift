@@ -1376,7 +1376,14 @@ private struct ChapterRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(color).frame(width: 16)
+            Button { model.toggleChapterAccepted(mark.id) } label: {
+                Image(systemName: icon).foregroundStyle(color).frame(width: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!mark.isDetected || model.isBusy)
+            .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
+            .accessibilityLabel(mark.status == .accepted ? "Accepted. Move back to proposed" : "Proposed. Accept chapter")
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
                     Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
