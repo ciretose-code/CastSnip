@@ -620,15 +620,7 @@ struct EditListView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Picker("Sidebar", selection: $model.inspectorTab) {
-                Text("Edits").tag(MultitrackEditorModel.InspectorTab.edits)
-                Text(model.pendingChapterCount > 0 ? "Chapters · \(model.pendingChapterCount)" : "Chapters")
-                    .tag(MultitrackEditorModel.InspectorTab.chapters)
-                if model.notes != nil {
-                    Text("Notes").tag(MultitrackEditorModel.InspectorTab.notes)
-                }
-            }
-            .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 8).padding(.top, 8)
+            inspectorTabBar
             switch model.inspectorTab {
             case .notes:
                 if let notes = model.notes { NotesPanel(notes: notes, model: model) } else { editList }
@@ -638,6 +630,60 @@ struct EditListView: View {
                 editList
             }
         }
+    }
+
+    /// Edits | Chapters | Notes: equal-width segments across the column, each with a count under its name.
+    private var inspectorTabBar: some View {
+        HStack(spacing: 2) {
+            let edits = model.plan?.edits ?? []
+            let checkedEdits = edits.filter(\.isEnabled).count
+            tabButton(.edits, title: "Edits", label: "\(checkedEdits) checked, \(edits.count - checkedEdits) unchecked") {
+                checkCounts(checked: checkedEdits, unchecked: edits.count - checkedEdits)
+            }
+            let checkedChapters = model.chapters.filter { $0.status == .accepted }.count
+            tabButton(.chapters, title: "Chapters", label: "\(checkedChapters) accepted, \(model.chapters.count - checkedChapters) not accepted") {
+                checkCounts(checked: checkedChapters, unchecked: model.chapters.count - checkedChapters)
+            }
+            if let notes = model.notes {
+                tabButton(.notes, title: "Notes", label: "\(notes.topics.count) topics") {
+                    Text("\(notes.topics.count) topics")
+                }
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.08)))
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Sidebar")
+    }
+
+    /// Solid square for checked, dashed square for unchecked: the same pair for edits and chapters.
+    private func checkCounts(checked: Int, unchecked: Int) -> some View {
+        HStack(spacing: 8) {
+            Label("\(checked)", systemImage: "square.fill")
+            Label("\(unchecked)", systemImage: "square.dashed")
+        }
+        .labelStyle(.titleAndIcon)
+    }
+
+    private func tabButton<Detail: View>(_ tab: MultitrackEditorModel.InspectorTab, title: String, label: String,
+                                         @ViewBuilder detail: () -> Detail) -> some View {
+        let on = model.inspectorTab == tab
+        return Button { model.inspectorTab = tab } label: {
+            VStack(spacing: 1) {
+                Text(title).font(.callout.weight(.semibold))
+                detail().font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Color(platformColor: .platformWindowBackground) : .clear)
+                .shadow(color: .black.opacity(on ? 0.18 : 0), radius: 1, y: 0.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(label)")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     @ViewBuilder private var editList: some View {
@@ -1347,14 +1393,12 @@ private struct ChapterRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button { model.toggleChapterAccepted(mark.id) } label: {
-                Image(systemName: icon).foregroundStyle(color).frame(width: 16)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!mark.isDetected || model.isBusy)
-            .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
-            .accessibilityLabel(mark.status == .accepted ? "Accepted. Move back to proposed" : "Proposed. Accept chapter")
+            // The same checkbox the edit rows use: checked is accepted, unchecked is proposed or rejected.
+            Toggle("", isOn: Binding(get: { mark.status == .accepted }, set: { _ in model.toggleChapterAccepted(mark.id) }))
+                .labelsHidden().checkboxToggleStyle()
+                .disabled(!mark.isDetected || model.isBusy)
+                .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
+                .accessibilityLabel(mark.status == .accepted ? "Accepted chapter" : "Proposed chapter")
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
                     Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
@@ -1390,22 +1434,6 @@ private struct ChapterRow: View {
         }
         .opacity(mark.status == .rejected ? 0.6 : 1)
         .help(help)
-    }
-
-    private var icon: String {
-        switch mark.status {
-        case .pending: "circle.dashed"
-        case .accepted: "checkmark.circle.fill"
-        case .rejected: "xmark.circle"
-        }
-    }
-
-    private var color: Color {
-        switch mark.status {
-        case .pending: EditPalette.chapterPending
-        case .accepted: EditPalette.chapterAccepted
-        case .rejected: .secondary
-        }
     }
 
     private var help: String {
