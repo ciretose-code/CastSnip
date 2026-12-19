@@ -74,8 +74,8 @@ struct WorkflowFlowTests {
     }
 
     @Test func stageLabelsAreExact() {
-        #expect(WorkflowCopy.editLabel == "Step 1 · Edit")
-        #expect(WorkflowCopy.finishLabel == "Step 2 · Finish")
+        #expect(WorkflowCopy.editLabel == "Edit")
+        #expect(WorkflowCopy.finishLabel == "Finish")
     }
 
     @Test func finishRowsGroupTitleAndSummaryThenChaptersAndArt() {

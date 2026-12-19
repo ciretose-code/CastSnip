@@ -35,8 +35,8 @@ struct HostLanes: Equatable {
 }
 
 enum WorkflowCopy {
-    static let editLabel = "Step 1 · Edit"
-    static let finishLabel = "Step 2 · Finish"
+    static let editLabel = "Edit"
+    static let finishLabel = "Finish"
     static let editTitle = "Edit the host tracks"
     static let editDetail = "Drop both hosts' raw tracks here to remove silence, fillers and long pauses, then review every edit."
     static let finishTitle = "Get it ready to share"
