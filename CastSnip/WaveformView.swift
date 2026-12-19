@@ -72,13 +72,15 @@ struct WaveformView: View {
     /// Played waveform. Always CastSnip blue, even when the system accent overrides the app's.
     static let playedWaveform = Color.castSnipBlue
 
-    /// Chapter region tints (purple → green → amber → red), shared with the chapter list.
+    /// Chapter region tints, all cool: two purples, two blues, two greens, ordered so neighbours differ. Shared with the chapter list.
     /// CastSnip blue is reserved for the accent / played wash, not chapters.
     static let chapterPalette: [Color] = [
         Color(red: 100 / 255, green: 52 / 255, blue: 155 / 255),   // purple #64349B
         Color(red: 52 / 255, green: 155 / 255, blue: 99 / 255),    // green  #349B63
-        Color(red: 251 / 255, green: 156 / 255, blue: 4 / 255),    // amber  #FB9C04
-        Color(red: 201 / 255, green: 65 / 255, blue: 43 / 255),    // red    #C9412B
+        Color(red: 59 / 255, green: 95 / 255, blue: 208 / 255),    // blue   #3B5FD0
+        Color(red: 160 / 255, green: 112 / 255, blue: 220 / 255),  // lilac  #A070DC
+        Color(red: 107 / 255, green: 191 / 255, blue: 89 / 255),   // leaf   #6BBF59
+        Color(red: 108 / 255, green: 140 / 255, blue: 240 / 255),  // sky    #6C8CF0
     ]
 
     static func chapterColor(at index: Int) -> Color {

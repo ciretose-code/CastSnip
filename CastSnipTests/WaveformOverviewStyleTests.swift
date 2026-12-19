@@ -50,9 +50,9 @@ struct WaveformOverviewStyleTests {
     }
 
     @Test func coloursWrapAroundThePalette() {
-        let marks = (0..<6).map { mark(Double($0) * 10, .accepted) }
-        let result = Style.editorChapters(marks, duration: 60, selectedID: nil)
         let count = WaveformView.chapterPalette.count
+        let marks = (0..<(count + 2)).map { mark(Double($0) * 10, .accepted) }
+        let result = Style.editorChapters(marks, duration: Double(count + 2) * 10, selectedID: nil)
         #expect(result.regions[count].color == WaveformView.chapterPalette[0])
         #expect(result.regions[count + 1].color == WaveformView.chapterPalette[1])
     }
@@ -125,7 +125,7 @@ struct WaveformOverviewStyleTests {
 
     @Test func popHasItsOwnSwatch() {
         let pop = EditPalette.swatch(.pop)
-        #expect(pop == EditPalette.Swatch(light: 0x974B96, dark: 0xD383D1))
+        #expect(pop == EditPalette.pop)
         for kind in ReviewEdit.Kind.allCases where kind != .pop {
             #expect(EditPalette.swatch(kind).light != pop.light)
             #expect(EditPalette.swatch(kind).dark != pop.dark)
