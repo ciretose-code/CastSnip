@@ -991,6 +991,14 @@ final class MultitrackEditorModel {
         self.lastTighten = lastTighten
         plan = old
         player?.update(old)
+        // A selected audible section holds frames of the plan it was made on. It stays only while
+        // the installed plan has exactly that section on that track.
+        if let sel = selectedAudible {
+            let section = old.audibleSection(track: sel.track, at: sel.startFrame)
+            if section?.lowerBound != sel.startFrame || section?.upperBound != sel.endFrame {
+                selectedAudible = nil
+            }
+        }
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
