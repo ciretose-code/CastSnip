@@ -174,6 +174,20 @@ struct AutoEditOverlayTests {
         #expect(model.autoEditRun == nil)
     }
 
+    @Test func startingAutoEditClosesTheShortcutsCard() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-shortcuts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        model.showsShortcuts = true
+        model.autoEditAll(fillerModelURL: nil)
+        #expect(model.autoEditRun != nil)
+        #expect(!model.showsShortcuts, "one overlay at a time: the results card replaces the shortcuts card")
+        _ = try await finishedReport(model)
+        model.dismissAutoEditOverlay()
+        #expect(!model.showsShortcuts, "the shortcuts card does not come back under the results card")
+    }
+
     /// A short edit as a detector leaves it, with a proposal and no verdict.
     private func suggestion(_ kind: ReviewEdit.Kind, _ start: Int64, _ end: Int64) throws -> ReviewEdit {
         var e = ReviewEdit(kind: kind, scope: .track(0), startFrame: start, endFrame: end, fadeFrames: 10, isEnabled: false)

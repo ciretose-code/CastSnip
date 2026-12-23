@@ -40,21 +40,21 @@ enum EditPalette {
         }
     }
 
-    static let filler = Swatch(light: 0xB0651F, dark: 0xE29352)        // ochre
-    static let falseStart = Swatch(light: 0x6D5398, dark: 0xA98ED9)    // violet
-    static let repeatPhrase = Swatch(light: 0x994B6C, dark: 0xD784A5)  // plum
-    static let noise = Swatch(light: 0x707836, dark: 0xA3AC69)         // olive
-    static let cough = Swatch(light: 0x008287, dark: 0x4FB7BC)         // teal
+    static let filler = Swatch(light: 0xAC5200, dark: 0xF68C36) // orange
+    static let falseStart = Swatch(light: 0xA84533, dark: 0xF47D67) // coral
+    static let repeatPhrase = Swatch(light: 0x811C27, dark: 0xC34E54) // rose
+    static let noise = Swatch(light: 0xAA9200, dark: 0xEDD13D) // yellow
+    static let cough = Swatch(light: 0xAE7200, dark: 0xF5AE39) // amber
     /// Orchid sits between violet and plum. Its higher OKLCH chroma of about 0.14
     /// helps distinguish it from both.
-    static let pop = Swatch(light: 0x974B96, dark: 0xD383D1)           // orchid
-    static let manual = Swatch(light: 0x1171A0, dark: 0x5BAEE1)        // cerulean
+    static let pop = Swatch(light: 0x861700, dark: 0xD05320) // vermilion
+    static let manual = Swatch(light: 0x865A00, dark: 0xC99500) // gold
     /// Flagged words (review only, never applied by the pass): a signal crimson, plus a flag icon.
-    static let flaggedWord = Swatch(light: 0xB8304F, dark: 0xF07890)   // crimson
+    static let flaggedWord = Swatch(light: 0xA9164A, dark: 0xF85581) // crimson
     /// Content pass (long restarts, edit cues, content sections): review only, mute both tracks.
-    static let restart = Swatch(light: 0x3C7C50, dark: 0x72B884)       // forest
-    static let editCue = Swatch(light: 0x8C6A2A, dark: 0xC9A562)       // bronze
-    static let contentTrim = Swatch(light: 0x5E6E80, dark: 0x98A8BA)   // slate
+    static let restart = Swatch(light: 0x564F00, dark: 0x908930) // mustard
+    static let editCue = Swatch(light: 0x773B00, dark: 0xBB731B) // burnt orange
+    static let contentTrim = Swatch(light: 0x6E3616, dark: 0x975532) // terracotta
 
     // MARK: Timeline
 
@@ -73,35 +73,35 @@ enum EditPalette {
     static let moved = dynamic(light: 0x515685, dark: 0x9097CA)        // dusky indigo
     /// Inserted room: sand, an empty-space neutral.
     static let room = dynamic(light: 0x90856F, dark: 0xA89D86)
-    /// Solo highlight in the track gutter: orchid, so it can't be mistaken for the chapter
-    /// palette's amber (pending chapters) or the track colour.
-    static let solo = dynamic(light: 0xB5477F, dark: 0xE283B4)
+    /// Solo highlight in the track gutter: a neutral, so it can't be mistaken for a track colour
+    /// (blue, magenta), a chapter colour (cool) or an edit colour (warm).
+    static let solo = dynamic(light: 0x3A3A3C, dark: 0xF2F2F4)
 
-    /// Track waveforms: A is the CastSnip blue of the playing-chapter speaker icon, B the launch
-    /// screen's orange for track B (`Lane.b`). B used to be the chapter palette's green, which is
-    /// also the accepted-chapter colour and chapter 2's tint.
+    /// Track waveforms: A is the CastSnip blue of the playing-chapter speaker icon, B is a purple-magenta.
+    /// Edits are all warm (red through yellow) and chapters all cool (purple, blue, green, teal),
+    /// so neither family reads as a track.
     static let trackA = Color.castSnipBlue
-    static let trackB = Color.orange
+    static let trackB = dynamic(light: 0x8636AF, dark: 0xC882F1)   // purple-magenta
     /// Track A as RGBA, for off-main CG drawing (the Finish waveform strokes).
     @MainActor static var trackRGBA: (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
         let c = WaveformDetailRenderer.rgba(trackA)
         return (c.r, c.g, c.b, c.a)
     }
     static func track(_ t: Int) -> Color { t == 0 ? trackA : trackB }
-    /// Track colour for text (the gutter label, the file name): system orange is only about
-    /// 2.3:1 on a light background, so B's text uses a deeper orange there (about 4.6:1) and
-    /// the system orange in dark.
+    /// Track colour for text (the gutter label, the file name).
     static func trackText(_ t: Int) -> Color {
-        t == 0 ? trackA : dynamic(light: 0xB35F00, dark: 0xFF9F0A)
+        t == 0 ? trackA : trackB
     }
 
     // MARK: Chapters
 
     /// Accepted chapters in lists and chips: the chapter palette's green.
     static let chapterAccepted = WaveformView.chapterPalette[1]
-    /// Suggested (pending) chapters in lists: amber, distinct from accepted green.
-    static let chapterPending = dynamic(light: 0xBD871C, dark: 0xDEA645)
+    /// Suggested (pending) chapters in lists: periwinkle, distinct from accepted green.
+    static let chapterPending = dynamic(light: 0x5A6BC0, dark: 0x8D9BE6)
     static let chapterRejected = silence
+    /// The start screen's "Continue where you left off" border: amber.
+    static let resume = dynamic(light: 0xBD871C, dark: 0xDEA645)
     static let chapter = chapterAccepted
 
     /// Status colour for chapter list icons.
@@ -119,7 +119,7 @@ enum EditPalette {
         status == .rejected ? chapterRejected : WaveformView.chapterColor(at: colorIndex)
     }
 
-    /// Flag label colour on a palette colour: black on light fills (amber), else white.
+    /// Flag label colour on a palette colour: black on light fills, else white.
     static func chapterLabel(colorIndex: Int, status: ChapterMark.Status) -> Color {
         guard status != .rejected else { return .white }
         let c = WaveformView.chapterColor(at: colorIndex).resolve(in: EnvironmentValues())

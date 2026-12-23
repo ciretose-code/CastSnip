@@ -324,7 +324,7 @@ final class LaneTouchSurface: UIView {
         let model = lanes.model
         switch press.target {
         case .chapter(let id):
-            guard model.visibleChapters.contains(where: { $0.id == id }) else { return }   // hidden since: its chip stays off
+            guard model.chapters.contains(where: { $0.id == id }) else { return }   // deleted since the press
             model.rangeSelection = nil
             model.selectChapter(id, audition: count >= 2)
         case .clip(let id):
