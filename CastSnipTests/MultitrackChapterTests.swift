@@ -273,6 +273,7 @@ struct MultitrackChapterTests {
             }),
             ("accept chapter", { model.acceptChapter(pending) }),
             ("reopen chapter", { model.reopenChapter(pending) }),
+            ("toggle chapter", { model.toggleChapterAccepted(pending) }),
             ("reject chapter", { model.rejectChapter(pending) }),
             ("add chapter", {
                 model.playhead = 6
@@ -382,6 +383,83 @@ struct MultitrackChapterTests {
     }
 
     /// The export writes accepted chapters as WAV markers; Mix & Finish reads them back as chapters.
+    @Test(.timeLimit(.minutes(1))) func clickingTheCircleTogglesAcceptedAndProposed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir)
+        step(undo) { model.addChapterSuggestions([suggestion(model, at: 4, keywords: "Bees")]) }
+        let id = model.chapters[0].id
+        model.selectedChapterID = nil
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .accepted)
+        #expect(model.selectedChapterID == nil)   // a click on the circle doesn't move the selection
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .pending)
+        // a rejected suggestion can be brought back by clicking too
+        step(undo) { model.rejectChapter(id) }
+        #expect(model.chapters[0].status == .rejected)
+        step(undo) { model.toggleChapterAccepted(id) }
+        #expect(model.chapters[0].status == .accepted)
+    }
+
+    @Test func selectionMovesTheInspectorBetweenEditsAndChapters() {
+        let model = MultitrackEditorModel()
+        #expect(model.inspectorTab == .edits)
+        model.selectedChapterID = UUID()
+        #expect(model.inspectorTab == .chapters)
+        model.selectedEditID = UUID()
+        #expect(model.inspectorTab == .edits)
+    }
+
+    @Test func selectionNeverLeavesTheNotesTab() {
+        let model = MultitrackEditorModel()
+        model.inspectorTab = .notes
+        model.selectedChapterID = UUID()
+        #expect(model.inspectorTab == .notes)
+        model.selectedEditID = UUID()
+        #expect(model.inspectorTab == .notes)
+    }
+
+    @Test func showsNotesPanelBridgesTheTab() {
+        let model = MultitrackEditorModel()
+        model.showsNotesPanel = true
+        #expect(model.inspectorTab == .notes)
+        model.showsNotesPanel = false
+        #expect(model.inspectorTab == .edits)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func acceptAllAcceptsOnlyPendingSuggestionsInOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir)
+        step(undo) {
+            model.addChapterSuggestions([suggestion(model, at: 4, keywords: "Bees"),
+                                         suggestion(model, at: 10, keywords: "Mars"),
+                                         suggestion(model, at: 16, keywords: "Cats")])
+        }
+        model.playhead = 2
+        step(undo) { model.addChapterAtPlayhead() }
+        let rejected = try #require(model.chapters.first { $0.keywords == "Mars" }?.id)
+        step(undo) { model.rejectChapter(rejected) }
+        #expect(model.pendingChapterCount == 2)
+        step(undo) { model.acceptAllPendingChapters() }
+        #expect(model.pendingChapterCount == 0)
+        #expect(model.chapters.first { $0.id == rejected }?.status == .rejected)
+        #expect(model.chapters.filter { $0.status == .accepted }.count == 3)   // yours + two suggestions
+        undo.undo()
+        #expect(model.pendingChapterCount == 2)
+        #expect(model.chapters.first { $0.id == rejected }?.status == .rejected)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func acceptAllWithNothingPendingMakesNoUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir)
+        undo.removeAllActions()
+        model.acceptAllPendingChapters()
+        #expect(!undo.canUndo)
+    }
+
     @Test(.timeLimit(.minutes(1))) func exportedMarkersOpenAsChapters() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

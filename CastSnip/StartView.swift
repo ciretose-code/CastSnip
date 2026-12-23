@@ -324,7 +324,7 @@ private struct ContinueList: View {
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.episodeLine.opacity(0.5)))
+                        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(EditPalette.resume.opacity(0.85)))
                         .contentShape(RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)

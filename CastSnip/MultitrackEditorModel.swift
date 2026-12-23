@@ -223,9 +223,13 @@ final class MultitrackEditorModel {
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
     var lastAction: String?
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var autoEditRun: AutoEditRun?
+    private(set) var autoEditRun: AutoEditRun? {
+        didSet { if autoEditRun != nil { showsShortcuts = false } }   // one overlay at a time
+    }
     /// The Find Chapters card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var chapterFindRun: ChapterFindRun?
+    private(set) var chapterFindRun: ChapterFindRun? {
+        didSet { if chapterFindRun != nil { showsShortcuts = false } }
+    }
     @ObservationIgnored private var autoEditStarted: Date?
     @ObservationIgnored private var chapterFindStarted: Date?
     /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
@@ -345,7 +349,7 @@ final class MultitrackEditorModel {
     private var playbackAudition: PlaybackAudition?
     var playbackRevealID: UUID? {
         guard isPlaying else { return nil }
-        if case .chapter(let id) = playbackAudition { return showChapters ? id : nil }
+        if case .chapter(let id) = playbackAudition { return id }
         return playheadEditID
     }
     /// Changes on each explicit selection, including a second selection of the same row.
@@ -355,6 +359,7 @@ final class MultitrackEditorModel {
             // The selected edit stays listed even when a filter would hide it.
             if selectedEditID != oldValue { cachedVisibleEdits = nil }
             guard selectedEditID != nil else { return }
+            if inspectorTab == .chapters { inspectorTab = .edits }
             if selectedEditID != oldValue { editRevealRevision &+= 1 }
             selectedMoveID = nil
             selectedGapID = nil
@@ -402,6 +407,7 @@ final class MultitrackEditorModel {
     var selectedChapterID: UUID? {
         didSet {
             if selectedChapterID != nil {
+                if inspectorTab == .edits { inspectorTab = .chapters }
                 selectedEditID = nil
                 selectedMoveID = nil
                 selectedGapID = nil
@@ -446,15 +452,21 @@ final class MultitrackEditorModel {
             $0.track == sel.track && $0.startFrame == sel.startFrame && $0.endFrame == sel.endFrame
         }
     }
-    /// Show chapter marks on the lanes and in the list (the "Chapters" chip).
-    var showChapters = true
+    /// The ⌘K shortcuts card is showing.
+    var showsShortcuts = false
+    /// Which list the inspector shows: the edits, the chapters, or the notes' topics.
+    enum InspectorTab: String, CaseIterable, Sendable { case edits, chapters, notes }
+    var inspectorTab: InspectorTab = .edits
 
     // Episode notes (topics and article links; saved with the edit)
     private(set) var notes: EpisodeNotes?
     /// Why the last notes file couldn't be attached.
     var notesError: String?
     /// The sidebar shows the notes' topics instead of the edit list.
-    var showsNotesPanel = false
+    var showsNotesPanel: Bool {
+        get { inspectorTab == .notes }
+        set { inspectorTab = newValue ? .notes : .edits }
+    }
     private(set) var fetchingArticleTitles = false
     /// Spoken title options per chapter, keyed by the chapter's range and the edit.
     private(set) var spokenOptions: [UUID: (key: String, options: [ChapterTitleOption])] = [:]
@@ -1670,7 +1682,6 @@ final class MultitrackEditorModel {
             let found = try ChapterSuggester(model: try ChapterModel.bundled()).suggestMarks(transcript: t, plan: plan)
             return Self.merging(found, into: plan)
         } after: { model in
-            model.showChapters = true
             let pending = model.chapters.filter { $0.status == .pending }
             let message: String
             if pending.isEmpty {
@@ -1716,7 +1727,6 @@ final class MultitrackEditorModel {
 
     /// Chapter marks in time order.
     var chapters: [ChapterMark] { plan?.sortedChapters ?? [] }
-    var visibleChapters: [ChapterMark] { showChapters ? chapters : [] }
     var selectedChapter: ChapterMark? { plan?.chapters.first { $0.id == selectedChapterID } }
 
     /// Output (edited-timeline) seconds of a mark.
@@ -1745,6 +1755,28 @@ final class MultitrackEditorModel {
         guard m.isDetected else { deleteChapter(id); return }   // your own marks are simply removed
         updateChapter(id, actionName: "Reject Chapter") { m, _ in m.status = .rejected }
         stepChapter(1, pendingOnly: true)
+    }
+
+    /// Click on the status circle: a suggestion flips between accepted and proposed, without
+    /// moving the selection on. Your own marks are always chapters, so they stay as they are.
+    func toggleChapterAccepted(_ id: UUID) {
+        guard !isBusy, let m = plan?.chapters.first(where: { $0.id == id }), m.isDetected else { return }
+        if m.status == .accepted {
+            updateChapter(id, actionName: "Undo Chapter Decision") { m, _ in m.status = .pending }
+        } else {
+            updateChapter(id, actionName: "Accept Chapter") { m, _ in m.status = .accepted }
+        }
+    }
+
+    var pendingChapterCount: Int { chapters.filter { $0.isDetected && $0.status == .pending }.count }
+
+    /// Accept every suggestion still waiting for a decision, as one undo step.
+    func acceptAllPendingChapters() {
+        guard !isBusy, var p = plan, pendingChapterCount > 0 else { return }
+        for i in p.chapters.indices where p.chapters[i].isDetected && p.chapters[i].status == .pending {
+            p.chapters[i].status = .accepted
+        }
+        setPlan(p, actionName: "Accept All Chapters")
     }
 
     /// Back to undecided.
@@ -1799,7 +1831,6 @@ final class MultitrackEditorModel {
         guard !isBusy, var p = plan else { return }
         let m = p.placing(ChapterMark(anchorFrame: 0, status: .accepted), atOutput: p.outputFrame(ofSource: frame(playhead)))
         p.chapters.append(m)
-        showChapters = true
         setPlan(p, actionName: "Add Chapter")
         selectedChapterID = m.id
     }
@@ -1815,7 +1846,7 @@ final class MultitrackEditorModel {
 
     /// The next/previous chapter after the selection (or the playhead).
     func chapterNeighbour(of id: UUID?, offset: Int, pendingOnly: Bool) -> UUID? {
-        let all = visibleChapters
+        let all = chapters
         guard !all.isEmpty, let p = plan else { return nil }
         let eligible = all.filter { !pendingOnly || $0.status == .pending }
         if let id, let i = all.firstIndex(where: { $0.id == id }) {
@@ -1838,7 +1869,6 @@ final class MultitrackEditorModel {
     func selectChapter(_ id: UUID?, audition: Bool) {
         selectedChapterID = id
         guard let id, let m = selectedChapter else { return }
-        showChapters = true
         revealChapter(m)
         if audition { hearChapter(id) }
     }

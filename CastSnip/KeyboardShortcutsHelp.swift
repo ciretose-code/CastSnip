@@ -26,6 +26,7 @@ enum KeyboardShortcutsHelp {
            ← / →  Pan the waveform by a quarter of the window (click it first)
            Multitrack editor: = / + / - zoom, ⌘0 fit, ← / → pan
     ⌥⌘I    Show / hide inspector (edit list in the multitrack editor)
+    ⌘K     Multitrack editor: show every key in a card (Esc or ⌘K closes it)
 
     Playback
     Space  Play / Pause
@@ -82,6 +83,8 @@ enum EditorKeyAction: Equatable {
     /// A results card consumes the key without acting on it.
     case swallow
     case dismissOverlay
+    /// ⌘K opens the shortcuts card; ⌘K or Esc closes it.
+    case toggleShortcuts, dismissShortcuts
     case acceptChapter, rejectChapter, addChapter
     case nudgeChapter(Double), stepChapter(Int)
     case typeSelection(ReviewEdit.Kind)
@@ -99,7 +102,16 @@ enum EditorKeyAction: Equatable {
 /// The multitrack editor's keys. Nil leaves the key to the menus or the focused control.
 @MainActor
 enum EditorKeyMap {
-    static func action(for s: EditorKeyStroke, overlayShowing: Bool, overlayWorking: Bool) -> EditorKeyAction? {
+    static func action(for s: EditorKeyStroke, overlayShowing: Bool, overlayWorking: Bool,
+                       shortcutsShowing: Bool = false) -> EditorKeyAction? {
+        let isCommandK = s.command && !s.option && !s.control && !s.shift && s.charactersIgnoringModifiers.lowercased() == "k"
+        if shortcutsShowing {
+            // The card is a lightweight layer: ⌘K or Esc closes it, other ⌘ shortcuts still reach
+            // the menus, and every other key is consumed (typing goes to its filter field).
+            if isCommandK { return .toggleShortcuts }
+            if s.key == .escape { return .dismissShortcuts }
+            return s.command ? nil : .swallow
+        }
         if overlayShowing {
             // ⌘ shortcuts (Close, Quit, Save, Settings) still reach the menus. A card whose pass
             // has finished closes on Escape or Return. The card consumes other keys.
@@ -107,6 +119,7 @@ enum EditorKeyMap {
             if !overlayWorking, s.key == .escape || s.key == .return { return .dismissOverlay }
             return .swallow
         }
+        if isCommandK { return .toggleShortcuts }
         if let chapter = chapterAction(for: s) { return chapter }
         // Shift does not count from here on.
         if s.option || s.control {
@@ -191,6 +204,8 @@ extension MultitrackEditorModel {
     func perform(_ action: EditorKeyAction) -> Bool {
         switch action {
         case .swallow: break
+        case .toggleShortcuts: showsShortcuts.toggle()
+        case .dismissShortcuts: showsShortcuts = false
         case .dismissOverlay:
             dismissAutoEditOverlay()
             dismissChapterFindOverlay()
