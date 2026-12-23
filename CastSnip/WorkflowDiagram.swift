@@ -12,7 +12,7 @@ import SwiftUI
 extension Lane {
     var title: String { self == .a ? "Host A" : "Host B" }
     var letter: String { self == .a ? "A" : "B" }
-    var color: Color { self == .a ? .blue : .orange }
+    var color: Color { self == .a ? .blue : EditPalette.trackB }
 }
 
 extension Color {
@@ -79,7 +79,7 @@ struct MergeGraphic: View {
 
     var body: some View {
         ZStack {
-            ForEach([Lane.b, .a], id: \.self) { lane in   // A last, so blue draws on top of orange
+            ForEach([Lane.b, .a], id: \.self) { lane in   // A last, so blue draws on top of magenta
                 if vertical {
                     VerticalMergeShape(only: lane).stroke(lane.color, style: .init(lineWidth: Self.lineWidth, lineCap: .butt))
                 } else {
