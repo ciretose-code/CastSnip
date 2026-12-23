@@ -1384,14 +1384,14 @@ struct LaneInteractionTests {
         touch.press(press, count: 1)
         #expect(model.selectedChapterID == mark.id)
 
-        // Chapters were hidden during the wait: nothing is selected and they stay hidden.
+        // The chapter was deleted during the wait: nothing is selected.
         model.selectedChapterID = nil
         touch = surface(model)
         press = try #require(touch.capturePress(at: flag))
-        model.showChapters = false
+        model.deleteChapter(mark.id)
         model.playhead = 3
         touch.press(press, count: 1)
-        #expect(!model.showChapters)
+        #expect(model.chapters.isEmpty)
         #expect(model.selectedChapterID == nil)
         #expect(model.playhead == 3, "the tap does nothing else")
     }

@@ -81,7 +81,6 @@ struct EditListFollowTests {
         model.clickKindChip(.repeatPhrase, solo: true)
         #expect(model.kindFilter == [.repeatPhrase])
         #expect(!model.showsAllKinds)
-        #expect(model.showChapters)
         model.clickKindChip(.repeatPhrase, solo: true)
         #expect(model.kindFilter == all)
 
@@ -95,12 +94,6 @@ struct EditListFollowTests {
 
         model.clickKindChip(.pop, solo: false)
         #expect(model.kindFilter == all.subtracting([.pop]))
-
-        // Hidden chapters stay hidden through solo and All.
-        model.showChapters = false
-        model.clickKindChip(.filler, solo: true)
-        model.showAllKinds()
-        #expect(model.showChapters == false)
     }
 
     @Test func prefersAnExplicitlyAuditionedEditWithinItsPlaybackRange() {

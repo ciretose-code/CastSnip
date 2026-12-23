@@ -104,11 +104,15 @@ struct MultitrackEditorView: View {
                 } else if let run = model.chapterFindRun {
                     ChapterFindOverlayCard(run: run, dismiss: { model.dismissChapterFindOverlay() })
                         .transition(.opacity)
+                } else if model.showsShortcuts {
+                    ShortcutsOverlayCard(dismiss: { model.showsShortcuts = false })
+                        .transition(.opacity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil)
-            .animation(.easeOut(duration: 0.18), value: model.autoEditRun == nil && model.chapterFindRun == nil)
+            .allowsHitTesting(model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts)
+            .animation(.easeOut(duration: 0.18),
+                       value: model.autoEditRun == nil && model.chapterFindRun == nil && !model.showsShortcuts)
         }
         #if os(macOS)
         .focusedSceneValue(\.editorCommands, EditorCommands(
@@ -384,7 +388,7 @@ struct MultitrackEditorView: View {
     }
 
     /// True while a pass runs, or while the Auto Edit or Find Chapters card is still up.
-    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil }
+    private var passesLocked: Bool { model.isBusy || model.autoEditRun != nil || model.chapterFindRun != nil || model.showsShortcuts }
 
     private var footer: some View {
         HStack {
@@ -523,9 +527,14 @@ struct MultitrackEditorView: View {
               window.attachedSheet == nil else { return false }
         let overlayShowing = model.autoEditRun != nil || model.chapterFindRun != nil
         // Leave typing in editor text fields to AppKit. A showing results card takes keys first.
-        if !overlayShowing, window.firstResponder is NSText { return false }
         guard let action = EditorKeyMap.action(for: Self.keyStroke(event), overlayShowing: overlayShowing,
-                                               overlayWorking: overlayPassIsWorking) else { return false }
+                                               overlayWorking: overlayPassIsWorking,
+                                               shortcutsShowing: model.showsShortcuts) else { return false }
+        // Leave typing in a text field to AppKit. The shortcuts card's filter field is one, but the
+        // map still closes the card on ⌘K and Esc there.
+        if !overlayShowing, window.firstResponder is NSText, action != .toggleShortcuts, action != .dismissShortcuts {
+            return false
+        }
         return model.perform(action)
     }
 
@@ -605,37 +614,83 @@ struct MultitrackEditorView: View {
 /// Right-hand list of chapters and individual edits with kind filters.
 struct EditListView: View {
     @Bindable var model: MultitrackEditorModel
-    /// Share of the sidebar the chapter list keeps. Edits take the rest.
-    @AppStorage("editListChapterFraction") private var chapterFraction = 0.34
-    @State private var chapterDragStart: Double?
     /// The edit row the edits list is easing toward while audio plays.
     @State private var followedEditScroll: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.notes != nil {
-                Picker("Sidebar", selection: $model.showsNotesPanel) {
-                    Text("Edits").tag(false)
-                    Text("Notes").tag(true)
-                }
-                .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 8).padding(.top, 8)
-            }
-            if model.showsNotesPanel, let notes = model.notes {
-                NotesPanel(notes: notes, model: model)
-            } else {
+            inspectorTabBar
+            switch model.inspectorTab {
+            case .notes:
+                if let notes = model.notes { NotesPanel(notes: notes, model: model) } else { editList }
+            case .chapters:
+                chaptersTab
+            case .edits:
                 editList
             }
         }
     }
 
+    /// Edits | Chapters | Notes: equal-width segments across the column, each with a count under its name.
+    private var inspectorTabBar: some View {
+        HStack(spacing: 2) {
+            let edits = model.plan?.edits ?? []
+            let checkedEdits = edits.filter(\.isEnabled).count
+            tabButton(.edits, title: "Edits", label: "\(checkedEdits) checked, \(edits.count - checkedEdits) unchecked") {
+                checkCounts(checked: checkedEdits, unchecked: edits.count - checkedEdits)
+            }
+            let checkedChapters = model.chapters.filter { $0.status == .accepted }.count
+            tabButton(.chapters, title: "Chapters", label: "\(checkedChapters) accepted, \(model.chapters.count - checkedChapters) not accepted") {
+                checkCounts(checked: checkedChapters, unchecked: model.chapters.count - checkedChapters)
+            }
+            if let notes = model.notes {
+                tabButton(.notes, title: "Notes", label: "\(notes.topics.count) topics") {
+                    Text("\(notes.topics.count) topics")
+                }
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.08)))
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Sidebar")
+    }
+
+    /// Solid square for checked, dashed square for unchecked: the same pair for edits and chapters.
+    private func checkCounts(checked: Int, unchecked: Int) -> some View {
+        HStack(spacing: 8) {
+            Label("\(checked)", systemImage: "square.fill")
+            Label("\(unchecked)", systemImage: "square.dashed")
+        }
+        .labelStyle(.titleAndIcon)
+    }
+
+    private func tabButton<Detail: View>(_ tab: MultitrackEditorModel.InspectorTab, title: String, label: String,
+                                         @ViewBuilder detail: () -> Detail) -> some View {
+        let on = model.inspectorTab == tab
+        return Button { model.inspectorTab = tab } label: {
+            VStack(spacing: 1) {
+                Text(title).font(.callout.weight(.semibold))
+                detail().font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Color(platformColor: .platformWindowBackground) : .clear)
+                .shadow(color: .black.opacity(on ? 0.18 : 0), radius: 1, y: 0.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(label)")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
     @ViewBuilder private var editList: some View {
         VStack(alignment: .leading, spacing: 0) {
             ChipWrap(spacing: 6, lineSpacing: 6) {
-                chip("Chapters", color: EditPalette.chapter, on: model.showChapters) { model.showChapters.toggle() }
-                    .help("Show chapter marks on the tracks and in this list")
                 chip("All", color: .gray, on: model.showsAllKinds) { model.showAllKinds() }
-                    .help("Show every kind of edit (chapters have their own chip)")
+                    .help("Show every kind of edit")
                 ForEach(ReviewEdit.Kind.allCases, id: \.self) { kind in
                     let on = model.kindFilter.contains(kind)
                     let name = kind.plural.lowercased()
@@ -666,17 +721,35 @@ struct EditListView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .controlSize(.small).padding(.horizontal, 8)
             Divider().padding(.top, 6)
-            GeometryReader { geo in
-                let panes = paneHeights(in: geo.size.height)
-                VStack(spacing: 0) {
-                    chapterPane
-                        .frame(height: panes.chapters)
-                    chapterDivider(in: geo.size.height)
-                    editPane
-                        .frame(height: panes.edits)
-                }
-            }
+            editPane
             Divider()
+            detailScroller
+        }
+    }
+
+    /// The Chapters tab: what is still to review, then the chapter list and the selection's panel.
+    private var chaptersTab: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                let accepted = model.chapters.filter { $0.status == .accepted }.count
+                Text("\(accepted) accepted · \(model.pendingChapterCount) suggested")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Button("Accept All") { model.acceptAllPendingChapters() }
+                    .controlSize(.small)
+                    .disabled(model.pendingChapterCount == 0 || model.isBusy)
+                    .help("Accept every suggested chapter that is still waiting for a decision")
+            }
+            .padding(8)
+            Divider()
+            chapterPane
+            Divider()
+            detailScroller
+        }
+    }
+
+    private var detailScroller: some View {
+        VStack(spacing: 0) {
             // #202: the detail panel scrolls inside a bounded height. Unbounded, a tall panel
             // (a chapter with notes attached) set the inspector's minimum height above the
             // window's, which pushed the editor out of the window and crashed on sidebar toggle.
@@ -722,21 +795,16 @@ struct EditListView: View {
         }
     }
 
-    /// Chapters stay in their own list above the divider. Shrinking the divider
-    /// scrolls this list; it does not push the chapters off the top.
+    /// The chapter list: it fills the Chapters tab and scrolls inside itself.
     private var chapterPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Chapters")
-                .font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 8).padding(.top, 4)
             ScrollViewReader { proxy in
                 List(selection: chapterSelection) {
-                    if model.visibleChapters.isEmpty {
-                        Text(model.showChapters ? "No chapters" : "Chapters hidden")
+                    if model.chapters.isEmpty {
+                        Text("No chapters")
                             .font(.caption).foregroundStyle(.tertiary)
                     } else {
-                        ForEach(model.visibleChapters) { c in
+                        ForEach(model.chapters) { c in
                             ChapterRow(mark: c, model: model).tag(c.id).id(c.id)
                         }
                     }
@@ -748,7 +816,7 @@ struct EditListView: View {
                     scrollIntoView(id, proxy) { model.selectedChapterID == id }
                 }
                 .onChange(of: model.playbackRevealID, initial: true) { _, id in
-                    guard let id, model.visibleChapters.contains(where: { $0.id == id }) else { return }
+                    guard let id, model.chapters.contains(where: { $0.id == id }) else { return }
                     scrollIntoView(id, proxy) { model.playbackRevealID == id }
                 }
             }
@@ -859,48 +927,6 @@ struct EditListView: View {
             model.noteListSelection(id)
             model.selectChapter(id, audition: true)
         }
-    }
-
-    /// Chapters on top, edits below. The drag fraction is clamped, and each pane
-    /// keeps enough height to scroll inside itself.
-    private func paneHeights(in total: CGFloat) -> (chapters: CGFloat, edits: CGFloat) {
-        let handle: CGFloat = 8
-        let usable = max(0, total - handle)
-        let minChapters: CGFloat = 72
-        let minEdits: CGFloat = 120
-        let share = min(0.55, max(0.18, chapterFraction.isFinite ? chapterFraction : 0.34))
-        guard usable > minChapters + minEdits else {
-            let chapters = usable * share
-            return (chapters, usable - chapters)
-        }
-        let chapters = min(max(usable * share, minChapters), usable - minEdits)
-        return (chapters, usable - chapters)
-    }
-
-    private func chapterDivider(in total: CGFloat) -> some View {
-        ZStack {
-            Rectangle().fill(Color(platformColor: .platformSeparator)).frame(height: 1)
-        }
-        .frame(height: 8)
-        .frame(maxWidth: .infinity)
-        .contentShape(Rectangle())
-        #if os(macOS)
-        .onHover { inside in
-            if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() }
-        }
-        #endif
-        .gesture(
-            DragGesture(minimumDistance: 1)
-                .onChanged { value in
-                    if chapterDragStart == nil { chapterDragStart = chapterFraction }
-                    let start = chapterDragStart ?? 0.34
-                    let next = start + value.translation.height / max(total, 1)
-                    chapterFraction = min(0.55, max(0.18, next.isFinite ? next : 0.34))
-                }
-                .onEnded { _ in chapterDragStart = nil }
-        )
-        .help("Drag to give chapters more or less room. Chapters stay on top.")
-        .accessibilityLabel("Resize chapters and edits")
     }
 
     /// Defer until the next main-queue turn so the list can lay out a newly inserted row.
@@ -1367,7 +1393,12 @@ private struct ChapterRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: icon).foregroundStyle(color).frame(width: 16)
+            // The same checkbox the edit rows use: checked is accepted, unchecked is proposed or rejected.
+            Toggle("", isOn: Binding(get: { mark.status == .accepted }, set: { _ in model.toggleChapterAccepted(mark.id) }))
+                .labelsHidden().checkboxToggleStyle()
+                .disabled(!mark.isDetected || model.isBusy)
+                .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
+                .accessibilityLabel(mark.status == .accepted ? "Accepted chapter" : "Proposed chapter")
             VStack(alignment: .leading, spacing: 1) {
                 HStack {
                     Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
@@ -1403,22 +1434,6 @@ private struct ChapterRow: View {
         }
         .opacity(mark.status == .rejected ? 0.6 : 1)
         .help(help)
-    }
-
-    private var icon: String {
-        switch mark.status {
-        case .pending: "circle.dashed"
-        case .accepted: "checkmark.circle.fill"
-        case .rejected: "xmark.circle"
-        }
-    }
-
-    private var color: Color {
-        switch mark.status {
-        case .pending: EditPalette.chapterPending
-        case .accepted: EditPalette.chapterAccepted
-        case .rejected: .secondary
-        }
     }
 
     private var help: String {
