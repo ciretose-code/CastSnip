@@ -84,6 +84,49 @@ struct ReleaseCheckManagerTests {
         }
     }
 
+    @Test("Release page allowlist accepts https github.com URLs", arguments: [
+        "https://github.com/ciretose-code/CastSnip/releases/tag/v1.0.5",
+        "https://GitHub.com/ciretose-code/CastSnip/releases/tag/v1.0.5"
+    ])
+    func allowsGitHubReleaseURL(string: String) throws {
+        let url = try #require(URL(string: string))
+
+        #expect(GitHubReleaseChecker.isAllowedReleaseURL(url))
+    }
+
+    @Test("Release page allowlist rejects anything else", arguments: [
+        "http://github.com/ciretose-code/CastSnip/releases/tag/v1.0.5",
+        "file:///Applications/Calculator.app",
+        "https://evil.example/phishing",
+        "https://github.com.evil.example/releases",
+        "https://gist.github.com/someone/abc",
+        "https://attacker@github.com/ciretose-code/CastSnip/releases/tag/v1.0.5",
+        "https://attacker:secret@github.com/ciretose-code/CastSnip/releases/tag/v1.0.5"
+    ])
+    func rejectsUntrustedReleaseURL(string: String) throws {
+        let url = try #require(URL(string: string))
+
+        #expect(!GitHubReleaseChecker.isAllowedReleaseURL(url))
+    }
+
+    @Test("Update check fails when the release page is not on GitHub")
+    func untrustedReleasePage() async throws {
+        let currentVersion = try #require(AppReleaseVersion(shortVersion: "1.0", buildVersion: "4"))
+        let checker = GitHubReleaseChecker(
+            currentVersion: currentVersion,
+            fetcher: MockReleaseFetcher(json: """
+            {
+              "tag_name": "v1.0.5",
+              "html_url": "https://evil.example/release"
+            }
+            """)
+        )
+
+        await #expect(throws: ReleaseCheckError.untrustedReleaseURL) {
+            try await checker.checkForUpdates()
+        }
+    }
+
     @Test("Automatic checks are enabled by default and respect a stored preference")
     func automaticChecksDefault() throws {
         let suiteName = "ReleaseCheckScheduleTests.\(UUID().uuidString)"
