@@ -1,4 +1,11 @@
-CastSnip - an open-source podcast editor and finisher for Mac and iPad, reimagined as a replacement for Ferrite and Forecast
+# CastSnip
+
+[![Release](https://img.shields.io/github/v/release/ciretose-code/CastSnip)](https://github.com/ciretose-code/CastSnip/releases/latest)
+![macOS 26.6+](https://img.shields.io/badge/macOS-26.6%2B-blue)
+![iPadOS 26+](https://img.shields.io/badge/iPadOS-26%2B-blue)
+[![License](https://img.shields.io/github/license/ciretose-code/CastSnip)](LICENSE)
+
+An open-source podcast editor and finisher for Mac and iPad, reimagined as a replacement for Ferrite and Forecast
 
 ## Editing host tracks
 
