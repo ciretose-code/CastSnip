@@ -112,7 +112,7 @@ final class ChapterArtModel {
 
     // Test seams (no network, Keychain or model in tests)
     @ObservationIgnored var fetcher: any HTTPFetching = PoliteFetcher()
-    @ObservationIgnored var makeGenerator: (ArtProvider, String?) throws -> any ChapterArtGenerator = { try ArtAPIKeys.generator($0, model: $1) }
+    @ObservationIgnored var makeGenerator: (ArtProvider, String?) throws -> any ChapterArtGenerator
     @ObservationIgnored var limit = 6
     /// Page snapshots (nil: none; a window finder uses its own WKWebView, tests a fake).
     @ObservationIgnored var snapshotter: (any PageSnapshotting)?
@@ -124,6 +124,7 @@ final class ChapterArtModel {
     /// give a rank to another image, so it discards the record when it replaces the candidates.
     @ObservationIgnored private var keptFiles: [String: Set<URL>] = [:]
     @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored private let environment: [String: String]
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var cacheWrites: [String: Task<Void, Never>] = [:]
@@ -132,9 +133,12 @@ final class ChapterArtModel {
     private(set) var settingsRevision = 0
     @ObservationIgnored private var defaultsObserver: NSObjectProtocol?
 
-    init(directory: URL? = nil, defaults: UserDefaults = .standard) {
+    init(directory: URL? = nil, defaults: UserDefaults = .standard, environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.directory = directory
         self.defaults = defaults
+        self.environment = environment
+        makeGenerator = { try ArtAPIKeys.generator($0, model: $1, environment: environment) }
+        storedKey = { ArtAPIKeys.key(for: $0, environment: environment) }
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
         ) { [weak self] _ in
@@ -292,7 +296,7 @@ final class ChapterArtModel {
         noteSettings()
         access(keyPath: \.provider)
         #if os(macOS)   // the environment route is Mac-only; iPad keys live in its own Keychain
-        if let k = ProcessInfo.processInfo.environment[p.environmentKey], !k.isEmpty { return true }
+        if let k = environment[p.environmentKey], !k.isEmpty { return true }
         #endif
         return defaults.bool(forKey: "chapterArt.keySaved.\(p.rawValue)")
     }
@@ -318,7 +322,7 @@ final class ChapterArtModel {
     /// The key transport (tests pass a fake).
     @ObservationIgnored var keyTransport: any KeyCheckTransport = URLSessionKeyCheckTransport()
     /// The stored key (tests replace it; the app reads the Keychain only when asked to test).
-    @ObservationIgnored var storedKey: (ArtProvider) -> String? = { ArtAPIKeys.key(for: $0) }
+    @ObservationIgnored var storedKey: (ArtProvider) -> String?
 
     /// Test `key` (or the saved key) with one cheap read of the provider's configured model.
     func testKey(_ p: ArtProvider, key: String? = nil) async {
@@ -599,14 +603,15 @@ final class ChapterArtModel {
     var generateBlocker: String? {
         switch source {
         case .imagePlayground:
-            guard playgroundAvailable() else { return Self.playgroundUnavailable }
-            guard let reason = appleIntelligence().reason else { return nil }
-            switch reason {
-            case .deviceNotEligible, .appleIntelligenceNotEnabled:
-                return "Image Playground can't open. \(reason.description)"
-            default:
-                return nil
+            let reason = appleIntelligence().reason
+            if reason == .deviceNotEligible {
+                return "Image Playground can't open. \(UnavailableReason.deviceNotEligible.description)"
             }
+            guard playgroundAvailable() else { return Self.playgroundUnavailable }
+            if reason == .appleIntelligenceNotEnabled {
+                return "Image Playground can't open. \(UnavailableReason.appleIntelligenceNotEnabled.description)"
+            }
+            return nil
         case .api(let p):
             guard !hasKey(p) else { return nil }
             let chosen = defaults.string(forKey: "chapterArt.source").flatMap(Source.init(rawValue:)) != nil
@@ -780,15 +785,19 @@ final class ChapterArtModel {
     }
 
     /// Paste Image: the clipboard's image, added and picked as a dropped one is.
-    func pasteOwnImage(for r: ChapterArtRequest, from pasteboard: PlatformPasteboard = .general)
+    /// `whenRead` runs once a usable image was read; `whileWanted` is asked after the lookup.
+    func pasteOwnImage(for r: ChapterArtRequest, from pasteboard: PlatformPasteboard = .general,
+                       whenRead: () -> Void = {}, whileWanted: () -> Bool = { true })
         async -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
         guard let data = ArtDrop.imageData(from: pasteboard) else {
             reportUnusableDrop(r, pasted: true)
             return nil
         }
         // Read the clipboard now, then wait for the request's manifest before assigning a rank.
+        whenRead()
         load(r)
         while let task = tasks[r.key] { await task.value }
+        guard whileWanted() else { return nil }
         return addOwnImage(data, for: r)
     }
 

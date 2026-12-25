@@ -22,10 +22,10 @@ import Testing
 
 @MainActor
 struct ChapterArtStyleTests {
-    private func model() throws -> (URL, ChapterArtModel, ChapterArtRequest) {
+    private func model(environment: [String: String] = [:]) throws -> (URL, ChapterArtModel, ChapterArtRequest) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("chapter-art-style-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let m = ChapterArtModel(directory: dir, defaults: UserDefaults(suiteName: "chapter-art-style-\(UUID().uuidString)")!)
+        let m = ChapterArtModel(directory: dir, defaults: UserDefaults(suiteName: "chapter-art-style-\(UUID().uuidString)")!, environment: environment)
         m.fetcher = FakeArtWeb()
         let r = ChapterArtRequest(primary: nil, secondary: [], chapterTitle: "Truck Brakes",
                                   topicHeading: "A nearby phone could command vulnerable trailer brakes", window: "editor", episode: "test")
@@ -92,6 +92,19 @@ struct ChapterArtStyleTests {
         #expect(m.candidates(r).last?.origin == .generated)
     }
 
+    @Test func unavailablePlaygroundOnAnUnsupportedDeviceExplainsEligibility() throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.source = .imagePlayground
+        m.playgroundAvailable = { false }
+        m.appleIntelligence = { .unavailable(.deviceNotEligible) }
+        try #require(m.appleIntelligence().reason == .deviceNotEligible && !m.canGenerate())
+        let explanation = "Image Playground can't open. \(UnavailableReason.deviceNotEligible.description)"
+        #expect(m.generateBlocker == explanation)
+        #expect(!m.startGenerating(r))
+        #expect(m.entry(r)?.generateHelp == explanation)
+    }
+
     @Test(.timeLimit(.minutes(1))) func generateNamesBothMissingSourcesWhenNoneWasChosen() async throws {
         let (dir, m, r) = try model()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -127,6 +140,28 @@ struct ChapterArtStyleTests {
         #expect(m.entry(r)?.generateHelp == nil)
     }
 
+    @Test(.timeLimit(.minutes(1))) func temporaryKeychainReadFailureKeepsSavedKeyAvailableForRetry() async throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.source = .api(.gemini)
+        m.defaults.set(true, forKey: "chapterArt.keySaved.gemini")
+        let failure = ArtGenerationError.keychainReadFailed(.gemini, errSecAuthFailed)
+        m.makeGenerator = { _, _ in throw failure }
+        try #require(m.canGenerate() && m.generateBlocker == nil)
+        #expect(!m.startGenerating(r))
+        try #require(m.entry(r)?.generating == true)
+        for _ in 0..<200 where m.entry(r)?.generating == true { try await Task.sleep(nanoseconds: 20_000_000) }
+        try #require(m.entry(r)?.generating == false && m.entry(r)?.message == failure.localizedDescription)
+        #expect(m.defaults.bool(forKey: "chapterArt.keySaved.gemini") && m.hasKey(.gemini) && m.canGenerate())
+        #expect(m.entry(r)?.generateHelp == nil)
+        m.makeGenerator = { _, _ in FakeGenerator() }
+        #expect(!m.startGenerating(r))
+        try #require(m.entry(r)?.generating == true)
+        for _ in 0..<200 where m.entry(r)?.generating == true { try await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(m.candidates(r).last?.origin == .generated)
+        await m.work()
+    }
+
     @Test func configurationHelpFollowsSavedKeysAndSourceChanges() throws {
         let (dir, m, r) = try model()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -145,6 +180,20 @@ struct ChapterArtStyleTests {
         m.source = .api(.gemini)
         #expect(m.canGenerate() && m.entry(r)?.generateHelp == nil)
     }
+
+    #if os(macOS)
+    @Test(arguments: ArtProvider.allCases) func keyAvailabilityUsesInjectedEnvironment(_ provider: ArtProvider) throws {
+        let (dir, m, _) = try model(environment: [provider.environmentKey: "test-key"])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (emptyDir, empty, _) = try model()
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+        m.source = .api(provider)
+        empty.source = .api(provider)
+        try #require(!m.defaults.bool(forKey: "chapterArt.keySaved.\(provider.rawValue)") && !empty.defaults.bool(forKey: "chapterArt.keySaved.\(provider.rawValue)"))
+        #expect(m.hasKey(provider) && m.canGenerate())
+        #expect(!empty.hasKey(provider) && !empty.canGenerate())
+    }
+    #endif
 
     @Test(.timeLimit(.minutes(1))) func styleSettingFeedsEveryPromptAndResets() throws {
         let (dir, m, r) = try model()

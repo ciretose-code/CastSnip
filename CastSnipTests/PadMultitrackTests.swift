@@ -842,6 +842,64 @@ struct PadMultitrackTests {
         #expect((frames["generateHelp"]?.height ?? 0) > 44)
     }
 
+    @Test(.timeLimit(.minutes(1))) func metadataLinkRowRefreshesTopicAfterRetimingWithoutTitleOptions() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let audio = folder.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let notes = folder.appendingPathComponent("notes.md")
+        let firstWords = "lighthouse solar coastal lantern panels keeper beacon shore ocean rocks waves"
+        try """
+        ## Lighthouse lamps
+
+        \(firstWords)
+        [Article](https://a.example/lamps)
+
+        ## Ovens
+
+        [Article](https://b.example/ovens)
+        """.write(to: notes, atomically: true, encoding: .utf8)
+        let titles = ChapterTitlesModel(directory: folder)
+        titles.fetchesArticleTitlesOnAttach = false
+        titles.open(url: audio, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        try #require(await titles.attachNotes(from: notes))
+        let topics = try #require(titles.notes?.topics)
+        try #require(topics.count == 2 && topics.allSatisfy { !$0.links.isEmpty })
+        let words = firstWords.split(separator: " ").enumerated().map { index, word in
+            TitleTranscript.Word(text: String(word), start: 2 + Double(index) * 0.2, end: 2.1 + Double(index) * 0.2, segment: 0)
+        } + [TitleTranscript.Word(text: "ovens", start: 12, end: 12.2, segment: 1)]
+        titles.adopt(TitleTranscript(engine: "fake", duration: 20, words: words), url: audio, sha: sha)
+        let transcript = try #require(titles.transcript)
+        let file = AudioFile()
+        let chapter = Chapter(title: "Selected", startTime: 1_000, endTime: 20_000)
+        file.podcast.durationInMillis = 20_000
+        file.podcast.chapters = [Chapter(title: "Intro", startTime: 0), chapter]
+        let root = ChapterLinkRow(chapter: chapter, titles: titles).environment(file)
+        let shown = try showInWindow(root, size: CGSize(width: 320, height: 100))
+        defer { shown.done() }
+        let before = ChapterTitlesModel.ranges(file.podcast.chapters, durationMillis: 20_000)[1]
+        for _ in 0..<40 where titles.topic(for: before) == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(titles.topic(for: before)?.topic.id == topics[0].id)
+        try #require(titles.linkGroups(for: before).first?.id == topics[0].id)
+
+        chapter.startTime = 11_000
+        let ranges = ChapterTitlesModel.ranges(file.podcast.chapters, durationMillis: 20_000)
+        let after = ranges[1]
+        let expected = ChapterTitleOptionsBuilder.matchTopics(notes: try #require(titles.notes), transcript: transcript, starts: ranges.map { $0.start })
+        try #require(expected[1].topicID == topics[1].id)
+        try #require(titles.linkGroups(for: after).first?.id == topics[0].id, "the previous match is still cached")
+        for _ in 0..<40 where titles.linkGroups(for: after).first?.id != topics[1].id {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(titles.linkGroups(for: after).first?.id == topics[1].id)
+    }
+
     @Observable final class TitleOptionsExpansion {
         var value = false
     }

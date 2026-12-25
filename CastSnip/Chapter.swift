@@ -36,7 +36,11 @@ class Chapter: Identifiable, Equatable, Comparable, Hashable, CustomStringConver
     var startTime: UInt32 = 0
     var endTime: UInt32 = 0
     var podcastDuration: UInt32 = 0
-    var image: PlatformImage? = nil
+    /// Changes on each artwork assignment or new paste, invalidating older paste completions.
+    @ObservationIgnored var artworkRevision: UInt64 = 0
+    var image: PlatformImage? = nil {
+        didSet { artworkRevision &+= 1 }
+    }
     var imageDescription: String = ""
     var elementID: String = ""
     /// The chapter on disk that supplied this chapter, even if its editable timing changes.

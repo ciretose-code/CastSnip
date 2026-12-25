@@ -462,6 +462,41 @@ struct ChapterTitlesModelTests {
         #expect(titles.linkGroups(for: r).isEmpty)
     }
 
+    @Test(.timeLimit(.minutes(1))) func linkChoicesRefreshAfterRetimingWithinATenthOfASecond() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let notes = try #require(titles.notes)
+        let topics = notes.topics
+        try #require(topics.count == 2 && topics.allSatisfy { !$0.links.isEmpty })
+        let sha = try #require(titles.audioSHA256)
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: [
+            .init(text: "lamps", start: 2, end: 2.1, segment: 0),
+            .init(text: "ovens", start: 10.04, end: 10.06, segment: 1)
+        ]), url: audio, sha: sha)
+        let transcript = try #require(titles.transcript)
+        let chapter = Chapter(title: "Selected", startTime: 10_010, endTime: 20_000, podcastDuration: 20_000)
+        let chapters = [Chapter(title: "Intro", startTime: 0), chapter]
+        let before = ChapterTitlesModel.ranges(chapters, durationMillis: 20_000)
+        titles.matchTopics(before)
+        try #require(titles.topic(for: before[1])?.topic.id == topics[1].id)
+        try #require(titles.linkGroups(for: before[1]).first?.id == topics[1].id)
+
+        chapter.startTime = 10_090
+        let after = ChapterTitlesModel.ranges(chapters, durationMillis: 20_000)
+        try #require(before[1].start < after[1].start && Int(before[1].start * 10) == Int(after[1].start * 10))
+        let expected = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: transcript, starts: after.map { $0.start })
+        try #require(expected[1].topicID == nil, "the decisive word now belongs to the preceding chapter")
+
+        titles.matchTopics(after)
+        #expect(titles.topic(for: after[1]) == nil)
+        #expect(titles.linkGroups(for: after[1]).map { $0.id } == topics.map { $0.id })
+    }
+
     #if os(iOS)
     @Test(.timeLimit(.minutes(1))) func linkMenuAllowsClearingWithAttachedNotesWithoutURLs() async throws {
         let dir = try tempDir()

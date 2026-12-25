@@ -36,6 +36,26 @@ struct RecordingGenerator: ChapterArtGenerator {
     }
 }
 
+private actor DelayedArtWeb: HTTPFetching {
+    let web: FakeArtWeb
+    private(set) var requested = false
+    private var released = false
+
+    init(_ web: FakeArtWeb) { self.web = web }
+
+    func get(_ url: URL, accept: String) async throws -> (Data, HTTPURLResponse) {
+        requested = true
+        while !released { try await Task.sleep(for: .milliseconds(10)) }
+        return try await web.get(url, accept: accept)
+    }
+
+    func post(_ url: URL, headers: [String: String], body: Data) async throws -> (Data, HTTPURLResponse) {
+        try await web.post(url, headers: headers, body: body)
+    }
+
+    func release() { released = true }
+}
+
 @MainActor
 struct ChapterArtOwnImageTests {
     private func setup() throws -> (URL, ChapterArtModel, ChapterArtRequest) {
@@ -247,5 +267,127 @@ struct ChapterArtOwnImageTests {
         await again.work()
         #expect(again.candidates(r).map { $0.square } == candidates.map { $0.square })
         #expect(web.gets.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func delayedMetadataPasteKeepsNewerArtwork(fromStrip: Bool) async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://a.example/story", startTime: 0)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let undo = UndoManager()
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        let newer = try #require(PlatformImage(data: FakeArtWeb.png(width: 900, height: 600, seed: 6)))
+        let delayed = DelayedArtWeb(try #require(m.fetcher as? FakeArtWeb))
+        defer { Task { await delayed.release() } }
+        if fromStrip {
+            m.load(r)
+            await m.work()
+            try #require(!m.candidates(r).isEmpty)
+        }
+        m.fetcher = delayed
+        if fromStrip { m.findAgain(r) }
+        let strip = ChapterArtSection.strip(for: chapter, in: file, titles: titles, model: m, undoManager: undo)
+        try #require(board.hasImage && chapter.image == nil && !undo.canUndo)
+        let revision = chapter.artworkRevision
+        let paste = Task {
+            if fromStrip { await strip.onPaste(board) }
+            else { await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: undo, from: board) }
+        }
+        for _ in 0..<200 {
+            if chapter.artworkRevision != revision, await delayed.requested { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(chapter.artworkRevision != revision && m.entry(r)?.loading == true)
+        try #require(await delayed.requested)
+        chapter.image = newer   // not through setArt, which would write to the shared autofill store
+        try #require(chapter.image === newer)
+        await delayed.release()
+        await paste.value
+        await m.work()
+        #expect(chapter.image === newer && m.pickedImages[chapter.id] == nil)
+        #expect(!undo.canUndo)
+        #expect(!m.candidates(r).contains { $0.origin == .dropped })
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func delayedStripPasteDoesNotEditDetachedChapter(replacePodcast: Bool) async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://a.example/story", startTime: 0)
+        file.podcast.chapters = [chapter]
+        let podcast = file.podcast
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let undo = UndoManager()
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        m.load(r)
+        await m.work()
+        try #require(!m.candidates(r).isEmpty && board.hasImage && chapter.image == nil)
+        let delayed = DelayedArtWeb(try #require(m.fetcher as? FakeArtWeb))
+        defer { Task { await delayed.release() } }
+        m.fetcher = delayed
+        m.findAgain(r)
+        let strip = ChapterArtSection.strip(for: chapter, in: file, titles: titles, model: m, undoManager: undo)
+        let revision = chapter.artworkRevision
+        let paste = Task { await strip.onPaste(board) }
+        for _ in 0..<200 {
+            if chapter.artworkRevision != revision, await delayed.requested { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(chapter.artworkRevision != revision && m.entry(r)?.loading == true)
+        try #require(await delayed.requested)
+        let replacement = Chapter(title: "New", id: chapter.id)
+        if replacePodcast { file.podcast = Podcast() }
+        file.podcast.chapters = [replacement]
+        try #require((file.podcast !== podcast) == replacePodcast)
+        try #require(!file.podcast.chapters.contains { $0 === chapter } && !file.hasUnsavedChanges && !undo.canUndo)
+        await delayed.release()
+        await paste.value
+        await m.work()
+        #expect(chapter.image == nil && replacement.image == nil && !file.hasUnsavedChanges)
+        #expect(m.pickedImages[chapter.id] == nil && !undo.canUndo)
+        #expect(!m.candidates(r).contains { $0.origin == .dropped })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPasteWithoutAnImageKeepsAnEarlierPendingPaste() async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "", url: "https://a.example/story", startTime: 0)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let board = PlatformPasteboard.unique(), empty = PlatformPasteboard.unique()
+        defer { board.release(); empty.release() }
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        empty.setString("no image")
+        try #require(board.hasImage && !empty.hasImage)
+        let delayed = DelayedArtWeb(try #require(m.fetcher as? FakeArtWeb))
+        defer { Task { await delayed.release() } }
+        m.fetcher = delayed
+        let paste = Task {
+            await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: board)
+        }
+        for _ in 0..<200 {
+            if await delayed.requested { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await delayed.requested)
+        try #require(chapter.image == nil && m.entry(r)?.loading == true)
+        await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: empty)
+        try #require(m.entry(r)?.message == "The clipboard has no image to use." && chapter.image == nil)
+        await delayed.release()
+        await paste.value
+        await m.work()
+        #expect(chapter.image != nil && m.candidates(r).last?.origin == .dropped)
     }
 }

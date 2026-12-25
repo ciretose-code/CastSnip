@@ -29,6 +29,8 @@ struct ChapterArtStrip: View {
     let onPick: (ArtCandidate, URL, PlatformImage) -> Void
     /// Clear the chapter's picture (undoable), when Hide This Art leaves no visible candidate.
     let onClear: () -> Void
+    /// The caller owns the paste so it can validate the chapter after the lookup.
+    let onPaste: @MainActor (PlatformPasteboard) async -> Void
     #if os(iOS)
     var touchControls = true
     #else
@@ -243,9 +245,7 @@ struct ChapterArtStrip: View {
     }
 
     private func pasteImage() {
-        Task {
-            if let added = await model.pasteOwnImage(for: request) { onPick(added.candidate, added.url, added.image) }
-        }
+        Task { await onPaste(.general) }
     }
 
     private func help(_ c: ArtCandidate) -> String {
@@ -294,7 +294,7 @@ struct ChapterArtStrip: View {
         #endif
         .help(can ? "Generate art for this chapter with \(model.generateDescription), in the style set in Settings → Chapter Art"
                   : model.source == .imagePlayground
-                    ? "Image Playground isn't available on this Mac (it needs Apple Intelligence turned on). Choose another source in Settings → Chapter Art."
+                    ? (model.generateBlocker ?? ChapterArtModel.playgroundUnavailable)
                     : "Add a \(model.provider.displayName) key in Settings → Chapter Art to generate art")
     }
 
@@ -339,8 +339,6 @@ struct ChapterArtSection: View {
     let chapter: Chapter
     let titles: ChapterTitlesModel
 
-    private var request: ChapterArtRequest { Self.request(for: chapter, in: audioFile, titles: titles) }
-
     static func request(for chapter: Chapter, in audioFile: AudioFile, titles: ChapterTitlesModel) -> ChapterArtRequest {
         let ranges = ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
         let topic = ranges.first { $0.id == chapter.id }.flatMap { titles.topic(for: $0)?.topic }
@@ -351,25 +349,29 @@ struct ChapterArtSection: View {
 
     var body: some View {
         Section {
-            ChapterArtStrip(request: request, isCurrent: { url in
-                guard let p = model.pickedImages[chapter.id], let image = chapter.image else { return false }
-                return p.image === image && p.url == url
-            }, onPick: { c, url, image in
-                set(image, url: url)
-            }, onClear: {
-                Self.setArt(ArtState(image: nil, pick: nil), for: chapter, in: audioFile, model: model, undoManager: undoManager)
-            })
+            Self.strip(for: chapter, in: audioFile, titles: titles, model: model, undoManager: undoManager)
         }
+    }
+
+    @MainActor
+    static func strip(for chapter: Chapter, in audioFile: AudioFile, titles: ChapterTitlesModel, model: ChapterArtModel,
+                      undoManager: UndoManager?) -> ChapterArtStrip {
+        ChapterArtStrip(request: request(for: chapter, in: audioFile, titles: titles), isCurrent: { url in
+            guard let p = model.pickedImages[chapter.id], let image = chapter.image else { return false }
+            return p.image === image && p.url == url
+        }, onPick: { _, url, image in
+            setArt(ArtState(image: image, pick: (url, image)), for: chapter, in: audioFile, model: model, undoManager: undoManager)
+        }, onClear: {
+            setArt(ArtState(image: nil, pick: nil), for: chapter, in: audioFile, model: model, undoManager: undoManager)
+        }, onPaste: { board in
+            await pasteImage(for: chapter, in: audioFile, titles: titles, model: model, undoManager: undoManager, from: board)
+        })
     }
 
     /// The chapter image and which candidate it came from, swapped as one undoable change.
     struct ArtState {
         var image: PlatformImage?
         var pick: (url: URL, image: PlatformImage)?
-    }
-
-    private func set(_ image: PlatformImage, url: URL) {
-        Self.setArt(ArtState(image: image, pick: (url, image)), for: chapter, in: audioFile, model: model, undoManager: undoManager)
     }
 
     /// Set (undo/redo-symmetric) the chapter's art and the pick it came from.
@@ -389,8 +391,18 @@ struct ChapterArtSection: View {
                            undoManager: UndoManager?, from pasteboard: PlatformPasteboard = .general) async {
         let request = Self.request(for: chapter, in: audioFile, titles: titles)
         let podcast = audioFile.podcast
-        guard let added = await model.pasteOwnImage(for: request, from: pasteboard),
-              audioFile.podcast === podcast, podcast.chapters.contains(where: { $0 === chapter }) else { return }
+        guard podcast.chapters.contains(where: { $0 === chapter }) else { return }
+        var revision = chapter.artworkRevision
+        func isCurrent() -> Bool {
+            audioFile.podcast === podcast && podcast.chapters.contains(where: { $0 === chapter })
+                && chapter.artworkRevision == revision && !audioFile.isLoading && audioFile.readOnlyReason == nil
+        }
+        // A paste without an image leaves an earlier one that is still waiting alone.
+        guard let added = await model.pasteOwnImage(for: request, from: pasteboard, whenRead: {
+            chapter.artworkRevision &+= 1
+            revision = chapter.artworkRevision
+        }, whileWanted: isCurrent),
+              isCurrent() else { return }
         setArt(ArtState(image: added.image, pick: (added.url, added.image)), for: chapter, in: audioFile, model: model,
                undoManager: undoManager)
     }
@@ -460,6 +472,11 @@ struct ChapterArtEditorSection: View {
             model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
         }, onClear: {
             model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil)
+        }, onPaste: { board in
+            if let added = await art.pasteOwnImage(for: request, from: board) {
+                model.setChapterArt(mark.id, path: added.url.path, source: added.candidate.origin.rawValue,
+                                    imageURL: added.candidate.imageURL?.absoluteString)
+            }
         }, touchControls: touchControls)
     }
 }

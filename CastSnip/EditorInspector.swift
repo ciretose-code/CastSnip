@@ -83,22 +83,6 @@ private struct ChapterInspector: View {
         return index + 1 < sorted.count ? sorted[index + 1].startTime : (audioFile.podcast.durationInMillis ?? chapter.endTime)
     }
 
-    #if os(iOS)
-    private var ranges: [ChapterTitlesModel.ChapterRange] {
-        ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
-    }
-
-    private var linkGroups: [ChapterTitlesModel.LinkGroup] {
-        ranges.first { $0.id == chapter.id }.map(workspace.chapterTitles.linkGroups) ?? []
-    }
-
-    /// Title Options loads the notes too, but its row may not exist until the form is scrolled.
-    private func loadNotes() {
-        workspace.chapterTitles.prepare()
-        workspace.chapterTitles.matchTopics(ranges)
-    }
-    #endif
-
     var body: some View {
         Form {
             Section {
@@ -131,18 +115,7 @@ private struct ChapterInspector: View {
             Section {
                 InspectorPromptField(hint: "Title", text: audioFile.titleBinding(for: chapter))
                 #if os(iOS)
-                HStack(spacing: 4) {
-                    InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
-                    let groups = linkGroups
-                    if ChapterLinkMenu.isAvailable(hasNotes: workspace.chapterTitles.notes != nil, groups: groups, current: chapter.url) {
-                        ChapterLinkMenu(groups: groups, current: chapter.url) {
-                            audioFile.setChapterURL($0, for: chapter, undoManager: undoManager)
-                        }
-                    }
-                }
-                .onAppear(perform: loadNotes)
-                .onChange(of: workspace.chapterTitles.phase) { loadNotes() }
-                .onChange(of: workspace.chapterTitles.notes?.sha256) { loadNotes() }
+                ChapterLinkRow(chapter: chapter, titles: workspace.chapterTitles)
                 #else
                 InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
                 #endif
@@ -410,6 +383,39 @@ private struct InspectorPromptField: View {
 }
 
 #if os(iOS)
+/// The chapter's link field and notes choices, refreshed as its timeline range changes.
+struct ChapterLinkRow: View {
+    @Environment(AudioFile.self) private var audioFile
+    @Environment(\.undoManager) private var undoManager
+    let chapter: Chapter
+    let titles: ChapterTitlesModel
+
+    private var ranges: [ChapterTitlesModel.ChapterRange] {
+        ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
+    }
+
+    private func loadNotes() {
+        titles.prepare()
+        titles.matchTopics(ranges)
+    }
+
+    var body: some View {
+        let groups = ranges.first { $0.id == chapter.id }.map(titles.linkGroups) ?? []
+        HStack(spacing: 4) {
+            InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
+            if ChapterLinkMenu.isAvailable(hasNotes: titles.notes != nil, groups: groups, current: chapter.url) {
+                ChapterLinkMenu(groups: groups, current: chapter.url) {
+                    audioFile.setChapterURL($0, for: chapter, undoManager: undoManager)
+                }
+            }
+        }
+        .onAppear(perform: loadNotes)
+        .onChange(of: titles.phase) { loadNotes() }
+        .onChange(of: titles.notes?.sha256) { loadNotes() }
+        .onChange(of: ranges.map(\.start)) { loadNotes() }
+    }
+}
+
 /// The links in the attached notes, to use as the chapter's link.
 struct ChapterLinkMenu: View {
     let groups: [ChapterTitlesModel.LinkGroup]

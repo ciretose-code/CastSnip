@@ -56,8 +56,8 @@ struct ChapterArtSettingsView: View {
                         }
                         .disabled(isDefault && model.isHousePlaygroundPrompt)
                     }
-                    if !model.playgroundAvailable() {
-                        Label(ChapterArtModel.playgroundUnavailable,
+                    if let blocker = model.generateBlocker {
+                        Label(blocker,
                               systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                     }
                 } else {
