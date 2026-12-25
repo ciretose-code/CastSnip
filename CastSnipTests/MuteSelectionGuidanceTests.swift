@@ -130,10 +130,13 @@ struct MuteSelectionGuidanceTests {
         #expect(MultitrackEditorModel.muteAsKind(forKey: "") == nil)
     }
 
-    @Test func typeKeysAreDocumented() {
+    @Test func typeKeysAreDocumented() throws {
         let text = KeyboardShortcutsHelp.text
+        let rows = ShortcutCatalog.groups.flatMap(\.rows)
         for (kind, key) in MultitrackEditorModel.muteAsKeys {
-            #expect(text.contains("⌥\(key.uppercased())     \(kind.title)"))
+            let row = try #require(rows.first { $0.check?.action == .typeSelection(kind) })
+            #expect(row.label.replacingOccurrences(of: " / ", with: "/") == kind.title)
+            #expect(text.contains("⌥\(key.uppercased())     \(row.label)"))
         }
     }
 
