@@ -141,6 +141,7 @@ struct ContentView: View {
             updateViewport()
             publishTransportIfNeeded(time: player.currentTime)
         }
+        .onDisappear { workspace.chapterTitles.cancelNotesAttachment() }
         .onChange(of: ObjectIdentifier(podcastAudioFile.podcast)) { openChapterTitles() }
         .onChange(of: podcastAudioFile.podcast.url) { _, newValue in
             openChapterTitles()

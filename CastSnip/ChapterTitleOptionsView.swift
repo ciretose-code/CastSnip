@@ -126,6 +126,9 @@ struct ChapterTitleOptionsSection: View {
             .disabled(model.fetchingArticleTitles || model.audioSHA256 == nil)
             .help("Fetch the linked articles' page titles (one request per link, no cookies)")
         }
+        if let progress = model.notesProgress {
+            Text(progress).font(.caption).foregroundStyle(.secondary)
+        }
         if let e = model.notesError {
             Text(e).font(.caption).foregroundStyle(.red)
         }

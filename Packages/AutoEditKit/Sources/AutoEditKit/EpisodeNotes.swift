@@ -65,7 +65,7 @@ public struct EpisodeNotes: Codable, Sendable, Equatable {
     }
 
     /// File extensions a notes document can have.
-    public static let fileExtensions: Set<String> = ["md", "markdown", "txt", "text", "docx", "html", "htm", "rtf", "doc"]
+    public static let fileExtensions: Set<String> = ["md", "markdown", "txt", "text", "docx", "html", "htm", "rtf", "doc", "gdoc"]
 
     public static func format(forExtension ext: String) -> Format? {
         switch ext.lowercased() {

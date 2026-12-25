@@ -4,6 +4,7 @@ import AppKit
 import UIKit
 #endif
 import Foundation
+import PDFKit
 
 #if os(macOS) || canImport(UIKit)
 #if os(macOS)
@@ -13,13 +14,96 @@ typealias NotesFont = UIFont
 #endif
 
 extension EpisodeNotes {
+    public struct GoogleDocLink: Sendable, Equatable {
+        public let id: String
+        public let resourceKey: String?
+        public let exportURL: URL
+
+        fileprivate static func parse(_ fields: [String: Any], invalid: LoadError) throws -> Self {
+            var urlID: String?
+            var urlKey: String?
+            if let address = fields["url"] {
+                guard let address = address as? String, let parts = URLComponents(string: address),
+                      parts.scheme?.lowercased() == "https", parts.host?.lowercased() == "docs.google.com",
+                      parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443,
+                      let path = parts.percentEncodedPath.range(of: #"^/document/(?:u/[0-9]+/)?d/[A-Za-z0-9_-]+(?=/|$)"#,
+                                                                options: .regularExpression) else { throw invalid }
+                urlID = parts.percentEncodedPath[path].split(separator: "/").last.map(String.init)
+                let keys = (parts.queryItems ?? []).filter { $0.name == "resourcekey" && $0.value != "" }
+                if let key = keys.first {
+                    guard keys.count == 1, let value = key.value, validToken(value) else { throw invalid }
+                    urlKey = value
+                }
+            }
+
+            let id: String?
+            if let direct = fields["doc_id"] {
+                id = direct as? String
+            } else if let resource = fields["resource_id"] {
+                guard let value = resource as? String else { throw invalid }
+                id = value.hasPrefix("document:") ? String(value.dropFirst("document:".count)) : value
+            } else {
+                id = urlID
+            }
+            guard let id, validToken(id) else { throw invalid }
+            var resourceKey = urlKey
+            for field in ["resource_key", "resourcekey"] {
+                guard let key = fields[field] else { continue }
+                guard let key = key as? String else { throw invalid }
+                if key.isEmpty { continue }
+                guard validToken(key) else { throw invalid }
+                resourceKey = key
+            }
+            let base = "https://docs.google.com/document/d/\(id)/export?format=md"
+            let keyQuery = resourceKey.map { "&resourcekey=\($0)" } ?? ""
+            guard let exportURL = URL(string: base + keyQuery) else { throw invalid }
+            return Self(id: id, resourceKey: resourceKey, exportURL: exportURL)
+        }
+
+        private static func validToken(_ value: String) -> Bool {
+            !value.isEmpty && value.utf8.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
+            }
+        }
+    }
+
+    fileprivate enum ContentKind: String, Sendable {
+        case zip = "ZIP archive", pdf = "PDF", rtf = "Rich Text", html = "HTML"
+        case compound = "OLE compound document", wave = "WAV audio"
+        case text = "text", binary = "binary data", metadata = "malformed Google Docs link metadata"
+        case unknown = "unknown content"
+    }
+
+    public struct FileDetails: Sendable {
+        public let name: String
+        public let byteCount: Int?
+        fileprivate var kind: ContentKind = .unknown
+
+        public init(name: String, byteCount: Int? = nil) {
+            self.name = name
+            self.byteCount = byteCount
+        }
+
+        fileprivate var fileExtension: String { (name as NSString).pathExtension.lowercased() }
+
+        fileprivate var description: String {
+            let ext = fileExtension.isEmpty ? "no extension" : ".\(fileExtension)"
+            let size = byteCount.map { "\($0) bytes" } ?? "size unavailable"
+            return "\(name) (\(ext), \(size), \(kind.rawValue))"
+        }
+    }
+
     public enum LoadError: Error, LocalizedError {
-        case unsupported(String), unreadable(String), empty(String)
+        case unsupported(FileDetails), unreadable(FileDetails, underlying: Error? = nil), empty(String)
+        case googleDoc(GoogleDocLink), invalidGoogleDoc(FileDetails), tooLarge(FileDetails)
         public var errorDescription: String? {
             switch self {
-            case .unsupported(let n): "\(n) isn't a notes document CastSnip can read. Download the Google Doc as Markdown (.md), Word (.docx), Web Page (.html), Rich Text (.rtf) or Plain Text (.txt)."
-            case .unreadable(let n): "Couldn't read \(n)."
+            case .unsupported(let file): "\(file.description) isn't a notes document CastSnip can read. Download the Google Doc as Markdown (.md), Word (.docx), Web Page (.html), Rich Text (.rtf) or Plain Text (.txt)."
+            case .unreadable(let file, _): "Couldn't read \(file.description)."
             case .empty(let n): "No topics found in \(n). Topics are found from headings, bold lines or numbered items, with their links."
+            case .googleDoc: "This file links to a Google Doc."
+            case .invalidGoogleDoc(let file): "\(file.description) doesn't contain a valid Google Docs link."
+            case .tooLarge(let file): "\(file.description) exceeds the 50 MB limit for notes files."
             }
         }
     }
@@ -31,24 +115,134 @@ extension EpisodeNotes {
     /// iOS has no Word importer: .docx is read directly (`NotesDocx`) and .doc is unsupported.
     public static func load(_ url: URL, now: Date = Date()) throws -> EpisodeNotes {
         let name = url.lastPathComponent
-        guard let format = format(forExtension: url.pathExtension) else { throw LoadError.unsupported(name) }
-        guard let data = try? Data(contentsOf: url) else { throw LoadError.unreadable(name) }
-        let blocks: [NotesBlock]
-        switch format {
-        case .markdown, .text:
-            guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else {
-                throw LoadError.unreadable(name)
+        return try load(readFile(url, fileName: name), fileName: name, now: now)
+    }
+
+    /// Check the on-disk size before opening, then bound the read even if the file grows.
+    public static func readFile(_ url: URL, fileName: String) throws -> Data {
+        let limit = 50_000_000
+        var file = FileDetails(name: fileName)
+        do {
+            let values = try url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            file = FileDetails(name: fileName, byteCount: values.fileSize)
+            if let size = file.byteCount, size > limit { throw LoadError.tooLarge(file) }
+            guard values.isRegularFile == true else { throw LoadError.unreadable(file) }
+
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var data = try handle.read(upToCount: 4096) ?? Data()
+            file.kind = signature(of: data) ?? (data.contains(0) ? .binary : .unknown)
+            if file.kind == .wave { throw LoadError.unsupported(file) }
+            while data.count <= limit {
+                let count = min(1_048_576, limit + 1 - data.count)
+                guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { return data }
+                data.append(chunk)
             }
-            blocks = NotesMarkdown.blocks(from: text)
-        case .docx:
-            // read directly: AppKit's .docx import drops hyperlinks
-            blocks = try NotesDocx.blocks(from: data) ?? NotesRichText.blocks(from: data, format: format, name: name)
-        case .html, .rtf, .doc:
-            blocks = try NotesRichText.blocks(from: data, format: format, name: name)
+            var oversized = FileDetails(name: fileName, byteCount: data.count)
+            oversized.kind = file.kind
+            throw LoadError.tooLarge(oversized)
+        } catch let error as LoadError {
+            throw error
+        } catch {
+            throw LoadError.unreadable(file, underlying: error)
         }
+    }
+
+    /// Parse bytes that have already been read from a notes file.
+    public static func load(_ data: Data, fileName name: String, now: Date = Date()) throws -> EpisodeNotes {
+        var file = FileDetails(name: name, byteCount: data.count)
+        let extensionFormat = format(forExtension: file.fileExtension)
+        let allowsHTMLFragments = extensionFormat != .markdown && extensionFormat != .text
+        file.kind = signature(of: data, allowsHTMLFragments: allowsHTMLFragments) ?? .unknown
+        let format: Format
+        let blocks: [NotesBlock]
+        switch file.kind {
+        case .zip:
+            format = .docx
+            if let word = NotesDocx.blocks(from: data) {
+                blocks = word
+            } else if extensionFormat == .docx {
+                blocks = try NotesRichText.blocks(from: data, format: format, file: file)
+            } else {
+                throw LoadError.unsupported(file)
+            }
+        case .pdf:
+            guard let pdf = PDFDocument(data: data), !pdf.isLocked else { throw LoadError.unreadable(file) }
+            let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n\n")
+            format = .text
+            blocks = NotesMarkdown.blocks(from: text)
+        case .rtf:
+            format = .rtf
+            blocks = try NotesRichText.blocks(from: data, format: format, file: file)
+        case .html:
+            format = .html
+            blocks = try NotesRichText.blocks(from: data, format: format, file: file)
+        case .wave:
+            throw LoadError.unsupported(file)
+        default:
+            let isGoogleDoc = file.fileExtension == "gdoc"
+            if let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               isGoogleDoc || ["doc_id", "resource_id", "url"].contains(where: { fields[$0] != nil }) {
+                file.kind = .metadata
+                throw LoadError.googleDoc(try GoogleDocLink.parse(fields, invalid: .invalidGoogleDoc(file)))
+            }
+            let utf8 = String(data: data, encoding: .utf8)
+            if isGoogleDoc, let utf8, !utf8.contains("\0"),
+               utf8.range(of: #"^\uFEFF?\s*\{\s*(?:"|$)"#, options: .regularExpression) != nil {
+                file.kind = .metadata
+                throw LoadError.invalidGoogleDoc(file)
+            }
+            format = extensionFormat ?? .text
+            if file.kind == .unknown {
+                file.kind = utf8 != nil && !data.contains(0) ? .text : .binary
+            }
+            switch format {
+            case .markdown, .text:
+                if extensionFormat == nil {
+                    guard file.kind == .text, let utf8 else { throw LoadError.unsupported(file) }
+                    blocks = NotesMarkdown.blocks(from: utf8)
+                } else {
+                    guard let text = utf8 ?? String(data: data, encoding: .windowsCP1252) else {
+                        throw LoadError.unreadable(file)
+                    }
+                    blocks = NotesMarkdown.blocks(from: text)
+                }
+            case .docx:
+                blocks = try NotesDocx.blocks(from: data) ?? NotesRichText.blocks(from: data, format: format, file: file)
+            case .html, .rtf, .doc:
+                blocks = try NotesRichText.blocks(from: data, format: format, file: file)
+            }
+        }
+        return try makeNotes(blocks, data: data, format: format, file: file, now: now)
+    }
+
+    fileprivate static func signature(of data: Data, allowsHTMLFragments: Bool = true) -> ContentKind? {
+        if data.starts(with: [0x50, 0x4b, 0x03, 0x04]) || data.starts(with: [0x50, 0x4b, 0x05, 0x06]) { return .zip }
+        if data.starts(with: "%PDF".utf8) { return .pdf }
+        if data.starts(with: #"{\rtf"#.utf8) { return .rtf }
+        if data.starts(with: [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) { return .compound }
+        if data.starts(with: "RIFF".utf8), data.dropFirst(8).starts(with: "WAVE".utf8) { return .wave }
+        if startsWithHTML(data, allowsFragments: allowsHTMLFragments) { return .html }
+        return nil
+    }
+
+    public static func startsWithHTML(_ data: Data) -> Bool {
+        startsWithHTML(data, allowsFragments: true)
+    }
+
+    private static func startsWithHTML(_ data: Data, allowsFragments: Bool) -> Bool {
+        let prefix = String(decoding: data.prefix(4096), as: UTF8.self)
+        let tags = allowsFragments ? "html|head|body|meta|title|div|p|h[1-6]|ul|ol|table|form|script|style" : "html"
+        let start = #"(?is)^\uFEFF?\s*(?:<!--.*?-->\s*)*(?:<!doctype\s+html|<(?:\#(tags)))(?=[\s/>])"#
+        return prefix.range(of: start, options: .regularExpression) != nil
+    }
+
+    private static func makeNotes(_ blocks: [NotesBlock], data: Data, format: Format, file: FileDetails, now: Date) throws -> EpisodeNotes {
         let topics = NotesOutline.topics(from: blocks)
-        guard !topics.isEmpty else { throw LoadError.empty(name) }
-        return EpisodeNotes(fileName: name, sha256: sha256(data), sourceFormat: format, attached: now, topics: topics)
+        guard !topics.isEmpty else {
+            throw LoadError.empty(file.fileExtension == "gdoc" ? file.description : file.name)
+        }
+        return EpisodeNotes(fileName: file.name, sha256: sha256(data), sourceFormat: format, attached: now, topics: topics)
     }
 }
 
@@ -69,11 +263,17 @@ public enum NotesRichText {
     }
 
     public static func blocks(from data: Data, format: EpisodeNotes.Format, name: String = "notes") throws -> [NotesBlock] {
-        guard let type = documentType(for: format) else { throw EpisodeNotes.LoadError.unsupported(name) }
+        var file = EpisodeNotes.FileDetails(name: name, byteCount: data.count)
+        file.kind = EpisodeNotes.signature(of: data) ?? .unknown
+        return try blocks(from: data, format: format, file: file)
+    }
+
+    fileprivate static func blocks(from data: Data, format: EpisodeNotes.Format, file: EpisodeNotes.FileDetails) throws -> [NotesBlock] {
+        guard let type = documentType(for: format) else { throw EpisodeNotes.LoadError.unsupported(file) }
         var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: type]
         if type == .html { options[.characterEncoding] = String.Encoding.utf8.rawValue }
         guard let s = try? NSAttributedString(data: data, options: options, documentAttributes: nil) else {
-            throw EpisodeNotes.LoadError.unreadable(name)
+            throw EpisodeNotes.LoadError.unreadable(file)
         }
         return blocks(from: s)
     }

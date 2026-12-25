@@ -41,14 +41,14 @@ final class PencilDoubleTapView: UIView, UIPencilInteractionDelegate {
     }
 }
 
-/// The row pan begins only for a clearly horizontal drag the editor can judge. For other drags
-/// the recognizer fails before it begins, leaving the touch to the list's scroll view.
+/// The row pan begins only for a drag more across than up or down that the editor can judge.
+/// For other drags the recognizer fails before it begins, leaving the touch to the list's scroll view.
 struct EditRowSwipePan: UIGestureRecognizerRepresentable {
     let canBegin: @MainActor () -> Bool
     /// The translation while the row follows the finger.
     let changed: @MainActor (CGSize) -> Void
-    /// The final translation. `released` is false when the pan was interrupted.
-    let ended: @MainActor (CGSize, _ released: Bool) -> Void
+    /// The final translation and the velocity at release. `released` is false when the pan was interrupted.
+    let ended: @MainActor (CGSize, _ velocity: CGSize, _ released: Bool) -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var canBegin: @MainActor () -> Bool = { false }
@@ -78,13 +78,17 @@ struct EditRowSwipePan: UIGestureRecognizerRepresentable {
         context.coordinator.canBegin = canBegin
     }
 
-    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
-        let offset = pan.translation(in: pan.view)
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) { report(pan) }
+
+    /// Passes the pan's current state to the row.
+    func report(_ pan: UIPanGestureRecognizer) {
+        let offset = pan.translation(in: pan.view), speed = pan.velocity(in: pan.view)
         let translation = CGSize(width: offset.x, height: offset.y)
+        let velocity = CGSize(width: speed.x, height: speed.y)
         switch pan.state {
         case .began, .changed: changed(translation)
-        case .ended: ended(translation, true)
-        case .cancelled, .failed: ended(translation, false)
+        case .ended: ended(translation, velocity, true)
+        case .cancelled, .failed: ended(translation, velocity, false)
         default: break
         }
     }

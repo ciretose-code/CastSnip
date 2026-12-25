@@ -142,6 +142,46 @@ struct FlaggedWordsEditorTests {
         #expect(flags(model).first { $0.id == first.id }?.decision == .rejected)
     }
 
+    @Test func automaticFlaggingKeepsDecisionsForARemovedTerm() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let removed = FlaggedTerm(term: "Zorblax"), retained = FlaggedTerm(term: "Quib")
+        let model = try await loadedModel(dir, terms: [removed, retained])
+        let t = Transcript(engine: "test", locale: "en-US", tracks: [
+            words("Zorblax", from: 1) + words("Zorblax", from: 3) + words("Zorblax", from: 5) + words("Quib", from: 7), []
+        ])
+        let initial = try #require(model.plan)
+        let seeded = initial.applyingFlaggedWords(transcript: t, terms: model.flaggedWords.activeTerms)
+        model.editsChanged(seeded, actionName: "Find Flagged Words")
+        let found = flags(model)
+        try #require(found.count == 4)
+        let acceptedID = found[0].id, rejectedID = found[1].id, undecidedID = found[2].id, retainedID = found[3].id
+        model.judge(acceptedID, isFiller: true)
+        model.judge(rejectedID, isFiller: false)
+        model.judge(retainedID, isFiller: false)
+        let before = try #require(model.plan)
+        let accepted = try #require(before.edits.first { $0.id == acceptedID })
+        let rejected = try #require(before.edits.first { $0.id == rejectedID })
+        let stillMatches = try #require(before.edits.first { $0.id == retainedID })
+        try #require(accepted.decision == .accepted && accepted.isEnabled && accepted.scope == .track(0))
+        try #require(rejected.decision == .rejected && !rejected.isEnabled)
+        try #require(found[2].decision == nil && stillMatches.decision == .rejected)
+        try #require(before.mutes.contains { $0.kind == ReviewEdit.Kind.flaggedWord.rawValue })
+
+        model.flaggedWords.remove(removed.id)
+        try #require(model.flaggedWords.activeTerms.map { $0.term } == [retained.term])
+        model.useTranscriptForTesting(t)
+        let after = try #require(model.plan)
+        #expect(flags(model) == [accepted, rejected, stillMatches])
+        #expect(!after.edits.contains { $0.id == undecidedID })
+        #expect(after.hasSamePlayback(as: before))
+
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        #expect(flags(model) == [stillMatches])
+        #expect(model.plan?.mutes == initial.mutes)
+    }
+
     @Test func findStatusesCountCoveredFlagsAsDetections() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

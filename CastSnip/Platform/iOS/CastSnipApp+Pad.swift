@@ -5,7 +5,7 @@
 //  The iPad side of the app shell: files arrive by Open in… / Share / the Files picker and
 //  are copied into the Imported list; Save, Encode and Export Chapter Clips write into
 //  Documents/Exports and offer the share sheet; work is saved when the app goes to the
-//  background, and the last episode reopens after the system ends the app.
+//  background, and the open multitrack edit or last episode reopens after the app ends.
 //
 
 #if os(iOS)
@@ -27,7 +27,7 @@ final class PadAppState {
     var aircheckExport: AircheckExporter.FolderExport?
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
-    /// Restoring the last episode at launch waits for (and yields to) an incoming file.
+    /// Restoring the session at launch waits for (and yields to) an incoming file.
     let restoreGate = LaunchRestoreGate()
     /// A leave-dialog Save waiting on an encode.
     let saveByEncoding = SaveByEncoding()
@@ -175,9 +175,21 @@ extension CastSnipApp {
         return Self.isOwnFile(url) && podcastAudioFile.canSaveInPlace(to: url)
     }
 
-    /// After the system ended the app: reopen the last episode.
+    /// The end of the launch grace period: go back to what was open, unless the launch opened
+    /// something else. In that case the recorded edit is no longer the last thing open.
+    func restoreAfterLaunch() {
+        let somethingOpen = fileURL != nil || podcastAudioFile.podcast.url != nil || workspace.multitrack != nil
+        if pad.restoreGate.shouldRestore(somethingOpen: somethingOpen) {
+            restoreSession()
+        } else if workspace.multitrack == nil {
+            SessionRestore.saveMultitrack(nil, defaults: workspace.defaults)
+        }
+    }
+
+    /// Reopens the multitrack edit that was open, otherwise the last episode.
     func restoreSession() {
-        padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil)
+        guard !workspace.reopenLastEdit() else { return }
+        padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil, defaults: workspace.defaults)
     }
 
     /// Keeps a draft when the episode's edits can't be written into the audio file. The draft is
