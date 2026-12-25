@@ -56,6 +56,133 @@ private func transcript(_ sentences: [(Double, String)], duration: Double = 600)
         #expect(picked.map { u[$0].start } == [105])
     }
 
+    /// What `select` picks and `suggest` returns when only the unit starting at `peak` scores above the threshold.
+    func run(_ sentences: [(Double, String)], peak: Double, lookback: Double = 0) -> (picked: [Double], suggested: [ChapterSuggestion]) {
+        let units = ChapterUnits.make(transcript(sentences))
+        var m = model(separation: 90, lookback: lookback)
+        m.weights[0] = 1   // the score follows the first dense value alone
+        let dense = units.map { u -> [Float] in
+            var row = [Float](repeating: 0, count: ChapterFeatures.denseCount)
+            row[0] = u.start == peak ? 3 : -3
+            return row
+        }
+        let f = ChapterFeatures(audioSHA256: "abc", duration: 600, hashBuckets: 8, units: units, dense: dense,
+                                sparse: units.map { _ in [Int: Float]() })
+        let s = ChapterSuggester(model: m)
+        return (s.select(units: units, scores: m.scores(f)).map { units[$0].start }, s.suggest(f))
+    }
+
+    @Test func startMovesToTheBeginningOfItsOwnSentence() {
+        func talk(before: String = "That was the last of the mail.", head: String = "so moving from follow-up",
+                  peak: String = "to topic the city is putting beehives on its roofs.") -> [(Double, String)] {
+            [(60, before), (100, head), (104.9, peak), (110, "They start with three buildings in the spring.")]
+        }
+        // the pause splits the sentence, and a longer lookback still picks its second half
+        #expect(run(talk(), peak: 104.9).picked == [104.9])
+        #expect(run(talk(), peak: 104.9, lookback: 45).picked == [104.9])
+        let moved = run(talk(), peak: 104.9).suggested
+        #expect(moved.map { $0.time } == [100])
+        #expect(moved.allSatisfy { $0.score > 0.9 })   // the peak's score, not the opening's
+
+        // already the start of a sentence, or no clear start to move to
+        for stays in [talk(head: "so moving from follow-up."),
+                      talk(peak: "The city is putting beehives on its roofs."),
+                      talk(peak: "so the city is putting beehives on its roofs."),
+                      talk(before: "that was the last of the mail"),
+                      talk(head: "and that's my topic for this week")] {
+            let r = run(stays, peak: 104.9)
+            #expect(r.picked == [104.9])
+            #expect(r.suggested.map { $0.time } == [104.9])
+        }
+    }
+
+    @Test func startMovesToTheSentenceAfterASignOff() {
+        func talk(signOff: String = "Anyway.", middle: String = "Volunteers will look after them.", at time: Double = 127,
+                  peak: String = "The council tried this once before and the hives were stolen.") -> [(Double, String)] {
+            [(60, "The weather stayed dry all week."), (95, signOff), (96, "All right."),
+             (97.3, "The city is putting beehives on its library roofs."), (103, "They start with three buildings in the spring."),
+             (115, middle), (time, peak)]
+        }
+        #expect(run(talk(), peak: 127).picked == [127])
+        #expect(run(talk(), peak: 127, lookback: 45).picked == [127])
+        #expect(run(talk(), peak: 127).suggested.map { $0.time } == [97.3])
+
+        // topic announcements, "All right." alone, intervening closing remarks, and the lookback limit
+        for (stays, peak) in [(talk(peak: "My topic is the council and its stolen hives."), 127.0),
+                              (talk(middle: "My topic is the council and its stolen hives."), 127),
+                              (talk(signOff: "Good."), 127),
+                              (talk(middle: "And that's my story for the week."), 127),
+                              (talk(at: 150), 150)] {
+            let r = run(stays, peak: peak)
+            #expect(r.picked == [peak])
+            #expect(r.suggested.map { $0.time } == [peak])
+        }
+    }
+
+    @Test func sentenceRecoveryRespectsTwoWordOpeners() {
+        for opener in ["how about we jump into the next topic?", "my topic is the new rail line.",
+                       "my something fun is the new rail line.", "my fun fact is about the new rail line.",
+                       "my story is about the new rail line.", "my article is about the new rail line."] {
+            let talk: [(Double, String)] = [(60, "The weather stayed dry all week."),
+                                            (98.5, "That wraps up the weather"), (100, opener)]
+            let units = ChapterUnits.make(transcript(talk))
+            #expect(units.map { $0.start } == [60, 98.5, 100])
+            let r = run(talk, peak: 100)
+            #expect(r.picked == [100])
+            #expect(r.suggested.map { $0.time } == [100])
+        }
+    }
+
+    @Test func movingOnBeginsASentenceAfterAMissingFullStop() {
+        let r = run([(90, "The forecast looks good."), (95, "That wraps up the weather"), (100, "moving on to the new rail line.")], peak: 100)
+        #expect(r.picked == [100])
+        #expect(r.suggested.map { $0.time } == [100])
+    }
+
+    @Test func signOffRecoveryKeepsTheShortSubjectOfAnOpeningSentence() throws {
+        let talk: [(Double, String)] = [(60, "The weather stayed dry all week."), (95, "Anyway."), (96, "All right."),
+                                        (97.3, "The city"), (101, "is putting beehives on its library roofs."),
+                                        (127, "The council tried this once before and the hives were stolen.")]
+        let units = ChapterUnits.make(transcript(talk))
+        try #require(units.map { $0.start } == [60, 95, 96, 97.3, 101, 127])
+        #expect(!ChapterFeatures.eligible(units[3]))
+        #expect(ChapterFeatures.eligible(units[4]))
+        let r = run(talk, peak: 127)
+        #expect(r.picked == [127])
+        #expect(r.suggested.map { $0.time } == [97.3])
+
+        // A short sentence that ends before the opening is still skipped.
+        var separate = talk
+        separate[3].1 = "Yes, indeed."
+        let s = run(separate, peak: 127)
+        #expect(s.picked == [127])
+        #expect(s.suggested.map { $0.time } == [101])
+    }
+
+    @Test func sentenceRecoveryStopsAfterAnUnpunctuatedSignOff() {
+        let ending: [(Double, String)] = [(60, "That finishes the mail.")]
+        for signOff in [[(95.0, "Anyway, all right")], [(95.0, "Anyway"), (97.0, "all right")]] {
+            let talk = ending + signOff + [(100, "are we ready for the next topic?")]
+            let units = ChapterUnits.make(transcript(talk))
+            #expect(units.map { $0.start } == [60] + signOff.map { $0.0 } + [100])
+            let r = run(talk, peak: 100)
+            #expect(r.picked == [100])
+            #expect(r.suggested.map { $0.time } == [100])
+        }
+    }
+
+    @Test func signOffRecoveryRespectsSoMovingOn() {
+        let talk: [(Double, String)] = [(60, "The weather stayed dry all week."), (95, "Anyway."), (96, "All right."),
+                                        (98, "Thanks for supporting the show."), (110, "So moving on to the new rail line.")]
+        let r = run(talk, peak: 110)
+        #expect(r.picked == [110])
+        #expect(r.suggested.map { $0.time } == [110])
+
+        let later = run(talk + [(127, "The council voted to approve the construction.")], peak: 127)
+        #expect(later.picked == [127])
+        #expect(later.suggested.map { $0.time } == [127])
+    }
+
     @Test func closingRemarksAreNotStarts() {
         let u = [ChapterUnit(start: 100, end: 103, text: "And that's my topic for this week folks")]
         #expect(ChapterSuggester(model: model()).select(units: u, scores: [0.99]).isEmpty)

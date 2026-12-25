@@ -22,6 +22,9 @@ public struct ChapterSuggester: Sendable {
     static let closing = try! NSRegularExpression(pattern:
         #"(?:that's|that was|that is|there's|there is) my (?:something )?(?:fun|topic|story|article|first one|second one)"#)
     static let saving = try! NSRegularExpression(pattern: #"(?:wait|save).{0,30}(?:fun|topic)|looking forward.{0,30}(?:fun|topic)"#)
+    /// The whole of one or two units that end a topic: "Anyway. All right."
+    static let signOff = try! NSRegularExpression(pattern: #"^(?:(?:so|but|and) )?anyway (?:all right|alright|okay|ok)$"#)
+    static let soMovingOn = try! NSRegularExpression(pattern: #"^so moving on\b"#)
 
     /// Suggest chapter starts (excluding the implicit intro at 0) with provisional titles.
     public func suggest(_ transcript: ChapterTranscript) throws -> [ChapterSuggestion] {
@@ -34,7 +37,8 @@ public struct ChapterSuggester: Sendable {
         let chosen = select(units: features.units, scores: scores)
         let titler = ChapterTitler(units: features.units)
         return chosen.map { i in
-            ChapterSuggestion(time: features.units[i].start, score: scores[i], title: titler.title(at: i))
+            let start = opening(of: i, in: features.units)
+            return ChapterSuggestion(time: features.units[start].start, score: scores[i], title: titler.title(at: start))
         }
     }
 
@@ -60,6 +64,88 @@ public struct ChapterSuggester: Sendable {
             if chosen.allSatisfy({ abs(units[anchor].start - units[$0].start) >= model.separation }) { chosen.append(anchor) }
         }
         return chosen.sorted { units[$0].start < units[$1].start }
+    }
+
+    /// The unit a chosen peak's chapter starts at: the beginning of the peak's own sentence, or the
+    /// first sentence after a sign-off when nothing from there to the peak announces a topic. Reaches
+    /// back at most half of `separation`, so a start never passes the chapter before it.
+    func opening(of peak: Int, in units: [ChapterUnit]) -> Int {
+        let earliest = max(model.minStart, units[peak].start - model.separation / 2)
+        let sentence = Self.sentenceStart(of: peak, in: units, earliest: earliest)
+        guard !units[sentence...peak].contains(where: Self.announcesTopic) else { return sentence }
+        var k = sentence
+        while k > 0, units[k].start >= earliest, !Self.isRemark(units[k]), !Self.announcesTopic(units[k]) {
+            if Self.followsSignOff(at: k, in: units) {
+                return Self.firstEligibleSentence(from: k, through: sentence, in: units)
+            }
+            k -= 1
+        }
+        return sentence
+    }
+
+    /// Evaluate whole sentences after a sign-off, retaining a short opening fragment when its
+    /// continuation makes the sentence eligible.
+    static func firstEligibleSentence(from start: Int, through last: Int, in units: [ChapterUnit]) -> Int {
+        var k = start
+        while k < last {
+            var end = k
+            while end < last, !followsSentenceBoundary(at: end + 1, in: units), !isSentenceOpener(units[end + 1]) {
+                end += 1
+            }
+            let text = units[k...end].map(\.text).joined(separator: " ")
+            let sentence = ChapterUnit(start: units[k].start, end: units[end].end, text: text)
+            if ChapterFeatures.eligible(sentence) { return k }
+            k = end + 1
+        }
+        return last
+    }
+
+    /// The unit that begins the sentence `peak` continues (units also split at pauses and at a word
+    /// limit), or `peak` when the transcript doesn't show one.
+    static func sentenceStart(of peak: Int, in units: [ChapterUnit], earliest: Double) -> Int {
+        var k = peak
+        while k > 0, units[k].start >= earliest, !isRemark(units[k]) {
+            if followsSentenceBoundary(at: k, in: units) { return k }
+            // A capital or a discourse opener can begin a sentence after a missing full stop.
+            if isSentenceOpener(units[k]) { return peak }
+            k -= 1
+        }
+        return peak
+    }
+
+    static func followsSentenceBoundary(at index: Int, in units: [ChapterUnit]) -> Bool {
+        if let c = units[index - 1].text.last, ".!?".contains(c) { return true }
+        return followsSignOff(at: index, in: units)
+    }
+
+    static func followsSignOff(at index: Int, in units: [ChapterUnit]) -> Bool {
+        let last = units[index - 1].tokens
+        let lastTwo = index > 1 ? units[index - 2].tokens + last : last
+        return [last, lastTwo].contains { ChapterFeatures.matches(signOff, $0.joined(separator: " ")) }
+    }
+
+    static func isSentenceOpener(_ u: ChapterUnit) -> Bool {
+        let first = u.tokens.first ?? ""
+        let second = u.tokens.dropFirst().first ?? ""
+        // Include the two-word discourse openers used by the unit splitter.
+        return u.text.first(where: \.isLetter)?.isUppercase == true
+            || ChapterUnits.clauseStarts.contains(first)
+            || (first == "how" && second == "about")
+            || (first == "moving" && second == "on")
+            || (first == "my" && ["something", "fun", "topic", "story", "article"].contains(second))
+    }
+
+    /// A remark that closes a topic or puts one off: never a start.
+    static func isRemark(_ u: ChapterUnit) -> Bool {
+        let text = u.tokens.joined(separator: " ")
+        return ChapterFeatures.matches(closing, text) || ChapterFeatures.matches(saving, text)
+    }
+
+    /// Follow-up, "something fun", "what have you got", "my topic", "moving on" and the like.
+    static func announcesTopic(_ u: ChapterUnit) -> Bool {
+        let text = u.tokens.joined(separator: " ")
+        return (ChapterFeatures.cueRegex.prefix(4) + [ChapterFeatures.cueRegex[7], Self.soMovingOn, ChapterFeatures.jumpIn, ChapterFeatures.topicWord])
+            .contains { ChapterFeatures.matches($0, text) }
     }
 }
 
