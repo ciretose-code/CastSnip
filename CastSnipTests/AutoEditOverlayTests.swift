@@ -174,6 +174,37 @@ struct AutoEditOverlayTests {
         #expect(model.autoEditRun == nil)
     }
 
+    @Test func autoEditIgnoresTheSelection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-selection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = FlaggedWordsStore(url: dir.appendingPathComponent("FlaggedWords.json"),
+                                      defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let model = try await loaded(dir, flaggedWordsStore: store)
+        store.terms = [FlaggedTerm(term: "Zorblax")]
+        let t = Transcript(engine: "test", locale: "en-US",
+                           tracks: [[TranscriptWord(text: " Zorblax", start: 10, end: 10.3)], []])
+        // Flagged Words runs by itself once. Use that up so only Auto Edit can add the flag.
+        model.useTranscriptForTesting(t)
+        try #require(model.plan?.edits.contains { $0.kind == .flaggedWord } == true)
+        model.clearFlaggedWords()
+        let before = try #require(model.plan)
+        try #require(before.edits.isEmpty)
+        let expected = before.applyingFlaggedWords(transcript: t, terms: store.terms).edits
+        try #require(expected.count == 1)
+        model.rangeSelection = .init(track: nil, start: 0, end: 1)
+        let scope = try #require(model.passScope)
+        try #require(!scope.contains(expected[0]))
+
+        model.autoEditAll(fillerModelURL: nil)
+        let report = try await finishedReport(model)
+        #expect(report.silenceCount > 0)
+        #expect(report.pausesTightened > 0)
+        let flags = model.plan?.edits.filter { $0.kind == .flaggedWord } ?? []
+        #expect(flags.map { $0.startFrame } == expected.map { $0.startFrame })
+        #expect(report.findToReview == 1)
+    }
+
     @Test func startingAutoEditClosesTheShortcutsCard() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-shortcuts-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -229,7 +260,7 @@ struct AutoEditOverlayTests {
         #expect(report.totalStat.hasSuffix("· 0 to review"), "the restart covers it, so nothing waits")
     }
 
-    private func loaded(_ dir: URL) async throws -> MultitrackEditorModel {
+    private func loaded(_ dir: URL, flaggedWordsStore: FlaggedWordsStore? = nil) async throws -> MultitrackEditorModel {
         let rate = 8000.0
         var tone = (0..<Int(rate * 16)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         for i in Int(4 * rate)..<Int(8 * rate) { tone[i] = 0 }
@@ -242,6 +273,7 @@ struct AutoEditOverlayTests {
         model.transcribesInBackground = false
         model.playsAudio = false
         model.matchesTopicsAutomatically = false
+        model.flaggedWordsStore = flaggedWordsStore
         model.importTracks([a, b], restore: false)
         for _ in 0..<400 where model.status != .ready {
             if case .failed(let message) = model.status { Issue.record("import failed: \(message)"); break }

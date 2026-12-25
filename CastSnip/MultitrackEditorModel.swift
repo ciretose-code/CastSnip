@@ -222,6 +222,8 @@ final class MultitrackEditorModel {
     private(set) var reviewSaveError: String?
     /// e.g. "Auto Edit took 14.2 s" (shown in the footer)
     var lastAction: String?
+    /// What the last scoped pass reported. The footer shows it until the selection or the plan changes.
+    private var scopedResult: (scope: PassScope, message: String)?
     /// The Auto Edit card. Nil once it is dismissed, and while any other pass runs.
     private(set) var autoEditRun: AutoEditRun? {
         didSet { if autoEditRun != nil { showsShortcuts = false } }   // one overlay at a time
@@ -270,6 +272,8 @@ final class MultitrackEditorModel {
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
     /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
     @ObservationIgnored private var autoFlagged = false
+    /// A scoped pass defers whole-episode automatic flagging until a whole-episode pass runs.
+    @ObservationIgnored private var defersAutomaticFlagging = false
     /// Shown quietly in the footer while the background transcription runs.
     var backgroundTranscribing = false
 
@@ -773,13 +777,15 @@ final class MultitrackEditorModel {
 
     var selectedEdit: ReviewEdit? { plan?.edits.first { $0.id == selectedEditID } }
 
-    /// The footer names only what the pointer is doing: a drag, then the type of the edit it lands on.
+    /// The footer names what the pointer is doing (a drag, then the type of the edit it lands on),
+    /// or what a pass found in the selection.
     var pointerCaption: String? {
         if let ghost = moveGhost {
             // A drag past the start lands at 0, so the length shrinks with it.
             let shift = max(0, -min(ghost.start, ghost.end))
             return Self.selectionCaption(from: ghost.start + shift, to: ghost.end + shift, verb: "moving")
         }
+        if let scopedResult, scopedResult.scope == passScope { return scopedResult.message }
         if let sel = rangeSelection {
             let start = displayTime(min(sel.start, sel.end))
             let end = displayTime(max(sel.start, sel.end))
@@ -868,6 +874,7 @@ final class MultitrackEditorModel {
         reviewSaveError = nil
         plan = nil
         selectedEditID = nil
+        rangeSelection = nil
         sectionMarkStart = nil
         selectedSilence = nil
         selectedAudible = nil
@@ -882,6 +889,7 @@ final class MultitrackEditorModel {
         transcriptTask = nil
         backgroundTranscribing = false
         autoFlagged = false
+        defersAutomaticFlagging = false
         selectedChapterID = nil
         notes = nil
         notesError = nil
@@ -967,6 +975,7 @@ final class MultitrackEditorModel {
             }
             if let actionName { undoManager?.setActionName(actionName) }
         }
+        scopedResult = nil
         plan = new
         player?.update(new)
         scheduleReviewSave()
@@ -989,6 +998,7 @@ final class MultitrackEditorModel {
         let currentSnapshot = self.lastTighten
         self.tightenActive = tightenActive
         self.lastTighten = lastTighten
+        scopedResult = nil
         plan = old
         player?.update(old)
         scheduleReviewSave()
@@ -1019,10 +1029,36 @@ final class MultitrackEditorModel {
 
     // MARK: Passes
 
+    /// What a detection pass may change: the selected range and track. Nil without a selection.
+    var passScope: PassScope? {
+        guard let sel = rangeSelection else { return nil }
+        let start = frame(sel.start)
+        return PassScope(frames: start..<max(start, frame(sel.end)), track: sel.track)
+    }
+
+    /// The menu item and undo step of a detection pass. `whole` is the menu's wording without a selection.
+    func passTitle(_ name: String, whole: String? = nil) -> String {
+        passScope == nil ? (whole ?? name) : "\(name) in Selection"
+    }
+
+    /// Ends "found" in a pass's message when it covered only the selection.
+    static func place(_ scope: PassScope?) -> String { scope == nil ? "" : " in selection" }
+
     func run(_ label: String, actionName: String, autoEdit start: AutoEditRun.Start? = nil,
              chapterFind: Bool = false,
+             scope: PassScope? = nil,
              _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
              after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
+        runReportingDetections(label, actionName: actionName, autoEdit: start, chapterFind: chapterFind, scope: scope) { session, plan in
+            (try await work(session, plan), [])
+        } after: { model, _ in after(model) }
+    }
+
+    /// Runs a pass with its original proposals available for reporting after the scoped merge.
+    func runReportingDetections(_ label: String, actionName: String, autoEdit start: AutoEditRun.Start? = nil,
+                                chapterFind: Bool = false, scope: PassScope? = nil,
+                                _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> (EditPlan, [ReviewEdit]),
+                                after: @escaping @MainActor (MultitrackEditorModel, [ReviewEdit]) -> Void) {
         // A results card is still up. Another pass would replace the plan under it.
         guard autoEditRun == nil, chapterFindRun == nil else { return }
         guard let session, var plan else { return }
@@ -1040,21 +1076,22 @@ final class MultitrackEditorModel {
             chapterFindRun = ChapterFindRun(phase: .working(label))
         }
         let input = plan
-        runPass(label, actionName: actionName, work: { try await work(session, input) }, apply: { current, result in
+        runPass(label, actionName: actionName, scope: scope, work: { try await work(session, input) }, apply: { current, result in
             // Gain undo and redo can change the offsets while the pass runs.
-            var result = result
+            var result = result.0
             result.trackOffsetDB = current.trackOffsetDB
             result.adoptShift(from: current)
             return result
-        }, after: { model, _ in after(model) })
+        }, after: { model, result in after(model, result.1) })
     }
 
     private func runPass<Result: Sendable>(
-        _ label: String, actionName: String,
+        _ label: String, actionName: String, scope: PassScope? = nil,
         work: @escaping @Sendable () async throws -> Result,
         apply: @escaping @MainActor (EditPlan, Result) -> EditPlan,
         after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
     ) {
+        defersAutomaticFlagging = scope != nil
         status = .busy(label)
         passRunning = true
         restoredDuringPass = false
@@ -1066,23 +1103,27 @@ final class MultitrackEditorModel {
                 await MainActor.run {
                     // The job ends after the result, `after` or the Undo cleanup has run.
                     defer { if let job { self.backgroundWork.end(job) } }
-                    if self.dropPassForUndo(actionName) { return }
+                    if self.dropPassForUndo(actionName, scope: scope) { return }
                     if let current = self.plan {
                         // Remove Silence, fillers and the rest: mutes now over a muted track become cuts.
                         var next = apply(current, result)
-                        if next.promotingMutesOverMutedTracks() { next.updateSegments() }
+                        if let scope {
+                            next = current.merging(next, in: scope)
+                        } else if next.promotingMutesOverMutedTracks() { next.updateSegments() }
                         self.setPlan(next, actionName: actionName)
                     }
                     self.status = .ready
                     self.lastAction = String(format: "%@ took %.1f s", actionName, Date().timeIntervalSince(started))
                     // Flag words before `after` snapshots the plan for the Auto Edit card.
-                    self.autoFlagIfNeeded()
+                    // It covers the whole episode, so it does not follow a pass limited to the selection.
+                    if scope == nil { self.autoFlagIfNeeded() }
                     after(self, result)
+                    if let scope, let message = self.lastAction { self.scopedResult = (scope, message) }
                 }
             } catch {
                 await MainActor.run {
                     defer { if let job { self.backgroundWork.end(job, success: false) } }
-                    if self.dropPassForUndo(actionName) { return }
+                    if self.dropPassForUndo(actionName, scope: scope) { return }
                     let message = "\(error)"
                     self.status = .failed(message)
                     if var run = self.autoEditRun {
@@ -1100,7 +1141,7 @@ final class MultitrackEditorModel {
 
     /// The pass is over. If the editor undid or redid while it ran, the Undo stands and the pass is
     /// dropped, whether it finished or failed. Returns true when it was dropped.
-    private func dropPassForUndo(_ actionName: String) -> Bool {
+    private func dropPassForUndo(_ actionName: String, scope: PassScope?) -> Bool {
         passRunning = false
         if isClosed { return true }   // drop the result if the edit closed during the pass
         guard restoredDuringPass else { return false }
@@ -1111,7 +1152,7 @@ final class MultitrackEditorModel {
         autoEditStarted = nil
         chapterFindRun = nil
         chapterFindStarted = nil
-        autoFlagIfNeeded()
+        if scope == nil { autoFlagIfNeeded() }
         return true
     }
 
@@ -1196,12 +1237,13 @@ final class MultitrackEditorModel {
             status = .failed("Install a filler model in Settings → Auto Edit.")
             return
         }
-        run("Finding fillers…", actionName: "Remove Fillers") { session, plan in
+        let scope = passScope
+        run("Finding fillers…", actionName: passTitle("Remove Fillers"), scope: scope) { session, plan in
             let model = try FillerModel(bundle: modelURL)
-            return try session.detectFillers(plan, model: model)
+            return try session.detectFillers(plan, model: model, forScopedMerge: scope != nil)
         } after: { model in
             model.kindFilter.insert(.filler)
-            model.selectFirstVisibleEditIfNeeded(kinds: [.filler])
+            model.selectFirstVisibleEditIfNeeded(kinds: [.filler], in: scope)
         }
     }
 
@@ -1398,7 +1440,9 @@ final class MultitrackEditorModel {
     var findCount: Int {
         guard let plan else { return 0 }
         let transcriptKinds: [ReviewEdit.Kind] = [.falseStart, .repeatPhrase, .flaggedWord]
-        return plan.edits.filter { transcriptKinds.contains($0.kind) && $0.proposal != nil }.count + contentCount
+        return plan.edits.filter {
+            (transcriptKinds.contains($0.kind) && $0.proposal != nil) || $0.isDetectedContent
+        }.count
     }
 
     // MARK: False starts and repeats
@@ -1409,15 +1453,18 @@ final class MultitrackEditorModel {
     /// Re-running replaces only that kind's suggestions; confident repeats start applied.
     func detectRestarts(_ kind: ReviewEdit.Kind) {
         guard let plan, kind == .falseStart || kind == .repeatPhrase else { return }
+        let scope = passScope
         let label = transcriptLabel("Finding \(kind.plural.lowercased())…", sources: plan.sources)
-        run(label, actionName: kind == .falseStart ? "Find False Starts" : "Find Repeats") { session, plan in
+        runReportingDetections(label, actionName: passTitle(kind == .falseStart ? "Find False Starts" : "Find Repeats"), scope: scope) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            return session.detectRestarts(plan, transcript: t, kinds: [kind])
-        } after: { model in
+            var fresh: [ReviewEdit] = []
+            let result = session.detectRestarts(plan, transcript: t, kinds: [kind]) { fresh = $0 }
+            return (result, fresh)
+        } after: { model, fresh in
             model.kindFilter.insert(kind)
-            let found = model.plan?.edits.filter { $0.kind == kind && $0.proposal != nil } ?? []
-            if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found" }
-            model.selectFirstVisibleEditIfNeeded(kinds: [kind])
+            let found = model.detections(in: scope, matching: fresh) { $0.kind == kind && $0.proposal != nil }
+            if found.isEmpty { model.lastAction = "No \(kind.plural.lowercased()) found\(Self.place(scope))" }
+            model.selectFirstVisibleEditIfNeeded(kinds: [kind], in: scope)
         }
     }
 
@@ -1426,19 +1473,22 @@ final class MultitrackEditorModel {
     /// are skipped quietly when nothing is switched on for them, so the rest still run.
     func detectAllFindPasses() {
         guard let plan else { return }
+        let scope = passScope
         let content = contentPass.anythingOn ? contentPass.options : nil
         let flagging = flaggedWords.hasAnything ? (terms: flaggedWords.activeTerms, swears: flaggedWords.flagsSwearWords) : nil
         let label = transcriptLabel("Finding false starts, repeats and more…", sources: plan.sources)
-        run(label, actionName: "Find All") { session, plan in
+        runReportingDetections(label, actionName: passTitle("Find All"), scope: scope) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            return Self.findAll(session: session, plan, transcript: t, content: content, flagging: flagging)
-        } after: { model in
+            var fresh: [ReviewEdit] = []
+            let result = Self.findAll(session: session, plan, transcript: t, content: content, flagging: flagging) { fresh += $0 }
+            return (result, fresh)
+        } after: { model, fresh in
             model.kindFilter.formUnion([.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds))
             if flagging != nil { model.kindFilter.insert(.flaggedWord) }
-            let found = model.findCount
-            model.lastAction = found == 0 ? "Nothing found" : "\(found) found"
+            let found = scope.map { model.plan?.matchingDetections(fresh, in: $0).count ?? 0 } ?? model.findCount
+            model.lastAction = (found == 0 ? "Nothing found" : "\(found) found") + Self.place(scope)
             model.selectFirstVisibleEditIfNeeded(kinds: [.falseStart, .repeatPhrase] + (content == nil ? [] : Self.contentKinds)
-                                                 + (flagging == nil ? [] : [.flaggedWord]))
+                                                 + (flagging == nil ? [] : [.flaggedWord]), in: scope)
         }
     }
 
@@ -1446,10 +1496,13 @@ final class MultitrackEditorModel {
     /// Every suggestion starts off; Auto Edit switches on the clear repeats afterwards. Runs off the main actor.
     nonisolated private static func findAll(session: AutoEditSession, _ plan: EditPlan, transcript t: Transcript,
                                             content: ContentPassOptions?,
-                                            flagging: (terms: [FlaggedTerm], swears: Bool)?) -> EditPlan {
-        var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase])
-        if let content { p = session.detectContent(p, transcript: t, options: content) }
-        if let flagging { p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears) }
+                                            flagging: (terms: [FlaggedTerm], swears: Bool)?,
+                                            reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
+        var p = session.detectRestarts(plan, transcript: t, kinds: [.falseStart, .repeatPhrase], reporting: reporting)
+        if let content { p = session.detectContent(p, transcript: t, options: content, reporting: reporting) }
+        if let flagging {
+            p = p.applyingFlaggedWords(transcript: t, terms: flagging.terms, swearWords: flagging.swears, reporting: reporting)
+        }
         p.linkContentEdits()   // flags added last can sit inside a content edit found earlier
         return p
     }
@@ -1471,22 +1524,27 @@ final class MultitrackEditorModel {
     /// Running again refreshes the pass's undecided Pop edits.
     /// The message gives the clicks this run found and how many it newly muted.
     func detectClicks() {
-        guard autoEditRun == nil, chapterFindRun == nil, !isBusy, let session, plan != nil else { return }
-        runPass("Finding clicks…", actionName: "Find Clicks", work: { session.clickProposals() }) { current, proposals in
+        guard autoEditRun == nil, chapterFindRun == nil, !isBusy, let session, let plan else { return }
+        let scope = passScope
+        runPass("Finding clicks…", actionName: passTitle("Find Clicks"), scope: scope, work: {
+            // Without a selection the proposals keep their positions in each file.
+            scope == nil ? session.clickProposals() : session.clickProposals(on: plan)
+        }) { current, proposals in
             current.applyingClicks(proposals)
         } after: { model, proposals in
             model.kindFilter.insert(.pop)
-            model.lastAction = proposals.isEmpty ? "No clicks found" : model.clickCounts(proposals)
-            model.selectFirstVisibleEditIfNeeded(kinds: [.pop])
+            let found = proposals.filter { scope?.contains($0) ?? true }
+            model.lastAction = found.isEmpty ? "No clicks found\(Self.place(scope))" : model.clickCounts(found, in: scope)
+            model.selectFirstVisibleEditIfNeeded(kinds: [.pop], in: scope)
         }
     }
 
     /// How many clicks a run found, and how many of them it added as new mutes. A click
     /// already listed, skipped or deleted counts as found but not as newly muted.
-    private func clickCounts(_ proposals: [ReviewEdit]) -> String {
+    private func clickCounts(_ proposals: [ReviewEdit], in scope: PassScope?) -> String {
         let added = Set(proposals.map(\.id))
         let muted = plan?.edits.filter { added.contains($0.id) && $0.isEnabled }.count ?? 0
-        return "\(proposals.count) click\(proposals.count == 1 ? "" : "s") found, \(muted) newly muted"
+        return "\(proposals.count) click\(proposals.count == 1 ? "" : "s") found\(Self.place(scope)), \(muted) newly muted"
     }
 
     /// Clear the click pass's edits still listed as Pops.
@@ -1508,13 +1566,16 @@ final class MultitrackEditorModel {
             status = .failed("Add words to flag (or turn on common swear words) in Settings → Auto Edit → Flagged Words.")
             return
         }
+        let scope = passScope
         let label = transcriptLabel("Finding flagged words…", sources: plan.sources)
-        run(label, actionName: "Find Flagged Words") { session, plan in
+        runReportingDetections(label, actionName: passTitle("Find Flagged Words"), scope: scope) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            return plan.applyingFlaggedWords(transcript: t, terms: terms, swearWords: swears)
-        } after: { model in
+            var fresh: [ReviewEdit] = []
+            let result = plan.applyingFlaggedWords(transcript: t, terms: terms, swearWords: swears) { fresh = $0 }
+            return (result, fresh)
+        } after: { model, fresh in
             model.autoFlagged = true
-            model.afterFlagging(announceNone: true)
+            model.afterFlagging(announceNone: true, in: scope, matching: fresh)
         }
     }
 
@@ -1528,7 +1589,7 @@ final class MultitrackEditorModel {
     /// Run Flagged Words once by itself when the transcript is ready and the list has words
     /// (cheap; the user shouldn't have to remember). Waits for a running pass to finish.
     func autoFlagIfNeeded() {
-        guard !autoFlagged, !isBusy, let plan, let transcript else { return }
+        guard !autoFlagged, !defersAutomaticFlagging, !isBusy, let plan, let transcript else { return }
         guard flaggedWords.hasAnything else { return }
         autoFlagged = true
         let p = plan.applyingFlaggedWords(transcript: transcript, terms: flaggedWords.activeTerms,
@@ -1538,15 +1599,23 @@ final class MultitrackEditorModel {
         afterFlagging(announceNone: false)
     }
 
-    private func afterFlagging(announceNone: Bool) {
+    /// A scoped pass counts the listed matches of its current proposals; a whole pass uses the plan.
+    func detections(in scope: PassScope?, matching fresh: [ReviewEdit],
+                    whole predicate: (ReviewEdit) -> Bool) -> [ReviewEdit] {
+        guard let plan else { return [] }
+        if let scope { return plan.matchingDetections(fresh, in: scope) }
+        return plan.edits.filter(predicate)
+    }
+
+    private func afterFlagging(announceNone: Bool, in scope: PassScope? = nil, matching fresh: [ReviewEdit] = []) {
         kindFilter.insert(.flaggedWord)
-        let found = plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil } ?? []
+        let found = detections(in: scope, matching: fresh) { $0.kind == .flaggedWord && $0.proposal != nil }
         if found.isEmpty {
-            if announceNone { lastAction = "No flagged words found" }
+            if announceNone { lastAction = "No flagged words found\(Self.place(scope))" }
         } else {
             let covered = plan?.coveredEditIDs ?? []
             let open = found.filter { $0.decision == nil && !covered.contains($0.id) }.count
-            lastAction = "\(found.count) flagged word\(found.count == 1 ? "" : "s") found" + (open < found.count ? " (\(open) to review)" : "")
+            lastAction = "\(found.count) flagged word\(found.count == 1 ? "" : "s") found\(Self.place(scope))" + (open < found.count ? " (\(open) to review)" : "")
         }
     }
 
@@ -2243,8 +2312,8 @@ final class MultitrackEditorModel {
         // on its original track.
         if kind == .pop, p.edits[i].isDetectedClick, let proposal = p.edits[i].proposal,
            let track = proposal.track, p.sources.indices.contains(track) {
-            let limit = min(p.totalFrames, p.sources[track].frames)
-            var start = max(0, p.edits[i].startFrame)
+            let (floor, limit) = p.clickTrackBounds(for: p.edits[i], track: track)
+            var start = max(floor, p.edits[i].startFrame)
             var end = min(limit, p.edits[i].endFrame)
             // A time cut outside the click's track falls back to the detector's mute span.
             if start >= end {
@@ -2408,15 +2477,16 @@ final class MultitrackEditorModel {
     func setBounds(_ id: UUID, start: Double? = nil, end: Double? = nil, commit: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         var e = p.edits[i]
+        var floor: Int64 = 0
         var limit = p.totalFrames
         if e.isDetectedClick, case .track(let track) = e.scope, p.sources.indices.contains(track) {
-            limit = min(limit, p.sources[track].frames)
+            (floor, limit) = p.clickTrackBounds(for: e, track: track)
         }
-        guard limit > 0 else { return }
-        let minLength = e.isDetectedClick ? 1 : min(limit, max(1, frame(0.02)))
-        e.startFrame = min(limit - 1, max(0, e.startFrame))
+        guard limit > floor else { return }
+        let minLength = e.isDetectedClick ? 1 : min(limit - floor, max(1, frame(0.02)))
+        e.startFrame = min(limit - 1, max(floor, e.startFrame))
         e.endFrame = max(e.startFrame + 1, min(limit, e.endFrame))
-        if let start { e.startFrame = max(0, min(frame(start), e.endFrame - minLength)) }
+        if let start { e.startFrame = max(floor, min(frame(start), e.endFrame - minLength)) }
         if let end { e.endFrame = min(limit, max(frame(end), e.startFrame + minLength)) }
         e.fadeFrames = max(0, min(e.fadeFrames, (e.endFrame - e.startFrame) / 2 - 1))
         if commit { e.decision = .adjusted; e.isEnabled = true }
@@ -2755,9 +2825,9 @@ final class MultitrackEditorModel {
     /// Show the initial result of a pass without moving the playhead or starting an audition.
     /// A result is a listed edit of one of `kinds` that a detector proposed. With none listed,
     /// the selection and the view stay as they are.
-    func selectFirstVisibleEditIfNeeded(kinds: [ReviewEdit.Kind]) {
+    func selectFirstVisibleEditIfNeeded(kinds: [ReviewEdit.Kind], in scope: PassScope? = nil) {
         guard selectedEditID == nil,
-              let edit = visibleEdits.first(where: { kinds.contains($0.kind) && $0.proposal != nil }) else { return }
+              let edit = visibleEdits.first(where: { kinds.contains($0.kind) && $0.proposal != nil && (scope?.contains($0) ?? true) }) else { return }
         selectedEditID = edit.id
         scrollToShow(edit)
     }
