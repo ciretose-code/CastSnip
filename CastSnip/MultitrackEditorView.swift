@@ -142,6 +142,7 @@ struct MultitrackEditorView: View {
         .background { KeyMonitor(handleKey: handleKey) }
         #else
         .padEditorKeys(model)
+        .background { PencilDoubleTapLayer(model: model) }
         #endif
         .onAppear {
             model.undoManager = undoManager
@@ -611,12 +612,63 @@ struct MultitrackEditorView: View {
     #endif
 }
 
+/// A clearly horizontal drag swipes the row. Right is Yes and left is No, as Y and N.
+enum EditRowSwipe: Equatable {
+    case scroll, swipe
+
+    /// Horizontal distance in points required at release to give a verdict. The widest hint
+    /// shows in full by then at the default text size.
+    static let commitDistance: CGFloat = 120
+    /// The hint's icon-to-verb spacing and its inset from the row's edge.
+    static let hintSpacing: CGFloat = 4
+    static let hintPadding: CGFloat = 8
+
+    /// Read once before the row pan begins. A swipe travels more than twice as far across as up
+    /// or down and has at least as much horizontal as vertical speed.
+    static func read(_ translation: CGSize, velocity: CGSize) -> EditRowSwipe {
+        let across = abs(translation.width) > 2 * abs(translation.height)
+        return across && abs(velocity.width) >= abs(velocity.height) ? .swipe : .scroll
+    }
+
+    /// Yes to the right, No to the left, or nil if the drag falls short or ends at least
+    /// as far up or down as across.
+    func verdict(_ translation: CGSize) -> Bool? {
+        guard self == .swipe, abs(translation.width) >= Self.commitDistance,
+              abs(translation.width) > abs(translation.height) else { return nil }
+        return translation.width > 0
+    }
+
+    /// Select the row so it stays listed until the verdict advances to the next edit.
+    @MainActor @discardableResult
+    func commit(_ translation: CGSize, edit id: UUID, in model: MultitrackEditorModel) -> Bool? {
+        guard model.acceptsTouchVerdict, let isFiller = verdict(translation) else { return nil }
+        if model.selectedEditID != id { model.selectedEditID = id }
+        model.judge(id, isFiller: isFiller)
+        return isFiller
+    }
+
+    /// The verbs of the detail panel's Y and N buttons for this edit.
+    static func verbs(for edit: ReviewEdit) -> (yes: String, no: String) {
+        if edit.kind == .flaggedWord { return ("Mute", "Fine") }
+        if [.falseStart, .repeatPhrase, .restart, .editCue, .contentTrim].contains(edit.kind) { return ("Remove", "Keep") }
+        if edit.kind == .pop && edit.isDetectedClick { return ("Mute Click", "Keep Audio") }
+        return ("Filler", "Not a Filler")
+    }
+}
+
 /// Right-hand list of chapters and individual edits with kind filters.
 struct EditListView: View {
     @Bindable var model: MultitrackEditorModel
     /// The edit row the edits list is easing toward while audio plays.
     @State private var followedEditScroll: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(iOS)
+    private struct RowSwipe: Equatable {
+        var id: UUID
+        var translation: CGSize
+    }
+    @State private var rowSwipe: RowSwipe?
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -885,7 +937,7 @@ struct EditListView: View {
 
     private func editScrollRow(_ edit: ReviewEdit) -> some View {
         let warningHelp = MultitrackEditorModel.joinWarningHelp(edit)
-        return EditRow(edit: edit, model: model, warningHelp: warningHelp)
+        let row = EditRow(edit: edit, model: model, warningHelp: warningHelp)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -917,7 +969,55 @@ struct EditListView: View {
                     }
                 }
             }
+        #if os(iOS)
+        return swipeToJudge(row, edit)
+        #else
+        return row
+        #endif
     }
+
+    #if os(iOS)
+    /// Slide the row over its verdict hint. A short, mostly vertical or cancelled release springs back.
+    private func swipeToJudge(_ row: some View, _ edit: ReviewEdit) -> some View {
+        let moved = rowSwipe?.id == edit.id ? rowSwipe?.translation ?? .zero : .zero
+        let dx = moved.width
+        let yes = dx > 0
+        let verbs = EditRowSwipe.verbs(for: edit)
+        let tint: Color = yes ? .green : .orange
+        return row
+            .offset(x: dx)
+            .background {
+                if dx != 0 {
+                    HStack(spacing: 0) {
+                        if !yes { Spacer(minLength: 0) }
+                        HStack(spacing: EditRowSwipe.hintSpacing) {
+                            Image(systemName: yes ? "checkmark" : "xmark")
+                            Text(yes ? verbs.yes : verbs.no)
+                        }
+                        .font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, EditRowSwipe.hintPadding)
+                        .frame(width: abs(dx), alignment: yes ? .leading : .trailing)
+                        .frame(maxHeight: .infinity)
+                        .clipped()
+                        if yes { Spacer(minLength: 0) }
+                    }
+                    .background(tint.opacity(EditRowSwipe.swipe.verdict(moved) != nil ? 0.35 : 0.15))
+                }
+            }
+            .gesture(EditRowSwipePan(
+                canBegin: { model.acceptsTouchVerdict },
+                changed: { translation in
+                    let next = RowSwipe(id: edit.id, translation: translation)
+                    if next != rowSwipe { rowSwipe = next }
+                },
+                ended: { translation, released in
+                    guard rowSwipe?.id == edit.id else { return }
+                    withAnimation(reduceMotion ? nil : .snappy) { rowSwipe = nil }
+                    if released { EditRowSwipe.swipe.commit(translation, edit: edit.id, in: model) }
+                }))
+    }
+    #endif
 
     private var chapterSelection: Binding<UUID?> {
         Binding {

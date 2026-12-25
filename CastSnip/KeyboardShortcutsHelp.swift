@@ -262,3 +262,18 @@ extension MultitrackEditorModel {
         return true
     }
 }
+
+extension MultitrackEditorModel {
+    /// A row swipe or Pencil double-tap can give a verdict when a plan is open, no card is up,
+    /// the editor is idle, and no lane drag holds an undo snapshot that could overwrite the verdict.
+    var acceptsTouchVerdict: Bool {
+        plan != nil && autoEditRun == nil && chapterFindRun == nil && !showsShortcuts && !isBusy && !isDragInProgress
+    }
+
+    /// Gives the selected edit the same Yes verdict as Y when the editor can accept it.
+    @discardableResult
+    func pencilDoubleTapped() -> Bool {
+        guard acceptsTouchVerdict, selectedEdit != nil else { return false }
+        return perform(.judge(isFiller: true))
+    }
+}

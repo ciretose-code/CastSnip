@@ -991,6 +991,14 @@ final class MultitrackEditorModel {
         self.lastTighten = lastTighten
         plan = old
         player?.update(old)
+        // A selected audible section holds frames of the plan it was made on. It stays only while
+        // the installed plan has exactly that section on that track.
+        if let sel = selectedAudible {
+            let section = old.audibleSection(track: sel.track, at: sel.startFrame)
+            if section?.lowerBound != sel.startFrame || section?.upperBound != sel.endFrame {
+                selectedAudible = nil
+            }
+        }
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
@@ -1025,6 +1033,7 @@ final class MultitrackEditorModel {
              after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
         // A results card is still up. Another pass would replace the plan under it.
         guard autoEditRun == nil, chapterFindRun == nil else { return }
+        endTouchDrag?()
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
             || plan.settings.levelTargetDB != settings.settings.levelTargetDB
@@ -1055,6 +1064,7 @@ final class MultitrackEditorModel {
         apply: @escaping @MainActor (EditPlan, Result) -> EditPlan,
         after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
     ) {
+        endTouchDrag?()
         status = .busy(label)
         passRunning = true
         restoredDuringPass = false
@@ -2431,6 +2441,12 @@ final class MultitrackEditorModel {
     }
 
     private var dragOrigin: EditPlan?
+    /// A drag in the lanes holds its undo snapshot until it ends.
+    var isDragInProgress: Bool { dragOrigin != nil }
+
+    /// Ends a finger drag in the lanes where it is, as its own undo step. Set by the iPad lanes only while
+    /// a finger drags, so a pass or export started meanwhile reads the plan with the drag committed.
+    @ObservationIgnored var endTouchDrag: (@MainActor () -> Void)?
 
     /// Capture the undo snapshot for a drag that starts while editing is available.
     @discardableResult
@@ -3428,6 +3444,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        endTouchDrag?()
         guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)

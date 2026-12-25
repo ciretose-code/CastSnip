@@ -116,6 +116,81 @@ struct AudibleSectionTests {
         #expect(m.selectedSilence == nil)
     }
 
+    /// Select A's 5–10 s section and drag it out to 4–11 s as one undo step. Returns the plan
+    /// before the drag (what Undo puts back) and after it (what Redo puts back).
+    private func resizeSection(_ m: MultitrackEditorModel, _ undo: UndoManager) throws -> (before: EditPlan, after: EditPlan) {
+        let before = try #require(m.plan)
+        m.selectedAudible = .init(track: 0, startFrame: Int64(5 * rate), endFrame: Int64(10 * rate))
+        undo.beginUndoGrouping()
+        defer { undo.endUndoGrouping() }
+        try #require(m.beginDrag())
+        m.setAudibleBounds(start: 4)
+        m.setAudibleBounds(end: 11)
+        m.endAudibleDrag()
+        return (before, try #require(m.plan))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func undoClearsASectionTheRestoredPlanDoesNotHave() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (m, undo) = try await model(in: dir)
+        let (before, after) = try resizeSection(m, undo)
+        let sel = try #require(m.selectedAudible)
+        #expect(secs(sel.startFrame) == 4 && secs(sel.endFrame) == 11)
+        #expect(after.audibleSection(track: 0, at: sel.startFrame) == Int64(4 * rate)..<Int64(11 * rate))
+        // The plan Undo puts back has 5–10 s there, and mutes 4 s.
+        #expect(before.audibleSection(track: 0, at: Int64(7 * rate)) == Int64(5 * rate)..<Int64(10 * rate))
+        #expect(before.audibleSection(track: 0, at: sel.startFrame) == nil)
+
+        undo.undo()
+        #expect(m.plan?.silenceMutes == before.silenceMutes)
+        #expect(m.selectedAudible == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func undoKeepsASectionTheRestoredPlanStillHas() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (m, undo) = try await model(in: dir)
+        let section = Int64(5 * rate)..<Int64(10 * rate)
+        let selection = MultitrackEditorModel.AudibleSelection(track: 0, startFrame: section.lowerBound, endFrame: section.upperBound)
+        m.selectedAudible = selection
+        // A mute on the same track, away from the section.
+        var p = try #require(m.plan)
+        p.silenceMutes.append(Mute(track: 0, startFrame: Int64(15 * rate), endFrame: Int64(17 * rate), fadeFrames: 0, kind: "silence"))
+        undo.beginUndoGrouping()
+        m.editsChanged(p, actionName: "Test Silence")
+        undo.endUndoGrouping()
+        #expect(m.plan?.silenceMutes.count == 3)
+        #expect(m.plan?.audibleSection(track: 0, at: section.lowerBound) == section)
+        #expect(m.selectedAudible == selection)
+
+        undo.undo()
+        #expect(m.plan?.silenceMutes.count == 2)
+        #expect(m.plan?.audibleSection(track: 0, at: section.lowerBound) == section)
+        #expect(m.selectedAudible == selection)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func redoClearsASectionTheRedonePlanDoesNotHave() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (m, undo) = try await model(in: dir)
+        let (before, after) = try resizeSection(m, undo)
+        undo.undo()
+        #expect(m.plan?.silenceMutes == before.silenceMutes)
+        #expect(m.selectedAudible == nil)
+        // Select the 5–10 s section of the restored plan. Redo brings back 4–11 s, so it goes.
+        let section = try #require(m.plan?.audibleSection(track: 0, at: Int64(7 * rate)))
+        #expect(section == Int64(5 * rate)..<Int64(10 * rate))
+        let selection = MultitrackEditorModel.AudibleSelection(track: 0, startFrame: section.lowerBound, endFrame: section.upperBound)
+        m.selectedAudible = selection
+        #expect(m.selectedAudible == selection)
+        #expect(after.audibleSection(track: 0, at: section.lowerBound) == Int64(4 * rate)..<Int64(11 * rate))
+
+        undo.redo()
+        #expect(m.plan?.silenceMutes == after.silenceMutes)
+        #expect(m.selectedAudible == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func theMoveHandleMovesTheWholeClip() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
