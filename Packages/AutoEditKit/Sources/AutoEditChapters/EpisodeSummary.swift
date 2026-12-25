@@ -10,9 +10,10 @@ import NaturalLanguage
 //
 //   <p>Paragraph.</p> <ul> <li>0:00 - Intro</li> <li>6:31 - <a href="URL" target="_blank" rel="noopener">Title</a></li> </ul>
 //
-// The paragraph must stay grounded (every name it uses is in the inputs) and never makes up
-// what the hosts are up to: without notes that say so, it opens with a placeholder for the
-// user to fill in. UI-free; the language model is injected (`EpisodeSummaryDrafter.Generate`).
+// The paragraph must stay grounded (every name it uses is in the inputs). What the hosts are
+// up to is drafted on its own from the intro and the notes' Intro topic, for the user to check;
+// without either, or when that draft fails, it opens with a placeholder for the user to fill in.
+// UI-free; the language model is injected (`EpisodeSummaryDrafter.Generate`).
 
 /// One chapter of the list: its start on the file's timeline, title and link.
 public struct EpisodeSummaryChapter: Codable, Sendable, Equatable {
@@ -187,7 +188,7 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
     /// All chapters, as the list shows them.
     public var chapters: [EpisodeSummaryChapter]
     public var topics: [Topic]
-    /// What the hosts are up to, from the notes' Intro topic (nil: the paragraph gets a placeholder).
+    /// What the hosts are up to, from the notes' Intro topic.
     public var hostsNote: String?
     /// Past paragraphs (topics part) as style examples.
     public var examples: [String]
@@ -245,9 +246,9 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         }
         let notesIntro = notes?.topics.first { isIntro($0.segment ?? "") || isIntro($0.heading) }
         var hostsNote: String?
-        if let t = notesIntro ?? introIndex.flatMap({ notes?.topic(topicIDs[$0]) }) {
+        if let t = notesIntro {
             let text = clip([t.heading, t.detail ?? t.body].filter { !$0.isEmpty && !isIntro($0) }.joined(separator: ". "), 300)
-            if text.split(separator: " ").count >= 3 { hostsNote = text }
+            if !text.isEmpty { hostsNote = text }
         }
         let funFromNotes = notes?.topics.contains { isFun($0) } ?? false
         var topics: [Topic] = []
@@ -287,6 +288,72 @@ public struct EpisodeSummaryInputs: Codable, Sendable, Equatable {
         return EpisodeSummaryInputs(episodeTitle: episodeTitle, chapters: sorted, topics: topics, hostsNote: hostsNote,
                                     examples: examples, transcriptSource: transcript == nil ? nil : transcriptSource,
                                     notesFile: notes?.fileName, hosts: hosts)
+    }
+
+    /// Words of the intro the hosts' line is drafted from.
+    static let introWords = 900
+
+    /// What is said from 0:00 to the first topic chapter, with the hosts' names as configured (nil: nothing).
+    /// Not stored in the inputs: they are saved with the labels, and the intro's transcript is not.
+    public func introText(_ transcript: ChapterTranscript?) -> String? {
+        guard let transcript, let end = topics.first?.start else { return nil }
+        let (words, _) = ChapterTitleOptions.words(in: transcript, from: 0, to: end)
+        let text = ChapterText.join(words.prefix(Self.introWords).map(\.text))
+            .split(whereSeparator: \.isWhitespace).prefix(Self.introWords).joined(separator: " ")
+        return text.isEmpty ? nil : Self.spellingHosts(hosts, in: text)
+    }
+
+    /// Repair the first word of personal names one letter off a host's; names with a hyphen or an
+    /// apostrophe are compared whole. Leave surnames, non-personal entities, names as close to two hosts
+    /// and words that also occur in lowercase (except directly after "host", "I'm" or "I am") alone.
+    static func spellingHosts(_ hosts: [String], in text: String) -> String {
+        guard !hosts.isEmpty else { return text }
+        let hosts = Set(hosts)
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        var personalNames: [NSRange] = []
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType,
+                             options: [.omitWhitespace, .omitPunctuation, .joinNames]) { tag, range in
+            if tag == .personalName { personalNames.append(NSRange(range, in: text)) }
+            return true
+        }
+        // Match complete words within the tagged spans, so a compound is never repaired in pieces.
+        // A possessive ending is not part of the word.
+        let pattern = #"(?<![\w-])\p{L}[\p{L}\p{M}]*(?:(?!'s\b)[-']\p{L}[\p{L}\p{M}]*)*(?![\w-])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        func straight(_ s: String) -> String { s.replacingOccurrences(of: "\u{2019}", with: "'") }
+        let plain = straight(text)   // the same length, so its ranges are the text's
+        let ns = plain as NSString
+        let spans = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+        let words = Set(spans.map { ns.substring(with: $0.range) })
+        let configured = Set(hosts.map { straight($0).lowercased() })
+        // The words after the first of a tagged name, or directly after a tagged host's name, are surnames.
+        // The tag may start inside the preceding compound word.
+        var surnames = Set<String>()
+        for (previous, span) in zip(spans, spans.dropFirst()) {
+            let taggedSurname = personalNames.contains {
+                NSIntersectionRange($0, span.range) == span.range && NSIntersectionRange($0, previous.range).length > 0
+            }
+            let followsHost = NSMaxRange(previous.range) + 1 == span.range.location
+                && configured.contains(ns.substring(with: previous.range).lowercased())
+                && personalNames.contains { NSIntersectionRange($0, previous.range) == previous.range }
+            if taggedSurname || followsHost {
+                surnames.insert(ns.substring(with: span.range))
+            }
+        }
+        let out = NSMutableString(string: text)
+        for span in spans.reversed() {
+            let name = ns.substring(with: span.range)
+            let introduced = ns.substring(to: span.range.location)
+                .range(of: #"(?<![\w'-])(?:host|I'm|I am) $"#, options: [.regularExpression, .caseInsensitive]) != nil
+            guard name.first?.isUppercase == true, name != name.uppercased(), !configured.contains(name.lowercased()), !surnames.contains(name),
+                  introduced || !words.contains(name.lowercased()), !EpisodeSummaryGrounding.allowed.contains(name.lowercased()),
+                  personalNames.contains(where: { NSIntersectionRange($0, span.range) == span.range }) else { continue }
+            let close = hosts.filter { FlaggedWordDetector.levenshtein(straight($0).lowercased(), name.lowercased(), limit: 1) == 1 }
+            guard close.count == 1, let host = close.first else { continue }
+            out.replaceCharacters(in: span.range, with: host)
+        }
+        return out as String
     }
 
     static func isIntro(_ s: String) -> Bool {
@@ -517,7 +584,7 @@ public struct EpisodeSummaryDraft: Codable, Sendable, Equatable {
     public var chapterList: String
     public var source: Source
     public var attempts: [Attempt]
-    /// The paragraph opens with `EpisodeSummaryDrafter.hostsPlaceholder` (to fill in).
+    /// The paragraph opens with `EpisodeSummaryDrafter.hostsPlaceholder` (to fill in), else with a drafted hosts' line (to check).
     public var hasHostsPlaceholder: Bool
     /// Why the template was used, if it was.
     public var note: String?
@@ -552,9 +619,16 @@ public enum EpisodeSummaryDrafter {
     public typealias Generate = @Sendable (Request) async throws -> String
 
     /// Draft the paragraph: the model (retried once with what was wrong), else the template.
+    /// It opens with the hosts' line, drafted on its own from `intro` (`EpisodeSummaryInputs.introText`) and the hosts' note.
     /// `generate` nil: the template only.
-    public static func draft(_ inputs: EpisodeSummaryInputs, generate: Generate?, seed: UInt64? = nil) async -> EpisodeSummaryDraft {
+    public static func draft(_ inputs: EpisodeSummaryInputs, intro: String? = nil, generate: Generate?,
+                             seed: UInt64? = nil) async -> EpisodeSummaryDraft {
         let list = EpisodeSummaryHTML.chapterList(inputs.chapters)
+        var hostsLine: String?
+        if let generate { hostsLine = await self.hostsLine(inputs, intro: intro, generate: generate, seed: seed) }
+        // the topics are asked for without the hosts, whose line is separate
+        var inputs = inputs
+        inputs.hostsNote = nil
         var attempts: [EpisodeSummaryDraft.Attempt] = []
         var note: String?
         if let generate, !inputs.topics.isEmpty {
@@ -570,9 +644,9 @@ public enum EpisodeSummaryDrafter {
                     let missing = EpisodeSummaryGrounding.coverage(answer, topics: inputs.topics).filter { !$0 }.count
                     if problems.allSatisfy({ $0.hasPrefix(leavesOut) }),
                        missing == 0 || (attempt > 0 && missing <= max(1, inputs.topics.count / 4)) {
-                        let paragraph = inputs.hostsNote == nil ? hostsPlaceholder(inputs.hosts) + " " + answer : answer
+                        let paragraph = (hostsLine ?? hostsPlaceholder(inputs.hosts)) + " " + answer
                         return EpisodeSummaryDraft(paragraph: paragraph, chapterList: list, source: .model, attempts: attempts,
-                                                   hasHostsPlaceholder: inputs.hostsNote == nil, note: nil)
+                                                   hasHostsPlaceholder: hostsLine == nil, note: nil)
                     }
                     // a fresh start (the last answer anchors the model) told what went wrong
                     prompt = self.prompt(inputs) + "\n\nA first draft went wrong: " + problems.joined(separator: "; ")
@@ -588,8 +662,36 @@ public enum EpisodeSummaryDrafter {
         } else {
             note = "no language model"
         }
-        return EpisodeSummaryDraft(paragraph: template(inputs), chapterList: list, source: .template, attempts: attempts,
-                                   hasHostsPlaceholder: true, note: note)
+        return EpisodeSummaryDraft(paragraph: template(inputs, hostsLine: hostsLine), chapterList: list, source: .template,
+                                   attempts: attempts, hasHostsPlaceholder: hostsLine == nil, note: note)
+    }
+
+    /// The hosts' line must number this many words.
+    static let hostsLineRange = 3...40
+
+    /// One sentence on what the hosts are up to, from the intro and the hosts' note only
+    /// (nil: neither has text, the model failed, or its answer doesn't pass the checks).
+    static func hostsLine(_ inputs: EpisodeSummaryInputs, intro: String?, generate: Generate, seed: UInt64?) async -> String? {
+        let sources = [intro, inputs.hostsNote].compactMap { $0 }.filter { !$0.isEmpty }
+        guard !sources.isEmpty else { return nil }
+        let named = inputs.hosts.filter { EpisodeSummaryGrounding.mentionsHosts(sources.joined(separator: " "), hosts: [$0]) }
+        let instructions = """
+            You write one line of a podcast's episode description: what \(names(named)) are up to outside the show. \
+            Write one short sentence of 8 to 25 words, casual and wry, in the third person and the present tense. \
+            Use only facts and names given in the text; don't add any. Leave out the topics the episode goes on to cover. \
+            If the text doesn't say what they are up to, answer only: None. Plain text only: no heading, list, links, \
+            markdown or quotes around the answer.
+            """
+        var lines: [String] = []
+        if let intro, !intro.isEmpty { lines.append("Said in the intro: \"\(intro)\"") }
+        if let h = inputs.hostsNote, !h.isEmpty { lines.append("The hosts' note: \(h)") }
+        lines.append("\nWrite the sentence.")
+        guard let answer = try? await generate(Request(instructions: instructions, prompt: lines.joined(separator: "\n"), seed: seed))
+        else { return nil }
+        let line = clean(answer)
+        guard hostsLineRange.contains(EpisodeSummaryGrounding.wordCount(line)),
+              EpisodeSummaryGrounding.ungrounded(line, sources: sources).isEmpty, let last = line.last else { return nil }
+        return ".!?".contains(last) ? line : line + "."
     }
 
     static let leavesOut = "it leaves out "
@@ -614,11 +716,11 @@ public enum EpisodeSummaryDrafter {
         return problems
     }
 
-    /// The fallback paragraph from the chapter titles (security, then "For fun").
-    public static func template(_ inputs: EpisodeSummaryInputs) -> String {
+    /// The fallback paragraph: the hosts' line (nil: a placeholder), then the chapter titles (security, then "For fun").
+    public static func template(_ inputs: EpisodeSummaryInputs, hostsLine: String? = nil) -> String {
         let main = inputs.topics.filter { !$0.forFun }.map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
         let fun = inputs.topics.filter(\.forFun).map { $0.proseTitle ?? $0.chapterTitle }.filter { !$0.isEmpty }
-        var parts = [hostsPlaceholder(inputs.hosts)]
+        var parts = [hostsLine ?? hostsPlaceholder(inputs.hosts)]
         if !main.isEmpty { parts.append("This week: \(series(main)).") }
         if !fun.isEmpty { parts.append("For fun: \(series(fun)).") }
         return parts.joined(separator: " ")

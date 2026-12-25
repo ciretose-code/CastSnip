@@ -144,7 +144,8 @@ final class SummarySuggestionModel {
             guard !Task.isCancelled, self.fileURL?.standardizedFileURL == podcast.url?.standardizedFileURL else { return }
             self.phase = .drafting
             let inputs = self.makeInputs(for: podcast)
-            let draft = await EpisodeSummaryDrafter.draft(inputs, generate: generate, seed: seed)
+            let draft = await EpisodeSummaryDrafter.draft(inputs, intro: inputs.introText(self.titles.transcript),
+                                                          generate: generate, seed: seed)
             guard !Task.isCancelled, self.fileURL?.standardizedFileURL == podcast.url?.standardizedFileURL else { return }
             self.inputs = inputs
             self.draft = draft
@@ -180,6 +181,12 @@ final class SummarySuggestionModel {
         let s = audioFile.podcast.summary
         guard Self.looksLikeHTML(s) else { return }
         audioFile.setSummary(Self.plainText(s), undoManager: undoManager)
+    }
+
+    /// What to do with the hosts' line: a drafted one may be wrong, a placeholder is empty.
+    nonisolated static func hostsPrompt(_ draft: EpisodeSummaryDraft) -> String {
+        draft.hasHostsPlaceholder ? "Fill in what the hosts are up to (the bracketed part)."
+            : "Check what the hosts are up to (the first sentence, drafted from the intro)."
     }
 
     // MARK: Plain text and the Libsyn HTML
@@ -322,10 +329,8 @@ struct SummarySuggestionsView: View {
     private func draftView(_ draft: EpisodeSummaryDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(draft.paragraph).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if draft.hasHostsPlaceholder {
-                Label("Fill in what the hosts are up to (the bracketed part).", systemImage: "pencil")
-                    .font(.caption).foregroundStyle(.orange)
-            }
+            Label(SummarySuggestionModel.hostsPrompt(draft), systemImage: "pencil")
+                .font(.caption).foregroundStyle(.orange)
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(Array(EpisodeSummaryHTML.chapters(in: draft.chapterList).enumerated()), id: \.offset) { _, c in
                     HStack(spacing: 4) {
