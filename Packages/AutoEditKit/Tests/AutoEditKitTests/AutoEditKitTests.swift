@@ -1,5 +1,5 @@
 import XCTest
-@testable import AutoEditKit
+@_spi(Testing) @testable import AutoEditKit
 
 final class DecoderTests: XCTestCase {
     func testMergesGapsAndRejectsLongEvents() {
@@ -273,10 +273,10 @@ final class TrackGainTests: XCTestCase {
         return dir
     }
 
-    private func session(_ a: [Float], _ b: [Float], in dir: URL) throws -> AutoEditSession {
+    private func session(_ a: [Float], _ b: [Float], in dir: URL, sampleRate: Double? = nil) throws -> AutoEditSession {
         let ua = dir.appendingPathComponent("a.wav"), ub = dir.appendingPathComponent("b.wav")
-        try AutoEditSession.writeWAV(a, rate: rate, to: ua)
-        try AutoEditSession.writeWAV(b, rate: rate, to: ub)
+        try AutoEditSession.writeWAV(a, rate: sampleRate ?? rate, to: ua)
+        try AutoEditSession.writeWAV(b, rate: sampleRate ?? rate, to: ub)
         return try AutoEditSession.forTesting(tracks: [ua, ub])
     }
 
@@ -345,6 +345,281 @@ final class TrackGainTests: XCTestCase {
             let original = player.renderForTesting(frames: rawMix.count, original: true)
             XCTAssertLessThan(try XCTUnwrap(zip(original, rawMix).map { abs($0 - $1) }.max()), 1e-5)
         }
+    }
+
+    /// `x` through one limiter, `block` frames at a time.
+    private func limited(_ x: [Float], block: Int, sampleRate: Double? = nil) -> [Float] {
+        var limiter = PeakLimiter(sampleRate: sampleRate ?? rate)
+        var scratch = [Float](repeating: 0, count: block + limiter.lookahead)
+        var out: [Float] = []
+        while out.count < x.count {
+            let start = out.count, count = min(block, x.count - start)
+            var window = Array(x[start..<min(x.count, start + count + limiter.lookahead)])
+            window.withUnsafeMutableBufferPointer { w in scratch.withUnsafeMutableBufferPointer { s in
+                limiter.limit(w, count: count, scratch: s)
+            } }
+            out += window[0..<count]
+        }
+        return out
+    }
+
+    func testLimiterHoldsTheCeilingWithoutFlatteningAndLeavesTheRestAlone() {
+        var x = tone(32000, 0.9)
+        for i in 12000..<16000 { x[i] *= 10.0 / 3 }                  // peaks at 3
+        XCTAssertGreaterThan(x.map(abs).max()!, 2.9)
+        let y = limited(x, block: 4096)
+        XCTAssertLessThanOrEqual(y.map(abs).max()!, 1)
+        let lookahead = PeakLimiter(sampleRate: rate).lookahead
+        XCTAssertEqual(Array(y[..<(12000 - lookahead)]), Array(x[..<(12000 - lookahead)]))
+        XCTAssertEqual(Array(y[19200...]), Array(x[19200...]))       // recovered 0.2 s later
+        // The waveform keeps its shape as the gain drops.
+        XCTAssertLessThan((12100..<15900).map { abs(y[$0] - x[$0] / 3) }.max()!, 0.05)
+        for block in [1, 777, 32000] { XCTAssertEqual(limited(x, block: block), y, "block \(block)") }
+        let quiet = tone(32000, 1)
+        XCTAssertEqual(limited(quiet, block: 4096), quiet)
+    }
+
+    func testLimiterPreservesSlowRisingPeaks() {
+        let sampleRate = 48000.0
+        let x = (0..<2400).map { Float(1.25 * sin(2 * Double.pi * 80 * Double($0) / sampleRate)) }
+        XCTAssertGreaterThan(x[109], 1)
+        XCTAssertEqual(x[150], 1.25, accuracy: 1e-6)
+        XCTAssertGreaterThan(x[150] - x[109], 0.1)
+
+        let y = limited(x, block: 512, sampleRate: sampleRate)
+        XCTAssertLessThanOrEqual(y.map(abs).max()!, 1)
+        // The rising samples above full scale share the gain of the upcoming crest.
+        for i in 109...150 {
+            XCTAssertEqual(y[i], x[i] / 1.25, accuracy: 1e-6)
+        }
+        XCTAssertGreaterThan(y[150] - y[109], 0.08)
+        for block in [1, 127, 2400] {
+            XCTAssertEqual(limited(x, block: block, sampleRate: sampleRate), y, "block \(block)")
+        }
+    }
+
+    func testLimiterPreservesBothSidesOfLowFrequencyCrests() {
+        let sampleRate = 48000.0
+        let x = (0..<4800).map { Float(15 * sin(2 * Double.pi * 20 * Double($0) / sampleRate)) }
+        XCTAssertEqual(x[600], 15, accuracy: 1e-5)
+        XCTAssertGreaterThan(x[786], 1)
+        XCTAssertGreaterThan(x[600] - x[786], 1)
+
+        let y = limited(x, block: 512, sampleRate: sampleRate)
+        XCTAssertLessThanOrEqual(y.map(abs).max()!, 1)
+        XCTAssertGreaterThan(y[600] - y[786], 0.1)
+        // One gain from the first crest's look-ahead on: rising, falling and between crests.
+        XCTAssertLessThan((360..<4800).map { abs(y[$0] - x[$0] / 15) }.max()!, 1e-5)
+        for block in [1, 127, 4800] {
+            XCTAssertEqual(limited(x, block: block, sampleRate: sampleRate), y, "block \(block)")
+        }
+    }
+
+    func testLimiterHistoryCoversTheHoldAndRelease() {
+        var x = [Float](repeating: 0.5, count: 12000)
+        x[4000] = 1000
+        x[4300] = 500                                                // lower, inside the first one's hold
+        let target = 7601, start = target - PeakLimiter(sampleRate: rate).historyFrames
+        let y = limited(x, block: 512)
+        XCTAssertGreaterThan(start, 4000)                            // the history leaves out the first peak
+        XCTAssertLessThan(y[target], x[target] * 0.95)               // still recovering from the second
+        let primed = limited(Array(x[start...]), block: 512)
+        XCTAssertEqual(Array(primed[(target - start)...]), Array(y[target...]))
+    }
+
+    func testLimiterSilencesNonFiniteSamples() {
+        for gain in [Float(1), 30] {                                 // no reduction, then active reduction
+            var x = tone(4000, 0.1).map { $0 * gain }
+            XCTAssertEqual(x.map(abs).max()! > 1, gain > 1)
+            x[1000] = Float.nan
+            x[2000] = Float.infinity
+            x[3000] = -Float.infinity
+            XCTAssertEqual(x.filter { !$0.isFinite }.count, 3)
+            let clean = x.map { $0.isFinite ? $0 : 0 }
+            let expected = limited(clean, block: 512)
+            if gain == 1 { XCTAssertEqual(expected, clean) }
+            for block in [1, 512, 777] { XCTAssertEqual(limited(x, block: block), expected, "block \(block)") }
+        }
+    }
+
+    func testLimiterRequiresUniqueOwnership() {
+        func isCopyable<T: ~Copyable>(_ value: borrowing T) -> Bool { false }
+        func isCopyable<T: Copyable>(_ value: borrowing T) -> Bool { true }
+
+        XCTAssertTrue(isCopyable([Float](repeating: 0, count: 2)))
+        let limiter = PeakLimiter(sampleRate: rate)
+        XCTAssertFalse(isCopyable(limiter))
+    }
+
+    func testStartingAndSeekingDuringReleaseMatchExport() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sampleRate = 48000.0
+        let peak = 12000, destination = 12480, frames = 512
+        var a = [Float](repeating: 0.05, count: 30000)
+        a[peak] = 0.5
+        let session = try session(a, [Float](repeating: 0, count: a.count), in: dir, sampleRate: sampleRate)
+        var settings = AutoEditSettings()
+        settings.seamFadeSeconds = 0
+        var rawPlan = session.rawPlan(settings)
+        rawPlan.setOffsetDB(0, 24)
+        var editedPlan = rawPlan
+        editedPlan.gaps = [Gap(atFrame: 12100, lengthFrames: 1000)]
+        editedPlan.updateSegments()
+        let player = try EditPlayer(session: session)
+        player.update(editedPlan)
+        player.setPlaybackRequestObserver { _ in }
+
+        for original in [false, true] {
+            let plan = original ? rawPlan : editedPlan
+            let output = Int(plan.outputFrame(ofSource: Int64(destination)))
+            let raw = session.renderTrack(0, plan: plan).map { $0 * 0.5 }
+            XCTAssertGreaterThan(raw.map(abs).max()!, 3.9)
+            XCTAssertGreaterThan(raw[output], 0.39)
+            let url = dir.appendingPathComponent("release-\(original).wav")
+            _ = try session.render(plan, to: .mix(url: url))
+            let exported = try AudioIO.decodeMono(url).samples
+            XCTAssertLessThan(exported[output], raw[output] * 0.5)
+            let expected = Array(exported[output..<(output + frames)])
+
+            try player.play(from: Int64(destination), original: original)
+            XCTAssertEqual(player.renderCurrentForTesting(frames: frames), expected)
+
+            try player.play(from: 0, original: original)
+            _ = player.renderCurrentForTesting(frames: frames)
+            player.seek(to: Int64(destination))
+            XCTAssertEqual(player.position, Int64(destination))
+            XCTAssertEqual(player.renderCurrentForTesting(frames: frames), expected)
+
+            if !original {
+                try player.play(fromOutput: Int64(output))
+                XCTAssertEqual(player.renderCurrentForTesting(frames: frames), expected)
+            }
+        }
+    }
+
+    func testLiveMixChangesRebuildLimiterHistory() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let peak = 4000, destination = 4160, frames = 64
+        var a = [Float](repeating: 0.05, count: 10000)
+        a[peak] = 0.5
+        let b = [Float](repeating: 0.2, count: a.count)
+        let session = try session(a, b, in: dir)
+        let quiet = session.rawPlan(AutoEditSettings())
+        var loud = quiet
+        loud.setOffsetDB(0, 24)
+        XCTAssertLessThan(zip(a, b).map { 0.5 * ($0 + $1) }.map(abs).max()!, 1)
+        let rawLoud = zip(session.renderTrack(0, plan: loud), b).map { 0.5 * ($0 + $1) }
+        XCTAssertGreaterThan(rawLoud[peak], 3.9)
+        let url = dir.appendingPathComponent("loud.wav")
+        _ = try session.render(loud, to: .mix(url: url))
+        let exported = try AudioIO.decodeMono(url).samples
+        XCTAssertLessThan(exported[destination + frames], rawLoud[destination + frames] * 0.5)
+
+        enum Change: CaseIterable { case levels, solo, plan }
+        for change in Change.allCases {
+            let player = try EditPlayer(session: session)
+            player.update(loud)
+            let before = player.renderForTesting(frames: destination)
+            XCTAssertEqual(before.last, exported[destination - 1])
+            switch change {
+            case .levels: player.setLevels(quiet.trackGains)
+            case .solo: player.setTrackGains([0, 1])
+            case .plan: player.update(quiet)
+            }
+            XCTAssertEqual(player.position, Int64(destination))
+            let quietSample: Float = change == .solo ? 0.5 * b[destination] : 0.5 * (a[destination] + b[destination])
+            let expected = [Float](repeating: quietSample, count: frames)
+            XCTAssertGreaterThan(quietSample, 0)
+            XCTAssertEqual(player.renderCurrentForTesting(frames: frames), expected, "\(change)")
+
+            // Restoring the loud mix must recover its preceding overload, even though
+            // quiet playback had no reduction at all.
+            switch change {
+            case .levels: player.setLevels(loud.trackGains)
+            case .solo: player.setTrackGains([1, 1])
+            case .plan: player.update(loud)
+            }
+            XCTAssertEqual(player.position, Int64(destination + frames))
+            XCTAssertEqual(player.renderCurrentForTesting(frames: frames),
+                           Array(exported[(destination + frames)..<(destination + 2 * frames)]), "\(change)")
+        }
+    }
+
+    private func boostedPlan(_ session: AutoEditSession, level: Bool) -> EditPlan {
+        var settings = AutoEditSettings()
+        settings.levelTracks = level
+        var plan = session.rawPlan(settings)
+        plan.setOffsetDB(0, 24)
+        plan.edits = [ReviewEdit(kind: .manual, scope: .both, startFrame: 8000, endFrame: 12000, fadeFrames: 0, isEnabled: true)]
+        plan.updateSegments()
+        return plan
+    }
+
+    func testBoostIsLimitedAlikeInPlaybackAndOriginal() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = tone(32000, 0.5), b = tone(32000, 0.4)
+        let session = try session(a, b, in: dir)
+        let player = try EditPlayer(session: session)
+        for level in [false, true] {
+            let plan = boostedPlan(session, level: level)
+            let scale: Float = level ? 1 : 0.5, gains = plan.trackGains
+            let tracks = (0..<2).map { session.renderTrack($0, plan: plan) }
+            let raw = zip(tracks[0], tracks[1]).map { scale * ($0 + $1) }
+            let rawOriginal = zip(a, b).map { scale * ($0 * gains[0] + $1 * gains[1]) }
+            XCTAssertGreaterThan(raw.map(abs).max()!, 1)
+            XCTAssertGreaterThan(rawOriginal.map(abs).max()!, 1)
+
+            player.update(plan)
+            let live = player.renderForTesting(frames: raw.count)
+            XCTAssertLessThan(zip(live, limited(raw, block: 4096)).map { abs($0 - $1) }.max()!, 1e-5)
+            let original = player.renderForTesting(frames: rawOriginal.count, original: true)
+            XCTAssertLessThan(zip(original, limited(rawOriginal, block: 4096)).map { abs($0 - $1) }.max()!, 1e-5)
+        }
+    }
+
+    func testBoostIsLimitedAlikeInMixAndTracks() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try session(tone(32000, 0.5), tone(32000, 0.4), in: dir)
+        for level in [false, true] {
+            let plan = boostedPlan(session, level: level)
+            let scale: Float = level ? 1 : 0.5
+            let tracks = (0..<2).map { session.renderTrack($0, plan: plan) }
+            let raw = zip(tracks[0], tracks[1]).map { scale * ($0 + $1) }
+            XCTAssertGreaterThan(raw.map(abs).max()!, 1)
+            XCTAssertGreaterThan(tracks[0].map(abs).max()!, 1)
+            XCTAssertLessThan(tracks[1].map(abs).max()!, 1)
+
+            let url = dir.appendingPathComponent("mix-\(level).wav")
+            _ = try session.render(plan, to: .mix(url: url))
+            XCTAssertEqual(try AudioIO.decodeMono(url).samples, limited(raw, block: 4096))
+            let files = try session.render(plan, to: .twoTracks(directory: dir)).files.map {
+                try AudioIO.decodeMono(URL(fileURLWithPath: $0)).samples
+            }
+            XCTAssertEqual(files[0], limited(tracks[0], block: 4096))
+            XCTAssertEqual(files[1], tracks[1])                      // never over: unchanged
+        }
+    }
+
+    func testLeveledMixUnderFullScaleIsUnchanged() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try session(tone(32000, 0.2), tone(32000, 0.2), in: dir)
+        var settings = AutoEditSettings()
+        settings.levelTracks = true
+        var plan = session.rawPlan(settings)
+        plan.setOffsetDB(0, 10.5)
+        plan.setOffsetDB(1, 10.5)
+        let raw = zip(session.renderTrack(0, plan: plan), session.renderTrack(1, plan: plan)).map { $0 + $1 }
+        let peak = Double(raw.map(abs).max()!)
+        XCTAssertGreaterThan(peak, pow(10, settings.levelPeakCeilingDB / 20))   // over the leveler's ceiling
+        XCTAssertLessThan(peak, 1)
+        let url = dir.appendingPathComponent("mix.wav")
+        _ = try session.render(plan, to: .mix(url: url))
+        XCTAssertEqual(try AudioIO.decodeMono(url).samples, raw)
     }
 
     func testSetLevelsKeepsPositionAndLoadedPlan() throws {

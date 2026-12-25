@@ -8,7 +8,7 @@ import XCTest
 ///
 /// - The golden hashes pin today's samples for a synthetic edit plan that uses every
 ///   layer: silence mutes, a filler mute, a shared cut, tighten cuts, an inserted gap
-///   with a moved clip, leveling (with and without the clip guard) and chapter cues.
+///   with a moved clip, leveling and chapter cues.
 /// - `render` must write exactly the bytes `writeWAV` writes for the whole-array
 ///   reference (same header, same samples, same cue chunks).
 /// - `renderTrack(range:)` pieces of any size must join into the whole track.
@@ -48,10 +48,9 @@ final class RenderParityTests: XCTestCase {
     }
 
     /// Every layer the renderer applies. `levelTracks` switches the mix law.
-    func makePlan(_ s: AutoEditSession, levelTracks: Bool, ceilingDB: Double = -1) throws -> EditPlan {
+    func makePlan(_ s: AutoEditSession, levelTracks: Bool) throws -> EditPlan {
         var settings = AutoEditSettings()
         settings.levelTracks = levelTracks
-        settings.levelPeakCeilingDB = ceilingDB
         var p = s.removeSilence(s.rawPlan(settings))
         p.edits = [
             ReviewEdit(id: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, kind: .filler, scope: .track(0),
@@ -81,16 +80,10 @@ final class RenderParityTests: XCTestCase {
 
     static func pcmHash(_ url: URL) throws -> String { hash(try AudioIO.decodeMono(url).samples) }
 
-    /// The whole-array mix exactly as `render(.mix)` computes it today.
+    /// The whole-array mix as `render(.mix)` computes it for audio that stays under full scale.
     static func referenceMix(_ s: AutoEditSession, _ p: EditPlan) -> [Float] {
         var mix = zip(s.renderTrack(0, plan: p), s.renderTrack(1, plan: p)).map { $0 + $1 }
-        if p.settings.levelTracks {
-            let peak = mix.reduce(Float(0)) { max($0, abs($1)) }
-            let ceiling = Float(pow(10, p.settings.levelPeakCeilingDB / 20))
-            if peak > ceiling { let k = ceiling / peak; for i in mix.indices { mix[i] *= k } }
-        } else {
-            for i in mix.indices { mix[i] *= 0.5 }
-        }
+        if !p.settings.levelTracks { for i in mix.indices { mix[i] *= 0.5 } }
         return mix
     }
 
@@ -100,7 +93,6 @@ final class RenderParityTests: XCTestCase {
         "trackB": "1fd44ad19ce4d1530e3ee83eefb75a0c05f99c7c2b5fd0e00bd76b5618725272",
         "mixPlain": "90a682e46d348a403a0ba69c24aafba0f92ece18612a89841d38d777b790125a",
         "mixLeveled": "e2cfc3beda53fd5d04697b6fda75626a97a3ec929a2a24c8c75ffecafa61fe3d",
-        "mixLeveledClipGuard": "964ee843aecc22e5c2af2b66cdd25a1b3cd4d84406e1e8a9ca963de22a2b8ac7",
     ]
 
     func testPlanUsesEveryLayer() throws {
@@ -137,21 +129,18 @@ final class RenderParityTests: XCTestCase {
     func testMixRenderMatchesGoldenAndWriteWAV() throws {
         let (s, dir) = try makeSession()
         defer { try? FileManager.default.removeItem(at: dir) }
-        // ceiling -1 dB: the leveled sum stays under it; ceiling -30 dB: the clip guard scales it
-        for (name, level, ceiling) in [("mixPlain", false, -1.0), ("mixLeveled", true, -1.0), ("mixLeveledClipGuard", true, -30.0)] {
-            let p = try makePlan(s, levelTracks: level, ceilingDB: ceiling)
+        for (name, level) in [("mixPlain", false), ("mixLeveled", true)] {
+            let p = try makePlan(s, levelTracks: level)
             let url = dir.appendingPathComponent("\(name).wav")
             _ = try s.render(p, to: .mix(url: url))
             let reference = Self.referenceMix(s, p)
+            XCTAssertLessThan(reference.map(abs).max()!, 1)
             XCTAssertEqual(Self.hash(reference), Self.golden[name], "\(name): samples changed")
             XCTAssertEqual(try Self.pcmHash(url), Self.golden[name], "\(name): rendered file samples changed")
             let ref = dir.appendingPathComponent("\(name)-ref.wav")
             try AutoEditSession.writeWAV(reference, rate: p.sampleRate, to: ref, cues: p.chapterCues())
             XCTAssertEqual(try Data(contentsOf: url), try Data(contentsOf: ref), "\(name): file bytes differ from writeWAV")
         }
-        // the clip guard really scaled (otherwise the third case tests nothing new)
-        let guarded = Self.referenceMix(s, try makePlan(s, levelTracks: true, ceilingDB: -30))
-        XCTAssertEqual(Double(guarded.map(abs).max()!), pow(10, -30.0 / 20), accuracy: 1e-6)
     }
 
     /// Pieces of any size (one frame, odd sizes across seams, fades, the gap and the
@@ -190,16 +179,15 @@ final class RenderParityTests: XCTestCase {
             try fm.createDirectory(at: out, withIntermediateDirectories: true)
             let mix = out.appendingPathComponent("mix.wav")
             try Data("previous".utf8).write(to: mix)
-            // ~20 one-second chunks per pass: before the first chunk, mid-way, just before the
-            // move into place, and (leveled mix) during the second, writing pass
-            for after in [0, 3, 20, 30] {
+            // ~20 one-second chunks: before the first chunk, mid-way, and just before the move into place
+            for after in [0, 3, 20] {
                 var calls = 0
                 XCTAssertThrowsError(try s.render(p, to: .mix(url: mix), cancel: {
-                    calls += 1; if calls > (level ? after : min(after, 20)) { throw CancellationError() }
+                    calls += 1; if calls > after { throw CancellationError() }
                 }))
                 calls = 0
                 XCTAssertThrowsError(try s.render(p, to: .twoTracks(directory: out), cancel: {
-                    calls += 1; if calls > min(after, 20) { throw CancellationError() }
+                    calls += 1; if calls > after { throw CancellationError() }
                 }))
                 XCTAssertEqual(try fm.contentsOfDirectory(atPath: out.path), ["mix.wav"], "cancel after \(after) checks")
                 XCTAssertEqual(try Data(contentsOf: mix), Data("previous".utf8))
