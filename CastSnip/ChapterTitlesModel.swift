@@ -78,6 +78,19 @@ final class ChapterTitlesModel {
         var start: Double
         var end: Double
         var url: String
+        var title = ""
+    }
+
+    /// One topic's links, to choose a chapter link from.
+    struct LinkGroup: Identifiable, Equatable {
+        struct Choice: Identifiable, Equatable {
+            var url: String
+            var title: String
+            var id: String { url }
+        }
+        var id: UUID
+        var heading: String
+        var choices: [Choice]
     }
 
     private(set) var phase: Phase = .idle
@@ -99,7 +112,9 @@ final class ChapterTitlesModel {
     private(set) var matched: [UUID: (topicID: UUID?, confidence: Double)] = [:]
     /// Topics chosen in the popup (a value of nil = "no topic").
     private(set) var userTopics: [UUID: UUID?] = [:]
-    private(set) var spoken: [UUID: (key: String, options: [ChapterTitleOption])] = [:]
+    private let chapterTitleWork = ChapterTitleWork()
+    private var currentRanges: [ChapterRange] = []
+    @ObservationIgnored var chapterTitleGenerator: ChapterTitleGenerator.Generate = ChapterTitleGenerator.onDevice
 
     // Test switches and injected work (no network, model or speech in tests)
     @ObservationIgnored var fetchesArticleTitlesOnAttach = true
@@ -116,7 +131,6 @@ final class ChapterTitlesModel {
     @ObservationIgnored private var document: ObjectIdentifier?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var transcribeTask: Task<Void, Never>?
-    @ObservationIgnored private var spokenTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var matchKey = ""
     @ObservationIgnored private var labels: ChapterTitleLabelLog?
     @ObservationIgnored private var picks: [UUID: UUID] = [:]
@@ -128,6 +142,8 @@ final class ChapterTitlesModel {
     init(directory: URL? = nil) {
         self.directory = directory
     }
+
+    isolated deinit { chapterTitleWork.retain([:]) }
 
     private var base: URL { directory ?? TitleSuggestionModel.baseDirectory }
     private var stateDirectory: URL { base.appendingPathComponent("ChapterTitles", isDirectory: true) }
@@ -161,8 +177,9 @@ final class ChapterTitlesModel {
         self.document = document
         cancelNotesAttachment()
         loadTask?.cancel(); transcribeTask?.cancel()
-        spokenTasks.values.forEach { $0.cancel() }
-        loadTask = nil; transcribeTask = nil; spokenTasks = [:]
+        chapterTitleWork.retain([:])
+        currentRanges = []
+        loadTask = nil; transcribeTask = nil
         phase = .idle
         audioURL = url
         self.duration = duration
@@ -170,7 +187,7 @@ final class ChapterTitlesModel {
         transcript = nil; transcriptSource = nil
         notes = nil; notesFromEditor = false; notesError = nil
         articles = ChapterTitleArticles()
-        editorTopics = []; matched = [:]; userTopics = [:]; spoken = [:]
+        editorTopics = []; matched = [:]; userTopics = [:]
         matchKey = ""
         labels = nil; picks = [:]
     }
@@ -352,15 +369,25 @@ final class ChapterTitlesModel {
         let sorted = chapters.sorted()
         return sorted.enumerated().map { i, c in
             let end = i + 1 < sorted.count ? sorted[i + 1].startTime : (durationMillis ?? c.endTime)
-            return ChapterRange(id: c.id, index: i, start: Double(c.startTime) / 1000, end: Double(max(end, c.startTime)) / 1000, url: c.url)
+            return ChapterRange(id: c.id, index: i, start: Double(c.startTime) / 1000, end: Double(max(end, c.startTime)) / 1000, url: c.url, title: c.title)
         }
     }
 
+    /// Keep in-flight requests valid even when the chapter inspector is hidden.
+    func updateRanges(_ ranges: [ChapterRange]) {
+        currentRanges = ranges
+        retainSpokenOptions()
+    }
+
+    func cancelTitleRequests() { chapterTitleWork.retain([:]) }
+
     /// Match the notes' topics to the chapters by what is said in them (once per set of starts).
     func matchTopics(_ ranges: [ChapterRange]) {
+        currentRanges = ranges
+        defer { retainSpokenOptions() }
         guard let notes, let transcript, !ranges.isEmpty else { return }
         let key = (audioSHA256 ?? "") + "|" + (transcriptSource ?? "") + "|" + notes.sha256 + "|"
-            + ranges.map { "\(Int($0.start * 10))" }.joined(separator: ",")
+            + ranges.map { "\($0.id)@\($0.start)" }.joined(separator: ",")
         guard key != matchKey else { return }
         matchKey = key
         let m = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: transcript, starts: ranges.map(\.start))
@@ -378,33 +405,59 @@ final class ChapterTitlesModel {
 
     func setTopic(_ id: UUID, to topicID: UUID?) {
         userTopics.updateValue(topicID, forKey: id)
+        retainSpokenOptions()
+    }
+
+    private func spokenKey(for r: ChapterRange) -> String {
+        "\(transcriptSource ?? "")@\(r.start)-\(r.end)|\(topic(for: r)?.topic.id.uuidString ?? "")|\(spellingContext(for: r))"
+    }
+
+    private func spellingContext(for r: ChapterRange) -> String {
+        topic(for: r).map { ChapterTitleOptionsBuilder.spellingContext(topic: $0.topic, articles: articles) } ?? ""
+    }
+
+    private func retainSpokenOptions() {
+        chapterTitleWork.retain(Dictionary(uniqueKeysWithValues: currentRanges.map { ($0.id, spokenKey(for: $0)) }))
+    }
+
+    func titleRequestKey(for r: ChapterRange) -> String { "\(r.id)|" + spokenKey(for: r) }
+
+    func isGeneratingTitles(for r: ChapterRange) -> Bool {
+        chapterTitleWork.isPending(r.id, key: spokenKey(for: r))
+    }
+
+    private func otherChapterTitles(for r: ChapterRange) -> [String] {
+        currentRanges.filter { $0.id != r.id }.map { $0.title }
+    }
+
+    /// The notes' links, the chapter's own topic first and then the others in the notes' order. Empty without notes.
+    func linkGroups(for r: ChapterRange) -> [LinkGroup] {
+        guard let notes else { return [] }
+        let own = topic(for: r)?.topic.id
+        let ordered = notes.topics.filter { $0.id == own } + notes.topics.filter { $0.id != own }
+        return ordered.filter { !$0.links.isEmpty }.map { t in
+            LinkGroup(id: t.id, heading: t.heading, choices: t.links.map { l in
+                LinkGroup.Choice(url: l.url, title: articles.titles[l.url] ?? (l.label.map { "\($0): " } ?? "") + l.text)
+            })
+        }
     }
 
     /// The same options the multitrack editor shows for the same chapter.
     func options(for r: ChapterRange) -> [ChapterTitleOption] {
         ChapterTitleOptionsBuilder.options(url: r.url.isEmpty ? nil : r.url, topic: topic(for: r)?.topic, articles: articles,
-                                           spoken: spoken[r.id]?.options ?? [])
+                                           spoken: chapterTitleWork.options(for: r.id, key: spokenKey(for: r)),
+                                           excluding: otherChapterTitles(for: r) + [r.title])
     }
 
-    /// Phrases said in the chapter (needs the transcript; never starts transcribing).
+    /// Suggest titles from the chapter's transcript (never starts transcribing).
     func computeSpokenOptions(_ r: ChapterRange) {
         guard let transcript else { return }
-        let key = (transcriptSource ?? "") + "@\(Int(r.start * 10))-\(Int(r.end * 10))"
-        guard spoken[r.id]?.key != key, spokenTasks[r.id] == nil else { return }
-        spokenTasks[r.id] = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) {
-                ChapterTitleOptionsBuilder.spokenOptions(in: transcript, from: r.start, to: r.end)
-            }.value
-            guard let self, !Task.isCancelled else { return }
-            self.spokenTasks[r.id] = nil
-            self.spoken[r.id] = (key, found)
-        }
+        chapterTitleWork.compute(r.id, key: spokenKey(for: r), transcript: transcript, start: r.start, end: r.end,
+                                 context: spellingContext(for: r), excluding: otherChapterTitles(for: r) + [r.title], generate: chapterTitleGenerator)
     }
 
     /// Wait for the spoken options being worked out (tests).
-    func spokenWork() async {
-        for t in spokenTasks.values { await t.value }
-    }
+    func spokenWork() async { await chapterTitleWork.wait() }
 
     /// One click: the option becomes the chapter's title (the document is modified, as for
     /// any edit), and the pick is recorded as a label.
@@ -469,6 +522,7 @@ final class ChapterTitlesModel {
         notesError = nil
         articles = articles.merging(ChapterTitleArticles(notes: parsed))
         userTopics = [:]; matched = [:]; editorTopics = []; matchKey = ""
+        retainSpokenOptions()
         saveState()
         if fetchesArticleTitlesOnAttach { fetchArticleTitles(chapterURLs: chapterURLs) }
     }
@@ -486,6 +540,7 @@ final class ChapterTitlesModel {
         notes = nil
         notesFromEditor = false
         userTopics = [:]; matched = [:]; editorTopics = []; matchKey = ""
+        retainSpokenOptions()
         saveState()
     }
 
@@ -522,7 +577,8 @@ final class ChapterTitlesModel {
             guard let self else { return }
             self.fetchingArticleTitles = false
             guard self.audioSHA256 == sha else { return }
-            self.articles = self.articles.merging(found)
+            self.articles = self.articles.merging(found, replacingFetchedDescriptions: true)
+            self.retainSpokenOptions()
             self.saveState()
             self.makeShortTitles()
         }

@@ -346,7 +346,7 @@ struct MultitrackEditorView: View {
         } primaryAction: { model.detectChapters() }
         .disabled(model.plan == nil || passesLocked)
         .help((model.chapterReviewStyle == .sidebar
-               ? "Chapters: suggests chapter starts from the edited transcript. Tap a chapter to play from its start. Accept suggestions to include them in the export. Attach episode notes to get chapter title options."
+               ? "Chapters: suggests chapter starts from the edited transcript. Tap a chapter to go to its start. Accept suggestions to include them in the export. Attach episode notes to get chapter title options."
                : "Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Finish shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles.")
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
@@ -1822,7 +1822,7 @@ struct ChapterRow: View {
     private var help: String {
         switch mark.status {
         case .pending: model.chapterReviewStyle == .sidebar
-            ? "Suggested chapter start. Tap to play or use the checkbox to accept."
+            ? "Suggested chapter start. Tap to go to it or use the checkbox to accept."
             : "Suggested chapter start: ⌘↩ accept, ⌥⌘⌫ reject"
         case .accepted: "Chapter: written into the export"
         case .rejected: "Rejected: not exported (saved as a label)"

@@ -168,8 +168,19 @@ struct ChapterNotesSection: View {
             #endif
             model.computeSpokenOptions(mark.id)
         }
-        .onChange(of: model.chapters.map(\.anchorFrame)) { model.computeSpokenOptions(mark.id) }
+        .onChange(of: model.titleRequestKey(for: mark.id)) { model.computeSpokenOptions(mark.id) }
         .onDisappear(perform: commitURL)
+    }
+
+    @ViewBuilder
+    private var titleProgress: some View {
+        if model.isGeneratingTitles(for: mark.id) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Finding chapter titles…")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
     }
 
     #if os(macOS)
@@ -222,6 +233,7 @@ struct ChapterNotesSection: View {
                     }
                 }
             }
+            titleProgress
             if !options.isEmpty {
                 Text("Title options").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(options) { o in
@@ -255,6 +267,7 @@ struct ChapterNotesSection: View {
     private var touchNotes: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
+                titleProgress
                 ChapterTitleOptionRows(options: model.titleOptions(for: mark), selectedTitle: mark.title,
                                        showsAll: $showsAllOptions) { option in
                     model.applyTitleOption(mark.id, option)
@@ -423,6 +436,7 @@ struct ChapterTitleOptionRows: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help(option.help)
                     .accessibilityAddTraits(option.text == selectedTitle ? .isSelected : [])
                     .chapterDetailFrame("option-" + option.id)
                 }
@@ -448,6 +462,7 @@ struct ChapterTitleOptionRows: View {
         case .article: source = "Article title"
         case .articleFull: source = "Full article title"
         case .spoken: source = "Spoken phrase"
+        case .generated: source = "Suggested title"
         }
         return option.detail.map { "\(source) · \($0)" } ?? source
     }

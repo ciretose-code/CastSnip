@@ -218,15 +218,17 @@ extension ChapterTitleOption {
         case .article: "doc.richtext"
         case .articleFull: "doc.plaintext"
         case .spoken: "quote.bubble"
+        case .generated: "sparkles"
         }
     }
 
     var help: String {
         switch source {
-        case .topic: "The matched topic's heading in the episode notes"
+        case .topic: full.map { "A short version of the topic heading “\($0)”" } ?? "The matched topic's heading in the episode notes"
         case .article: full.map { "A short version of the linked article's title \u{201C}\($0)\u{201D}" } ?? "The linked article's page title"
         case .articleFull: "The linked article's full page title (without dates or the site's name)"
         case .spoken: "Said in this chapter (an episode-title-style phrase)"
+        case .generated: "Suggested from the words in this chapter"
         }
     }
 }

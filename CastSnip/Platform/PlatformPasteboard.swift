@@ -101,14 +101,27 @@ final class PlatformPasteboard {
         #endif
     }
 
+    /// The data representations of this type (across all items on iPad).
+    func dataItems(for type: UTType) -> [Data] {
+        #if os(macOS)
+        data(for: type).map { [$0] } ?? []
+        #else
+        base.data(forPasteboardType: type.identifier, inItemSet: nil) ?? []
+        #endif
+    }
+
     /// The identifiers of the types on the pasteboard, in its order.
     var typeIdentifiers: [String] {
         #if os(macOS)
         (base.types ?? []).map(\.rawValue)
         #else
-        base.types
+        var seen = Set<String>()
+        return (base.types(forItemSet: nil) ?? []).flatMap { $0 }.filter { seen.insert($0).inserted }
         #endif
     }
+
+    /// Whether an image type is listed. Reads the type list and never the contents, so iPadOS doesn't ask to allow a paste.
+    var hasImage: Bool { typeIdentifiers.contains { UTType($0)?.conforms(to: .image) == true } }
 
     /// File URLs on the pasteboard (a copied file).
     var fileURLs: [URL] {

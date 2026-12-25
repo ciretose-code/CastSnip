@@ -13,8 +13,10 @@ import AppKit
 import UIKit
 #endif
 import AutoEditChapterArt
+import AutoEditKit
 import Foundation
 import ImagePlayground
+import Security
 import Testing
 @testable import CastSnip
 
@@ -43,6 +45,105 @@ struct ChapterArtStyleTests {
         m.playgroundAvailable = { true }
         #expect(m.source == .imagePlayground && ChapterArtModel.Source(rawValue: "imageplayground") == .imagePlayground)
         #expect(m.playgroundStyleID == "illustration" && m.playgroundStyle == .illustration)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func generateOpensImagePlaygroundOnlyWhenItIsReadyAndOtherwiseSaysWhy() async throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.source = .imagePlayground
+        m.playgroundAvailable = { true }
+        m.appleIntelligence = { .available }
+        try #require(m.canGenerate() && m.entry(r)?.generateHelp == nil)
+        #expect(m.startGenerating(r) && m.entry(r)?.generateHelp == nil)
+        #expect(m.playgroundConcepts(for: r).first == "Truck Brakes")
+
+        for reason in [UnavailableReason.appleIntelligenceNotEnabled, .deviceNotEligible] {
+            m.appleIntelligence = { .unavailable(reason) }
+            try #require(m.canGenerate(), "Image Playground still reports itself available")
+            #expect(!m.startGenerating(r))
+            #expect(m.entry(r)?.generateHelp?.contains(reason.description) == true)
+        }
+        for reason in [UnavailableReason.modelNotReady, .other("unknown")] {
+            m.appleIntelligence = { .unavailable(reason) }
+            try #require(m.canGenerate(), "Image Playground is available independently of the language model")
+            #expect(m.startGenerating(r) && m.entry(r)?.generateHelp == nil)
+        }
+
+        m.playgroundAvailable = { false }
+        #expect(!m.startGenerating(r))
+        #expect(m.entry(r)?.generateHelp == ChapterArtModel.playgroundUnavailable)
+
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        m.copyPrompt(r, pasteboard: board)
+        #expect(m.entry(r)?.generateHelp == nil && m.entry(r)?.notice == ChapterArtModel.copiedNotice)
+
+        m.source = .api(.gemini)
+        try #require(!m.canGenerate())
+        #expect(!m.startGenerating(r))
+        #expect(m.entry(r)?.generateHelp == "No \(ArtProvider.gemini.displayName) key is saved.")
+        #expect(m.entry(r)?.generating != true)
+
+        m.defaults.set(true, forKey: "chapterArt.keySaved.gemini")
+        m.makeGenerator = { _, _ in FakeGenerator() }
+        #expect(!m.startGenerating(r), "a keyed service has no sheet")
+        #expect(m.entry(r)?.generating == true && m.entry(r)?.generateHelp == nil)
+        for _ in 0..<200 where m.entry(r)?.generating == true { try await Task.sleep(nanoseconds: 20_000_000) }
+        #expect(m.candidates(r).last?.origin == .generated)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func generateNamesBothMissingSourcesWhenNoneWasChosen() async throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.playgroundAvailable = { false }
+        try #require(m.defaults.string(forKey: "chapterArt.source") == nil && !m.canGenerate())
+        m.load(r)
+        try #require(m.entry(r)?.loading == true)
+        #expect(!m.startGenerating(r))
+        let help = try #require(m.entry(r)?.generateHelp)
+        #expect(help.contains("Image Playground isn't available") && help.contains(ArtProvider.gemini.displayName))
+        await m.work()
+        #expect(m.entry(r)?.loading == false && m.entry(r)?.generateHelp == help)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func missingKeychainKeyOffersRecoveryEvenWithSavedFlag() async throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.source = .api(.gemini)
+        m.defaults.set(true, forKey: "chapterArt.keySaved.gemini")
+        m.makeGenerator = { provider, _ in throw ArtGenerationError.missingKey(provider) }
+        try #require(m.canGenerate() && m.generateBlocker == nil)
+        #expect(!m.startGenerating(r))
+        try #require(m.entry(r)?.generating == true)
+        for _ in 0..<200 where m.entry(r)?.generating == true { try await Task.sleep(nanoseconds: 20_000_000) }
+        try #require(m.entry(r)?.generating == false)
+        #expect(!m.defaults.bool(forKey: "chapterArt.keySaved.gemini"))
+        #expect(m.entry(r)?.generateHelp == "No \(ArtProvider.gemini.displayName) key is saved.")
+        #if os(iOS)
+        #expect(m.entry(r)?.message == nil)
+        #endif
+        m.keychainWrite = { _, _ in errSecSuccess }
+        try #require(m.saveKey("AIza-test", for: .gemini))
+        #expect(m.entry(r)?.generateHelp == nil)
+    }
+
+    @Test func configurationHelpFollowsSavedKeysAndSourceChanges() throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.source = .api(.gemini)
+        try #require(!m.canGenerate())
+        #expect(!m.startGenerating(r))
+        try #require(m.entry(r)?.generateHelp == "No \(ArtProvider.gemini.displayName) key is saved.")
+        m.keychainWrite = { _, _ in errSecSuccess }
+        try #require(m.saveKey("AIza-test", for: .gemini) && m.canGenerate())
+        #expect(m.entry(r)?.generateHelp == nil)
+
+        m.source = .api(.openai)
+        try #require(!m.canGenerate())
+        #expect(!m.startGenerating(r))
+        try #require(m.entry(r)?.generateHelp == "No \(ArtProvider.openai.displayName) key is saved.")
+        m.source = .api(.gemini)
+        #expect(m.canGenerate() && m.entry(r)?.generateHelp == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func styleSettingFeedsEveryPromptAndResets() throws {
@@ -114,5 +215,15 @@ struct ChapterArtStyleTests {
         #expect(FileManager.default.fileExists(atPath: added.url.path) && added.image.size.width > 0)
         #expect(m.addPlaygroundImage(Data("not an image".utf8), for: r) == nil)
         #expect(m.entry(r)?.message?.contains("Image Playground") == true)
+    }
+
+    @Test func closingThePlaygroundSheetWithoutAnImageLeavesHelpUntilAnImageArrives() throws {
+        let (dir, m, r) = try model()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try #require(m.entry(r)?.generateHelp == nil)
+        m.playgroundClosedWithoutImage(r)
+        #expect(m.entry(r)?.generateHelp?.contains("closed without an image") == true)
+        _ = try #require(m.addPlaygroundImage(FakeArtWeb.png(width: 1024, height: 1024, seed: 4), for: r))
+        #expect(m.entry(r)?.generateHelp == nil)
     }
 }

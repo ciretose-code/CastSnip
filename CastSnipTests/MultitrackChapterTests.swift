@@ -405,7 +405,7 @@ struct MultitrackChapterTests {
         #expect(model.chapters[0].status == .accepted)
     }
 
-    @Test(.timeLimit(.minutes(1))) func sidebarChapterTapsPlayFromTheMarkerEveryTime() async throws {
+    @Test(.timeLimit(.minutes(1))) func sidebarChapterTapsMoveThePlayheadWithoutStartingPlayback() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
@@ -443,18 +443,22 @@ struct MultitrackChapterTests {
         model.tapChapterRow(pending.id)
         #expect(model.selectedChapterID == pending.id)
         #expect(model.rangeSelection == nil)
-        #expect(model.isPlaying)
+        #expect(!model.isPlaying && requests.withLock { $0.isEmpty })
         #expect(model.playhead == model.seconds(source))
+        #expect(model.playheadOutput?.frame == output)
         #expect(model.displayTime(pending) >= model.viewStart && model.displayTime(pending) <= model.viewStart + model.viewDuration)
+
+        // The selected row goes back to its start, and Play then starts there.
+        model.seek(to: 14)
+        try #require(model.selectedChapterID == pending.id && !model.isPlaying && model.playhead == 14)
+        model.tapChapterRow(pending.id)
+        #expect(!model.isPlaying && model.playhead == model.seconds(source))
+        try #require(requests.withLock { $0.isEmpty })
+        model.togglePlay()
+        try #require(model.isPlaying && requests.withLock { $0.count } == 1)
         #expect(player.outputPosition == output)
 
-        model.stop()
-        model.seek(to: 14)
-        player.seek(to: model.frame(14))
-        try #require(model.selectedChapterID == pending.id && !model.isPlaying && player.outputPosition != output)
-        model.tapChapterRow(pending.id)
-        #expect(model.isPlaying && player.outputPosition == output)
-
+        // Audio that is already playing carries on from the tapped chapter.
         player.seek(to: model.frame(13))
         try #require(model.isPlaying && model.selectedChapterID == pending.id && player.outputPosition != output)
         model.tapChapterRow(pending.id)
@@ -465,8 +469,9 @@ struct MultitrackChapterTests {
         #expect(model.isPlaying && model.selectedChapterID == accepted.id)
         #expect(player.outputPosition == plan.outputFrame(of: accepted))
         let played = requests.withLock { $0 }
-        #expect(played.map { $0.startFrame } == [output, output, output, plan.outputFrame(of: accepted)])
-        #expect(played.allSatisfy { $0.endFrame == nil && !$0.original })
+        #expect(played.count == 3)
+        #expect(played.dropFirst().map { $0.startFrame } == [output, plan.outputFrame(of: accepted)])
+        #expect(played.dropFirst().allSatisfy { $0.endFrame == nil && !$0.original })
 
         model.stop()
         model.status = .busy("Finding chapters…")
@@ -474,6 +479,10 @@ struct MultitrackChapterTests {
         model.tapChapterRow(pending.id)
         #expect(model.selectedChapterID == pending.id && !model.isPlaying)
         #expect(requests.withLock { $0.count } == played.count)
+        model.togglePlay()
+        try #require(model.isPlaying)
+        model.tapChapterRow(accepted.id)
+        #expect(model.isPlaying && player.outputPosition == plan.outputFrame(of: accepted))
         model.status = .ready
     }
 
@@ -491,6 +500,8 @@ struct MultitrackChapterTests {
         model.addChapterSuggestions([mark])
         try #require(model.selectedChapterID == nil && model.chapters.first?.status == .pending)
         model.tapChapterRow(mark.id)
+        try #require(model.selectedChapterID == mark.id && !model.isPlaying)
+        model.playFromChapter(mark.id)
         try #require(model.isPlaying && player.outputPosition == model.frame(4))
         player.seek(to: model.frame(6))
         try #require(player.outputPosition == model.frame(6) && requests.withLock { $0.count } == 1)
@@ -533,7 +544,7 @@ struct MultitrackChapterTests {
         model.addChapterSuggestions([first, next])
         model.selectChapter(first.id, audition: false)
         if playing {
-            model.tapChapterRow(first.id)
+            model.playFromChapter(first.id)
             model.seek(to: 6)
             try #require(player.outputPosition == model.frame(6) && model.playhead == 6)
         }
@@ -1864,9 +1875,8 @@ struct MultitrackChapterTests {
             try #require(model.selectedChapterID == mark.id && !model.isPlaying)
             try #require(requests.withLock { $0.isEmpty })
             model.tapChapterRow(mark.id)
-            #expect(model.isPlaying && player.outputPosition == model.frame(8))
-            #expect(requests.withLock { $0.count } == 1)
-            #expect(requests.withLock { $0.first?.endFrame } == nil)
+            #expect(!model.isPlaying && requests.withLock { $0.isEmpty })
+            #expect(model.playheadOutput?.frame == model.frame(8))
         }
     }
 

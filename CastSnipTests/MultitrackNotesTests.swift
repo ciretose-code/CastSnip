@@ -44,9 +44,14 @@ struct MultitrackNotesTests {
 
     /// Two 20 s tone tracks; a transcript that talks about lamps for 10 s, then ovens.
     /// With `undo`, every change must be wrapped in `step` (the undo manager doesn't group by event).
-    private func loadedModel(_ dir: URL, undo useUndo: Bool = false) async throws -> (MultitrackEditorModel, UndoManager) {
+    private func loadedModel(_ dir: URL, undo useUndo: Bool = false, withTranscript: Bool = true) async throws -> (MultitrackEditorModel, UndoManager) {
         let rate = 8000.0
-        let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        var tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
+        if !withTranscript {
+            // Give the saved-transcript fixture its own cache key.
+            let prefix = withUnsafeBytes(of: UUID().uuid) { $0.map { Float($0) / 512 } }
+            tone.replaceSubrange(0..<prefix.count, with: prefix)
+        }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
@@ -60,6 +65,7 @@ struct MultitrackNotesTests {
             url.host == "news.example.org" ? ArticlePage(title: "Solar Lamps Light the Coast", description: "Keepers fit panels.") : nil
         }
         model.articleTitleShortener = { title, _ in ArticleTitleShortener.shortenByRules(title) }   // no model in tests
+        model.chapterTitleGenerator = { _ in throw TestModelUnavailable.unavailable }
         let undo = UndoManager()
         undo.groupsByEvent = false
         if useUndo { model.undoManager = undo }
@@ -76,10 +82,14 @@ struct MultitrackNotesTests {
         }
         let lamps = "the lighthouse keepers put solar panels on the coastal lamps solar lamps lighthouse coast panels"
         let ovens = "now the bakery ovens have cloud accounts ovens bakery cloud accounts ovens online bakery"
-        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US",
-                                                 tracks: [words(lamps, from: 1.5) + words(ovens, from: 11), []]))
+        if withTranscript {
+            model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US",
+                                                     tracks: [words(lamps, from: 1.5) + words(ovens, from: 11), []]))
+        }
         return (model, undo)
     }
+
+    private enum TestModelUnavailable: Error { case unavailable }
 
     private func step(_ undo: UndoManager, _ action: () -> Void) {
         undo.beginUndoGrouping(); action(); undo.endUndoGrouping()
@@ -403,12 +413,13 @@ struct MultitrackNotesTests {
         model.attachNotes(from: try writeNotes(dir))
         model.matchTopicsNow()
         let id = model.chapters[0].id
-        // the topic heading shortened (no dates; full heading in its tooltip), then the full heading
+        // the topic heading shortened (full heading in its tooltip)
         let heading = "Lighthouse keepers adopt solar lamps"
         let headingShort = TitleCase.apply(ArticleTitleShortener.shortenByRules(heading))
         let topicOptions = model.titleOptions(for: model.chapters[0])
-        #expect(topicOptions.map(\.source) == [.topic, .topic])
-        #expect(topicOptions.map(\.text) == [headingShort, "Lighthouse Keepers Adopt Solar Lamps"], "in title case")
+        #expect(topicOptions.map { $0.source } == [.topic])
+        #expect(topicOptions.map { $0.text } == [headingShort])
+        #expect(topicOptions.first?.full == "Lighthouse Keepers Adopt Solar Lamps")
         model.fetchArticleTitles()
         for _ in 0..<100 where model.fetchingArticleTitles { try await Task.sleep(nanoseconds: 20_000_000) }
         #expect(model.notes?.articleTitles?["https://news.example.org/lamps"] == "Solar Lamps Light the Coast")
@@ -417,22 +428,19 @@ struct MultitrackNotesTests {
         #expect(ArticleTitleShortener.wordCount(saved) == 3)
         let short = TitleCase.apply(saved)
         let options = model.titleOptions(for: model.chapters[0])
-        // the short title first (the full one in its tooltip), then the full title, then the topic
-        #expect(options.map(\.source) == [.article, .articleFull, .topic, .topic])
+        // the short article and heading titles, with the full titles in their tooltips
+        try #require(options.map { $0.source } == [.article, .topic])
         #expect(options[0].text == short && options[0].full == "Solar Lamps Light the Coast")
         #expect(options[0].help.contains("Solar Lamps Light the Coast"))
-        #expect(options[1].text == "Solar Lamps Light the Coast")
+        #expect(options[1].full == "Lighthouse Keepers Adopt Solar Lamps")
 
         model.applyTitleOption(id, options[0])
         var m = model.chapters[0]
         #expect(m.title == short && m.titleSource == "article" && m.titleOption == m.title)
+        model.renameChapter(id, to: "My Lamps")
+        m = model.chapters[0]
+        #expect(m.titleSource == "typed" && m.titleOption == short)
         model.applyTitleOption(id, options[1])
-        m = model.chapters[0]
-        #expect(m.title == "Solar Lamps Light the Coast" && m.titleSource == "article-full" && m.titleOption == m.title)
-        model.renameChapter(id, to: "Solar Lamps")
-        m = model.chapters[0]
-        #expect(m.titleSource == "typed" && m.titleOption == "Solar Lamps Light the Coast")
-        model.applyTitleOption(id, options[2])
         #expect(model.chapters[0].titleSource == "topic")
 
         // the labels land in the review records with the topic's heading and the notes
@@ -442,6 +450,283 @@ struct MultitrackNotesTests {
         #expect(r.titleSource == "topic" && r.topicHeading == "Lighthouse keepers adopt solar lamps" && r.topicSource == "match")
         #expect(r.url == "https://news.example.org/lamps")
         #expect(log.notes?.fileName == "notes.md")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func movingNextChapterCancelsAnInFlightTitleRequest() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        let first = model.chapters[0].id, next = model.chapters[1].id
+        let tracker = TitleRequestTracker()
+        model.chapterTitleGenerator = { prompt in try await tracker.reply(prompt) }
+        model.computeSpokenOptions(first)
+        for _ in 0..<250 {
+            if await tracker.started { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(await tracker.started)
+        try #require(model.isGeneratingTitles(for: first))
+        model.moveChapter(next, toOutput: model.frame(4), commit: true)
+        try #require(model.liveChapterRanges.first?.end == 4)
+        model.computeSpokenOptions(first)
+        await model.spokenWork()
+        #expect(await tracker.cancelled)
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.source == .generated && $0.text == "Solar Panels" })
+        #expect(!model.isGeneratingTitles(for: first))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func releasingChapterDragKeepsTitlesForCommittedRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir, undo: true)
+        step(undo) { model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)]) }
+        try #require(model.chapters.count == 2 && model.notes == nil)
+        let id = model.chapters[0].id
+        let originalKey = try #require(model.titleRequestKey(for: id))
+        let originalStart = model.liveChapterRanges[0].start
+        model.chapterTitleGenerator = { _ in "Solar Panels\nCoastal Lamps\nSolar Lamps" }
+        try #require(model.beginDrag())
+        model.moveChapter(id, toOutput: model.frame(2.5), commit: false)
+        let draggedKey = try #require(model.titleRequestKey(for: id))
+        try #require(draggedKey != originalKey && model.liveChapterRanges[0].start == 2.5)
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        let options = model.titleOptions(for: model.chapters[0])
+        try #require(options.contains { $0.text == "Solar Panels" && $0.source == .generated })
+        step(undo) { model.endChapterDrag(id) }
+        #expect(!model.isDragInProgress)
+        #expect(model.titleRequestKey(for: id) == draggedKey)
+        #expect(model.titleOptions(for: model.chapters[0]) == options)
+        undo.undo()
+        #expect(model.liveChapterRanges[0].start == originalStart)
+        undo.redo()
+        #expect(model.liveChapterRanges[0].start == 2.5)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cachedTitlesSurviveUnrelatedMutesAndRefreshChangedRanges() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        let first = model.chapters[0].id, second = model.chapters[1].id
+        let calls = TitlePromptTracker()
+        model.chapterTitleGenerator = { await calls.reply($0) }
+        model.computeSpokenOptions(first)
+        model.computeSpokenOptions(second)
+        await model.spokenWork()
+        let firstOptions = model.titleOptions(for: model.chapters[0])
+        let before = await calls.prompts
+        try #require(firstOptions.contains { $0.text == "Solar Panels" && $0.source == .generated })
+        try #require(before.count == 2 && before.contains { $0.contains("now the bakery ovens") })
+        let ranges = model.liveChapterRanges.map { [$0.start, $0.end] }
+        model.rangeSelection = .init(track: 0, start: 11, end: 11.28)
+        model.addManual(cut: false)
+        try #require(model.plan?.mutes.contains { $0.track == 0 && $0.startFrame == model.frame(11) } == true)
+        try #require(model.liveChapterRanges.map { [$0.start, $0.end] } == ranges)
+        model.computeSpokenOptions(first)
+        model.computeSpokenOptions(second)
+        await model.spokenWork()
+        let after = await calls.prompts
+        #expect(model.titleOptions(for: model.chapters[0]) == firstOptions)
+        #expect(after.count == 3)
+        #expect(after.last?.contains("the bakery ovens") == true)
+        #expect(after.last?.contains("now the bakery ovens") == false)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func unrelatedMuteKeepsAnInFlightTitleRequest() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        let first = model.chapters[0].id
+        let tracker = PausedTitleModel()
+        defer { Task { await tracker.release() } }
+        model.chapterTitleGenerator = { await tracker.reply($0) }
+        model.computeSpokenOptions(first)
+        for _ in 0..<250 {
+            if await tracker.calls == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(await tracker.calls == 1)
+        try #require(model.isGeneratingTitles(for: first))
+        let end = model.liveChapterRanges[0].end
+        model.rangeSelection = .init(track: 0, start: 11, end: 11.28)
+        model.addManual(cut: false)
+        try #require(model.liveChapterRanges[0].end == end && model.plan?.mutes.contains { $0.startFrame == model.frame(11) } == true)
+        model.computeSpokenOptions(first)
+        await tracker.release()
+        await model.spokenWork()
+        #expect(await tracker.calls == 1)
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" && $0.source == .generated })
+    }
+
+    private actor PausedTitleModel {
+        var calls = 0
+        private var paused: CheckedContinuation<Void, Never>?
+        private var released = false
+        func reply(_ prompt: String) async -> String {
+            calls += 1
+            if calls == 1, !released { await withCheckedContinuation { paused = $0 } }
+            return "Solar Panels\nLighthouse Keepers\nCoastal Lamps"
+        }
+        func release() {
+            released = true
+            paused?.resume()
+            paused = nil
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cachedTitlesRestoreOptionsAfterOtherChapterIsRenamed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        let first = model.chapters[0].id, second = model.chapters[1].id
+        model.renameChapter(second, to: "Solar Panels")
+        try #require(model.chapters[1].title == "Solar Panels")
+        let calls = TitlePromptTracker()
+        model.chapterTitleGenerator = { await calls.reply($0) }
+        model.computeSpokenOptions(first)
+        await model.spokenWork()
+        let before = await calls.prompts.count
+        try #require(before > 0 && model.titleOptions(for: model.chapters[0]).contains { $0.text == "Coastal Lamps" })
+        #expect(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" })
+        model.renameChapter(second, to: "Paper Lanterns")
+        model.computeSpokenOptions(first)
+        await model.spokenWork()
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" && $0.source == .generated })
+        #expect(await calls.prompts.count == before)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func currentTitleIsExcludedUntilChapterIsRenamed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        let id = model.chapters[0].id
+        model.renameChapter(id, to: "Solar Panels")
+        try #require(model.chapters[0].title == "Solar Panels")
+        let calls = TitlePromptTracker()
+        model.chapterTitleGenerator = { await calls.reply($0) }
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        let before = await calls.prompts.count
+        try #require(before > 0 && model.titleOptions(for: model.chapters[0]).contains { $0.text == "Coastal Lamps" && $0.source == .generated })
+        #expect(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" })
+        model.renameChapter(id, to: "Paper Lanterns")
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" && $0.source == .generated })
+        #expect(await calls.prompts.count == before)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func refreshingArticleContextInvalidatesCachedTitles(removesDescription: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        try #require(model.chapters.count == 2)
+        model.attachNotes(from: try writeNotes(dir))
+        let topic = try #require(model.notes?.topics.first)
+        let link = try #require(topic.links.first?.url)
+        let otherLink = try #require(model.notes?.topics.dropFirst().first?.links.first?.url)
+        try #require(otherLink != link)
+        let id = model.chapters[0].id
+        model.setTopic(id, to: topic.id)
+        model.chapterTitleGenerator = { _ in "Solar Telescope\nSolar Panels\nLighthouse Keepers\nCoastal Lamps" }
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        try #require(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" && $0.source == .generated })
+        try #require(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Telescope" })
+        let unfetchedKey = try #require(model.titleRequestKey(for: id))
+        model.articleTitleFetcher = { _ in ArticlePage(title: "Space News", description: "Telescope research") }
+        model.fetchArticleTitles()
+        for _ in 0..<250 where model.fetchingArticleTitles { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(!model.fetchingArticleTitles && model.notes?.articleDescriptions?[link] == "Telescope research")
+        try #require(model.notes?.articleDescriptions?[otherLink] == "Telescope research")
+        #expect(model.titleRequestKey(for: id) != unfetchedKey)
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        try #require(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Telescope" && $0.source == .generated && $0.detail == nil })
+        let key = try #require(model.titleRequestKey(for: id))
+        let description = removesDescription ? nil : "Orbital research"
+        model.articleTitleFetcher = { url in
+            url.absoluteString == link ? ArticlePage(title: "Space News", description: description) : nil
+        }
+        model.fetchArticleTitles(refetch: true)
+        for _ in 0..<250 where model.fetchingArticleTitles { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(!model.fetchingArticleTitles && model.chapters[0].topicID == topic.id)
+        #expect(model.notes?.articleTitles?[link] == "Space News")
+        #expect(model.notes?.articleDescriptions?[link] == description)
+        #expect(model.notes?.articleTitles?[otherLink] == "Space News")
+        #expect(model.notes?.articleDescriptions?[otherLink] == "Telescope research")
+        #expect(model.titleRequestKey(for: id) != key)
+        #expect(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Telescope" })
+        model.computeSpokenOptions(id)
+        await model.spokenWork()
+        #expect(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Telescope" })
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" && $0.source == .generated })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func titlePreparationDefersSavedTranscriptReadAndUsesLatestEdit() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, withTranscript: false)
+        let plan = try #require(model.plan)
+        let cacheURL = MultitrackEditorModel.transcriptURL(for: plan.sources)
+        try #require(model.transcript == nil && !FileManager.default.fileExists(atPath: cacheURL.path))
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+        let words = "solar panels lighthouse keepers coastal lamps".split(separator: " ").enumerated().map { i, word in
+            TranscriptWord(text: " " + word, start: 2 + Double(i), end: 2.5 + Double(i))
+        }
+        let saved = Transcript(engine: "test", locale: "en-US", tracks: [words, []])
+        MultitrackEditorModel.saveTranscript(saved, for: plan.sources)
+        try #require(MultitrackEditorModel.savedTranscript(for: plan.sources) == saved)
+        model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 10.5)])
+        let first = try #require(model.chapters.first?.id)
+        let calls = TitlePromptTracker()
+        model.chapterTitleGenerator = { await calls.reply($0) }
+        model.computeSpokenOptions(first)
+        #expect(model.transcript == nil, "the saved transcript must not be loaded synchronously")
+        try #require(model.isGeneratingTitles(for: first))
+        model.rangeSelection = .init(track: 0, start: 2, end: 2.6)
+        model.addManual(cut: false)
+        try #require(model.plan?.mutes.contains { $0.startFrame == model.frame(2) } == true)
+        model.computeSpokenOptions(first)
+        await model.spokenWork()
+        let prompts = await calls.prompts
+        #expect(!prompts.isEmpty && prompts.allSatisfy { !$0.contains("solar panels lighthouse") })
+        #expect(!model.titleOptions(for: model.chapters[0]).contains { $0.text == "Solar Panels" })
+        #expect(model.titleOptions(for: model.chapters[0]).contains { $0.text == "Lighthouse Keepers" })
+    }
+
+    private actor TitlePromptTracker {
+        var prompts: [String] = []
+        func reply(_ prompt: String) -> String {
+            prompts.append(prompt)
+            return prompt.contains("bakery ovens") ? "Cloud Ovens\nCloud Accounts\nOnline Bakery" : "Solar Panels\nLighthouse Keepers\nCoastal Lamps"
+        }
+    }
+
+    private actor TitleRequestTracker {
+        var started = false
+        var cancelled = false
+        func reply(_ prompt: String) async throws -> String {
+            if !started {
+                started = true
+                do { try await Task.sleep(for: .seconds(20)) }
+                catch { cancelled = true; throw error }
+                return "Cloud Accounts"
+            }
+            return "Solar Panels\nLighthouse Keepers\nCoastal Lamps"
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func untitledAcceptedChaptersExportTheTopicHeadingAndLinksReachTheMix() async throws {

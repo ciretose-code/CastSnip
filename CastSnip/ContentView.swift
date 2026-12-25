@@ -40,6 +40,8 @@ struct ContentView: View {
     @State private var suppressViewportUpdateAfterWaveformSeek = false
     /// Set when a selection change comes from the waveform, which already positioned the playhead.
     @State private var suppressSeekOnNextSelection = false
+    /// A waveform tap selects a chapter but leaves the Episode pane open.
+    @State private var keepsPaneOnNextSelection = false
 
     /// Set to true to snap the viewport immediately on the next `updateViewport()` call.
     @State private var shouldSnapViewport = true
@@ -146,7 +148,14 @@ struct ContentView: View {
             updateViewport()
             publishTransportIfNeeded(time: player.currentTime)
         }
-        .onDisappear { workspace.chapterTitles.cancelNotesAttachment() }
+        .onDisappear {
+            workspace.chapterTitles.cancelNotesAttachment()
+            workspace.chapterTitles.cancelTitleRequests()
+        }
+        .onChange(of: ChapterTitlesModel.ranges(podcastAudioFile.podcast.chapters,
+                                                durationMillis: podcastAudioFile.podcast.durationInMillis), initial: true) { _, ranges in
+            workspace.chapterTitles.updateRanges(ranges)
+        }
         .onChange(of: ObjectIdentifier(podcastAudioFile.podcast)) { openChapterTitles() }
         .onChange(of: podcastAudioFile.podcast.url) { _, newValue in
             openChapterTitles()
@@ -178,7 +187,11 @@ struct ContentView: View {
         }
         .onChange(of: podcastAudioFile.selectedChapter) { _, selected in
             guard let selected else { return }
-            inspectorPane = .chapter
+            if keepsPaneOnNextSelection {
+                keepsPaneOnNextSelection = false
+            } else {
+                inspectorPane = .chapter
+            }
             if suppressSeekOnNextSelection {
                 suppressSeekOnNextSelection = false
             } else {
@@ -303,6 +316,15 @@ struct ContentView: View {
             .onAddChapter { time in
                 addChapter(atMillis: UInt32(max(time, 0) * 1000))
             }
+            #if os(iOS)
+            .onTap { time in
+                guard let chapter = ChapterTimeline.chapter(at: UInt32(max(time, 0) * 1000), in: chapters),
+                      chapter.id != podcastAudioFile.selectedChapter?.id else { return }
+                suppressSeekOnNextSelection = true
+                keepsPaneOnNextSelection = true
+                podcastAudioFile.selectedChapter = chapter
+            }
+            #endif
             .onOverviewSeek { time in
                 // Like the editor's overview strip: move the window, don't seek.
                 let duration = player.duration

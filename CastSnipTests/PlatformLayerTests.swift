@@ -56,6 +56,35 @@ struct PlatformLayerTests {
         #expect(board.data(for: .png) == png)
     }
 
+    @Test func pasteboardKnowsWhetherItHoldsAnImage() throws {
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setString("plain")
+        try #require(board.string == "plain")
+        #expect(!board.hasImage)
+        let image = TestImage.solid(.green, side: 2)
+        board.setImageData(try #require(image.pngRepresentation()), type: .png)
+        try #require(board.typeIdentifiers.contains(UTType.png.identifier))
+        #expect(board.hasImage)
+        board.setHTML("<p>hi</p>", rtf: nil)
+        #expect(!board.hasImage)
+        board.setImageData(try #require(image.jpegRepresentation(compression: 0.8)), type: .jpeg)
+        #expect(board.hasImage)
+    }
+
+    #if os(iOS)
+    @Test func pasteboardFindsImagesAfterTheFirstItem() throws {
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        let png = try #require(TestImage.solid(.green, side: 2).pngRepresentation())
+        board.base.setItems([[UTType.utf8PlainText.identifier: "plain"], [UTType.png.identifier: png]])
+        try #require(board.base.numberOfItems == 2 && board.string == "plain")
+        try #require(!board.base.types.contains(UTType.png.identifier))
+        #expect(board.hasImage)
+        #expect(ArtDrop.imageData(from: board) == png)
+    }
+    #endif
+
     @Test func srgbColorsKeepTheirComponents() throws {
         let c = PlatformColor.srgb(0x547BB5)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0

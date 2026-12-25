@@ -214,6 +214,12 @@ final class MultitrackEditorModel {
         didSet {
             cachedVisibleEdits = nil
             cachedAlreadySilentIDs = nil
+            if oldValue?.segments != plan?.segments || oldValue?.mutes != plan?.mutes ||
+                oldValue?.moves != plan?.moves || oldValue?.trackShiftFrames != plan?.trackShiftFrames ||
+                oldValue?.sources != plan?.sources {
+                invalidateTitleTranscript()
+            }
+            retainSpokenOptions()
         }
     }
     var status: Status = .empty {
@@ -258,7 +264,14 @@ final class MultitrackEditorModel {
     var reviewFileName: String? { plan.map { ReviewLog.fileName(for: $0.sources) } }
     private var saveTask: Task<Void, Never>?
     /// On-device word transcript of both tracks (False Starts, Repeats, Chapters), made once per pair of tracks.
-    @ObservationIgnored private(set) var transcript: Transcript?
+    private(set) var transcript: Transcript? {
+        didSet {
+            if oldValue != transcript {
+                invalidateTitleTranscript()
+                retainSpokenOptions()
+            }
+        }
+    }
     /// The background transcription started when tracks load (shared by every pass that needs it).
     @ObservationIgnored private var transcriptTask: Task<Transcript, Error>?
     /// The private Flagged Words list (`.shared`; tests set a store on a temporary file).
@@ -513,12 +526,16 @@ final class MultitrackEditorModel {
         set { inspectorTab = newValue ? .notes : .edits }
     }
     private(set) var fetchingArticleTitles = false
-    /// Spoken title options per chapter, keyed by the chapter's range and the edit.
-    private(set) var spokenOptions: [UUID: (key: String, options: [ChapterTitleOption])] = [:]
-    @ObservationIgnored private var editedTranscriptCache: (key: String, transcript: ChapterTranscript)?
+    /// Spoken title options per chapter, keyed by the chapter's range and topic.
+    private let chapterTitleWork = ChapterTitleWork()
+    private var titleEditRevision = 0
+    @ObservationIgnored var chapterTitleGenerator: ChapterTitleGenerator.Generate = ChapterTitleGenerator.onDevice
+    @ObservationIgnored private var editedTranscriptCache: (revision: Int, transcript: ChapterTranscript)?
+    private var titleProjection: (revision: Int, transcript: ChapterTranscript)?
+    private var titlePreparationRequests: [UUID: String] = [:]
+    @ObservationIgnored private var titlePreparationTask: Task<Void, Never>?
     @ObservationIgnored private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var lastMatchKey: String?
-    @ObservationIgnored private var spokenTasks: [UUID: Task<Void, Never>] = [:]
     /// Off in tests: attaching notes doesn't fetch the linked articles' titles.
     @ObservationIgnored var fetchesArticleTitlesOnAttach = true
     /// How a page title is fetched (tests replace it; no network in tests).
@@ -731,6 +748,8 @@ final class MultitrackEditorModel {
 
     isolated deinit {
         notesAttachmentTask?.cancel()
+        titlePreparationTask?.cancel()
+        chapterTitleWork.retain([:])
         if let listDefaultsObserver { NotificationCenter.default.removeObserver(listDefaultsObserver) }
     }
 
@@ -957,7 +976,7 @@ final class MultitrackEditorModel {
         chapterFindStarted = nil
         notes = nil
         notesError = nil
-        spokenOptions = [:]
+        cancelSpokenOptions()
         editedTranscriptCache = nil
         lastMatchKey = nil
         let settings = settings.settings
@@ -1035,8 +1054,8 @@ final class MultitrackEditorModel {
 
     // MARK: Plan changes (all go through here for undo + playback)
 
-    private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil) {
-        if undoable, let old = plan {
+    private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil, undoOrigin: EditPlan? = nil) {
+        if undoable, let old = undoOrigin ?? plan {
             let oldTighten = tightenActive
             // Restoring a pause refreshes this after the snapshot is taken.
             let oldSnapshot = lastTighten
@@ -2200,8 +2219,11 @@ final class MultitrackEditorModel {
     func endChapterDrag(_ id: UUID) {
         guard !isBusy, let origin = dragOrigin, let current = plan else { return }
         dragOrigin = nil
-        plan = origin
-        if current.chapters != origin.chapters { setPlan(current, actionName: "Move Chapter") }
+        if current.chapters != origin.chapters {
+            setPlan(current, actionName: "Move Chapter", undoOrigin: origin)
+        } else {
+            plan = origin
+        }
         hearChapter(id, before: 1.5)
     }
 
@@ -2261,7 +2283,8 @@ final class MultitrackEditorModel {
         if audition { hearChapter(id) }
     }
 
-    /// A deliberate row tap can replay the same chapter, regardless of selection changes.
+    /// In the side panel a row tap goes to the chapter without starting playback. Audio that is
+    /// already playing carries on from the chapter. Tapping the selected row goes back to its start.
     func tapChapterRow(_ id: UUID) {
         guard let p = plan, let mark = p.chapters.first(where: { $0.id == id }) else { return }
         if chapterReviewStyle == .card {
@@ -2270,7 +2293,11 @@ final class MultitrackEditorModel {
         } else {
             rangeSelection = nil
             selectedChapterID = id
-            if !isBusy { playFromChapter(id) }
+            if isPlaying {
+                playFromChapter(id)
+            } else {
+                cancelPendingPreview()
+            }
             revealChapter(mark)
             playheadOutput = (p.outputFrame(of: mark), playhead)
         }
@@ -2410,7 +2437,8 @@ final class MultitrackEditorModel {
             plan = p
         }
         lastMatchKey = nil
-        spokenOptions = [:]
+        cancelSpokenOptions()
+        titleEditRevision += 1
         let links = n.topics.reduce(0) { $0 + $1.links.count }
         showsNotesPanel = true
         note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
@@ -2486,19 +2514,17 @@ final class MultitrackEditorModel {
     /// Map the two-track transcript onto the current edit.
     private func editedTranscript() -> ChapterTranscript? {
         guard let plan else { return nil }
-        let key = editKey
-        if let c = editedTranscriptCache, c.key == key { return c.transcript }
+        if let c = editedTranscriptCache, c.revision == titleEditRevision { return c.transcript }
         guard let t = transcript ?? Self.savedTranscript(for: plan.sources) else { return nil }
         if transcript == nil { transcript = t }
         let edited = ChapterTranscript(edited: t, plan: plan)
-        editedTranscriptCache = (key, edited)
+        editedTranscriptCache = (titleEditRevision, edited)
         return edited
     }
 
     /// Test hook: use this transcript (as if transcribed).
     func useTranscriptForTesting(_ t: Transcript) {
         transcript = t
-        editedTranscriptCache = nil
         autoFlagIfNeeded()
     }
 
@@ -2507,7 +2533,12 @@ final class MultitrackEditorModel {
         matchTask?.cancel()
         matchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
-            if !Task.isCancelled { self.matchTopicsNow() }
+            guard !Task.isCancelled else { return }
+            if let preparation = self.titlePreparationTask {
+                await preparation.value
+                guard !Task.isCancelled, self.titleProjection?.revision == self.titleEditRevision else { return }
+            }
+            self.matchTopicsNow()
         }
     }
 
@@ -2548,7 +2579,6 @@ final class MultitrackEditorModel {
             m.topicSource = "user"
             if m.urlEdited != true { m.url = link }
         }
-        spokenOptions[id] = nil
     }
 
     /// Type the chapter's link ("" = no link). Undoable.
@@ -2578,28 +2608,150 @@ final class MultitrackEditorModel {
         updateChapter(id, actionName: "Change Chapter Link") { m, _ in m.url = url; m.urlEdited = true }
     }
 
-    /// One-click title options for a chapter (the shared `ChapterTitleOptionsBuilder`): the
-    /// article's short title, its full page title (when different), the topic's heading, then
-    /// phrases said in the chapter (once computed; see `computeSpokenOptions`). Title case.
-    func titleOptions(for m: ChapterMark) -> [ChapterTitleOption] {
-        ChapterTitleOptionsBuilder.options(url: m.url, topic: topic(for: m), articles: notes.map(ChapterTitleArticles.init(notes:)),
-                                           spoken: spokenOptions[m.id]?.options ?? [])
+    private func spokenKey(for range: (mark: ChapterMark, start: Double, end: Double)) -> String {
+        "\(range.start)-\(range.end)|\(range.mark.topicID?.uuidString ?? "")|\(spellingContext(for: range.mark))"
     }
 
-    /// Work out the phrases said inside a chapter that would make episode-style titles
-    /// (needs the transcript; never starts transcribing).
-    func computeSpokenOptions(_ id: UUID) {
-        guard let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return }
-        let key = editKey + "@\(Int(r.start * 10))-\(Int(r.end * 10))"
-        guard spokenOptions[id]?.key != key, spokenTasks[id] == nil, let edited = editedTranscript() else { return }
-        spokenTasks[id] = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) {
-                ChapterTitleOptionsBuilder.spokenOptions(in: edited, from: r.start, to: r.end)
-            }.value
-            guard let self else { return }
-            self.spokenTasks[id] = nil
-            self.spokenOptions[id] = (key, found)
+    private func spellingContext(for mark: ChapterMark) -> String {
+        topic(for: mark).map {
+            ChapterTitleOptionsBuilder.spellingContext(topic: $0, articles: notes.map(ChapterTitleArticles.init(notes:)))
+        } ?? ""
+    }
+
+    private func invalidateTitleTranscript() {
+        titleEditRevision += 1
+        editedTranscriptCache = nil
+        titlePreparationTask?.cancel()
+        titlePreparationTask = nil
+    }
+
+    private func cancelSpokenOptions() {
+        titlePreparationTask?.cancel()
+        titlePreparationTask = nil
+        titlePreparationRequests = [:]
+        titleProjection = nil
+        chapterTitleWork.retain([:])
+    }
+
+    private func retainSpokenOptions() {
+        guard chapterTitleWork.hasWork || !titlePreparationRequests.isEmpty else { return }
+        let current = Dictionary(uniqueKeysWithValues: liveChapterRanges.map { ($0.mark.id, spokenKey(for: $0)) })
+        chapterTitleWork.retain(current)
+        titlePreparationRequests = titlePreparationRequests.filter { current[$0.key] == $0.value }
+        if chapterTitleWork.hasWork || !titlePreparationRequests.isEmpty {
+            prepareTitleTranscript()
+        } else {
+            titlePreparationTask?.cancel()
+            titlePreparationTask = nil
         }
+    }
+
+    /// Changes when the displayed chapter needs its title options refreshed.
+    func titleRequestKey(for id: UUID) -> String? {
+        liveChapterRanges.first { $0.mark.id == id }.map { "\(id)|\(titleEditRevision)|" + spokenKey(for: $0) }
+    }
+
+    func isGeneratingTitles(for id: UUID) -> Bool {
+        guard let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return false }
+        return titlePreparationRequests[id] == spokenKey(for: r) || chapterTitleWork.isPending(id, key: spokenKey(for: r))
+    }
+
+    private func otherChapterTitles(for id: UUID) -> [String] {
+        chapters.filter { $0.id != id && $0.status != .rejected }.map { $0.title }
+    }
+
+    /// One-click titles from the edited transcript, the article and the notes topic.
+    func titleOptions(for m: ChapterMark) -> [ChapterTitleOption] {
+        let spoken = titleProjection?.revision == titleEditRevision
+            ? liveChapterRanges.first { $0.mark.id == m.id }.map { chapterTitleWork.options(for: m.id, key: spokenKey(for: $0)) } ?? []
+            : []
+        return ChapterTitleOptionsBuilder.options(url: m.url, topic: topic(for: m), articles: notes.map(ChapterTitleArticles.init(notes:)),
+                                                  spoken: spoken, excluding: otherChapterTitles(for: m.id) + [m.title])
+    }
+
+    /// Suggest titles from the chapter's edited transcript (never starts transcribing).
+    func computeSpokenOptions(_ id: UUID) {
+        guard !isClosed, let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return }
+        if let projection = titleProjection, projection.revision == titleEditRevision {
+            computeSpokenOptions(r, transcript: projection.transcript)
+        } else {
+            titlePreparationRequests[id] = spokenKey(for: r)
+            prepareTitleTranscript()
+        }
+    }
+
+    private func computeSpokenOptions(_ r: (mark: ChapterMark, start: Double, end: Double), transcript: ChapterTranscript) {
+        chapterTitleWork.compute(r.mark.id, key: spokenKey(for: r), transcript: transcript, start: r.start, end: r.end,
+                                 context: spellingContext(for: r.mark), excluding: otherChapterTitles(for: r.mark.id) + [r.mark.title], generate: chapterTitleGenerator)
+    }
+
+    /// Reproject once for the current edit, comparing the timed words in each cached range.
+    /// Keep old requests alive until the comparison establishes which ranges changed.
+    private func prepareTitleTranscript() {
+        guard titlePreparationTask == nil, titleProjection?.revision != titleEditRevision,
+              !isClosed, let plan else { return }
+        let revision = titleEditRevision
+        let source = transcript
+        let cached = editedTranscriptCache.flatMap { $0.revision == revision ? $0.transcript : nil }
+        let previous = titleProjection?.transcript
+        let ranges = liveChapterRanges.filter { chapterTitleWork.hasWork(for: $0.mark.id, key: spokenKey(for: $0)) }
+            .map { (id: $0.mark.id, start: $0.start, end: $0.end) }
+        titlePreparationTask = Task { [weak self] in
+            let result = try? await Self.prepareTitleTranscript(source: source, plan: plan, cached: cached,
+                                                               previous: previous, ranges: ranges)
+            guard !Task.isCancelled, let self, self.titleEditRevision == revision else { return }
+            self.titlePreparationTask = nil
+            let requests = self.titlePreparationRequests
+            self.titlePreparationRequests = [:]
+            guard let result else {
+                self.titleProjection = nil
+                self.chapterTitleWork.retain([:])
+                return
+            }
+            self.editedTranscriptCache = (revision, result.transcript)
+            self.titleProjection = (revision, result.transcript)
+            let current = self.liveChapterRanges
+            self.chapterTitleWork.retain(Dictionary(uniqueKeysWithValues: current.filter { !result.changed.contains($0.mark.id) }
+                .map { ($0.mark.id, self.spokenKey(for: $0)) }))
+            for r in current where requests[r.mark.id] == self.spokenKey(for: r) {
+                self.computeSpokenOptions(r, transcript: result.transcript)
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func prepareTitleTranscript(source: Transcript?, plan: EditPlan, cached: ChapterTranscript?,
+                                                          previous: ChapterTranscript?, ranges: [(id: UUID, start: Double, end: Double)])
+        async throws -> (transcript: ChapterTranscript, changed: Set<UUID>)? {
+        try Task.checkCancellation()
+        let edited: ChapterTranscript
+        if let cached {
+            edited = cached
+        } else {
+            guard let source = source ?? savedTranscript(for: plan.sources) else { return nil }
+            edited = try ChapterTranscript(edited: source, plan: plan, checkCancellation: { try Task.checkCancellation() })
+        }
+        var changed: Set<UUID> = []
+        if let previous {
+            for r in ranges {
+                try Task.checkCancellation()
+                let (oldWords, oldPhrases) = ChapterTitleOptions.words(in: previous, from: r.start, to: r.end)
+                let (newWords, newPhrases) = ChapterTitleOptions.words(in: edited, from: r.start, to: r.end)
+                // Phrase numbers can shift when an earlier, unrelated phrase is removed.
+                let oldBoundaries = oldPhrases.map { $0 - (oldPhrases.first ?? 0) }
+                let newBoundaries = newPhrases.map { $0 - (newPhrases.first ?? 0) }
+                if oldWords != newWords || oldBoundaries != newBoundaries {
+                    changed.insert(r.id)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return (edited, changed)
+    }
+
+    func spokenWork() async {
+        while let task = titlePreparationTask { await task.value }
+        await chapterTitleWork.wait()
     }
 
     /// One click: use an option as the chapter's title (recorded as a label).
@@ -2652,8 +2804,9 @@ final class MultitrackEditorModel {
             guard let self else { return }
             self.fetchingArticleTitles = false
             guard var n = self.notes, n.sha256 == sha else { return }
-            ChapterTitleArticles.merge(found, into: &n)
+            ChapterTitleArticles.merge(found, into: &n, replacingFetchedDescriptions: true)
             self.notes = n
+            self.retainSpokenOptions()
             self.note("Fetched \(found.titles.count) of \(urls.count) article titles.")
             self.scheduleReviewSave()
             self.makeShortTitles()
@@ -3750,6 +3903,7 @@ final class MultitrackEditorModel {
     /// or when the final save sets `reviewSaveError`.
     func close() -> Bool {
         guard detachesOnClose else {
+            cancelSpokenOptions()
             cancelNotesAttachment()
             saveReviewNow()
             stop()
@@ -3763,6 +3917,7 @@ final class MultitrackEditorModel {
         pendingChapterTitle = nil
         pendingChapterURL = nil
         isClosed = true
+        cancelSpokenOptions()
         cancelNotesAttachment()
         #if os(iOS)
         interruptionResume.withLock { $0 = false }

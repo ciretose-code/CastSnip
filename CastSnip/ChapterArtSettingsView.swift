@@ -57,7 +57,7 @@ struct ChapterArtSettingsView: View {
                         .disabled(isDefault && model.isHousePlaygroundPrompt)
                     }
                     if !model.playgroundAvailable() {
-                        Label("Image Playground isn't available on this Mac: it needs Apple Intelligence turned on (System Settings → Apple Intelligence & Siri).",
+                        Label(ChapterArtModel.playgroundUnavailable,
                               systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                     }
                 } else {

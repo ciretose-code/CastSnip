@@ -145,4 +145,107 @@ struct ChapterArtOwnImageTests {
         board.setString("no image")
         #expect(ArtDrop.imageData(from: board) == nil)
     }
+
+    @Test func pastingOnTheChapterPictureIsOneUndoableChangeAndJoinsTheStrip() async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", startTime: 0, endTime: 10_000, podcastDuration: 10_000)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        func paste() async {
+            undo.beginUndoGrouping()
+            await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: undo, from: board)
+            undo.endUndoGrouping()
+        }
+
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        try #require(board.hasImage && chapter.image == nil && m.candidates(r).isEmpty)
+        try #require(!file.hasUnsavedChanges && !undo.canUndo)
+        m.playgroundClosedWithoutImage(r)
+        try #require(m.entry(r)?.generateHelp != nil)
+        await paste()
+        let pasted = try #require(chapter.image)
+        let square = try #require(m.candidates(r).last)
+        #expect(square.origin == .dropped && m.candidates(r).count == 1)
+        #expect(m.pickedImages[chapter.id]?.url == m.chosenURL(r, square))
+        #expect(file.hasUnsavedChanges && undo.undoActionName == "Chapter Art")
+        #expect(m.entry(r)?.generateHelp == nil)
+        undo.undo()
+        #expect(chapter.image == nil && !undo.canUndo)
+        undo.redo()
+        #expect(chapter.image === pasted)
+
+        board.setString("no image")
+        try #require(!board.hasImage)
+        await paste()
+        #expect(chapter.image === pasted && m.candidates(r).count == 1)
+        #expect(m.entry(r)?.message == "The clipboard has no image to use.")
+        await m.work()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func pastingBeforeTheStripAppearsKeepsCachedCandidatesAndEarlierPick() async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://a.example/story", startTime: 0, endTime: 10_000, podcastDuration: 10_000)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let previous = try ArtCandidate.dropped(FakeArtWeb.png(width: 900, height: 600, seed: 1), rank: 1)
+        try m.cache.store(.init(primary: r.primary, secondary: r.secondary, candidates: [previous], hidden: [1]), key: r.key)
+        let pick = try #require(m.pick(previous, for: r))
+        chapter.image = pick.image
+        let original = try Data(contentsOf: pick.url)
+        let web = FakeArtWeb()
+        m.fetcher = web
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        try #require(m.entry(r) == nil && m.cache.load(key: r.key)?.candidates.first?.rank == 1)
+        try #require(board.hasImage && chapter.image === pick.image)
+        await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: board)
+        await m.work()
+
+        let candidates = m.candidates(r, includeHidden: true)
+        #expect(candidates.map { $0.rank } == [1, 2])
+        #expect(candidates.first?.square == previous.square && m.hiddenCount(r) == 1)
+        #expect(m.pickedImages[chapter.id]?.url != pick.url && chapter.image !== pick.image)
+        #expect(try Data(contentsOf: pick.url) == original)
+        #expect(m.cache.load(key: r.key)?.candidates.map { $0.rank } == [1, 2])
+        #expect(web.gets.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func pastingDuringLookupJoinsTheFoundImagesAndSurvivesReopening() async throws {
+        let (dir, m, r) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        m.load(r)
+        try #require(m.entry(r)?.loading == true && m.candidates(r).isEmpty && board.hasImage)
+        let added = try #require(await m.pasteOwnImage(for: r, from: board))
+        board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 6), type: .png)
+        let second = try #require(await m.pasteOwnImage(for: r, from: board))
+        await m.work()
+        let candidates = m.candidates(r)
+        #expect(candidates.count == 4 && candidates.suffix(2).allSatisfy { $0.origin == .dropped })
+        #expect(candidates.map { $0.rank } == [1, 2, 3, 4] && added.candidate.rank == 3 && second.candidate.rank == 4)
+        #expect(candidates.suffix(2).map { $0.square } == [added.candidate.square, second.candidate.square])
+        #expect(try Data(contentsOf: added.url) == added.candidate.square)
+        #expect(try Data(contentsOf: second.url) == second.candidate.square)
+
+        let again = ChapterArtModel(directory: dir, defaults: m.defaults)
+        let web = FakeArtWeb()
+        again.fetcher = web
+        again.load(r)
+        await again.work()
+        #expect(again.candidates(r).map { $0.square } == candidates.map { $0.square })
+        #expect(web.gets.isEmpty)
+    }
 }

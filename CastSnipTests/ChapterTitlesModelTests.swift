@@ -43,6 +43,7 @@ struct ChapterTitlesModelTests {
         m.articleTitleFetcher = Self.fetcher()
         m.articleTitleShortener = { title, _ in ArticleTitleShortener.shortenByRules(title) }   // no model in tests
         m.transcriber = { _, _ in throw CancellationError() }
+        m.chapterTitleGenerator = { _ in throw TestModelUnavailable.unavailable }
         return m
     }
 
@@ -123,7 +124,16 @@ struct ChapterTitlesModelTests {
         #expect(titles.notesError == nil && titles.notesProgress == nil)
     }
 
-    @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func mixFromTheEditorShowsTheSameOptions() async throws {
+    private enum TestModelUnavailable: Error { case unavailable }
+
+    private static let generatedTitles: ChapterTitleGenerator.Generate = { prompt in
+        if prompt.contains("lighthouse keepers") {
+            return "Coastal Lamps\nRocky Coast\nSolar Panels\nLighthouse Keepers\nCoastal Panels"
+        }
+        return "Cloud Ovens\nOnline Bakery\nCloud Accounts\nBakery Bread\nOvens Online"
+    }
+
+    @Test(.timeLimit(.minutes(1))) func mixFromTheEditorShowsTheSameOptions() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         // the multitrack editor: two tracks, a transcript, two accepted chapters on topics, article titles
@@ -140,6 +150,7 @@ struct ChapterTitlesModelTests {
         editor.matchesTopicsAutomatically = false
         editor.articleTitleFetcher = Self.fetcher()
         editor.articleTitleShortener = { title, _ in ArticleTitleShortener.shortenByRules(title) }
+        editor.chapterTitleGenerator = Self.generatedTitles
         editor.importTracks([a, b], restore: false)
         try await wait { editor.status == .ready }
         try #require(editor.status == .ready)
@@ -163,10 +174,13 @@ struct ChapterTitlesModelTests {
         editor.fetchArticleTitles()
         try await wait { !editor.fetchingArticleTitles }
         for c in editor.chapters { editor.computeSpokenOptions(c.id) }
-        try await wait { editor.chapters.allSatisfy { editor.titleOptions(for: $0).contains { $0.source == .spoken } } }
+        await editor.spokenWork()
         let editorOptions = editor.chapters.map { editor.titleOptions(for: $0) }
-        #expect(editorOptions[0].map(\.source).prefix(4) == [.article, .articleFull, .topic, .topic])
-        #expect(editorOptions.allSatisfy { $0.contains { $0.source == .spoken } })
+        try #require(editorOptions.allSatisfy { $0.filter { $0.source == .generated }.count == 5 })
+        #expect(editorOptions[0].prefix(5).allSatisfy { $0.source == .generated })
+        #expect(editorOptions[0].dropFirst(5).filter { $0.source == .article }.count <= 1)
+        #expect(editorOptions[0].allSatisfy { ArticleTitleShortener.wordCount($0.text) <= 4 })
+        #expect(editor.chapters.allSatisfy { $0.title.isEmpty })
 
         // Mix & Finish
         let mix = dir.appendingPathComponent("episode-mix.wav")
@@ -180,17 +194,196 @@ struct ChapterTitlesModelTests {
 
         // the main window: nothing attached, nothing transcribed, the same options
         let model = model(dir)
+        model.chapterTitleGenerator = Self.generatedTitles
         model.open(url: mix, duration: 20)
         #expect(await model.ensurePrepared() != nil)
         #expect(model.notesFromEditor && model.notes?.fileName == "notes.md")
         #expect(model.transcriptSource == "editor")
         let ranges = ChapterTitlesModel.ranges(chapters, durationMillis: 20_000)
+        // The mix has fallback titles for chapters that were untitled in the editor.
+        for (mark, range) in zip(editor.chapters, ranges) { editor.renameChapter(mark.id, to: range.title) }
         model.matchTopics(ranges)
         for r in ranges { model.computeSpokenOptions(r) }
         await model.spokenWork()
         #expect(model.topic(for: ranges[0])?.source == "editor")
         #expect(model.topic(for: ranges[0])?.topic.heading == "Lighthouse keepers adopt solar lamps")
-        for (r, expected) in zip(ranges, editorOptions) { #expect(model.options(for: r) == expected) }
+        for (r, mark) in zip(ranges, editor.chapters) { #expect(model.options(for: r) == editor.titleOptions(for: mark)) }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func chapterTitleRequestCancelsWhenRangeChangesOrFileCloses(close: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        let first = "marble towers copper bridges glass gardens"
+        let second = "solar kites silver clouds paper lanterns"
+        let words = (first + " " + second).split(separator: " ").enumerated().map { i, word in
+            TitleTranscript.Word(text: String(word), start: Double(i), end: Double(i) + 0.5, segment: 0)
+        }
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: words), url: audio, sha: sha)
+        let id = UUID()
+        let old = ChapterTitlesModel.ChapterRange(id: id, index: 0, start: 0, end: 6, url: "")
+        let new = ChapterTitlesModel.ChapterRange(id: id, index: 0, start: 6, end: 20, url: "")
+        let calls = Counter(), cancelled = Counter()
+        titles.chapterTitleGenerator = { prompt in
+            calls.add()
+            if prompt.contains("marble towers") {
+                do { try await Task.sleep(for: .seconds(20)) }
+                catch { cancelled.add(); throw error }
+                return "Marble Towers\nCopper Bridges\nGlass Gardens"
+            }
+            return "Solar Kites\nSilver Clouds\nPaper Lanterns"
+        }
+        titles.matchTopics([old])
+        titles.computeSpokenOptions(old)
+        try await wait { calls.value == 1 }
+        try #require(calls.value == 1 && titles.isGeneratingTitles(for: old))
+        #expect(titles.options(for: old).isEmpty)
+        if close {
+            titles.open(url: nil, duration: 0)
+        } else {
+            titles.matchTopics([new])
+            titles.computeSpokenOptions(new)
+        }
+        try await wait { cancelled.value == 1 }
+        #expect(cancelled.value == 1)
+        #expect(titles.options(for: old).isEmpty)
+        if !close {
+            await titles.spokenWork()
+            let options = titles.options(for: new)
+            #expect(options.map { $0.text } == ["Solar Kites", "Silver Clouds", "Paper Lanterns"])
+            #expect(!titles.isGeneratingTitles(for: new))
+            titles.computeSpokenOptions(new)
+            await titles.spokenWork()
+            #expect(calls.value == 2)
+        } else {
+            #expect(!titles.isGeneratingTitles(for: old))
+            #expect(calls.value == 1)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func cachedTitlesBecomeEligibleWhenAnotherChapterIsRenamed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        let words = "solar panels glass gardens silver clouds".split(separator: " ").enumerated().map { i, word in
+            TitleTranscript.Word(text: String(word), start: 10 + Double(i), end: 10.5 + Double(i), segment: 0)
+        }
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: words), url: audio, sha: sha)
+        var other = ChapterTitlesModel.ChapterRange(id: UUID(), index: 0, start: 0, end: 10, url: "", title: "Solar Panels")
+        let target = ChapterTitlesModel.ChapterRange(id: UUID(), index: 1, start: 10, end: 20, url: "")
+        let calls = Counter()
+        titles.chapterTitleGenerator = { _ in calls.add(); return "Solar Panels\nGlass Gardens\nSilver Clouds" }
+        titles.updateRanges([other, target])
+        try #require(other.title == "Solar Panels")
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        try #require(titles.options(for: target).contains { $0.text == "Glass Gardens" })
+        #expect(!titles.options(for: target).contains { $0.text == "Solar Panels" })
+        let previousCalls = calls.value
+        try #require(previousCalls > 0)
+        other.title = "Coastal Lamps"
+        titles.updateRanges([other, target])
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        #expect(titles.options(for: target).contains { $0.text == "Solar Panels" && $0.source == .generated })
+        #expect(calls.value == previousCalls)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func currentTitleIsExcludedUntilChapterIsRenamed() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        let words = "solar panels glass gardens silver clouds paper lanterns".split(separator: " ").enumerated().map { i, word in
+            TitleTranscript.Word(text: String(word), start: Double(i), end: Double(i) + 0.5, segment: 0)
+        }
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: words), url: audio, sha: sha)
+        var target = ChapterTitlesModel.ChapterRange(id: UUID(), index: 0, start: 0, end: 20, url: "", title: "Solar Panels")
+        let calls = Counter()
+        titles.chapterTitleGenerator = { _ in calls.add(); return "Solar Panels\nGlass Gardens\nSilver Clouds\nPaper Lanterns" }
+        titles.updateRanges([target])
+        try #require(target.title == "Solar Panels")
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        try #require(calls.value == 1 && titles.options(for: target).contains { $0.text == "Glass Gardens" && $0.source == .generated })
+        #expect(!titles.options(for: target).contains { $0.text == "Solar Panels" })
+        target.title = "Coastal Lamps"
+        titles.updateRanges([target])
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        #expect(titles.options(for: target).contains { $0.text == "Solar Panels" && $0.source == .generated })
+        #expect(calls.value == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func refreshingArticleContextInvalidatesCachedTitles(removesDescription: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        let words = "lunar glass gardens silver clouds paper lanterns".split(separator: " ").enumerated().map { i, word in
+            TitleTranscript.Word(text: String(word), start: Double(i), end: Double(i) + 0.5, segment: 0)
+        }
+        titles.adopt(TitleTranscript(engine: "test", duration: 20, words: words), url: audio, sha: sha)
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let topic = try #require(titles.notes?.topics.first)
+        let link = try #require(topic.links.first?.url)
+        let otherLink = try #require(titles.notes?.topics.dropFirst().first?.links.first?.url)
+        try #require(otherLink != link)
+        let target = ChapterTitlesModel.ChapterRange(id: UUID(), index: 0, start: 0, end: 20, url: "")
+        titles.updateRanges([target])
+        titles.setTopic(target.id, to: topic.id)
+        let calls = Counter()
+        titles.chapterTitleGenerator = { _ in calls.add(); return "Lunar Telescope\nGlass Gardens\nSilver Clouds\nPaper Lanterns" }
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        try #require(titles.options(for: target).contains { $0.text == "Glass Gardens" && $0.source == .generated })
+        try #require(!titles.options(for: target).contains { $0.text == "Lunar Telescope" })
+        let unfetchedKey = titles.titleRequestKey(for: target)
+        titles.articleTitleFetcher = { _ in ArticlePage(title: "Space News", description: "Telescope research") }
+        titles.fetchArticleTitles(chapterURLs: [])
+        try await wait { !titles.fetchingArticleTitles }
+        try #require(!titles.fetchingArticleTitles && titles.articles.descriptions[link] == "Telescope research")
+        try #require(titles.articles.descriptions[otherLink] == "Telescope research")
+        #expect(titles.titleRequestKey(for: target) != unfetchedKey)
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        try #require(titles.options(for: target).contains { $0.text == "Lunar Telescope" && $0.source == .generated && $0.detail == nil })
+        let key = titles.titleRequestKey(for: target)
+        let before = calls.value
+        let description = removesDescription ? nil : "Orbital research"
+        titles.articleTitleFetcher = { url in
+            url.absoluteString == link ? ArticlePage(title: "Space News", description: description) : nil
+        }
+        titles.fetchArticleTitles(chapterURLs: [], refetch: true)
+        try await wait { !titles.fetchingArticleTitles }
+        try #require(!titles.fetchingArticleTitles && titles.topic(for: target)?.topic.id == topic.id)
+        #expect(titles.articles.titles[link] == "Space News")
+        #expect(titles.articles.descriptions[link] == description)
+        #expect(titles.articles.titles[otherLink] == "Space News")
+        #expect(titles.articles.descriptions[otherLink] == "Telescope research")
+        #expect(titles.titleRequestKey(for: target) != key)
+        #expect(!titles.options(for: target).contains { $0.text == "Lunar Telescope" })
+        titles.computeSpokenOptions(target)
+        await titles.spokenWork()
+        #expect(calls.value == before + 1)
+        #expect(!titles.options(for: target).contains { $0.text == "Lunar Telescope" })
+        #expect(titles.options(for: target).contains { $0.text == "Glass Gardens" && $0.source == .generated })
     }
 
     @Test(arguments: [false, true])
@@ -233,6 +426,63 @@ struct ChapterTitlesModelTests {
         try #require(reopened.notes == nil)
         #expect(ChapterListView.emptyMixNotes(for: mix, titles: reopened, savedNotes: savedNotes) == nil)
     }
+
+    @Test(.timeLimit(.minutes(1))) func linkChoicesStartWithTheChaptersTopicAndUseArticleTitles() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let chapter = Chapter(title: "One", startTime: 0, endTime: 20_000, podcastDuration: 20_000)
+        let r = try #require(ChapterTitlesModel.ranges([chapter], durationMillis: 20_000).first)
+        try #require(titles.notes == nil)
+        #expect(titles.linkGroups(for: r).isEmpty, "no notes, no choices")
+
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let topics = try #require(titles.notes?.topics)
+        try #require(topics.count == 2 && titles.topic(for: r) == nil)
+        #expect(titles.linkGroups(for: r).map { $0.id } == topics.map { $0.id })
+
+        titles.setTopic(chapter.id, to: topics[1].id)
+        var groups = titles.linkGroups(for: r)
+        try #require(groups.count == 2)
+        #expect(groups.map { $0.heading } == [topics[1].heading, topics[0].heading])
+        #expect(groups[0].choices == [.init(url: "https://ovens.example.net/a", title: "Oven story")])
+        #expect(groups[1].choices.map { $0.url } == ["https://news.example.org/lamps", "https://example.com/lamps/more"])
+        let firstChoice = try #require(groups[1].choices.first)
+        #expect(firstChoice.title == "Chapter link: news.example.org")
+
+        titles.fetchArticleTitles(chapterURLs: [])
+        try await wait { !titles.fetchingArticleTitles }
+        groups = titles.linkGroups(for: r)
+        try #require(groups.count == 2)
+        #expect(groups[1].choices.first?.title == "Solar lamps light the coast")
+        titles.removeNotes()
+        #expect(titles.linkGroups(for: r).isEmpty)
+    }
+
+    #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func linkMenuAllowsClearingWithAttachedNotesWithoutURLs() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        let chapter = Chapter(title: "Solar Lamps", url: "https://example.org/a", startTime: 0, endTime: 20_000, podcastDuration: 20_000)
+        let r = try #require(ChapterTitlesModel.ranges([chapter], durationMillis: 20_000).first)
+        let notes = dir.appendingPathComponent("notes.md")
+        try "## Solar lamps\n\nKeepers installed new lamps along the coast.".write(to: notes, atomically: true, encoding: .utf8)
+        try #require(await titles.attachNotes(from: notes))
+        let groups = titles.linkGroups(for: r)
+        try #require(titles.notes?.topics.isEmpty == false && groups.isEmpty && !chapter.url.isEmpty)
+        #expect(ChapterLinkMenu.isAvailable(hasNotes: titles.notes != nil, groups: groups, current: chapter.url))
+        #expect(!ChapterLinkMenu.isAvailable(hasNotes: titles.notes != nil, groups: groups, current: ""))
+        titles.removeNotes()
+        #expect(!ChapterLinkMenu.isAvailable(hasNotes: titles.notes != nil, groups: groups, current: chapter.url))
+    }
+    #endif
 
     @Test func encodedNotesAndTranscriptOnlyFollowTheOutput() async throws {
         let dir = try tempDir()
@@ -415,9 +665,11 @@ struct ChapterTitlesModelTests {
         for r in ranges { model.computeSpokenOptions(r) }
         await model.spokenWork()
         let options = model.options(for: ranges[0])
-        #expect(options.map(\.source).prefix(4) == [.article, .articleFull, .topic, .topic])
-        #expect(options[1].text == "Solar Lamps Light the Coast", "title case")
-        #expect(options.contains { $0.source == .spoken })
+        try #require(options.contains { $0.source == .spoken })
+        #expect(options.first?.source == .spoken)
+        #expect(options.allSatisfy { ArticleTitleShortener.wordCount($0.text) <= 4 })
+        #expect(options.filter { $0.source == .article }.count <= 1)
+        #expect(options.filter { $0.source == .topic }.count <= 1)
 
         // the topic popup
         let ovensID = try #require(model.notes?.topics[1].id)

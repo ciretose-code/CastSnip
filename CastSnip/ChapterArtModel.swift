@@ -26,6 +26,7 @@ import AppKit
 import UIKit
 #endif
 import AutoEditChapterArt
+import AutoEditKit
 import ImagePlayground
 import CryptoKit
 import Foundation
@@ -94,6 +95,10 @@ final class ChapterArtModel {
         var message: String?
         /// Brief, non-error feedback ("Prompt copied …").
         var notice: String?
+        /// Why Generate made nothing, shown with Copy Prompt and the art settings.
+        var generateHelp: String?
+        /// Configuration help is evaluated against the current settings when the entry is read.
+        var showsGenerateBlocker = false
     }
 
     private(set) var entries: [String: Entry] = [:]
@@ -121,6 +126,7 @@ final class ChapterArtModel {
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let directory: URL?
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cacheWrites: [String: Task<Void, Never>] = [:]
     /// Bumped when chapter-art defaults change, including a write from another finder, so a
     /// window's strip refreshes after Settings → Chapter Art.
     private(set) var settingsRevision = 0
@@ -171,6 +177,21 @@ final class ChapterArtModel {
 
     /// Whether Image Playground can run here (Apple Intelligence on a supported Mac). Tests replace it.
     @ObservationIgnored var playgroundAvailable: () -> Bool = { ImagePlaygroundViewController.isAvailable }
+
+    /// Device-wide Apple Intelligence restrictions. The text model's download state is independent of Image Playground.
+    #if os(iOS)
+    @ObservationIgnored var appleIntelligence: () -> FeatureAvailability = { Capabilities.languageModel() }
+    #else
+    @ObservationIgnored var appleIntelligence: () -> FeatureAvailability = { .available }
+    #endif
+
+    static var playgroundUnavailable: String {
+        #if os(macOS)
+        "Image Playground isn't available on this Mac: it needs Apple Intelligence turned on (System Settings → Apple Intelligence & Siri)."
+        #else
+        "Image Playground isn't available on this iPad: it needs Apple Intelligence turned on (Settings → Apple Intelligence & Siri)."
+        #endif
+    }
 
     /// Settings → Chapter Art → Generate with. Image Playground by default when it's available,
     /// otherwise the chosen API provider.
@@ -323,7 +344,11 @@ final class ChapterArtModel {
 
     // MARK: Candidates
 
-    func entry(_ r: ChapterArtRequest) -> Entry? { entries[r.key] }
+    func entry(_ r: ChapterArtRequest) -> Entry? {
+        guard var e = entries[r.key] else { return nil }
+        if e.showsGenerateBlocker { e.generateHelp = generateBlocker }
+        return e
+    }
 
     /// Candidates shown for the chapter (hidden ones left out unless asked), best first; generated art last.
     func candidates(_ r: ChapterArtRequest, includeHidden: Bool = false) -> [ArtCandidate] {
@@ -336,21 +361,23 @@ final class ChapterArtModel {
     /// Show what's cached, else find candidates in the background (only for chapters with links).
     func load(_ r: ChapterArtRequest) {
         let key = r.key
-        guard entries[key] == nil, tasks[key] == nil else { return }
-        entries[key] = Entry(loading: true)
+        guard entries[key]?.manifest == nil, tasks[key] == nil else { return }
+        entries[key, default: Entry()].loading = true
         let cache = self.cache
         tasks[key] = Task { [weak self] in
             let cached = await Task.detached(priority: .utility) { cache.load(key: key) }.value
             guard let self else { return }
             if let cached {
                 self.tasks[key] = nil
-                self.entries[key] = Entry(manifest: cached)
+                self.entries[key]?.manifest = cached
+                self.entries[key]?.loading = false
                 self.snapshotPage(r, key: key)
             } else if r.hasLinks {
                 await self.find(r, key: key)
             } else {
                 self.tasks[key] = nil
-                self.entries[key] = Entry()
+                self.entries[key]?.manifest = ChapterArtCache.Manifest(primary: r.primary, secondary: r.secondary, candidates: [])
+                self.entries[key]?.loading = false
             }
         }
     }
@@ -367,7 +394,7 @@ final class ChapterArtModel {
     }
 
     private func find(_ r: ChapterArtRequest, key: String, keeping generated: [ArtCandidate] = []) async {
-        let finder = ChapterArtFinder(fetcher: fetcher), limit = self.limit, cache = self.cache
+        let finder = ChapterArtFinder(fetcher: fetcher), limit = self.limit
         let result = await Task.detached(priority: .userInitiated) {
             await finder.candidates(primary: r.primary, secondary: r.secondary, limit: limit)
         }.value
@@ -377,15 +404,15 @@ final class ChapterArtModel {
         var manifest = ChapterArtCache.Manifest(primary: r.primary, secondary: r.secondary, candidates: candidates,
                                                 errors: result.pages.compactMap(\.error))
         manifest.pageDescription = result.description
-        cache.remove(key: key)
-        try? await Task.detached(priority: .utility) { try cache.store(manifest, key: key) }.value
-        tasks[key] = nil
-        var e = Entry(manifest: manifest)
+        entries[key]?.message = nil
         if candidates.isEmpty {
-            e.message = manifest.errors.first.map { "No images found (\($0))." } ?? "No usable images on the linked pages."
+            entries[key]?.message = manifest.errors.first.map { "No images found (\($0))." } ?? "No usable images on the linked pages."
         }
         keptFiles[key] = nil
-        entries[key] = e
+        save(manifest, key: key, replacing: true)
+        await cacheWrites[key]?.value
+        tasks[key] = nil
+        entries[key]?.loading = false
         snapshotPage(r, key: key)
     }
 
@@ -395,7 +422,6 @@ final class ChapterArtModel {
               entries[key]?.manifest?.candidates.contains(where: { $0.origin == .page }) != true else { return }
         snapshotTried.insert(key)
         entries[key, default: Entry()].snapshotting = true
-        let cache = self.cache
         tasks[key + "#page"] = Task { [weak self] in
             defer { self?.tasks[key + "#page"] = nil; self?.entries[key]?.snapshotting = false }
             guard let shot = try? await snapshotter.snapshot(page) else { return }
@@ -412,14 +438,15 @@ final class ChapterArtModel {
                                              width: shot.image.width, height: shot.image.height, originalExtension: "jpg",
                                              plan: plan, original: original, square: square))
             self.entries[key]?.message = nil
-            self.entries[key, default: Entry()].manifest = m
-            try? await Task.detached(priority: .utility) { try cache.store(m, key: key) }.value
+            self.save(m, key: key)
+            await self.cacheWrites[key]?.value
         }
     }
 
     /// Wait for background work (tests).
     func work() async {
         while let t = tasks.values.first { await t.value }
+        for t in cacheWrites.values { await t.value }
     }
 
     // MARK: Decisions
@@ -547,10 +574,16 @@ final class ChapterArtModel {
     /// The user chose their own image file for this chapter instead.
     func choseFile(for r: ChapterArtRequest) { label(.file, r, picked: nil) }
 
-    private func save(_ m: ChapterArtCache.Manifest, key: String) {
+    private func save(_ m: ChapterArtCache.Manifest, key: String, replacing: Bool = false) {
         entries[key, default: Entry()].manifest = m
         let cache = self.cache
-        Task.detached(priority: .utility) { try? cache.store(m, key: key) }
+        // A later paste or page snapshot must not be overwritten by an earlier cache write.
+        let previous = cacheWrites[key]
+        cacheWrites[key] = Task.detached(priority: .utility) {
+            await previous?.value
+            if replacing { cache.remove(key: key) }
+            try? cache.store(m, key: key)
+        }
     }
 
     // MARK: Generation
@@ -560,6 +593,51 @@ final class ChapterArtModel {
         case .imagePlayground: playgroundAvailable()
         case .api(let p): hasKey(p)
         }
+    }
+
+    /// Why Generate can't make art now, or nil when it can.
+    var generateBlocker: String? {
+        switch source {
+        case .imagePlayground:
+            guard playgroundAvailable() else { return Self.playgroundUnavailable }
+            guard let reason = appleIntelligence().reason else { return nil }
+            switch reason {
+            case .deviceNotEligible, .appleIntelligenceNotEnabled:
+                return "Image Playground can't open. \(reason.description)"
+            default:
+                return nil
+            }
+        case .api(let p):
+            guard !hasKey(p) else { return nil }
+            let chosen = defaults.string(forKey: "chapterArt.source").flatMap(Source.init(rawValue:)) != nil
+            return (chosen ? "No" : "Image Playground isn't available on this \(DeviceName.short), and no")
+                + " \(p.displayName) key is saved."
+        }
+    }
+
+    /// Generate was tapped: true when Image Playground's sheet should open. A keyed service starts here.
+    func startGenerating(_ r: ChapterArtRequest) -> Bool {
+        if generateBlocker != nil {
+            entries[r.key, default: Entry()].showsGenerateBlocker = true
+            entries[r.key]?.generateHelp = nil
+            return false
+        }
+        clearGenerateHelp(r.key)
+        if source == .imagePlayground { return true }
+        generate(r)
+        return false
+    }
+
+    /// Image Playground's sheet closed and gave no image.
+    func playgroundClosedWithoutImage(_ r: ChapterArtRequest) {
+        entries[r.key, default: Entry()].generateHelp = "Image Playground closed without an image. If it was empty, it isn't ready on this "
+            + "\(DeviceName.short). You can copy the prompt into ChatGPT or Gemini, then paste the image here."
+        entries[r.key]?.showsGenerateBlocker = false
+    }
+
+    private func clearGenerateHelp(_ key: String) {
+        entries[key]?.generateHelp = nil
+        entries[key]?.showsGenerateBlocker = false
     }
 
     /// What the Generate button says it will use (tooltips).
@@ -581,12 +659,13 @@ final class ChapterArtModel {
         let prompt = self.prompt(for: r)
         let make = makeGenerator
         Task { [weak self] in
-            let rank = (self?.entries[key]?.manifest?.candidates.map(\.rank).max() ?? 0) + 1
             do {
                 let generator = try make(p, model)
-                let c = try await Task.detached(priority: .userInitiated) { try await generator.candidate(prompt, rank: rank) }.value
+                var c = try await Task.detached(priority: .userInitiated) { try await generator.candidate(prompt, rank: 1) }.value
                 guard let self else { return }
+                while let task = self.tasks[key] { await task.value }
                 var m = self.entries[key]?.manifest ?? ChapterArtCache.Manifest(primary: r.primary, secondary: r.secondary, candidates: [])
+                c.rank = (m.candidates.map(\.rank).max() ?? 0) + 1
                 m.candidates.append(c)
                 self.entries[key]?.generating = false
                 self.save(m, key: key)
@@ -596,6 +675,16 @@ final class ChapterArtModel {
                 self.entries[key]?.generating = false
                 let advice = (error as? ArtGenerationError)?.advice.map { " " + $0 } ?? ""
                 self.entries[key]?.message = error.localizedDescription + advice
+                if case .missingKey(let provider)? = error as? ArtGenerationError {
+                    self.defaults.set(false, forKey: "chapterArt.keySaved.\(provider.rawValue)")
+                    #if os(iOS)
+                    self.entries[key]?.message = nil
+                    #endif
+                    if self.source == .api(provider) {
+                        self.entries[key]?.showsGenerateBlocker = true
+                        self.entries[key]?.generateHelp = nil
+                    }
+                }
                 self.label(.generate, r, picked: nil, error: error.localizedDescription)
             }
         }
@@ -633,6 +722,7 @@ final class ChapterArtModel {
         save(m, key: key)
         entries[key]?.message = nil
         entries[key]?.notice = nil
+        clearGenerateHelp(key)
         label(.generate, r, picked: c)
         guard let (url, image) = pick(c, for: r) else { return nil }
         return (c, url, image)
@@ -663,6 +753,7 @@ final class ChapterArtModel {
     func copyPrompt(_ r: ChapterArtRequest, pasteboard: PlatformPasteboard = .general) {
         pasteboard.setString(chatPrompt(for: r))
         entries[r.key, default: Entry()].notice = Self.copiedNotice
+        clearGenerateHelp(r.key)
         label(.copyPrompt, r, picked: nil)
     }
 
@@ -683,8 +774,22 @@ final class ChapterArtModel {
         save(m, key: key)
         entries[key]?.message = nil
         entries[key]?.notice = nil
+        clearGenerateHelp(key)
         guard let (url, image) = pick(c, for: r) else { return nil }
         return (c, url, image)
+    }
+
+    /// Paste Image: the clipboard's image, added and picked as a dropped one is.
+    func pasteOwnImage(for r: ChapterArtRequest, from pasteboard: PlatformPasteboard = .general)
+        async -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
+        guard let data = ArtDrop.imageData(from: pasteboard) else {
+            reportUnusableDrop(r, pasted: true)
+            return nil
+        }
+        // Read the clipboard now, then wait for the request's manifest before assigning a rank.
+        load(r)
+        while let task = tasks[r.key] { await task.value }
+        return addOwnImage(data, for: r)
     }
 
     /// A drop or paste that held no usable image.

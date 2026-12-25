@@ -18,6 +18,10 @@ struct ChapterListView: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(Workspace.self) private var workspace
     @State private var pendingDelete: Chapter?
+    #if os(iOS)
+    private enum RowField: Hashable { case title(Chapter.ID), link(Chapter.ID) }
+    @FocusState private var editedField: RowField?
+    #endif
 
     var playheadMillis: UInt32
     var onAdd: () -> Void
@@ -83,6 +87,10 @@ struct ChapterListView: View {
                             .clipShape(.rect(cornerRadius: 3))
                         TextField(Chapter.DEFAULT_TITLE, text: audioFile.titleBinding(for: chapter))
                             .textFieldStyle(.plain)
+                            #if os(iOS)
+                            .focused($editedField, equals: .title(chapter.id))
+                            .allowsHitTesting(audioFile.selectedChapter?.id == chapter.id)
+                            #endif
                     }
                 }
                 .width(min: 160, ideal: 260)
@@ -90,6 +98,10 @@ struct ChapterListView: View {
                 TableColumn("Link") { chapter in
                     TextField("Add link", text: audioFile.urlBinding(for: chapter))
                         .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .focused($editedField, equals: .link(chapter.id))
+                        .allowsHitTesting(audioFile.selectedChapter?.id == chapter.id)
+                        #endif
                         .foregroundStyle(chapter.validate().contains(.invalidURL) ? Color.red : Color.primary)
                 }
                 .width(min: 140, ideal: 240)
@@ -109,15 +121,27 @@ struct ChapterListView: View {
                 }
                 .width(64)
             }
-            .contextMenu(forSelectionType: Chapter.ID.self) { ids in
-                if let chapter = chapter(for: ids.first) {
-                    Button("Play From Start") { onSeek(chapter) }
-                    Divider()
-                    Button("Delete Chapter…") { pendingDelete = chapter }
+            #if os(iOS)
+            // No primary action: a tap would run it, with no chapter, instead of selecting the row.
+            .contextMenu(forSelectionType: Chapter.ID.self) { rowMenu($0) }
+            .onChange(of: audioFile.selectedChapter?.id) { _, id in
+                switch editedField {
+                case .title(let edited), .link(let edited): if edited != id { editedField = nil }   // hides the keyboard
+                case nil: break
                 }
-            } primaryAction: { ids in
+            }
+            .onChange(of: editedField) { _, field in
+                switch field {
+                case .title(let id), .link(let id):
+                    if audioFile.selectedChapter?.id != id { audioFile.selectedChapter = chapter(for: id) }
+                case nil: break
+                }
+            }
+            #else
+            .contextMenu(forSelectionType: Chapter.ID.self) { rowMenu($0) } primaryAction: { ids in
                 if let chapter = chapter(for: ids.first) { onSeek(chapter) }
             }
+            #endif
             .platformDeleteCommand {
                 pendingDelete = audioFile.selectedChapter
             }
@@ -227,10 +251,27 @@ struct ChapterListView: View {
         .padding(.vertical, 4)
     }
 
+    @ViewBuilder private func rowMenu(_ ids: Set<Chapter.ID>) -> some View {
+        if let chapter = chapter(for: ids.first) {
+            Button("Play From Start") { onSeek(chapter) }
+            Divider()
+            Button("Delete Chapter…") { pendingDelete = chapter }
+        }
+    }
+
     private var selection: Binding<Chapter.ID?> {
         Binding(
             get: { audioFile.selectedChapter?.id },
-            set: { id in audioFile.selectedChapter = chapter(for: id) }
+            set: { id in
+                #if os(iOS)
+                // A tap on the selected row goes back to its start. A new selection seeks by itself.
+                if let id, id == audioFile.selectedChapter?.id, let chapter = chapter(for: id) {
+                    onSeek(chapter)
+                    return
+                }
+                #endif
+                audioFile.selectedChapter = chapter(for: id)
+            }
         )
     }
 

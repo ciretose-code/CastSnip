@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import AutoEditKit
 #if os(macOS)
 import AppKit
 #else
@@ -20,6 +21,12 @@ struct EditorInspector: View {
         case chapter = "Chapter"
         var id: Self { self }
     }
+
+    #if os(iOS)
+    static let noChapterHint = "Tap a chapter in the list or on the waveform."
+    #else
+    static let noChapterHint = "Select a chapter in the list, or click inside a region on the waveform."
+    #endif
 
     @Environment(AudioFile.self) private var audioFile
     @Binding var pane: Pane
@@ -46,7 +53,7 @@ struct EditorInspector: View {
                     ContentUnavailableView(
                         "No Chapter Selected",
                         systemImage: "list.bullet.rectangle",
-                        description: Text("Select a chapter in the list, or click inside a region on the waveform.")
+                        description: Text(Self.noChapterHint)
                     )
                 }
             case .episode:
@@ -76,6 +83,22 @@ private struct ChapterInspector: View {
         return index + 1 < sorted.count ? sorted[index + 1].startTime : (audioFile.podcast.durationInMillis ?? chapter.endTime)
     }
 
+    #if os(iOS)
+    private var ranges: [ChapterTitlesModel.ChapterRange] {
+        ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
+    }
+
+    private var linkGroups: [ChapterTitlesModel.LinkGroup] {
+        ranges.first { $0.id == chapter.id }.map(workspace.chapterTitles.linkGroups) ?? []
+    }
+
+    /// Title Options loads the notes too, but its row may not exist until the form is scrolled.
+    private func loadNotes() {
+        workspace.chapterTitles.prepare()
+        workspace.chapterTitles.matchTopics(ranges)
+    }
+    #endif
+
     var body: some View {
         Form {
             Section {
@@ -90,6 +113,16 @@ private struct ChapterInspector: View {
                         ChapterArtSection.setArt(.init(image: image, pick: nil), for: chapter, in: audioFile,
                                                  model: chapterArt, undoManager: undoManager)
                     }
+                    #if os(iOS)
+                    .contextMenu {
+                        PasteImageButton {
+                            Task {
+                                await ChapterArtSection.pasteImage(for: chapter, in: audioFile, titles: workspace.chapterTitles,
+                                                                   model: chapterArt, undoManager: undoManager)
+                            }
+                        }
+                    }
+                    #endif
                     Spacer()
                 }
                 .listRowBackground(Color.clear)
@@ -97,7 +130,22 @@ private struct ChapterInspector: View {
 
             Section {
                 InspectorPromptField(hint: "Title", text: audioFile.titleBinding(for: chapter))
+                #if os(iOS)
+                HStack(spacing: 4) {
+                    InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
+                    let groups = linkGroups
+                    if ChapterLinkMenu.isAvailable(hasNotes: workspace.chapterTitles.notes != nil, groups: groups, current: chapter.url) {
+                        ChapterLinkMenu(groups: groups, current: chapter.url) {
+                            audioFile.setChapterURL($0, for: chapter, undoManager: undoManager)
+                        }
+                    }
+                }
+                .onAppear(perform: loadNotes)
+                .onChange(of: workspace.chapterTitles.phase) { loadNotes() }
+                .onChange(of: workspace.chapterTitles.notes?.sha256) { loadNotes() }
+                #else
                 InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
+                #endif
                 if chapter.validate().contains(.invalidURL) {
                     Label("Links need a scheme and host, like https://example.com", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -325,6 +373,45 @@ private struct InspectorPromptField: View {
             .accessibilityLabel(hint)
     }
 }
+
+#if os(iOS)
+/// The links in the attached notes, to use as the chapter's link.
+struct ChapterLinkMenu: View {
+    let groups: [ChapterTitlesModel.LinkGroup]
+    let current: String
+    let choose: (String) -> Void
+
+    static func isAvailable(hasNotes: Bool, groups: [ChapterTitlesModel.LinkGroup], current: String) -> Bool {
+        hasNotes && (!groups.isEmpty || !current.isEmpty)
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(groups) { group in
+                Section(group.heading) {
+                    ForEach(group.choices) { choice in
+                        Button { choose(choice.url) } label: {
+                            Text(choice.title)
+                            Text(choice.url)
+                            if choice.url == current { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+            if !current.isEmpty {
+                Section {
+                    Button("Clear Link", systemImage: "xmark", role: .destructive) { choose("") }
+                }
+            }
+        } label: {
+            Image(systemName: "link").font(.system(size: 20)).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .borderlessMenuStyle().menuIndicator(.hidden)
+        .accessibilityLabel("Choose chapter link")
+    }
+}
+#endif
 
 // MARK: - Artwork
 

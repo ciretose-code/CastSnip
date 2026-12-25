@@ -457,6 +457,20 @@ public enum ArticleTitleShortener {
     }
 }
 
+/// Serializes chapter title, article title and episode summary model sessions across editor windows.
+public actor ChapterTitleModelGate {
+    public static let shared = ChapterTitleModelGate()
+    private var busy = false
+
+    public func withSession<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
+        while busy { try await Task.sleep(for: .milliseconds(20)) }
+        try Task.checkCancellation()
+        busy = true
+        defer { busy = false }
+        return try await work()
+    }
+}
+
 /// Asks the on-device language model for a 2–4 word chapter title for an article.
 @available(macOS 26.0, iOS 26.0, *)
 public enum ArticleTitleSummarizer {
@@ -480,7 +494,14 @@ public enum ArticleTitleSummarizer {
     /// The model's answers (a second try when `accept` turns the first down, told which words
     /// weren't in the article) and the accepted one, if any.
     public static func summarize(title: String, description: String?, attempts: Int = 2,
-                                 accept: (String) -> String?) async throws -> (answers: [String], accepted: String?) {
+                                 accept: @escaping @Sendable (String) -> String?) async throws -> (answers: [String], accepted: String?) {
+        try await ChapterTitleModelGate.shared.withSession {
+            try await summarizeInSession(title: title, description: description, attempts: attempts, accept: accept)
+        }
+    }
+
+    private static func summarizeInSession(title: String, description: String?, attempts: Int,
+                                           accept: (String) -> String?) async throws -> (answers: [String], accepted: String?) {
         // Security news trips the default guardrails ("unsafe content"); this only rewords a
         // headline. The permissive guardrails apply to plain-text answers (not guided generation).
         let model = SystemLanguageModel(guardrails: .permissiveContentTransformations)

@@ -160,6 +160,60 @@ struct PadMultitrackTests {
         return nil
     }
 
+    /// The view that shows the chapter table's rows.
+    private func rowView(in view: UIView) -> UICollectionView? {
+        if let rows = view as? UICollectionView, rows.numberOfSections > 0 { return rows }
+        for child in view.subviews {
+            if let rows = rowView(in: child) { return rows }
+        }
+        return nil
+    }
+
+    @Test(.timeLimit(.minutes(1))) func tappingAMetadataChapterRowSelectsIt() async throws {
+        let audioFile = AudioFile()
+        audioFile.podcast.chapters = [
+            Chapter(title: "First", startTime: 0, endTime: 10_000, podcastDuration: 20_000),
+            Chapter(title: "Second", startTime: 10_000, endTime: 20_000, podcastDuration: 20_000)
+        ]
+        var sought: [String] = []
+        let root = ChapterListView(playheadMillis: 0, onAdd: {}, onSeek: { sought.append($0.title) })
+            .environment(audioFile).environment(Workspace())
+        let shown = try showInWindow(root, size: CGSize(width: 1000, height: 600), makeKey: true)
+        defer { shown.done() }
+        for _ in 0..<40 where chapterField(in: shown.root, text: "Second") == nil {
+            try await Task.sleep(for: .milliseconds(50))
+            shown.layout()
+        }
+        try #require(audioFile.selectedChapter == nil)
+
+        // Editing a title in the list selects its chapter.
+        let field = try #require(chapterField(in: shown.root, text: "Second"))
+        try #require(field.becomeFirstResponder())
+        for _ in 0..<40 where audioFile.selectedChapter == nil { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(audioFile.selectedChapter?.title == "Second")
+        field.resignFirstResponder()
+
+        // A touch on the title of a row that isn't selected goes to the row, not to the text field.
+        audioFile.selectedChapter = nil
+        try await Task.sleep(for: .milliseconds(100))
+        shown.layout()
+        let rows = try #require(rowView(in: shown.root))
+        let cell = try #require(rows.visibleCells.first { chapterField(in: $0, text: "First") != nil })
+        let index = try #require(rows.indexPath(for: cell))
+        let title = try #require(chapterField(in: cell, text: "First"))
+        let middle = title.convert(CGPoint(x: title.bounds.midX, y: title.bounds.midY), to: shown.root)
+        #expect(!(shown.root.hitTest(middle, with: nil)?.isDescendant(of: title) ?? false))
+        rows.selectItem(at: index, animated: false, scrollPosition: [])
+        rows.delegate?.collectionView?(rows, didSelectItemAt: index)
+        for _ in 0..<40 where audioFile.selectedChapter == nil { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(audioFile.selectedChapter?.title == "First")
+        #expect(sought.isEmpty, "the new selection seeks")
+        // Once the row is selected, a touch edits the title.
+        try await Task.sleep(for: .milliseconds(100))
+        shown.layout()
+        #expect(shown.root.hitTest(middle, with: nil)?.isDescendant(of: title) == true)
+    }
+
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: [false, true])
     func focusedChapterFieldIsSavedBeforeWorkspaceClose(editLink: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory
@@ -299,11 +353,21 @@ struct PadMultitrackTests {
         }
         model.fetchArticleTitles()
         for _ in 0..<100 where model.fetchingArticleTitles { try await Task.sleep(for: .milliseconds(20)) }
+        let phrases = "marble towers copper bridges solar kites glass gardens silver clouds"
+        let titleWords = phrases.split(separator: " ").enumerated().map { i, word in
+            TranscriptWord(text: " " + word, start: 2.2 + Double(i) * 0.3, end: 2.4 + Double(i) * 0.3)
+        }
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [titleWords, []]))
+        model.chapterTitleGenerator = { _ in "Marble Towers\nCopper Bridges\nSolar Kites\nGlass Gardens\nSilver Clouds" }
+        model.computeSpokenOptions(first.id)
+        await model.spokenWork()
         let mark = try #require(model.selectedChapter)
         let options = model.titleOptions(for: mark)
         try #require(mark.status == .pending && mark.url == link && model.chapters.count == 3)
         try #require(model.topic(for: mark)?.heading == heading && mark.matchConfidence == 0.92)
+        try #require(options.filter { $0.source == .generated }.count == 5)
         try #require(options.count > 4)
+        #expect(options.count <= 7)
         let fallback = try #require(model.fallbackTitle(for: mark))
         try #require(mark.title.isEmpty && !fallback.isEmpty)
         let plan = try #require(model.plan)
@@ -691,6 +755,47 @@ struct PadMultitrackTests {
         let less = try #require(frames["more"])
         #expect(expanded.value)
         #expect(last.maxY <= less.minY)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func metadataArtButtonAndLinkMenuFitATouchAndHelpAppears() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let audioFile = AudioFile()
+        let chapter = Chapter(title: "First", startTime: 0, endTime: 10_000, podcastDuration: 10_000)
+        audioFile.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: folder)
+        let art = ChapterArtModel(directory: folder, defaults: try #require(UserDefaults(suiteName: "metadata-art-\(UUID().uuidString)")))
+        art.fetcher = FakeArtWeb()
+        art.source = .api(.gemini)
+        try #require(!art.canGenerate())
+        let request = ChapterArtSection.request(for: chapter, in: audioFile, titles: titles)
+        let group = ChapterTitlesModel.LinkGroup(id: UUID(), heading: "Topic", choices: [.init(url: "https://example.org/a", title: "A")])
+        var frames: [String: CGRect] = [:]
+        let content = VStack {
+            ChapterLinkMenu(groups: [group], current: "", choose: { _ in }).chapterDetailFrame("linkMenu")
+            ChapterArtSection(chapter: chapter, titles: titles)
+        }
+        let root = measureChapterDetails(content) { frames = $0 }
+            .environment(audioFile).environment(art).frame(width: 320)
+        let shown = try showInWindow(root, size: CGSize(width: 320, height: 800))
+        defer { shown.done() }
+        for _ in 0..<40 where frames["generate"] == nil || frames["linkMenu"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        for name in ["generate", "linkMenu"] {
+            let frame = try #require(frames[name])
+            #expect(frame.width >= 44 && frame.height >= 44)
+        }
+        await art.work()
+        try #require(frames["generateHelp"] == nil)
+        #expect(!art.startGenerating(request))
+        for _ in 0..<40 where frames["generateHelp"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect((frames["generateHelp"]?.height ?? 0) > 44)
     }
 
     @Observable final class TitleOptionsExpansion {
