@@ -1081,7 +1081,7 @@ struct EditListView: View {
                 ForEach(ReviewEdit.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
             }
             .pickerStyle(.menu)
-            .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler. Keys: ⌥F Filler, ⌥N Noise, ⌥C Cough/sneeze, ⌥P Pop, ⌥M Other.")
+            .help("What this is. Saved as the label: e.g. a detected 'filler' that is really a cough teaches the model it isn't a filler. Changing it does not change the audio or the range. Keys: ⌥F Filler, ⌥N Noise, ⌥C Cough/sneeze, ⌥P Pop, ⌥M Other.")
             .disabled(model.isBusy)
             HStack {
                 Text("\(e.kind.title) · \(scope(e))").font(.headline)
@@ -1112,6 +1112,15 @@ struct EditListView: View {
                         .help("Yes, a digital click: keep it muted on this track (about 10 ms; no time is removed), save the decision, go to the next edit")
                     Button { model.judge(e.id, isFiller: false) } label: { Label("Keep Audio (N)", systemImage: "speaker.wave.2") }
                         .help("Not a click to remove: play this audio unmuted, save the decision, go to the next edit")
+                } else if MultitrackEditorModel.isSuggestedMute(e) {
+                    let cuts = model.acceptingSuggestedMuteWouldCut(e)
+                    Button { model.judge(e.id, isFiller: true) } label: {
+                        Label(cuts ? "Cut (Y)" : "Mute (Y)", systemImage: cuts ? "scissors" : "speaker.slash")
+                    }
+                    .help(cuts ? "Accept: cut this from both tracks, save the decision with its type, go to the next edit"
+                          : "Accept: mute this audio, save the decision with its type, go to the next edit")
+                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep Audio (N)", systemImage: "speaker.wave.2") }
+                        .help("Dismiss: leave this audio in, save the decision, go to the next edit")
                 } else {
                     Button { model.judge(e.id, isFiller: true) } label: { Label("Filler (Y)", systemImage: "checkmark.circle") }
                         .help("Yes, this is a filler: remove it, save as a filler label, go to the next edit")
@@ -1380,6 +1389,9 @@ private struct EditRow: View {
         }
         if edit.kind == .falseStart || edit.kind == .repeatPhrase {
             return d == .rejected ? "You chose to keep this" : (d == .adjusted ? "You adjusted this \(what)" : "You chose to remove this \(what)")
+        }
+        if MultitrackEditorModel.isSuggestedMute(edit), d != .adjusted {
+            return d == .rejected ? "You kept this audio" : (edit.scope == .both ? "You cut this" : "You muted this")
         }
         return d == .rejected ? "You marked this not a \(what)" : (d == .adjusted ? "You adjusted this \(what)" : "You confirmed this \(what)")
     }
