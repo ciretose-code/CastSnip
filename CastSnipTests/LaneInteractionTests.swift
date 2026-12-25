@@ -57,6 +57,16 @@ struct LaneInteractionTests {
         return s.track == track && abs(s.start - start) < 0.001 && abs(s.end - end) < 0.001
     }
 
+    /// A detector's proposal as it arrives: off and undecided.
+    private func proposed(_ model: MultitrackEditorModel, _ kind: ReviewEdit.Kind, _ scope: ReviewEdit.Scope,
+                          _ start: Double, _ end: Double) throws -> ReviewEdit {
+        var edit = ReviewEdit(kind: kind, scope: scope, startFrame: model.frame(start), endFrame: model.frame(end),
+                              fadeFrames: 10, isEnabled: false)
+        let json = #"{"modelID":"test-v1","kind":"\#(kind.rawValue)","startFrame":\#(edit.startFrame),"endFrame":\#(edit.endFrame),"enabled":false,"flags":[]}"#
+        edit.proposal = try JSONDecoder().decode(ReviewEdit.Proposal.self, from: Data(json.utf8))
+        return edit
+    }
+
     /// Sets Tightened for one test; the returned closure puts the app's saved setting back.
     private func setTightened(_ on: Bool, _ model: MultitrackEditorModel) -> () -> Void {
         let saved = UserDefaults.standard.object(forKey: "autoEditShowTightened")
@@ -914,6 +924,350 @@ struct LaneInteractionTests {
         undo.undo()
         #expect(model.plan?.silenceMutes == [first, second])
         #expect(undo.undoActionName == "Remove Silence", "the whole drag was one step")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func pencilReachIsPreciseAndTakesTheNearestHandle() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 4.16)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let point = CGPoint(x: 205, y: 50)
+        let past = CGPoint(x: 220, y: 50)
+        try #require(controller(model, reach: .mouse).grab(at: point) == .handle(id: mute.id, isStart: true))
+        try #require(controller(model, reach: .touch).grab(at: past) == .handle(id: mute.id, isStart: false))
+
+        let reach = LaneInteractionController.Reach.pencil
+        #expect(reach.handle == 8)
+        #expect(reach.chapterLine == 6)
+        #expect(reach.flagLeading == 6)
+        #expect(reach.flagTrailing == 120)
+        #expect(reach.slop == 4)
+        #expect(reach.nearestHandle)
+        let lanes = controller(model, reach: reach)
+        #expect(lanes.grab(at: point) == .handle(id: mute.id, isStart: false))
+        #expect(lanes.grab(at: CGPoint(x: 215, y: 50)) == .handle(id: mute.id, isStart: false))
+        #expect(lanes.grab(at: past) == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingARangeCutsBothTracksAndAcceptsTheProposalsInsideItAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let inside = try proposed(model, .filler, .track(0), 5, 5.3)
+        let edge = try proposed(model, .filler, .track(1), 7.99, 8.015)
+        let outside = try proposed(model, .filler, .track(0), 8.1, 8.4)
+        var rejected = try proposed(model, .filler, .track(0), 6, 6.2)
+        rejected.decision = .rejected
+        var plan = try #require(model.plan)
+        plan.edits = [inside, rejected, edge, outside]
+        model.editsChanged(plan, actionName: "Test")
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        let before = try #require(model.plan)
+        try #require(before.edits == plan.edits)
+        try #require(!undo.canUndo)
+        model.rangeSelection = .init(track: 0, start: 4, end: 8)
+
+        undo.beginUndoGrouping()
+        controller(model, reach: .touch).deleteRange(from: 4, to: 8)
+        undo.endUndoGrouping()
+
+        let after = try #require(model.plan)
+        for proposal in [inside, edge] {
+            let accepted = try #require(after.edits.first { $0.id == proposal.id })
+            #expect(accepted.isEnabled)
+            #expect(accepted.decision == .accepted)
+        }
+        for proposal in [outside, rejected] {
+            #expect(after.edits.first { $0.id == proposal.id } == before.edits.first { $0.id == proposal.id })
+        }
+        let added = after.edits.filter { $0.note == "added by you" }
+        try #require(added.count == 1)
+        let cut = try #require(added.first)
+        #expect(cut.kind == .manual)
+        #expect(cut.isEnabled)
+        #expect(cut.scope == .both)
+        let start = model.frame(4), end = model.frame(8)
+        #expect(cut.startFrame == start)
+        #expect(cut.endFrame == end)
+        #expect(after.cuts.contains { $0.startFrame <= start && $0.endFrame >= end })
+        #expect(undo.undoActionName == "Delete Range")
+        #expect(model.rangeSelection == nil)
+
+        undo.undo()
+        #expect(model.plan?.edits == before.edits)
+        #expect(model.plan?.cuts == before.cuts)
+        #expect(!undo.canUndo)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingARangeAddsNoCutWhereAnAcceptedCutCoversFourFifthsOfIt() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let plan = try #require(model.plan)
+        let f = model.frame
+        func deleting(_ proposal: ReviewEdit, silenceMutes: [Mute] = []) -> EditPlan {
+            var p = plan
+            p.edits = [proposal]
+            p.silenceMutes = silenceMutes
+            return LaneInteractionController.deleting(f(4), f(9), slack: f(0.02), fade: f(0.01), from: p).plan
+        }
+
+        let fourFifths = try proposed(model, .falseStart, .both, 4, 8)
+        try #require(fourFifths.proposal != nil && !fourFifths.isEnabled && fourFifths.decision == nil)
+        try #require((fourFifths.endFrame - fourFifths.startFrame) * 5 == (f(9) - f(4)) * 4)
+        let covered = deleting(fourFifths)
+        #expect(covered.edits.count == 1)
+        let accepted = try #require(covered.edits.first)
+        #expect(accepted.id == fourFifths.id)
+        #expect(accepted.isEnabled)
+        #expect(accepted.decision == .accepted)
+        #expect(!covered.edits.contains { $0.kind == .manual })
+
+        let threeQuarters = try proposed(model, .falseStart, .both, 4, 7.75)
+        let partial = deleting(threeQuarters)
+        #expect(partial.edits.count == 2)
+        let cut = try #require(partial.edits.first { $0.kind == .manual })
+        #expect(cut.scope == .both)
+        #expect(cut.startFrame == f(4))
+        #expect(cut.endFrame == f(9))
+        #expect(cut.fadeFrames == f(0.01))
+
+        let filler = try proposed(model, .filler, .track(0), 4, 9)
+        let silence = Mute(track: 1, startFrame: f(3), endFrame: f(10), fadeFrames: 0, kind: "silence")
+        let promoted = deleting(filler, silenceMutes: [silence])
+        #expect(promoted.edits.count == 1)
+        let promotedEdit = try #require(promoted.edits.first)
+        #expect(promotedEdit.id == filler.id)
+        #expect(promotedEdit.scope == .both)
+        #expect(promotedEdit.isEnabled)
+        #expect(promotedEdit.decision == .accepted)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingCountsCutsTheUserAlreadyMadeTowardCoverage() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let plan = try #require(model.plan)
+        let f = model.frame
+        func deleting(_ edit: ReviewEdit) -> (plan: EditPlan, selection: UUID?) {
+            var p = plan
+            p.edits = [edit]
+            return LaneInteractionController.deleting(f(4), f(9), slack: f(0.02), fade: f(0.01), from: p)
+        }
+        var accepted = try proposed(model, .falseStart, .both, 4, 8)
+        accepted.isEnabled = true
+        accepted.decision = .accepted
+        try #require(accepted.proposal != nil && accepted.isEnabled && accepted.scope == .both && accepted.decision == .accepted)
+        try #require((accepted.endFrame - accepted.startFrame) * 5 == (f(9) - f(4)) * 4)
+        let overAccepted = deleting(accepted)
+        #expect(overAccepted.plan.edits == [accepted], "no second cut over an accepted one")
+        #expect(overAccepted.selection == accepted.id)
+
+        var adjusted = accepted
+        adjusted.decision = .adjusted
+        #expect(deleting(adjusted).plan.edits == [adjusted])
+
+        let manual = ReviewEdit(kind: .manual, scope: .both, startFrame: f(4), endFrame: f(8), fadeFrames: f(0.01),
+                                isEnabled: true, note: "added by you")
+        #expect(deleting(manual).plan.edits == [manual])
+
+        var undecided = accepted
+        undecided.decision = nil   // an automatic cut that is on but not reviewed
+        let overUndecided = deleting(undecided)
+        let added = try #require(overUndecided.plan.edits.first { $0.kind == .manual })
+        #expect(overUndecided.plan.edits.first { $0.id == undecided.id } == undecided)
+        #expect(overUndecided.selection == added.id)
+
+        var oneTrack = accepted
+        oneTrack.scope = .track(0)
+        #expect(deleting(oneTrack).plan.edits.contains { $0.kind == .manual }, "a mute of one track removes no time")
+
+        var short = accepted
+        short.endFrame = f(7.75)
+        #expect(deleting(short).plan.edits.contains { $0.kind == .manual }, "three quarters is not enough")
+
+        // Through the lanes, with cuts shown in place so the accepted cut is visible.
+        let restore = setTightened(true, model)
+        defer { restore() }
+        var withCut = plan
+        withCut.edits = [accepted]
+        model.editsChanged(withCut, actionName: "Test")
+        try #require(!model.collapsed && model.plan?.edits == [accepted])
+        model.selectedEditID = nil
+        #expect(controller(model).deleteRange(from: 4, to: 9))
+        #expect(model.plan?.edits.map { $0.id } == [accepted.id])
+        #expect(model.selectedEditID == accepted.id)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingARangeSelectsTheCutItAddsOrTheFirstProposalItAccepts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(true, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: 0, start: 12, end: 13)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        try #require(mute.scope == .track(0) && model.selectedEditID == mute.id)
+        let lanes = controller(model)
+
+        #expect(lanes.deleteRange(from: 4, to: 8))
+        let cut = try #require(model.plan?.edits.first { $0.kind == .manual && $0.scope == .both })
+        #expect(model.selectedEditID == cut.id, "the new cut is selected, as Cut does")
+
+        let small = try proposed(model, .filler, .track(1), 14, 14.3)
+        let big = try proposed(model, .falseStart, .both, 14.5, 18)
+        var plan = try #require(model.plan)
+        plan.edits += [small, big]
+        model.editsChanged(plan, actionName: "Test")
+        model.selectedEditID = mute.id
+        try #require(!model.collapsed)
+        try #require(model.plan?.edits.filter { $0.id == small.id || $0.id == big.id } == [small, big])
+        #expect(lanes.deleteRange(from: 14, to: 18))
+        #expect(model.plan?.edits.filter { $0.kind == .manual && $0.scope == .both }.count == 1, "no cut added")
+        #expect(model.selectedEditID == small.id, "the first accepted proposal is selected")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingAcrossACollapsedJoinMeasuresCoverageInVisibleFrames() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        let f = model.frame
+        var repeatCut = try proposed(model, .repeatPhrase, .both, 5, 15)
+        repeatCut.isEnabled = true
+        var plan = try #require(model.plan)
+        plan.edits = [repeatCut]
+        model.editsChanged(plan, actionName: "Test")
+        try #require(model.plan?.edits == [repeatCut] && repeatCut.decision == nil)
+        try #require(model.collapsed)
+        let start = model.sourceTime(4), end = model.sourceTime(6)
+        try #require(start == 4 && end == 16)
+        let lanes = controller(model)
+        let shortStart = model.sourceTime(4.995), shortEnd = model.sourceTime(5.005)
+        try #require(f(shortEnd) - f(shortStart) == f(10.01))
+        #expect(!lanes.deleteRange(from: shortStart, to: shortEnd), "only 10 ms is visible across the join")
+        try #require(model.plan?.edits == [repeatCut])
+
+        lanes.deleteRange(from: start, to: end)
+
+        let after = try #require(model.plan)
+        #expect(after.cuts == [Cut(startFrame: f(4), endFrame: f(16))])
+        #expect(after.edits.first { $0.id == repeatCut.id } == repeatCut)
+        #expect(after.edits.contains { $0.kind == .manual && $0.scope == .both })
+
+        var partial = plan
+        partial.edits.append(try proposed(model, .falseStart, .both, 5, 15.75))
+        let part = LaneInteractionController.deleting(f(4), f(16), slack: f(0.02), fade: f(0.01),
+                                                    collapsedCuts: plan.cuts, from: partial).plan
+        #expect(part.edits.contains { $0.kind == .manual }, "hidden frames add nothing to the proposal's coverage")
+
+        var covering = plan
+        covering.edits.append(try proposed(model, .falseStart, .both, 15, 16))
+        let enough = LaneInteractionController.deleting(f(4.9), f(16), slack: f(0.02), fade: f(0.01),
+                                                      collapsedCuts: plan.cuts, from: covering).plan
+        #expect(enough.edits.first { $0.kind == .falseStart }?.decision == .accepted)
+        #expect(!enough.edits.contains { $0.kind == .manual }, "one second covers most of the visible 1.1 seconds")
+
+        let expanded = LaneInteractionController.deleting(f(4), f(16), slack: f(0.02), fade: f(0.01), from: plan).plan
+        #expect(expanded.edits.contains { $0.kind == .manual }, "the undecided repeat does not qualify even when its whole span is visible")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingChecksCoverageAfterAllAcceptedMutesCanBePromoted() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let f = model.frame
+        var a = try proposed(model, .filler, .track(0), 4, 4.45)
+        var b = try proposed(model, .filler, .track(1), 4.2, 4.5)
+        a.fadeFrames = f(0.01)
+        b.fadeFrames = f(0.01)
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 1, startFrame: f(3), endFrame: f(4.25), fadeFrames: f(0.01), kind: "silence")]
+        plan.edits = [a, b]
+        try #require(!plan.otherTrackMuted(for: a))
+        var enabled = plan
+        enabled.edits[0].isEnabled = true
+        enabled.edits[1].isEnabled = true
+        try #require(enabled.otherTrackMuted(for: a))
+        try #require(!enabled.otherTrackMuted(for: b))
+
+        let after = LaneInteractionController.deleting(f(4), f(4.5), slack: f(0.02), fade: f(0.01), from: plan).plan
+
+        #expect(after.edits.first { $0.id == a.id }?.scope == .both)
+        #expect(after.edits.first { $0.id == a.id }?.decision == .accepted)
+        #expect(after.edits.first { $0.id == b.id }?.decision == .accepted)
+        #expect(!after.edits.contains { $0.kind == .manual })
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingInvalidatesTheMoveHandleOfACutAudibleSection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(true, model)
+        defer { restore() }
+        let lanes = controller(model)
+        lanes.tap(at: CGPoint(x: 300, y: 50), count: 1)
+        let original = try #require(model.selectedAudible)
+        try #require(original.startFrame == model.frame(0) && original.endFrame == model.frame(20))
+        let handle = CGPoint(x: 985, y: 35)
+        try #require(lanes.grab(at: handle) == .audibleMove(original))
+
+        lanes.deleteRange(from: 4, to: 8)
+
+        #expect(model.plan?.cuts.contains { $0.startFrame == model.frame(4) && $0.endFrame == model.frame(8) } == true)
+        #expect(model.selectedAudible == nil)
+        #expect(lanes.grab(at: handle) != .audibleMove(original))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingARangeDoesNothingWhileBusyOrForUnderTwoHundredthsOfASecond() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let proposal = try proposed(model, .filler, .track(0), 5, 5.3)
+        var plan = try #require(model.plan)
+        plan.edits = [proposal]
+        model.editsChanged(plan, actionName: "Test")
+        let before = try #require(model.plan?.edits)
+        try #require(before == [proposal])
+        try #require(!model.isBusy)
+        let lanes = controller(model, reach: .touch)
+
+        let shortEnd = 5.01
+        try #require(model.frame(shortEnd) - model.frame(5) < model.frame(0.02))
+        #expect(!lanes.deleteRange(from: 5, to: shortEnd))
+        #expect(model.plan?.edits == before)
+
+        model.status = .busy("Testing")
+        try #require(model.isBusy)
+        lanes.deleteRange(from: 4, to: 8)
+        #expect(model.plan?.edits == before)
+
+        model.status = .ready
+        lanes.deleteRange(from: 4, to: 8)
+        #expect(model.plan?.edits.first { $0.id == proposal.id }?.decision == .accepted)
+        #expect(model.plan?.edits.contains { $0.kind == .manual && $0.scope == .both } == true)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deletingAcceptsExactlyTwentyMillisecondsAtDifferentOffsets() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let lanes = controller(model)
+        for start in [0.0, 1.0] {
+            let end = start + 0.02
+            let lo = model.frame(start), hi = model.frame(end)
+            try #require(hi - lo == model.frame(0.02))
+            try #require(model.plan?.cuts.contains { $0.startFrame == lo && $0.endFrame == hi } == false)
+
+            #expect(lanes.deleteRange(from: start, to: end))
+            #expect(model.plan?.cuts.contains { $0.startFrame == lo && $0.endFrame == hi } == true)
+        }
     }
 
     #if os(iOS)
@@ -2100,6 +2454,348 @@ struct LaneInteractionTests {
         let out = dir.appendingPathComponent("out", isDirectory: true)
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         try await startDuringAFingerDrag(dir) { $0.export(.twoTracks(directory: out)) { _ in } }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilStrokeFromEmptyLanesSelectsFromWhereTheTipLanded() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let before = try #require(model.plan?.edits)
+        let landing = CGPoint(x: 200, y: 50)
+        try #require(touch.dragTarget(at: landing) == nil)
+        try #require(model.rangeSelection == nil)
+
+        touch.pencilBegan(at: landing)
+        #expect(model.rangeSelection == nil)
+        touch.pencilMoved(to: CGPoint(x: 206, y: 52))
+        #expect(selection(model, is: 0, 4, 4.12), "the range grows from where the tip landed")
+        touch.pencilMoved(to: CGPoint(x: 300, y: 60))
+        #expect(selection(model, is: 0, 4, 6))
+        touch.pencilEnded(at: CGPoint(x: 350, y: 60))
+        #expect(selection(model, is: 0, 4, 7))
+        #expect(model.viewStart == 0 && model.viewDuration == 20, "the Pencil never pans")
+        #expect(model.plan?.edits == before)
+
+        let rulerEnd = CGPoint(x: 200, y: 10)
+        touch.pencilBegan(at: CGPoint(x: 100, y: 10))
+        touch.pencilMoved(to: rulerEnd)
+        touch.pencilEnded(at: rulerEnd)
+        #expect(selection(model, is: nil, 2, 4))
+
+        touch.pencilBegan(at: CGPoint(x: 600, y: 50))
+        touch.pencilMoved(to: CGPoint(x: 500, y: 50))
+        try #require(selection(model, is: 0, 10, 12))
+        touch.pencilCancelled(at: CGPoint(x: 400, y: 50))
+        #expect(selection(model, is: 0, 10, 12), "cancellation keeps the last drawn range")
+        #expect(model.plan?.edits == before)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilRangeWaitsForItsTravelAndRecognizesMovementAtLift() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let start = CGPoint(x: 200, y: 50), near = CGPoint(x: 203, y: 50), end = CGPoint(x: 210, y: 50)
+        try #require(touch.dragTarget(at: start) == nil)
+        try #require(near.x - start.x < LaneTouchSurface.pencilRangeTravel)
+        try #require(model.rangeSelection == nil)
+        touch.pencilBegan(at: start)
+        #expect(touch.pencilStrokeState(travel: 0, active: false, ending: true) == .failed, "a stationary Pencil tap stays a tap")
+        #expect(touch.pencilStrokeState(travel: near.x - start.x, active: false, ending: false) == .possible)
+        #expect(touch.pencilStrokeState(travel: near.x - start.x, active: false, ending: true) == .failed, "a wobble stays a tap")
+        touch.pencilLifted()
+        #expect(model.rangeSelection == nil)
+
+        touch.pencilBegan(at: start)
+        try #require(model.rangeSelection == nil)
+        try #require(touch.pencilStrokeState(travel: end.x - start.x, active: false, ending: true) == .ended)
+        touch.pencilEnded(at: end)
+        #expect(selection(model, is: 0, 4, 4.2), "a stroke first recognized at lift uses the final point")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilStrokeShorterThanItsTravelChangesNothingAndRestoresTheRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let previous = MultitrackEditorModel.RangeSelection(track: 1, start: 12, end: 14)
+        model.rangeSelection = previous
+        let before = try #require(model.plan?.edits)
+        let start = CGPoint(x: 400, y: 50)
+        let travel = LaneTouchSurface.pencilRangeTravel
+        #expect(travel == 6)
+        try #require(!model.isBusy && touch.dragTarget(at: start) == nil)
+        for dx in [-(travel - 0.5), travel - 0.5] {
+            touch.pencilBegan(at: start)
+            #expect(touch.pencilStrokeState(travel: dx, active: false, ending: false) == .possible)
+            #expect(touch.pencilStrokeState(travel: dx, active: false, ending: true) == .failed, "a short stroke stays a tap")
+
+            let outward = dx * 2
+            try #require(touch.pencilStrokeState(travel: outward, active: false, ending: false) == .began)
+            touch.pencilMoved(to: CGPoint(x: start.x + outward, y: 50))
+            try #require(model.rangeSelection != nil && model.rangeSelection != previous)
+            #expect(touch.pencilStrokeState(travel: dx, active: true, ending: true) == .ended)
+            touch.pencilEnded(at: CGPoint(x: start.x + dx, y: 50))
+            #expect(model.plan?.edits == before)
+            #expect(model.rangeSelection == previous)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilStrokeJustPastItsTravelSelectsOrDeletes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let before = try #require(model.plan?.edits)
+        let start = CGPoint(x: 400, y: 50)
+        let travel = LaneTouchSurface.pencilRangeTravel   // 0.12 s at 50 pt a second
+        try #require(!model.isBusy && touch.dragTarget(at: start) == nil)
+        touch.pencilBegan(at: start)
+        #expect(touch.pencilStrokeState(travel: travel - 0.5, active: false, ending: false) == .possible)
+        #expect(touch.pencilStrokeState(travel: travel, active: false, ending: false) == .began)
+        #expect(touch.pencilStrokeState(travel: -travel, active: false, ending: true) == .ended)
+        let right = CGPoint(x: start.x + travel, y: 50)
+        touch.pencilMoved(to: right)
+        touch.pencilEnded(at: right)
+        #expect(selection(model, is: 0, 8, 8.12))
+        #expect(model.plan?.edits == before)
+
+        model.rangeSelection = nil   // otherwise the tip would land on the selection and drag it
+        let left = CGPoint(x: start.x - travel, y: 50)
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: left)
+        touch.pencilEnded(at: left)
+        let cut = try #require(model.plan?.edits.first { $0.note == "added by you" })
+        #expect(cut.scope == .both)
+        #expect(abs(cut.startFrame - model.frame(7.88)) <= 1)
+        #expect(cut.endFrame == model.frame(8))
+        #expect(model.selectedEditID == cut.id)
+        #expect(model.rangeSelection == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilStrokeKeepsTheRoleItTookWhereTheTipLanded() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 8, end: 10)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let before = try #require(model.plan?.edits)
+        let touch = surface(model)
+        let landing = CGPoint(x: 200, y: 50), end = CGPoint(x: 250, y: 50)
+        try #require(touch.dragTarget(at: landing) == nil)
+
+        touch.pencilBegan(at: landing)
+        model.viewStart = 4
+        try #require(touch.dragTarget(at: landing) == .handle(id: mute.id, isStart: true))
+        touch.pencilMoved(to: end)
+        touch.pencilEnded(at: end)
+
+        #expect(selection(model, is: 0, 4, 9))
+        #expect(model.plan?.edits == before)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilDragsAnEdgeWithAPencilSizedReachAndSlop() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let touch = surface(model)
+        let landing = CGPoint(x: 303, y: 50)
+        try #require(mute.endFrame == model.frame(6))
+        try #require(touch.dragTarget(at: landing) == .handle(id: mute.id, isStart: false))
+
+        touch.pencilBegan(at: landing)
+        #expect(touch.pencilStrokeState(travel: 4, active: false, ending: false) == .possible)
+        #expect(touch.pencilStrokeState(travel: 6, active: false, ending: true) == .ended)
+        touch.pencilMoved(to: CGPoint(x: 307, y: 50))
+        #expect(model.selectedEdit?.endFrame == mute.endFrame, "four points is still within the Pencil slop")
+        touch.pencilMoved(to: CGPoint(x: 309, y: 50))
+        let live = try #require(model.selectedEdit)
+        #expect(abs(live.endFrame - model.frame(6.18)) <= 1)
+        touch.pencilEnded(at: CGPoint(x: 350, y: 50))
+        #expect(model.selectedEdit?.endFrame == model.frame(7))
+        #expect(model.selectedEdit?.decision == .adjusted)
+        #expect(model.rangeSelection == nil)
+        #expect(model.viewStart == 0 && model.viewDuration == 20)
+
+        let past = CGPoint(x: 365, y: 50)
+        try #require(touch.dragTarget(at: past) == .handle(id: mute.id, isStart: false), "a finger keeps the touch reach")
+        let end = CGPoint(x: 400, y: 50)
+        touch.pencilBegan(at: past)
+        touch.pencilMoved(to: end)
+        touch.pencilEnded(at: end)
+        #expect(selection(model, is: 0, 7.3, 8))
+        #expect(model.selectedEdit?.endFrame == model.frame(7))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilSwipeRightToLeftDeletesTheSwipedTimeFromBothTracksAsOneUndoStep() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        let before = try #require(model.plan)
+        let start = CGPoint(x: 400, y: 50), middle = CGPoint(x: 300, y: 50), end = CGPoint(x: 200, y: 50)
+        try #require(touch.dragTarget(at: start) == nil)
+        try #require(model.selectedEditID == nil)
+        try #require(!undo.canUndo)
+
+        undo.beginUndoGrouping()
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: CGPoint(x: 390, y: 50))
+        #expect(selection(model, is: 0, 7.8, 8), "the swiped range shows during the stroke")
+        touch.pencilMoved(to: middle)
+        touch.pencilEnded(at: end)
+        undo.endUndoGrouping()
+
+        let added = try #require(model.plan?.edits.filter { $0.note == "added by you" })
+        try #require(added.count == 1)
+        let cut = try #require(added.first)
+        #expect(cut.scope == .both)
+        #expect(cut.startFrame == model.frame(4))
+        #expect(cut.endFrame == model.frame(8))
+        #expect(model.rangeSelection == nil)
+        #expect(model.selectedEditID == cut.id, "the Pencil selects the cut it made")
+        #expect(undo.undoActionName == "Delete Range")
+        undo.undo()
+        #expect(model.plan?.edits == before.edits)
+        #expect(!undo.canUndo)
+
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: middle)
+        touch.pencilEnded(at: CGPoint(x: 450, y: 50))
+        #expect(selection(model, is: 0, 8, 9), "the direction is measured from landing to lift")
+        #expect(model.plan?.edits == before.edits)
+
+        model.status = .busy("Testing")
+        try #require(model.isBusy)
+        touch.pencilBegan(at: CGPoint(x: 400, y: 150))
+        touch.pencilMoved(to: CGPoint(x: 300, y: 150))
+        try #require(selection(model, is: 1, 6, 8))
+        touch.pencilEnded(at: CGPoint(x: 200, y: 150))
+        #expect(model.plan?.edits == before.edits)
+        #expect(selection(model, is: 0, 8, 9), "a refused delete restores the previous selection")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilStrokeBeginningOnALockedHandleCannotDeleteAfterUnlock() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let before = try #require(model.plan?.edits)
+        let touch = surface(model)
+        let start = CGPoint(x: 300, y: 50), middle = CGPoint(x: 275, y: 50), end = CGPoint(x: 250, y: 50)
+        try #require(touch.dragTarget(at: start) == .handle(id: mute.id, isStart: false))
+        model.status = .busy("Testing")
+        try #require(model.isBusy && touch.dragTarget(at: start) == nil)
+
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: middle)
+        try #require(selection(model, is: 0, 5.5, 6))
+        model.status = .ready
+        try #require(!model.isBusy)
+        touch.pencilEnded(at: end)
+
+        #expect(model.plan?.edits == before)
+        #expect(model.selectedEditID == mute.id)
+        #expect(model.rangeSelection == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPassDuringAPencilRangePreventsDeleteEvenWhenItFinishesBeforeLift() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let before = try #require(model.plan?.edits)
+        let start = CGPoint(x: 400, y: 50), middle = CGPoint(x: 300, y: 50), end = CGPoint(x: 200, y: 50)
+        try #require(!model.isBusy && touch.dragTarget(at: start) == nil)
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: middle)
+        try #require(selection(model, is: 0, 6, 8))
+
+        model.run("Testing", actionName: "Test") { _, plan in plan }
+        try #require(model.isBusy)
+        for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
+        try #require(model.status == .ready && model.plan?.edits == before)
+        touch.pencilEnded(at: end)
+
+        #expect(model.plan?.edits == before)
+        #expect(model.rangeSelection == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTooShortPencilDeleteRestoresThePreviousRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        model.viewStart = 4
+        model.viewDuration = 0.5
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        let previous = try #require(model.rangeSelection)
+        let before = try #require(model.plan?.edits)
+        let start = CGPoint(x: 200, y: 150), end = CGPoint(x: 180, y: 150)
+        try #require(!model.isBusy && touch.dragTarget(at: start) == nil)
+
+        touch.pencilBegan(at: start)
+        touch.pencilMoved(to: end)
+        try #require(selection(model, is: 1, 4.09, 4.1))
+        touch.pencilEnded(at: end)
+
+        #expect(model.plan?.edits == before)
+        #expect(model.rangeSelection == previous)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPencilTouchThatNeverMovesLeavesFingersAsBefore() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let mute = try #require(model.selectedEdit)
+        let before = try #require(model.plan?.edits)
+        let touch = surface(model)
+        let nearHandle = CGPoint(x: 303, y: 50), empty = CGPoint(x: 700, y: 50)
+        try #require(touch.dragTarget(at: nearHandle) == .handle(id: mute.id, isStart: false))
+        try #require(touch.dragTarget(at: empty) == nil)
+
+        touch.pencilBegan(at: nearHandle)
+        touch.pencilLifted()
+        touch.pencilMoved(to: CGPoint(x: 350, y: 50))
+        #expect(model.plan?.edits == before)
+        #expect(model.rangeSelection == nil)
+
+        touch.pencilBegan(at: empty)
+        touch.pencilLifted()
+        touch.pencilMoved(to: CGPoint(x: 750, y: 50))
+        #expect(model.rangeSelection == nil)
+
+        model.viewDuration = 10
+        let panStart = CGPoint(x: 500, y: 50)
+        try #require(touch.dragTarget(at: panStart) == nil)
+        touch.touchBegan(at: panStart)
+        touch.touchMoved(to: CGPoint(x: 400, y: 50))
+        touch.touchEnded(at: CGPoint(x: 350, y: 50))
+        #expect(abs(model.viewStart - 1.5) < 0.001)
+
+        let handle = CGPoint(x: 450, y: 50)   // 6 s after the pan
+        try #require(touch.dragTarget(at: handle) == .handle(id: mute.id, isStart: false))
+        touch.touchBegan(at: handle)
+        touch.touchMoved(to: CGPoint(x: 458, y: 50))
+        #expect(model.selectedEdit?.endFrame == mute.endFrame)
+
+        touch.touchMoved(to: CGPoint(x: 475, y: 50))
+        try #require(model.selectedEdit?.endFrame == model.frame(6.25))
+        touch.pencilCancelled(at: .zero)
+        touch.touchEnded(at: CGPoint(x: 500, y: 50))
+        #expect(model.selectedEdit?.endFrame == model.frame(6.5), "an idle Pencil leaves a finger drag active")
     }
     #endif
 }

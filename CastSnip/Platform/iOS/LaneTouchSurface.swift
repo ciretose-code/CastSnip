@@ -68,6 +68,44 @@ final class LaneTouchSurface: UIView {
         }
     }
 
+    /// Tracks the tip through lift so a stroke can be recognized on its last movement.
+    private final class PencilStroke: UIGestureRecognizer {
+        private var start: CGPoint?
+        private(set) var point = CGPoint.zero
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            guard start == nil, let touch = touches.first else { return }
+            point = touch.location(in: view)
+            start = point
+        }
+        override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesMoved(touches, with: event)
+            advance(touches, ending: false)
+        }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesEnded(touches, with: event)
+            advance(touches, ending: true)
+        }
+        private func advance(_ touches: Set<UITouch>, ending: Bool) {
+            guard let start, let touch = touches.first, let surface = view as? LaneTouchSurface else { return }
+            guard state == .possible || state == .began || state == .changed else { return }
+            point = touch.location(in: surface)
+            let next = surface.pencilStrokeState(travel: point.x - start.x, active: state != .possible, ending: ending)
+            if next != .possible { state = next }
+        }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesCancelled(touches, with: event)
+            state = state == .possible ? .failed : .cancelled
+        }
+        /// Runs after every touch sequence, whether or not the stroke began.
+        override func reset() {
+            super.reset()
+            start = nil
+            (view as? LaneTouchSurface)?.pencilLifted()
+        }
+    }
+
     /// A pending grab keeps the silence mute and audible section selected when the finger landed, because their grabs
     /// name only an edge.
     private enum Touch {
@@ -78,6 +116,14 @@ final class LaneTouchSurface: UIView {
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
     private let drag = UIPanGestureRecognizer()
+    /// The target under the tip at touchdown determines the stroke's role.
+    private enum PencilRole { case idle, range(CGFloat, previous: MultitrackEditorModel.RangeSelection?), drag }
+    /// Points the tip must travel across from touchdown before a Pencil stroke on the lanes draws or deletes a range.
+    /// Tip jitter on a tap stays below it.
+    static let pencilRangeTravel: CGFloat = 6
+    private var pencil = PencilRole.idle
+    private var pencilCanDelete = false
+    private let pencilStroke = PencilStroke()
     private let pinch = UIPinchGestureRecognizer(), twoFingerPan = TwoFingerPan()
     private var twoFinger = TwoFingerIntent.undecided
     private var twoFingerStart = CGPoint.zero   // centroid at the start of the pan
@@ -107,29 +153,45 @@ final class LaneTouchSurface: UIView {
         twoFingerTap.numberOfTouchesRequired = 2
         for g: UIGestureRecognizer in [twoFingerPan, twoFingerTap] { g.allowedTouchTypes = drag.allowedTouchTypes }
         for g: UIGestureRecognizer in [pinch, twoFingerPan] { g.addTarget(self, action: #selector(handleTwoFinger(_:))) }
-        for g: UIGestureRecognizer in [doubleTap, tap, drag, scroll, pinch, twoFingerPan, twoFingerTap] { addGestureRecognizer(g) }
+        pencilStroke.addTarget(self, action: #selector(handlePencil(_:)))
+        pencilStroke.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        for g: UIGestureRecognizer in [doubleTap, tap, drag, scroll, pinch, twoFingerPan, twoFingerTap, pencilStroke] {
+            addGestureRecognizer(g)
+        }
     }
     required init?(coder: NSCoder) { return nil }
 
     /// Keep one controller per model, so a drag under way survives a redraw, and refresh its geometry.
     func configure(model: MultitrackEditorModel, geometry: LaneInteractionController.Geometry) {
         if let lanes, lanes.model === model { lanes.geometry = geometry; return }
+        if case .range = pencil { lanes?.model.endTouchDrag = nil }
         lanes = LaneInteractionController(model: model, geometry: geometry, reach: .touch)
         touch = .idle
+        pencil = .idle
     }
 
-    /// The pan reports a finger only once it has moved, so a landing is read here, unless a drag or pan is under way.
+    /// Record where a finger or Pencil lands before its recognizer reports movement, while the lanes are idle.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        if drag.state == .possible, let first = touches.first { touchBegan(at: first.location(in: self)) }
+        guard drag.state == .possible, case .idle = pencil, let first = touches.first else { return }
+        if first.type == .pencil { pencilBegan(at: first.location(in: self)) } else { touchBegan(at: first.location(in: self)) }
     }
 
     @objc private func handleTap(_ g: TapRecognizer) { if let hit = g.hit { press(hit, count: g.numberOfTapsRequired) } }
     @objc private func handleDrag(_ g: UIPanGestureRecognizer) {
+        guard case .idle = pencil else { return }   // the Pencil took over before this finger moved
         switch g.state {
         case .began, .changed: touchMoved(to: g.location(in: self))
         case .ended: touchEnded(at: g.location(in: self))
         case .cancelled, .failed: touchCancelled(at: g.location(in: self))
+        default: break
+        }
+    }
+    @objc private func handlePencil(_ g: PencilStroke) {
+        switch g.state {
+        case .began, .changed: pencilMoved(to: g.point)
+        case .ended: pencilEnded(at: g.point)
+        case .cancelled: pencilCancelled(at: g.point)
         default: break
         }
     }
@@ -218,6 +280,85 @@ final class LaneTouchSurface: UIView {
         touch = .idle
         lanes?.model.endTouchDrag = nil
     }
+
+    /// A Pencil landing either picks up a draggable target or anchors a range on that lane.
+    func pencilBegan(at p: CGPoint) {
+        guard let lanes else { return }
+        if let grab = pencilReach({ dragTarget(at: p) }) {
+            pencil = .drag
+            touch = .pending(p, grab, lanes.model.selectedSilence, lanes.model.selectedAudible)
+        } else {
+            pencil = .range(p.x, previous: lanes.model.rangeSelection)
+            pencilCanDelete = !lanes.model.isBusy && lanes.model.plan != nil
+            if pencilCanDelete {
+                // A pass or export can start and finish between Pencil events.
+                lanes.model.endTouchDrag = { [weak self] in self?.pencilCanDelete = false }
+            }
+            lanes.beginSelection(at: p, bothTracks: false)
+        }
+    }
+    /// A range is recognized once the tip has travelled `pencilRangeTravel` across, a drag once it passes the Pencil
+    /// slop. Less movement leaves the touch to the tap recognizers.
+    func pencilStrokeState(travel: CGFloat, active: Bool, ending: Bool) -> UIGestureRecognizer.State {
+        if active { return ending ? .ended : .changed }
+        let recognized: Bool
+        switch pencil {
+        case .drag: recognized = abs(travel) > LaneInteractionController.Reach.pencil.slop
+        case .range: recognized = abs(travel) >= Self.pencilRangeTravel
+        case .idle: return .failed
+        }
+        if recognized { return ending ? .ended : .began }
+        return ending ? .failed : .possible
+    }
+    func pencilMoved(to p: CGPoint) {
+        switch pencil {
+        case .drag: pencilReach { touchMoved(to: p) }
+        case .range:
+            if lanes?.model.isBusy == true { pencilCanDelete = false }
+            lanes?.extendSelection(to: p)
+        case .idle: break
+        }
+    }
+    /// A stroke ending `pencilRangeTravel` or more left of where it landed cuts both tracks. One ending nearer its
+    /// landing point, or a refused delete, restores the selection from before the stroke.
+    func pencilEnded(at p: CGPoint) {
+        switch pencil {
+        case .drag: pencilReach { touchEnded(at: p) }
+        case .range(let x, let previous):
+            guard let lanes else { break }
+            lanes.model.endTouchDrag = nil
+            lanes.endSelection(at: p)
+            // A stroke that ends near where it landed commits nothing.
+            guard abs(p.x - x) >= Self.pencilRangeTravel else { lanes.model.rangeSelection = previous; break }
+            if p.x < x {
+                if pencilCanDelete, let swiped = lanes.model.rangeSelection,
+                   lanes.deleteRange(from: swiped.start, to: swiped.end) { break }
+                lanes.model.rangeSelection = previous
+            }
+        case .idle: break
+        }
+        pencil = .idle
+    }
+    /// Cancels an active Pencil drag as a finger drag, or leaves a range as drawn.
+    func pencilCancelled(at p: CGPoint) {
+        switch pencil {
+        case .drag: pencilReach { touchCancelled(at: p) }
+        case .range:
+            lanes?.model.endTouchDrag = nil
+            lanes?.cancel(at: p)
+        case .idle: return
+        }
+        pencil = .idle
+    }
+    /// Releases a pending stroke when the recognizer resets.
+    func pencilLifted() { pencilCancelled(at: .zero) }
+
+    private func pencilReach<T>(_ body: () -> T) -> T {
+        lanes?.reach = .pencil
+        defer { lanes?.reach = .touch }
+        return body()
+    }
+
     /// A trackpad or mouse-wheel scroll of `d` points pans along its larger axis, as on the Mac.
     func scrolled(by d: CGPoint) { pan(byPoints: abs(d.x) > abs(d.y) ? d.x : d.y) }
     private func pan(byPoints dx: CGFloat) {

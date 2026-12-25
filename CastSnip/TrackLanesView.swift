@@ -660,6 +660,7 @@ final class LaneInteractionController {
         var nearestHandle = false
         static let mouse = Reach(handle: 6, chapterLine: 3, flagLeading: 4, flagTrailing: 120, slop: 3)
         static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 22, flagTrailing: 120, slop: 10, nearestHandle: true)
+        static let pencil = Reach(handle: 8, chapterLine: 6, flagLeading: 6, flagTrailing: 120, slop: 4, nearestHandle: true)
     }
     let model: MultitrackEditorModel
     var geometry: Geometry
@@ -960,6 +961,61 @@ final class LaneInteractionController {
         guard case .select(let start, let track) = drag else { return }
         updateSelection(start: start, startLane: track, at: p)
         drag = .none
+    }
+
+    /// Accepts off, undecided proposals contained in `start..<end` within `slack` frames, as Yes does.
+    /// Adds a manual cut unless an enabled cut of both tracks that the user added, accepted (including those
+    /// proposals) or adjusted cuts at least 80% of the visible source range. Undecided automatic cuts do not count.
+    /// `selection` is the added cut, else the first accepted proposal, else the covering cut.
+    static func deleting(_ start: Int64, _ end: Int64, slack: Int64, fade: Int64, collapsedCuts: [Cut] = [],
+                         from plan: EditPlan) -> (plan: EditPlan, selection: UUID?) {
+        var p = plan
+        var accepted: [UUID] = []
+        for i in p.edits.indices where p.edits[i].proposal != nil && !p.edits[i].isEnabled && p.edits[i].decision == nil
+            && p.edits[i].startFrame >= start - slack && p.edits[i].endFrame <= end + slack {
+            p.edits[i].isEnabled = true
+            p.edits[i].decision = .accepted
+            p.cutIfOtherTrackMuted(at: i)
+            accepted.append(p.edits[i].id)
+        }
+        p.promotingMutesOverMutedTracks()
+        let length = visibleFrames(start, end, excluding: collapsedCuts)
+        let covering = p.edits.first { edit in
+            let decided = edit.proposal == nil || edit.decision == .accepted || edit.decision == .adjusted
+            let overlap = visibleFrames(max(edit.startFrame, start), min(edit.endFrame, end), excluding: collapsedCuts)
+            return length > 0 && edit.isEnabled && edit.scope == .both && decided && overlap * 5 >= length * 4
+        }
+        if let covering { return (p, accepted.first ?? covering.id) }
+        let cut = ReviewEdit(kind: .manual, scope: .both, startFrame: start, endFrame: end, fadeFrames: fade,
+                             isEnabled: true, note: "added by you")
+        p.edits.append(cut)
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        return (p, cut.id)
+    }
+
+    /// Counts source frames outside the merged cuts already collapsed on screen.
+    private static func visibleFrames(_ lo: Int64, _ hi: Int64, excluding cuts: [Cut]) -> Int64 {
+        cuts.reduce(max(0, hi - lo)) { $0 - max(0, min($1.endFrame, hi) - max($1.startFrame, lo)) }
+    }
+
+    /// Deletes a source range from both tracks as one undo step, "Delete Range", and selects the cut that removes it.
+    /// Returns false while editing is locked or for a range shorter than 0.02 s.
+    @discardableResult
+    func deleteRange(from start: Double, to end: Double) -> Bool {
+        guard !model.isBusy, let plan = model.plan else { return false }
+        let lo = model.frame(start), hi = model.frame(end), minimum = model.frame(0.02)
+        let collapsedCuts = model.collapsed ? plan.cuts : []
+        guard Self.visibleFrames(lo, hi, excluding: collapsedCuts) >= minimum else { return false }
+        let fade = model.frame(min(0.01, model.seconds(hi - lo) / 4))
+        let deleted = Self.deleting(lo, hi, slack: minimum, fade: fade, collapsedCuts: collapsedCuts, from: plan)
+        model.editsChanged(deleted.plan, actionName: "Delete Range")
+        if let audible = model.selectedAudible,
+           model.plan?.audibleSection(track: audible.track, at: audible.startFrame) != audible.startFrame..<audible.endFrame {
+            model.selectedAudible = nil
+        }
+        model.selectedEditID = deleted.selection   // as Cut selects the cut it adds
+        model.rangeSelection = nil
+        return true
     }
 
     /// The press was interrupted at `p`, with no tap. A handle, silence or audible edge, clip or moved chapter is

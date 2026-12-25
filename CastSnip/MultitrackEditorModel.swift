@@ -991,6 +991,14 @@ final class MultitrackEditorModel {
         self.lastTighten = lastTighten
         plan = old
         player?.update(old)
+        // A selected audible section holds frames of the plan it was made on. It stays only while
+        // the installed plan has exactly that section on that track.
+        if let sel = selectedAudible {
+            let section = old.audibleSection(track: sel.track, at: sel.startFrame)
+            if section?.lowerBound != sel.startFrame || section?.upperBound != sel.endFrame {
+                selectedAudible = nil
+            }
+        }
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
@@ -2433,6 +2441,9 @@ final class MultitrackEditorModel {
     }
 
     private var dragOrigin: EditPlan?
+    /// A drag in the lanes holds its undo snapshot until it ends.
+    var isDragInProgress: Bool { dragOrigin != nil }
+
     /// Ends a finger drag in the lanes where it is, as its own undo step. Set by the iPad lanes only while
     /// a finger drags, so a pass or export started meanwhile reads the plan with the drag committed.
     @ObservationIgnored var endTouchDrag: (@MainActor () -> Void)?
