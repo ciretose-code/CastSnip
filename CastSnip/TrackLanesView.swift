@@ -221,8 +221,8 @@ struct TrackLanesView: View {
         let offset: CGFloat = 8
         let inset = offset + 3
         guard collapsed, edit.isEnabled, edit.scope == .both, start == end else { return nil }
-        // Keep both handles visible when the join is against a viewport edge.
-        let center = if start >= 0, start <= width, width >= 2 * inset {
+        // Keep both handles visible when the join is within one inset of the viewport.
+        let center = if start >= -inset, start <= width + inset, width >= 2 * inset {
             min(max(start, inset), width - inset)
         } else { start }
         return (center - offset, center + offset)
@@ -702,7 +702,7 @@ final class LaneInteractionController {
     /// the lanes (`chapterLine`), and a chapter's flag in the ruler (`flagLeading`, `flagTrailing`).
     /// A press that moves no more than `slop` is a click. With
     /// `nearestHandle`, a press within reach of both edges takes the nearer one. The start edge wins
-    /// ties and takes precedence when `nearestHandle` is off.
+    /// ties except on split cut handles, and takes precedence when `nearestHandle` is off.
     struct Reach {
         var handle, chapterLine, flagLeading, flagTrailing, slop: CGFloat
         var nearestHandle = false
@@ -854,6 +854,9 @@ final class LaneInteractionController {
             let edges = [(true, handles.start), (false, handles.end)]
                 .map { (isStart: $0.0, distance: abs($0.1 - p.x)) }
                 .filter { $0.distance <= reach.handle }
+            if handles.split, !edges.isEmpty {
+                return .handle(id: e.id, isStart: p.x < (handles.start + handles.end) / 2)
+            }
             if let h = reach.nearestHandle ? edges.min(by: { $0.distance < $1.distance }) : edges.first {
                 return .handle(id: e.id, isStart: h.isStart)
             }

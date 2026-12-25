@@ -117,8 +117,7 @@ struct AutoEditRun: Equatable {
     var findFailure: String? = nil
 }
 
-/// The Find Chapters card. One step (transcript, then the chapter model), then the same
-/// sentence the pass used to leave in the footer.
+/// Find Chapters progress and result, presented in the card or the Chapters tab.
 struct ChapterFindRun: Equatable {
     enum Phase: Equatable, Sendable {
         /// `label` is the busy line: transcribing, waiting on the background transcript, or scoring.
@@ -152,6 +151,16 @@ struct ChapterFindRun: Equatable {
 @MainActor
 @Observable
 final class MultitrackEditorModel {
+    enum ChapterReviewStyle: Equatable, Sendable {
+        case card, sidebar
+
+        #if os(iOS)
+        static let platformDefault: Self = .sidebar
+        #else
+        static let platformDefault: Self = .card
+        #endif
+    }
+
     enum Status: Equatable {
         case empty
         case busy(String)
@@ -226,10 +235,17 @@ final class MultitrackEditorModel {
     private(set) var autoEditRun: AutoEditRun? {
         didSet { if autoEditRun != nil { showsShortcuts = false } }   // one overlay at a time
     }
-    /// The Find Chapters card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var chapterFindRun: ChapterFindRun? {
-        didSet { if chapterFindRun != nil { showsShortcuts = false } }
+    let chapterReviewStyle: ChapterReviewStyle
+    private var chapterFindProgress: ChapterFindRun?
+    /// The Find Chapters card is only used with card-style chapter review.
+    var chapterFindRun: ChapterFindRun? {
+        chapterReviewStyle == .card ? chapterFindProgress : nil
     }
+    var chapterFindSidebarPhase: ChapterFindRun.Phase? {
+        chapterReviewStyle == .sidebar ? chapterFindProgress?.phase : nil
+    }
+    /// Bumps when a sidebar Find Chapters starts, even if the Chapters tab was already selected.
+    private(set) var chapterInspectorRevealRevision = 0
     @ObservationIgnored private var autoEditStarted: Date?
     @ObservationIgnored private var chapterFindStarted: Date?
     /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
@@ -681,9 +697,11 @@ final class MultitrackEditorModel {
 
     @ObservationIgnored var settings: AutoEditSettingsStore
 
-    init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil) {
+    init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil,
+         chapterReviewStyle: ChapterReviewStyle = .platformDefault) {
         self.settings = settings
         self.listDefaults = listDefaults
+        self.chapterReviewStyle = chapterReviewStyle
         guard listDefaults != nil else { return }
         // A write can come from another model using a different instance for the same defaults.
         listDefaultsObserver = NotificationCenter.default.addObserver(
@@ -914,6 +932,8 @@ final class MultitrackEditorModel {
         backgroundTranscribing = false
         autoFlagged = false
         selectedChapterID = nil
+        chapterFindProgress = nil
+        chapterFindStarted = nil
         notes = nil
         notesError = nil
         spokenOptions = [:]
@@ -1104,8 +1124,8 @@ final class MultitrackEditorModel {
              chapterFind: Bool = false,
              _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> EditPlan,
              after: @escaping @MainActor (MultitrackEditorModel) -> Void = { _ in }) {
-        // A results card is still up. Another pass would replace the plan under it.
-        guard autoEditRun == nil, chapterFindRun == nil else { return }
+        // Another pass would replace the plan under a running pass or results card.
+        guard !isBusy, autoEditRun == nil, chapterFindRun == nil else { return }
         endTouchDrag?()
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
@@ -1119,7 +1139,12 @@ final class MultitrackEditorModel {
             autoEditRun = AutoEditRun(phase: .working(.silence, fraction: nil), fillersSkipped: start.fillersSkipped)
         } else if chapterFind {
             chapterFindStarted = Date()
-            chapterFindRun = ChapterFindRun(phase: .working(label))
+            chapterFindProgress = ChapterFindRun(phase: .working(label))
+            showsShortcuts = false
+            if chapterReviewStyle == .sidebar {
+                inspectorTab = .chapters
+                chapterInspectorRevealRevision &+= 1
+            }
         }
         let input = plan
         runPass(label, actionName: actionName, work: { try await work(session, input) }, apply: { current, result in
@@ -1172,9 +1197,9 @@ final class MultitrackEditorModel {
                         run.phase = .failed(message)
                         self.autoEditRun = run
                     }
-                    if var run = self.chapterFindRun {
+                    if var run = self.chapterFindProgress, case .working = run.phase {
                         run.phase = .failed(message)
-                        self.chapterFindRun = run
+                        self.chapterFindProgress = run
                     }
                 }
             }
@@ -1192,7 +1217,7 @@ final class MultitrackEditorModel {
         lastAction = "\(actionName) canceled by Undo"
         autoEditRun = nil
         autoEditStarted = nil
-        chapterFindRun = nil
+        chapterFindProgress = nil
         chapterFindStarted = nil
         autoFlagIfNeeded()
         return true
@@ -1275,6 +1300,7 @@ final class MultitrackEditorModel {
     }
 
     func detectFillers() {
+        guard !isBusy else { return }
         guard let modelURL = AutoEditModelStore.shared.currentURL else {
             status = .failed("Install a filler model in Settings → Auto Edit.")
             return
@@ -1443,31 +1469,32 @@ final class MultitrackEditorModel {
         autoEditStarted = nil
     }
 
-    /// Move the Find Chapters card from "transcribing" to scoring. Ignored once the card is gone.
+    /// Move Find Chapters from transcribing to scoring.
     private func noteChapterFindLabel(_ label: String) {
-        guard var run = chapterFindRun, case .working(let current) = run.phase, current != label else { return }
+        guard var run = chapterFindProgress, case .working(let current) = run.phase, current != label else { return }
         run.phase = .working(label)
-        chapterFindRun = run
+        chapterFindProgress = run
+        if chapterReviewStyle == .sidebar { status = .busy(label) }
     }
 
-    /// Fill the card with the sentence the pass just recorded, and keep it up.
-    private func finishChapterFindOverlay(pendingCount: Int, message: String) {
-        guard var run = chapterFindRun else { return }
+    /// Record the result in the chapter review interface.
+    private func finishChapterFind(pendingCount: Int, message: String) {
+        guard var run = chapterFindProgress else { return }
         guard plan != nil else {
             run.phase = .failed("Find Chapters stopped before it could finish.")
-            chapterFindRun = run
+            chapterFindProgress = run
             return
         }
         let elapsed = chapterFindStarted.map { Date().timeIntervalSince($0) } ?? 0
         run.phase = .finished(ChapterFindRun.Report.make(pendingCount: pendingCount, message: message, elapsed: elapsed))
-        chapterFindRun = run
+        chapterFindProgress = run
     }
 
     /// Close the Find Chapters card. Ignored while the transcript or chapter model is still running.
     func dismissChapterFindOverlay() {
-        guard let run = chapterFindRun else { return }
+        guard let run = chapterFindProgress else { return }
         if case .working = run.phase { return }
-        chapterFindRun = nil
+        chapterFindProgress = nil
         chapterFindStarted = nil
     }
 
@@ -1585,7 +1612,7 @@ final class MultitrackEditorModel {
     /// two-track transcript, for review. Flags start off: they never mute anything by
     /// themselves. Re-running keeps the flags (and your decisions) that come back.
     func detectFlaggedWords() {
-        guard let plan else { return }
+        guard !isBusy, let plan else { return }
         let terms = flaggedWords.activeTerms, swears = flaggedWords.flagsSwearWords
         guard flaggedWords.hasAnything else {
             status = .failed("Add words to flag (or turn on common swear words) in Settings → Auto Edit → Flagged Words.")
@@ -1757,12 +1784,18 @@ final class MultitrackEditorModel {
     /// again replaces pending and rejected suggestions; accepted and added chapters stay,
     /// and new suggestions near them are skipped.
     func detectChapters() {
-        guard let plan else { return }
+        detectChapters { transcript, plan in
+            try ChapterSuggester(model: ChapterModel.bundled()).suggestMarks(transcript: transcript, plan: plan)
+        }
+    }
+
+    func detectChapters(suggest: @escaping @Sendable (Transcript, EditPlan) throws -> [ChapterMark]) {
+        guard !isBusy, let plan else { return }
         let label = transcriptLabel("Finding chapters…", sources: plan.sources)
         run(label, actionName: "Find Chapters", chapterFind: true) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
             await self.noteChapterFindLabel("Finding chapters…")
-            let found = try ChapterSuggester(model: try ChapterModel.bundled()).suggestMarks(transcript: t, plan: plan)
+            let found = try suggest(t, plan)
             return Self.merging(found, into: plan)
         } after: { model in
             let pending = model.chapters.filter { $0.status == .pending }
@@ -1770,11 +1803,16 @@ final class MultitrackEditorModel {
             if pending.isEmpty {
                 message = "No new chapters found"
             } else {
-                message = "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
-                if model.selectedChapterID == nil { model.selectChapter(pending[0].id, audition: false) }
+                message = model.chapterReviewStyle == .sidebar
+                    ? "\(pending.count) chapter suggestion\(pending.count == 1 ? "" : "s")"
+                    : "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
+                if model.selectedChapterID == nil,
+                   model.chapterReviewStyle == .card || model.inspectorTab == .chapters {
+                    model.selectChapter(pending[0].id, audition: false)
+                }
             }
             model.lastAction = message
-            model.finishChapterFindOverlay(pendingCount: pending.count, message: message)
+            model.finishChapterFind(pendingCount: pending.count, message: message)
         }
     }
 
@@ -1954,6 +1992,21 @@ final class MultitrackEditorModel {
         guard let id, let m = selectedChapter else { return }
         revealChapter(m)
         if audition { hearChapter(id) }
+    }
+
+    /// A deliberate row tap can replay the same chapter, regardless of selection changes.
+    func tapChapterRow(_ id: UUID) {
+        guard let p = plan, let mark = p.chapters.first(where: { $0.id == id }) else { return }
+        if chapterReviewStyle == .card {
+            noteListSelection(id)
+            selectChapter(id, audition: true)
+        } else {
+            rangeSelection = nil
+            selectedChapterID = id
+            if !isBusy { playFromChapter(id) }
+            revealChapter(mark)
+            playheadOutput = (p.outputFrame(of: mark), playhead)
+        }
     }
 
     /// Scroll so the mark and a few seconds around it are visible; park the playhead on it.

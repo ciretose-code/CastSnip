@@ -301,10 +301,10 @@ struct EditRowSwipeTests {
         model.showsShortcuts = false
 
         struct Stopped: Error {}
-        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in throw Stopped() }
+        model.run("Auto editing…", actionName: "Auto Edit", autoEdit: .init(fillersSkipped: true)) { _, _ in throw Stopped() }
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
         try #require(!model.isBusy)
-        try #require(model.chapterFindRun != nil) // The failed card is still up.
+        try #require(model.autoEditRun != nil) // The failed card is still up.
         #expect(!model.acceptsTouchVerdict)
         #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == nil)
         #expect(!model.pencilDoubleTapped())
@@ -312,7 +312,7 @@ struct EditRowSwipeTests {
         #expect(model.selectedEditID == first.id)
         #expect(!undo.canUndo)
 
-        model.dismissChapterFindOverlay()
+        model.dismissAutoEditOverlay()
         #expect(model.acceptsTouchVerdict)
         step(undo) { #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == true) }
         #expect(model.plan?.edits.first { $0.id == first.id }?.decision == .accepted)

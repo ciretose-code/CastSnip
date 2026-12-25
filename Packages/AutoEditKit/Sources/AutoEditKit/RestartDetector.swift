@@ -14,8 +14,9 @@ import Foundation
 /// the onset of the kept words, so the pause before the removed words survives and
 /// the hesitation pause goes. Onsets come from the track's 10 ms peak levels near the
 /// transcript times: the longest quiet stretch (below the 2% gate) between the
-/// previous word's end and the word, else the quietest frame. Up to `lead` of that
-/// quiet is kept before each onset (room for the seam fade).
+/// previous word's end and the word, else the nearest earlier quiet run of at least
+/// three frames, else the quietest frame. Up to `lead` of that quiet is kept before
+/// each onset (room for the seam fade).
 public struct RestartDetector: Sendable {
     public struct Params: Codable, Sendable, Equatable {
         public var threshold: Float = 0.02
@@ -149,14 +150,14 @@ public struct RestartDetector: Sendable {
         return found
     }
 
-    /// Cut point (10 ms frame) just before word `k`, and the quiet frames before it.
-    func boundary(_ words: [TranscriptWord], _ k: Int, peaks: [Float], loud: [Bool]) -> (frame: Int, quiet: Int) {
+    /// Cut point (10 ms frame) just before word `k`, quiet frames and whether the search extended back.
+    func boundary(_ words: [TranscriptWord], _ k: Int, peaks: [Float], loud: [Bool]) -> (frame: Int, quiet: Int, extended: Bool) {
         let n = peaks.count
         let s = words[k].start, e = words[k].end
         let a = k > 0 ? words[k - 1].end : s - 0.3
         let lo = max(0, Self.frame(min(a, s) - 0.05))
         let hi = min(n, Self.frame(min(max(s, a) + params.search, max(e - 0.03, s))) + 1)
-        guard hi > lo else { return (min(max(0, Self.frame(s)), n), 0) }
+        guard hi > lo else { return (min(max(0, Self.frame(s)), n), 0, false) }
         var bestStart = -1, bestLen = 0, run = -1
         for f in lo...hi {
             let quiet = f < hi && !loud[f]
@@ -166,11 +167,25 @@ public struct RestartDetector: Sendable {
             }
         }
         if bestLen > 0 {
-            return (bestStart + bestLen - min(Self.frame(params.lead), bestLen / 2), bestLen)
+            return (bestStart + bestLen - min(Self.frame(params.lead), bestLen / 2), bestLen, false)
+        }
+        // A late transcript onset can hide a pause just before the original window.
+        let midpoint = k > 0 ? (words[k - 1].start + a) / 2 : 0
+        let earlierLo = max(0, Int((max(s - params.search, midpoint) * Double(Self.fps)).rounded(.up)))
+        var end = lo
+        while end > earlierLo {
+            if loud[end - 1] { end -= 1; continue }
+            var start = end - 1
+            while start > earlierLo && !loud[start - 1] { start -= 1 }
+            let length = end - start
+            if length >= 3 {
+                return (end - min(Self.frame(params.lead), length / 2), length, true)
+            }
+            end = start
         }
         var m = lo
         for f in lo..<hi where peaks[f] < peaks[m] { m = f }
-        return (m, 0)
+        return (m, 0, false)
     }
 
     /// Proposals for both tracks, sorted by start. `peaks`: 10 ms peak |x| per track.
@@ -180,8 +195,8 @@ public struct RestartDetector: Sendable {
         for (t, words) in tracks.enumerated() where t < 2 {
             let other = louds[1 - t]
             for m in candidates(words) {
-                let (a, qa) = boundary(words, m.first, peaks: peaks[t], loud: louds[t])
-                let (b, qb) = boundary(words, m.kept, peaks: peaks[t], loud: louds[t])
+                let (a, qa, extendedStart) = boundary(words, m.first, peaks: peaks[t], loud: louds[t])
+                let (b, qb, extendedEnd) = boundary(words, m.kept, peaks: peaks[t], loud: louds[t])
                 if b - a < 6 { continue }
                 var flags = m.flags
                 if qa == 0 { flags.append("no_quiet_start") }
@@ -191,6 +206,7 @@ public struct RestartDetector: Sendable {
                 let both = busy <= params.otherLoud
                 if !both { flags.append("other_host_speech") }
                 let confident = m.kind == .repeatPhrase && !flags.contains("uncommon_double") && both
+                    && !extendedStart && !extendedEnd
                     && min(qa, qb) >= params.confidentQuiet && Double(b - a) / Double(Self.fps) <= params.confidentMax
                 out.append(Proposal(kind: m.kind, track: t, both: both, start: Double(a) / Double(Self.fps),
                                     end: Double(b) / Double(Self.fps), confident: confident, words: m.kept - m.first,

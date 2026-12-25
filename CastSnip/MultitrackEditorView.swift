@@ -93,6 +93,9 @@ struct MultitrackEditorView: View {
                 .inspectorColumnWidth(min: 300, ideal: 380, max: 520)
                 #endif
         }
+        .onChange(of: model.chapterInspectorRevealRevision) {
+            showsEditList = true
+        }
         // Fade the card only. The same animation on this column animates every frame in it:
         // the first time a card appears, the header, overview and footer collapse and the
         // scrim misses the editor, and that layout stays until the next pass.
@@ -338,7 +341,9 @@ struct MultitrackEditorView: View {
             Label(accepted > 0 ? "Chapters (\(accepted))" : "Chapters", systemImage: "list.bullet.rectangle")
         } primaryAction: { model.detectChapters() }
         .disabled(model.plan == nil || passesLocked)
-        .help("Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Finish shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles."
+        .help((model.chapterReviewStyle == .sidebar
+               ? "Chapters: suggests chapter starts from the edited transcript. Tap a chapter to play from its start. Accept suggestions to include them in the export. Attach episode notes to get chapter title options."
+               : "Chapters: suggests where chapters start, from the on-device transcript of the edit as it stands (cut words left out). Suggestions are dashed until you accept them (⌘↩) or reject them (⌥⌘⌫); ⌥⌘] / ⌥⌘[ step through them. Accepted chapters are written into the export, and Mix & Finish shows them in the chapter list. The menu also attaches the episode notes, whose topics are offered as chapter titles.")
               + (accepted > 0 ? " \(accepted) accepted." : ""))
     }
 
@@ -833,6 +838,15 @@ struct EditListView: View {
                     .help("Accept every suggested chapter that is still waiting for a decision")
             }
             .padding(8)
+            if case .finished(let report) = model.chapterFindSidebarPhase, report.pendingCount == 0 {
+                Text(report.message)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding([.horizontal, .bottom], 8)
+            } else if case .failed(let message) = model.chapterFindSidebarPhase {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.red)
+                    .padding([.horizontal, .bottom], 8)
+            }
             Divider()
             chapterPane
             Divider()
@@ -860,7 +874,19 @@ struct EditListView: View {
     /// Details for the current selection (range, move, gap, pause, edit or chapter).
     @ViewBuilder private var detailPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let sel = model.rangeSelection {
+            if model.chapterReviewStyle == .sidebar && model.inspectorTab == .chapters {
+                if let c = model.selectedChapter {
+                    ChapterPanel(mark: c, model: model).id(c.id)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Select a chapter to play from its start.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Add Chapter at Playhead") { model.addChapterAtPlayhead() }.controlSize(.small)
+                            .disabled(model.isBusy)
+                    }
+                    .padding(8)
+                }
+            } else if let sel = model.rangeSelection {
                 selectionPanel(sel)
             } else if let m = model.selectedMove {
                 movePanel(m)
@@ -879,7 +905,7 @@ struct EditListView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Select an edit. To remove something that wasn't found, drag across it on a track, then press F (missed filler), M (mute) or X (cut).")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
+                    Button(model.chapterReviewStyle == .sidebar ? "Add Chapter at Playhead" : "Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
                         .disabled(model.isBusy)
                 }
                 .padding(8)
@@ -891,7 +917,7 @@ struct EditListView: View {
     private var chapterPane: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollViewReader { proxy in
-                List(selection: chapterSelection) {
+                List(selection: model.chapterReviewStyle == .card ? chapterSelection : nil) {
                     if model.chapters.isEmpty {
                         Text("No chapters")
                             .font(.caption).foregroundStyle(.tertiary)
@@ -1058,8 +1084,7 @@ struct EditListView: View {
             model.selectedChapterID
         }         set: { id in
             guard let id else { return }
-            model.noteListSelection(id)
-            model.selectChapter(id, audition: true)
+            model.tapChapterRow(id)
         }
     }
 
@@ -1546,46 +1571,67 @@ private struct ChapterRow: View {
                 .disabled(!mark.isDetected || model.isBusy)
                 .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
                 .accessibilityLabel(mark.status == .accepted ? "Accepted chapter" : "Proposed chapter")
-            VStack(alignment: .leading, spacing: 1) {
-                HStack {
-                    Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
-                    if let s = mark.score {
-                        Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
-                    } else {
-                        Text("added").foregroundStyle(.secondary)
-                    }
+            if model.chapterReviewStyle == .sidebar {
+                Button { model.tapChapterRow(mark.id) } label: {
+                    rowLabel
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                Group {
-                    if mark.title.isEmpty {
-                        // no real title yet: the export would use the topic heading (or the keywords)
-                        Text(model.fallbackTitle(for: mark).map { "Untitled · \($0)" } ?? (mark.keywords.isEmpty ? "Untitled chapter" : "Untitled · \(mark.keywords)"))
-                            .italic().foregroundStyle(.tertiary)
-                    } else {
-                        Text(mark.title)
-                    }
-                }
-                .font(.caption).lineLimit(1)
-                .strikethrough(mark.status == .rejected)
-                if let t = model.topic(for: mark) {
-                    HStack(spacing: 3) {
-                        Image(systemName: mark.topicSource == "user" ? "doc.text.fill" : "doc.text")
-                        Text(t.heading).lineLimit(1)
-                        if mark.topicSource != "user", let c = mark.matchConfidence {
-                            Text(c, format: .percent.precision(.fractionLength(0))).monospacedDigit()
-                        }
-                    }
-                    .font(.caption2).foregroundStyle(.secondary)
-                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(model.selectedChapterID == mark.id ? .isSelected : [])
+            } else {
+                rowLabel
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+        }
+        .background {
+            if model.chapterReviewStyle == .sidebar, model.selectedChapterID == mark.id {
+                RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.16))
+            }
         }
         .opacity(mark.status == .rejected ? 0.6 : 1)
         .help(help)
     }
 
+    private var rowLabel: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            HStack {
+                Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true)).monospacedDigit()
+                if let s = mark.score {
+                    Text(s, format: .percent.precision(.fractionLength(0))).foregroundStyle(.secondary)
+                } else {
+                    Text("added").foregroundStyle(.secondary)
+                }
+            }
+            Group {
+                if mark.title.isEmpty {
+                    // no real title yet: the export would use the topic heading (or the keywords)
+                    Text(model.fallbackTitle(for: mark).map { "Untitled · \($0)" } ?? (mark.keywords.isEmpty ? "Untitled chapter" : "Untitled · \(mark.keywords)"))
+                        .italic().foregroundStyle(.tertiary)
+                } else {
+                    Text(mark.title)
+                }
+            }
+            .font(.caption).lineLimit(1)
+            .strikethrough(mark.status == .rejected)
+            if let t = model.topic(for: mark) {
+                HStack(spacing: 3) {
+                    Image(systemName: mark.topicSource == "user" ? "doc.text.fill" : "doc.text")
+                    Text(t.heading).lineLimit(1)
+                    if mark.topicSource != "user", let c = mark.matchConfidence {
+                        Text(c, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                    }
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var help: String {
         switch mark.status {
-        case .pending: "Suggested chapter start: ⌘↩ accept, ⌥⌘⌫ reject"
+        case .pending: model.chapterReviewStyle == .sidebar
+            ? "Suggested chapter start. Tap to play or use the checkbox to accept."
+            : "Suggested chapter start: ⌘↩ accept, ⌥⌘⌫ reject"
         case .accepted: "Chapter: written into the export"
         case .rejected: "Rejected: not exported (saved as a label)"
         }
@@ -1623,7 +1669,9 @@ private struct ChapterPanel: View {
                 .focused($titleFocused)
                 .onSubmit(commit)
                 .onChange(of: titleFocused) { if !titleFocused { commit() } }
-                .help("Chapter title (Return to save). The grey text is the detector's keywords, not a suggested title.")
+                .help(model.chapterReviewStyle == .sidebar
+                      ? "Chapter title. The grey text is the detector's keywords."
+                      : "Chapter title (Return to save). The grey text is the detector's keywords, not a suggested title.")
                 .disabled(model.isBusy)
             if mark.title.isEmpty {
                 Label(untitledNote, systemImage: "exclamationmark.circle")
@@ -1640,10 +1688,10 @@ private struct ChapterPanel: View {
             HStack {
                 if mark.status == .pending {
                     Button { commit(); model.rejectChapter(mark.id) } label: { Label("Reject", systemImage: "xmark") }
-                        .help("Not a chapter start (⌥⌘⌫), then the next suggestion")
+                        .help(model.chapterReviewStyle == .sidebar ? "Reject this suggestion" : "Not a chapter start (⌥⌘⌫), then the next suggestion")
                     Button { commit(); model.acceptChapter(mark.id) } label: { Label("Accept", systemImage: "checkmark") }
                         .buttonStyle(.borderedProminent)
-                        .help("Make it a chapter (⌘↩), then the next suggestion")
+                        .help(model.chapterReviewStyle == .sidebar ? "Make it a chapter" : "Make it a chapter (⌘↩), then the next suggestion")
                 } else if mark.isDetected {
                     Text(mark.status == .accepted ? "Accepted: exported as a chapter." : "Rejected: not exported.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1656,16 +1704,18 @@ private struct ChapterPanel: View {
             HStack {
                 Button { model.playFromChapter(mark.id) } label: { Label("From Marker", systemImage: "play.fill") }
                     .help("Play the edited result from this chapter start")
-                Button("Hear (P)") { model.hearChapter(mark.id) }
+                Button(model.chapterReviewStyle == .sidebar ? "Hear" : "Hear (P)") { model.hearChapter(mark.id) }
                     .help("Play a few seconds around it")
-                Button("◀︎ 0.5 s") { model.nudgeChapter(mark.id, by: -0.5) }.help("Earlier (⌥⌘←)")
+                Button("◀︎ 0.5 s") { model.nudgeChapter(mark.id, by: -0.5) }.help(model.chapterReviewStyle == .sidebar ? "Earlier" : "Earlier (⌥⌘←)")
                     .disabled(model.isBusy)
-                Button("0.5 s ▶︎") { model.nudgeChapter(mark.id, by: 0.5) }.help("Later (⌥⌘→)")
+                Button("0.5 s ▶︎") { model.nudgeChapter(mark.id, by: 0.5) }.help(model.chapterReviewStyle == .sidebar ? "Later" : "Later (⌥⌘→)")
                     .disabled(model.isBusy)
             }
-            Button("Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }
+            Button(model.chapterReviewStyle == .sidebar ? "Add Chapter at Playhead" : "Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }
                 .disabled(model.isBusy)
-            Text("⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Finish shows them in the chapter list.")
+            Text(model.chapterReviewStyle == .sidebar
+                 ? "Drag the marker to move it. Accepted chapters go into the export; Mix & Finish shows them in the chapter list."
+                 : "⌥⌘] / ⌥⌘[ next / previous · drag the marker to move it. Accepted chapters go into the export; Mix & Finish shows them in the chapter list.")
                 .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }
         .controlSize(.small)

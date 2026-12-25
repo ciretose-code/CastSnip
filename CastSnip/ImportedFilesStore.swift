@@ -52,6 +52,7 @@ final class ImportedFilesStore {
     struct Importing: Identifiable, Equatable {
         let id = UUID()
         let name: String
+        let waitingCount: Int
     }
 
     /// Audio types CastSnip opens.
@@ -115,11 +116,11 @@ final class ImportedFilesStore {
     /// Documents/Inbox is moved in instead. Throws `CancellationError` when cancelled.
     @discardableResult
     func importFile(_ source: URL) async throws -> URL {
-        try await importFile(source, clearingErrorOnSuccess: true)
+        try await importFile(source, clearingErrorOnSuccess: true, waitingCount: 0)
     }
 
     @discardableResult
-    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool) async throws -> URL {
+    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool, waitingCount: Int) async throws -> URL {
         if contains(source) { return directory.appendingPathComponent(source.lastPathComponent) }
         guard Self.isAudio(source) else { throw ImportError.notAudio(source.lastPathComponent) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -130,17 +131,18 @@ final class ImportedFilesStore {
             try Self.checkSpace(for: Self.fileSize(source) ?? 0, free: freeSpace())
             url = try place(source, as: source.lastPathComponent)
         } else {
-            url = try await copyIn(source)
+            url = try await copyIn(source, waitingCount: waitingCount)
         }
         if clearingErrorOnSuccess { lastError = nil }
         reload()
         return url
     }
 
-    /// Stops a running import and removes its hidden staging file after any in-progress copy ends.
+    /// Stops a running import (and its batch) and removes its hidden staging file after any in-progress copy ends.
     func cancelImport(_ id: Importing.ID) {
-        cancellers[id]?()
+        guard let cancel = cancellers.removeValue(forKey: id) else { return }
         importing.removeAll { $0.id == id }
+        cancel()
     }
 
     /// Identifies Open in…'s copy by checking for this app's Documents/Inbox.
@@ -157,17 +159,24 @@ final class ImportedFilesStore {
     /// Imports the staged files and publishes one report for all failures in this batch.
     func importBatch(_ items: [BatchItem]) async {
         var failures: [String] = []
+        var waitingCount = items.reduce(into: 0) { count, item in
+            if case .file = item { count += 1 }
+        }
+        var cancelled = false
         for item in items {
             switch item {
             case .file(let url):
+                guard !cancelled else { continue }
+                waitingCount -= 1
                 do {
-                    try await importFile(url, clearingErrorOnSuccess: false)
+                    try await importFile(url, clearingErrorOnSuccess: false, waitingCount: waitingCount)
                 } catch is CancellationError {
-                    // A cancelled import is omitted from the batch report.
+                    cancelled = true
                 } catch {
                     failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }
             case .stagingFailure(let name, let message):
+                // Staging failures have already occurred when the batch begins.
                 failures.append("\(name): \(message)")
             }
         }
@@ -175,7 +184,7 @@ final class ImportedFilesStore {
     }
 
     /// Reads `source` off the main actor into a hidden file in Imported, then moves it to a free name.
-    private func copyIn(_ source: URL) async throws -> URL {
+    private func copyIn(_ source: URL, waitingCount: Int) async throws -> URL {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
         let name = source.lastPathComponent
@@ -185,7 +194,7 @@ final class ImportedFilesStore {
         let work = Task.detached(priority: .userInitiated) {
             try Self.copy(source, to: staging, free: free, coordinator: coordinator)
         }
-        let item = Importing(name: name)
+        let item = Importing(name: name, waitingCount: waitingCount)
         importing.append(item)
         cancellers[item.id] = {
             work.cancel()

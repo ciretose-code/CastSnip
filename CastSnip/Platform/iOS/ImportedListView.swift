@@ -180,7 +180,12 @@ struct ImportedListView: View {
     private func importingRow(_ item: ImportedFilesStore.Importing) -> some View {
         HStack(spacing: 10) {
             ProgressView()
-            Text(item.name).lineLimit(1).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                if item.waitingCount > 0 {
+                    Text("\(item.waitingCount) more waiting").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Spacer()
             Button("Cancel") { store.cancelImport(item.id) }
                 .buttonStyle(.borderless)

@@ -14,8 +14,9 @@ import AppKit
 import UIKit
 #endif
 import Foundation
+import os
 import Testing
-import AutoEditKit
+@_spi(Testing) import AutoEditKit
 import AutoEditChapters
 @testable import CastSnip
 
@@ -28,13 +29,13 @@ struct MultitrackChapterTests {
     }
 
     /// An editor with two 20 s tone tracks loaded (no saved edit restored, nothing saved).
-    private func loadedModel(_ dir: URL) async throws -> (MultitrackEditorModel, UndoManager) {
+    private func loadedModel(_ dir: URL, chapterReviewStyle: MultitrackEditorModel.ChapterReviewStyle = .platformDefault) async throws -> (MultitrackEditorModel, UndoManager) {
         let rate = 8000.0
         let tone = (0..<Int(rate * 20)).map { Float(0.2 * sin(2 * Double.pi * 220 * Double($0) / rate)) }
         let a = dir.appendingPathComponent("a.wav"), b = dir.appendingPathComponent("b.wav")
         try AutoEditSession.writeWAV(tone, rate: rate, to: a)
         try AutoEditSession.writeWAV(tone.map { $0 * 0.5 }, rate: rate, to: b)
-        let model = MultitrackEditorModel()
+        let model = MultitrackEditorModel(chapterReviewStyle: chapterReviewStyle)
         model.savesReviews = false
         model.transcribesInBackground = false
         model.playsAudio = false
@@ -402,6 +403,112 @@ struct MultitrackChapterTests {
         #expect(model.chapters[0].status == .accepted)
     }
 
+    @Test(.timeLimit(.minutes(1))) func sidebarChapterTapsPlayFromTheMarkerEveryTime() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
+        model.undoManager = nil
+        let player = try #require(model.player)
+        let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        player.setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+        model.playsAudio = true
+        defer { model.stop() }
+
+        // A cut makes the chapter's output start differ from its source anchor.
+        model.rangeSelection = .init(track: nil, start: 2, end: 5)
+        model.addManual(cut: true)
+        let pending = suggestion(model, at: 4, keywords: "Bees")
+        let accepted = suggestion(model, at: 12, keywords: "Mars")
+        model.addChapterSuggestions([pending, accepted])
+        model.toggleChapterAccepted(accepted.id)
+        let plan = try #require(model.plan)
+        let output = plan.outputFrame(of: pending)
+        let source = plan.sourceFrame(ofOutput: output)
+        try #require(output == model.frame(4) && source != output)
+        try #require(model.chapters.first { $0.id == pending.id }?.status == .pending)
+        try #require(model.chapters.first { $0.id == accepted.id }?.status == .accepted)
+
+        model.selectChapter(accepted.id, audition: false)
+        model.viewStart = 10
+        model.viewDuration = 3
+        model.seek(to: 14)
+        model.rangeSelection = .init(track: nil, start: 12, end: 14)
+        try #require(model.selectedChapterID == accepted.id && !model.isPlaying)
+        try #require(model.displayTime(pending) < model.viewStart)
+        try #require(model.rangeSelection != nil)
+        try #require(requests.withLock { $0.isEmpty })
+
+        model.tapChapterRow(pending.id)
+        #expect(model.selectedChapterID == pending.id)
+        #expect(model.rangeSelection == nil)
+        #expect(model.isPlaying)
+        #expect(model.playhead == model.seconds(source))
+        #expect(model.displayTime(pending) >= model.viewStart && model.displayTime(pending) <= model.viewStart + model.viewDuration)
+        #expect(player.outputPosition == output)
+
+        model.stop()
+        model.seek(to: 14)
+        player.seek(to: model.frame(14))
+        try #require(model.selectedChapterID == pending.id && !model.isPlaying && player.outputPosition != output)
+        model.tapChapterRow(pending.id)
+        #expect(model.isPlaying && player.outputPosition == output)
+
+        player.seek(to: model.frame(13))
+        try #require(model.isPlaying && model.selectedChapterID == pending.id && player.outputPosition != output)
+        model.tapChapterRow(pending.id)
+        #expect(model.isPlaying && player.outputPosition == output)
+        #expect(model.playhead == model.seconds(source))
+
+        model.tapChapterRow(accepted.id)
+        #expect(model.isPlaying && model.selectedChapterID == accepted.id)
+        #expect(player.outputPosition == plan.outputFrame(of: accepted))
+        let played = requests.withLock { $0 }
+        #expect(played.map { $0.startFrame } == [output, output, output, plan.outputFrame(of: accepted)])
+        #expect(played.allSatisfy { $0.endFrame == nil && !$0.original })
+
+        model.stop()
+        model.status = .busy("Finding chapters…")
+        try #require(model.selectedChapterID == accepted.id && !model.isPlaying)
+        model.tapChapterRow(pending.id)
+        #expect(model.selectedChapterID == pending.id && !model.isPlaying)
+        #expect(requests.withLock { $0.count } == played.count)
+        model.status = .ready
+    }
+
+    @Test(.timeLimit(.minutes(1))) func sidebarChapterCheckboxChangesTheDecisionWithoutPlaying() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
+        model.undoManager = nil
+        let player = try #require(model.player)
+        let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        player.setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+        model.playsAudio = true
+        defer { model.stop() }
+        let mark = suggestion(model, at: 4, keywords: "Bees")
+        model.addChapterSuggestions([mark])
+        try #require(model.selectedChapterID == nil && model.chapters.first?.status == .pending)
+        model.tapChapterRow(mark.id)
+        try #require(model.isPlaying && player.outputPosition == model.frame(4))
+        player.seek(to: model.frame(6))
+        try #require(player.outputPosition == model.frame(6) && requests.withLock { $0.count } == 1)
+        model.toggleChapterAccepted(mark.id)
+        #expect(model.chapters.first?.status == .accepted)
+        #expect(model.isPlaying && player.outputPosition == model.frame(6))
+        #expect(requests.withLock { $0.count } == 1)
+        model.stop()
+        try #require(requests.withLock { $0.count } == 1)
+        model.toggleChapterAccepted(mark.id)
+        #expect(model.chapters.first?.status == .pending)
+        #expect(model.selectedChapterID == mark.id)
+        #expect(!model.isPlaying && requests.withLock { $0.count } == 1)
+        model.selectedChapterID = nil
+        model.toggleChapterAccepted(mark.id)
+        #expect(model.chapters.first?.status == .accepted)
+        #expect(model.selectedChapterID == nil)
+        #expect(!model.isPlaying && requests.withLock { $0.count } == 1)
+    }
+
     @Test func selectionMovesTheInspectorBetweenEditsAndChapters() {
         let model = MultitrackEditorModel()
         #expect(model.inspectorTab == .edits)
@@ -506,7 +613,7 @@ struct MultitrackChapterTests {
     @Test(.timeLimit(.minutes(1))) func findChaptersKeepsThePlanUnderItsCard() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let (model, _) = try await loadedModel(dir)
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .card)
         model.undoManager = nil
         model.matchesTopicsAutomatically = false
         model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
@@ -556,35 +663,136 @@ struct MultitrackChapterTests {
         #expect(model.chapters.map(\.id) == kept)
     }
 
-    @Test(.timeLimit(.minutes(1))) func aFailedChapterFindClearsBusyAndKeepsThePlan() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func sidebarFindChaptersShowsSuggestionsWithoutACard(switchTab: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
-        let (model, _) = try await loadedModel(dir)
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
         model.undoManager = nil
+        model.matchesTopicsAutomatically = false
+        model.flaggedWordsStore = FlaggedWordsStore(url: dir.appendingPathComponent("FlaggedWords.json"), defaults: freshDefaults())
+        try #require(!model.flaggedWords.hasAnything)
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
+        let mark = suggestion(model, at: 8, keywords: "Bees")
+        let player = try #require(model.player)
+        let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        player.setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+        model.playsAudio = true
+        defer { model.stop() }
+        try #require(model.status == .ready && model.chapters.isEmpty && model.selectedChapterID == nil)
+        try #require(model.inspectorTab == .edits && model.chapterFindRun == nil)
+        let revision = model.chapterInspectorRevealRevision
+
+        model.detectChapters { _, _ in [mark] }
+        try #require(model.isBusy)
+        #expect(model.chapterFindRun == nil && model.autoEditRun == nil)
+        #expect(model.status == .busy("Finding chapters…"))
+        #expect(model.chapterFindSidebarPhase == .working("Finding chapters…"))
+        #expect(model.inspectorTab == .chapters)
+        #expect(model.chapterInspectorRevealRevision == revision + 1)
+        if switchTab { model.inspectorTab = .edits }
+        // Neither a duplicate request nor another pass may replace the running chapter pass.
+        model.detectChapters { _, _ in [] }
+        model.removeSilence()
+        model.detectFlaggedWords()
+        #expect(model.status == .busy("Finding chapters…"))
+        #expect(model.chapterInspectorRevealRevision == revision + 1)
+
+        try await waitReady(model)
+        #expect(model.chapterFindRun == nil)
+        #expect(!model.isBusy)
+        #expect(model.inspectorTab == (switchTab ? .edits : .chapters))
+        #expect(model.chapterInspectorRevealRevision == revision + 1)
+        #expect(model.chapters.map { $0.id } == [mark.id])
+        if case .finished(let report) = model.chapterFindSidebarPhase {
+            #expect(report.pendingCount == 1)
+            #expect(report.message == "1 chapter suggestion")
+            #expect(model.lastAction == report.message)
+        } else {
+            Issue.record("The Chapters tab should have the result")
+        }
+        #expect(model.selectedChapterID == (switchTab ? nil : mark.id))
+        #expect(!model.isPlaying && requests.withLock { $0.isEmpty })
+        if !switchTab {
+            try #require(model.selectedChapterID == mark.id && !model.isPlaying)
+            try #require(requests.withLock { $0.isEmpty })
+            model.tapChapterRow(mark.id)
+            #expect(model.isPlaying && player.outputPosition == model.frame(8))
+            #expect(requests.withLock { $0.count } == 1)
+            #expect(requests.withLock { $0.first?.endFrame } == nil)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func sidebarFindChaptersReportsNoNewChapters() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
+        model.undoManager = nil
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
+        model.playhead = 4
+        model.addChapterAtPlayhead()
+        let kept = try #require(model.selectedChapter)
+        try #require(kept.status == .accepted && model.pendingChapterCount == 0)
+        model.inspectorTab = .chapters
+        let revision = model.chapterInspectorRevealRevision
+        model.detectChapters()
+        try #require(model.isBusy)
+        #expect(model.chapterFindRun == nil)
+        #expect(model.chapterInspectorRevealRevision == revision + 1)
+        try await waitReady(model)
+        #expect(model.chapterFindRun == nil)
+        #expect(model.inspectorTab == .chapters)
+        #expect(model.chapters == [kept])
+        if case .finished(let report) = model.chapterFindSidebarPhase {
+            #expect(report.pendingCount == 0)
+            #expect(report.message == "No new chapters found")
+        } else {
+            Issue.record("The Chapters tab should report an empty result")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aFailedChapterFindClearsBusyAndKeepsThePlan(sidebar: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: sidebar ? .sidebar : .card)
+        model.undoManager = nil
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [[], []]))
         let before = try encoded(model)
         struct Boom: Error, CustomStringConvertible, Sendable {
             var description: String { "The chapter model could not load." }
         }
-        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in
-            throw Boom()
+        try #require(model.status == .ready && model.chapterFindRun == nil && model.chapterFindSidebarPhase == nil)
+        try #require(model.inspectorTab == .edits)
+        model.detectChapters { _, _ in throw Boom() }
+        try #require(model.isBusy)
+        if sidebar {
+            #expect(model.chapterFindRun == nil)
+            #expect(model.inspectorTab == .chapters)
+            model.inspectorTab = .edits
+        } else {
+            try #require(model.chapterFindRun != nil)
+            #expect(model.chapterFindSidebarPhase == nil)
+            model.dismissChapterFindOverlay()
+            #expect(model.chapterFindRun != nil, "the card stays up while the pass runs")
         }
-        #expect(model.isBusy)
-        try #require(model.chapterFindRun != nil)
         #expect(model.plan != nil)
-        model.dismissChapterFindOverlay()
-        #expect(model.chapterFindRun != nil, "the card stays up while the pass runs")
 
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
-        #expect(model.status != .busy("Finding chapters…"))
+        #expect(model.status == .failed(Boom().description))
         #expect(!model.isBusy)
         #expect(try encoded(model) == before)
-        if case .failed(let message) = model.chapterFindRun?.phase {
-            #expect(message.contains("could not load"))
+        if sidebar {
+            #expect(model.chapterFindRun == nil)
+            #expect(model.inspectorTab == .edits)
+            #expect(model.chapterFindSidebarPhase == .failed(Boom().description))
+            model.inspectorTab = .chapters
+            #expect(model.chapterFindSidebarPhase == .failed(Boom().description))
         } else {
-            Issue.record("the card shows the failure")
+            #expect(model.chapterFindRun?.phase == .failed(Boom().description))
+            model.dismissChapterFindOverlay()
+            #expect(model.chapterFindRun == nil)
         }
-        model.dismissChapterFindOverlay()
-        #expect(model.chapterFindRun == nil)
         #expect(try encoded(model) == before)
     }
 }

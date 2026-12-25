@@ -2846,6 +2846,73 @@ struct LaneInteractionTests {
         #expect(!undo.canUndo)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func collapsedCutHandlesRemainReachableJustOutsideTheViewport(withPencil: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 9, end: 11)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(!model.isBusy && model.collapsed && cut.isEnabled && cut.scope == .both)
+        let joinTime = model.displayTime(model.seconds(cut.startFrame))
+        try #require(joinTime == model.displayTime(model.seconds(cut.endFrame)))
+
+        let lanes = controller(model, reach: withPencil ? .pencil : .touch)
+        lanes.geometry.width = 1024
+        model.viewDuration = 8   // 128 pt per second, so every test position is exact
+        let nearEdges: [(join: CGFloat, start: CGFloat, end: CGFloat)] = [
+            (-6, 3, 19), (-11, 3, 19), (1030, 1005, 1021), (1035, 1005, 1021)
+        ]
+        for edge in nearEdges {
+            model.viewStart = joinTime - Double(edge.join) / 128
+            try #require(lanes.xFor(joinTime) == edge.join)
+            #expect(lanes.grab(at: CGPoint(x: edge.start, y: 50)) == .handle(id: cut.id, isStart: true))
+            #expect(lanes.grab(at: CGPoint(x: edge.end, y: 50)) == .handle(id: cut.id, isStart: false))
+        }
+
+        let farEdges: [(join: CGFloat, innerHandle: CGFloat, viewportEdge: CGFloat, isStart: Bool)] = [
+            (-12, 19, 0, false), (1036, 1005, 1024, true)
+        ]
+        for edge in farEdges {
+            model.viewStart = joinTime - Double(edge.join) / 128
+            try #require(lanes.xFor(joinTime) == edge.join)
+            #expect(lanes.grab(at: CGPoint(x: edge.innerHandle, y: 50)) == nil)
+            #expect(lanes.grab(at: CGPoint(x: edge.viewportEdge, y: 50)) == .handle(id: cut.id, isStart: edge.isStart))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func collapsedCutHandleMidpointPicksTheEndHandle(withPencil: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 9, end: 11)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(!model.isBusy && model.collapsed && cut.isEnabled && cut.scope == .both)
+        let joinTime = model.displayTime(model.seconds(cut.startFrame))
+        try #require(joinTime == model.displayTime(model.seconds(cut.endFrame)))
+
+        let lanes = controller(model, reach: withPencil ? .pencil : .touch)
+        lanes.geometry.width = 1024
+        model.viewDuration = 8
+        let positions: [(join: CGFloat, midpoint: CGFloat)] = [(6, 11), (1018, 1013), (512, 512)]
+        for position in positions {
+            model.viewStart = joinTime - Double(position.join) / 128
+            try #require(lanes.xFor(joinTime) == position.join)
+            try #require(lanes.grab(at: CGPoint(x: position.midpoint - 8, y: 50)) == .handle(id: cut.id, isStart: true))
+            try #require(lanes.grab(at: CGPoint(x: position.midpoint + 8, y: 50)) == .handle(id: cut.id, isStart: false))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint - 1, y: 50)) == .handle(id: cut.id, isStart: true))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint, y: 50)) == .handle(id: cut.id, isStart: false))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint + 1, y: 50)) == .handle(id: cut.id, isStart: false))
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func liftingAtTheLastMoveKeepsAResizedCollapsedCut() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -3320,19 +3387,19 @@ struct LaneInteractionTests {
         #expect(!model.isPlaying, "a two-finger tap pauses")
 
         struct Stopped: Error {}
-        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in throw Stopped() }
-        try #require(model.chapterFindRun != nil)
+        model.run("Auto editing…", actionName: "Auto Edit", autoEdit: .init(fillersSkipped: true)) { _, _ in throw Stopped() }
+        try #require(model.autoEditRun != nil)
         model.playbackDidStart(audition: nil)
         touch.twoFingerTapped()
         #expect(model.isPlaying, "the card blocks the tap just as it disables the Play button")
         model.stop()
 
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
-        try #require(model.chapterFindRun != nil, "the failed card is still up")
+        try #require(model.autoEditRun != nil, "the failed card is still up")
         model.playbackDidStart(audition: nil)
         touch.twoFingerTapped()
         #expect(model.isPlaying)
-        model.dismissChapterFindOverlay()
+        model.dismissAutoEditOverlay()
         touch.twoFingerTapped()
         #expect(!model.isPlaying, "the tap works again once the card is dismissed")
 
