@@ -37,6 +37,11 @@ public final class EditPlayer: @unchecked Sendable {
     private var playing = false
     private var bypass = false
     private var gains: [Float] = [1, 1]
+    private var limiter: PeakLimiter
+    private var limiterNeedsHistory = true
+    /// Frames mixed and limited at a time, and buffers that also fit the priming window.
+    private static let block = 1024
+    private var mixed: [Float], scratch: [Float]
     private var planUpdateObserver: (@Sendable (EditPlan) -> Void)?
     private var playbackRequestObserver: (@Sendable (PlaybackRequest) -> Void)?
     #if os(iOS)
@@ -53,6 +58,9 @@ public final class EditPlayer: @unchecked Sendable {
         self.session = session
         sourceA = session.audio.first?.samples ?? []
         sourceB = session.audio.count > 1 ? session.audio[1].samples : []
+        limiter = PeakLimiter(sampleRate: session.sampleRate)
+        mixed = [Float](repeating: 0, count: max(Self.block, limiter.historyFrames) + limiter.lookahead)
+        scratch = [Float](repeating: 0, count: mixed.count)
         let format = AVAudioFormat(standardFormatWithSampleRate: session.sampleRate, channels: 2)!
         node = AVAudioSourceNode(format: format) { [unowned self] _, _, frameCount, buffers in
             self.render(Int(frameCount), UnsafeMutableAudioBufferListPointer(buffers))
@@ -170,6 +178,7 @@ public final class EditPlayer: @unchecked Sendable {
             let source = sourcePosition()
             snapshot = installed
             if !bypass { cursor = installed.plan?.outputFrame(ofSource: source) ?? 0; segIndex = 0 }
+            limiterNeedsHistory = true
             return planUpdateObserver
         }
         observer?(plan)
@@ -212,13 +221,23 @@ public final class EditPlayer: @unchecked Sendable {
     }
 
     /// Per-track solo/mute: gains[0] for A, gains[1] for B.
-    public func setTrackGains(_ g: [Float]) { lock.withLock { gains = g } }
+    public func setTrackGains(_ g: [Float]) {
+        lock.withLock {
+            guard gains != g else { return }
+            gains = g
+            limiterNeedsHistory = true
+        }
+    }
 
     /// Change the per-track linear levels (leveling plus the user's offset) at the current
     /// position in the loaded plan or preview.
     public func setLevels(_ level: [Float]) {
         guard level.count == 2 else { return }
-        lock.withLock { snapshot.level = level }
+        lock.withLock {
+            guard snapshot.level != level else { return }
+            snapshot.level = level
+            limiterNeedsHistory = true
+        }
     }
 
     /// Play from a source frame; optionally stop at source frame `until`. `original` ignores all edits.
@@ -244,6 +263,7 @@ public final class EditPlayer: @unchecked Sendable {
         let observed = lock.withLock {
             configure()
             segIndex = 0
+            limiterNeedsHistory = true
             playing = true
             return playbackRequestObserver.map { observer in
                 (observer, PlaybackRequest(startFrame: cursor, endFrame: stopAt, original: bypass, plan: snapshot.plan))
@@ -259,12 +279,21 @@ public final class EditPlayer: @unchecked Sendable {
     public func pause() { lock.withLock { playing = false } }
 
     public func seek(to frame: Int64) {
-        lock.withLock { cursor = bypass ? max(0, frame) : (snapshot.plan?.outputFrame(ofSource: max(0, frame)) ?? 0); segIndex = 0 }
+        lock.withLock {
+            cursor = bypass ? max(0, frame) : (snapshot.plan?.outputFrame(ofSource: max(0, frame)) ?? 0)
+            segIndex = 0
+            limiterNeedsHistory = true
+        }
     }
 
     /// Pull `frames` from the start without an audio device. `original` renders as Play Original.
     func renderForTesting(frames: Int, original: Bool = false) -> [Float] {
-        lock.withLock { cursor = 0; stopAt = nil; bypass = original; segIndex = 0; playing = true }
+        lock.withLock { cursor = 0; stopAt = nil; bypass = original; segIndex = 0; limiterNeedsHistory = true; playing = true }
+        return renderCurrentForTesting(frames: frames)
+    }
+
+    /// Pull frames from the current playback position without restarting.
+    func renderCurrentForTesting(frames: Int) -> [Float] {
         var out = [Float](repeating: 0, count: frames)
         var l = [Float](repeating: 0, count: 512), r = [Float](repeating: 0, count: 512)
         var done = 0
@@ -295,15 +324,63 @@ public final class EditPlayer: @unchecked Sendable {
             return
         }
         let s = snapshot
-        let srcA = sourceA, srcB = sourceB   // no allocation (the array literal here used to allocate)
-        for i in 0..<n {
-            if let stop = stopAt, cursor >= stop { playing = false }
-            let end = bypass ? s.total : s.outputTotal
-            if !playing || cursor >= end {
-                playing = false
-                left[i] = 0; right[i] = 0
-                continue
+        let end = bypass ? s.total : s.outputTotal
+        mixed.withUnsafeMutableBufferPointer { mixed in scratch.withUnsafeMutableBufferPointer { scratch in
+            if limiterNeedsHistory {
+                primeLimiter(s, end: end, mixed: mixed, scratch: scratch)
+                limiterNeedsHistory = false
             }
+            var done = 0
+            while done < n {
+                let count = min(n - done, Self.block)
+                let x = UnsafeMutableBufferPointer(rebasing: mixed[0..<(count + limiter.lookahead)])
+                fillMix(s, from: cursor, end: end, into: x)
+                limiter.limit(x, count: count, scratch: scratch)
+                for i in 0..<count {
+                    if let stop = stopAt, cursor >= stop { playing = false }
+                    if !playing || cursor >= end {
+                        playing = false
+                        left[done + i] = 0; right[done + i] = 0
+                        continue
+                    }
+                    left[done + i] = x[i]; right[done + i] = x[i]
+                    cursor += 1
+                }
+                done += count
+            }
+        } }
+    }
+
+    /// Rebuild the release state from the current mix on the audio thread. Reduction
+    /// cannot survive a full release interval, so no earlier audio needs to be mixed.
+    private func primeLimiter(_ s: Snapshot, end: Int64, mixed: UnsafeMutableBufferPointer<Float>,
+                              scratch: UnsafeMutableBufferPointer<Float>) {
+        limiter.reset()
+        let target = min(cursor, end)
+        let count = Int(min(target, Int64(limiter.historyFrames)))
+        guard count > 0 else { return }
+        let x = UnsafeMutableBufferPointer(rebasing: mixed[0..<(count + limiter.lookahead)])
+        fillMix(s, from: target - Int64(count), end: end, into: x)
+        limiter.limit(x, count: count, scratch: scratch)
+    }
+
+    /// The mix before limiting, from the given frame on (0 past the end).
+    /// Reading history and look-ahead does not move the playing position.
+    private func fillMix(_ s: Snapshot, from frame: Int64, end: Int64, into out: UnsafeMutableBufferPointer<Float>) {
+        let srcA = sourceA, srcB = sourceB   // no allocation (the array literal here used to allocate)
+        var cursor = frame, segIndex = self.segIndex
+        // A seek or overlapping look-ahead can start outside the cached segment.
+        if !bypass, cursor < end,
+           segIndex >= s.segments.count || cursor < s.segments[segIndex].outputStart || cursor >= s.segments[segIndex].outputEnd {
+            var lo = 0, hi = s.segments.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if s.segments[mid].outputEnd <= cursor { lo = mid + 1 } else { hi = mid }
+            }
+            segIndex = lo
+        }
+        for i in 0..<out.count {
+            guard cursor < end else { out[i] = 0; continue }
             var v: Float = 0
             if bypass {
                 let fa = Int(cursor) - Int(s.shifts[0])
@@ -312,8 +389,6 @@ public final class EditPlayer: @unchecked Sendable {
                 let vb: Float = (fb >= 0 && fb < srcB.count) ? srcB[fb] : 0
                 v = s.mixScale * (va * gains[0] * s.level[0] + vb * gains[1] * s.level[1])
             } else {
-                while segIndex < s.segments.count && s.segments[segIndex].outputEnd <= cursor { segIndex += 1 }
-                if segIndex > 0 && segIndex < s.segments.count && s.segments[segIndex].outputStart > cursor { segIndex = 0 }
                 while segIndex < s.segments.count && s.segments[segIndex].outputEnd <= cursor { segIndex += 1 }
                 if segIndex < s.segments.count, !s.segments[segIndex].isGap {
                     let seg = s.segments[segIndex]
@@ -341,10 +416,10 @@ public final class EditPlayer: @unchecked Sendable {
                     }
                 }
             }
-            v = min(1, max(-1, v))   // never clip the output
-            left[i] = v; right[i] = v
+            out[i] = v
             cursor += 1
         }
+        self.segIndex = segIndex
     }
 
     @inline(__always) private func muteGain(_ mutes: [Mute], _ maxEnd: [Int64], _ f: Int64) -> Float {
