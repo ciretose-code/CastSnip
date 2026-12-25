@@ -561,8 +561,9 @@ public enum EpisodeSummaryDrafter {
             var prompt = self.prompt(inputs)
             for attempt in 0..<2 {
                 do {
-                    let answer = clean(try await generate(Request(instructions: instructions(inputs), prompt: prompt,
-                                                                  seed: seed.map { $0 &+ UInt64(attempt) })))
+                    let request = Request(instructions: instructions(inputs), prompt: prompt,
+                                          seed: seed.map { $0 &+ UInt64(attempt) })
+                    let answer = clean(try await ChapterTitleModelGate.shared.withSession { try await generate(request) })
                     let problems = check(answer, inputs: inputs)
                     attempts.append(.init(text: answer, problems: problems))
                     // a topic left out is worth a retry; after it, one in four may be missing

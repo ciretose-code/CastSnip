@@ -14,8 +14,9 @@ import Foundation
 /// the onset of the kept words, so the pause before the removed words survives and
 /// the hesitation pause goes. Onsets come from the track's 10 ms peak levels near the
 /// transcript times: the longest quiet stretch (below the 2% gate) between the
-/// previous word's end and the word, else the quietest frame. Up to `lead` of that
-/// quiet is kept before each onset (room for the seam fade).
+/// previous word's end and the word, else the nearest earlier quiet run of at least
+/// three frames, else the quietest frame. Up to `lead` of that quiet is kept before
+/// each onset (room for the seam fade).
 public struct RestartDetector: Sendable {
     public struct Params: Codable, Sendable, Equatable {
         public var threshold: Float = 0.02
@@ -149,63 +150,114 @@ public struct RestartDetector: Sendable {
         return found
     }
 
-    /// Cut point (10 ms frame) just before word `k`, and the quiet frames before it.
-    func boundary(_ words: [TranscriptWord], _ k: Int, peaks: [Float], loud: [Bool]) -> (frame: Int, quiet: Int) {
+    /// Cut point (10 ms frame) just before word `k`, quiet frames and whether the search extended back.
+    func boundary(_ words: [TranscriptWord], _ k: Int, peaks: [Float], loud: [Bool], searchEarlier: Bool = true) -> (frame: Int, quiet: Int, extended: Bool) {
         let n = peaks.count
         let s = words[k].start, e = words[k].end
         let a = k > 0 ? words[k - 1].end : s - 0.3
         let lo = max(0, Self.frame(min(a, s) - 0.05))
         let hi = min(n, Self.frame(min(max(s, a) + params.search, max(e - 0.03, s))) + 1)
-        guard hi > lo else { return (min(max(0, Self.frame(s)), n), 0) }
-        var bestStart = -1, bestLen = 0, run = -1
-        for f in lo...hi {
-            let quiet = f < hi && !loud[f]
-            if quiet && run < 0 { run = f } else if !quiet && run >= 0 {
-                if f - run >= bestLen { bestStart = run; bestLen = f - run }
-                run = -1
+        if hi > lo {
+            var bestStart = -1, bestLen = 0, run = -1
+            for f in lo...hi {
+                let quiet = f < hi && !loud[f]
+                if quiet && run < 0 { run = f } else if !quiet && run >= 0 {
+                    if f - run >= bestLen { bestStart = run; bestLen = f - run }
+                    run = -1
+                }
+            }
+            if bestLen > 0 {
+                return (bestStart + bestLen - min(Self.frame(params.lead), bestLen / 2), bestLen, false)
             }
         }
-        if bestLen > 0 {
-            return (bestStart + bestLen - min(Self.frame(params.lead), bestLen / 2), bestLen)
+        // A late transcript onset can hide a pause just before the original window.
+        if searchEarlier {
+            let midpoint = k > 0 ? (words[k - 1].start + a) / 2 : 0
+            let position = max(s - params.search, midpoint) * Double(Self.fps)
+            let nearest = position.rounded()
+            // Allow for roundoff at an integral frame without including fractional frames.
+            let earlierLo = max(0, Int(abs(position - nearest) <= position.ulp * 4 ? nearest : position.rounded(.up)))
+            var end = min(lo, n)
+            while end > earlierLo {
+                if loud[end - 1] { end -= 1; continue }
+                var start = end - 1
+                while start > earlierLo && !loud[start - 1] { start -= 1 }
+                let length = end - start
+                if length >= 3 {
+                    return (end - min(Self.frame(params.lead), length / 2), length, true)
+                }
+                end = start
+            }
         }
+        guard hi > lo else { return (min(max(0, Self.frame(s)), n), 0, false) }
         var m = lo
         for f in lo..<hi where peaks[f] < peaks[m] { m = f }
-        return (m, 0)
+        return (m, 0, false)
     }
 
     /// Proposals for both tracks, sorted by start. `peaks`: 10 ms peak |x| per track.
     public func detect(tracks: [[TranscriptWord]], peaks: [[Float]]) -> [Proposal] {
         let louds = peaks.map { $0.map { $0 >= params.threshold } }
         var out: [Proposal] = []
+        var originals: [Proposal] = []
         for (t, words) in tracks.enumerated() where t < 2 {
             let other = louds[1 - t]
             for m in candidates(words) {
-                let (a, qa) = boundary(words, m.first, peaks: peaks[t], loud: louds[t])
-                let (b, qb) = boundary(words, m.kept, peaks: peaks[t], loud: louds[t])
-                if b - a < 6 { continue }
-                var flags = m.flags
-                if qa == 0 { flags.append("no_quiet_start") }
-                if qb == 0 { flags.append("no_quiet_end") }
-                let hiOther = min(b, other.count)
-                let busy = hiOther > a ? Double(other[a..<hiOther].filter { $0 }.count) / Double(hiOther - a) : 0
-                let both = busy <= params.otherLoud
-                if !both { flags.append("other_host_speech") }
-                let confident = m.kind == .repeatPhrase && !flags.contains("uncommon_double") && both
-                    && min(qa, qb) >= params.confidentQuiet && Double(b - a) / Double(Self.fps) <= params.confidentMax
-                out.append(Proposal(kind: m.kind, track: t, both: both, start: Double(a) / Double(Self.fps),
+                func proposal(_ start: (frame: Int, quiet: Int, extended: Bool),
+                              _ end: (frame: Int, quiet: Int, extended: Bool)) -> Proposal? {
+                    let (a, qa, extendedStart) = start, (b, qb, extendedEnd) = end
+                    guard b - a >= 6 else { return nil }
+                    var flags = m.flags
+                    if qa == 0 { flags.append("no_quiet_start") }
+                    if qb == 0 { flags.append("no_quiet_end") }
+                    let hiOther = min(b, other.count)
+                    let busy = hiOther > a ? Double(other[a..<hiOther].filter { $0 }.count) / Double(hiOther - a) : 0
+                    let both = busy <= params.otherLoud
+                    if !both { flags.append("other_host_speech") }
+                    let confident = m.kind == .repeatPhrase && !flags.contains("uncommon_double") && both
+                        && !extendedStart && !extendedEnd
+                        && min(qa, qb) >= params.confidentQuiet && Double(b - a) / Double(Self.fps) <= params.confidentMax
+                    return Proposal(kind: m.kind, track: t, both: both, start: Double(a) / Double(Self.fps),
                                     end: Double(b) / Double(Self.fps), confident: confident, words: m.kept - m.first,
-                                    matched: m.matched, first: m.first, kept: m.kept, flags: flags))
+                                    matched: m.matched, first: m.first, kept: m.kept, flags: flags)
+                }
+                let start = boundary(words, m.first, peaks: peaks[t], loud: louds[t])
+                let end = boundary(words, m.kept, peaks: peaks[t], loud: louds[t])
+                let recovered = proposal(start, end)
+                if let recovered { out.append(recovered) }
+                if start.extended || end.extended {
+                    let originalStart = start.extended ? boundary(words, m.first, peaks: peaks[t], loud: louds[t], searchEarlier: false) : start
+                    let originalEnd = end.extended ? boundary(words, m.kept, peaks: peaks[t], loud: louds[t], searchEarlier: false) : end
+                    if let original = proposal(originalStart, originalEnd) { originals.append(original) }
+                } else if let recovered {
+                    originals.append(recovered)
+                }
             }
         }
         // stable sort by (start, track), like Python's sorted
-        let order = out.indices.sorted { (out[$0].start, out[$0].track, $0) < (out[$1].start, out[$1].track, $1) }
-        return Self.merge(order.map { out[$0] })
+        func sorted(_ props: [Proposal]) -> [Proposal] {
+            let order = props.indices.sorted { (props[$0].start, props[$0].track, $0) < (props[$1].start, props[$1].track, $1) }
+            return order.map { props[$0] }
+        }
+        // Every surviving member must retain the confidence of its original merged group,
+        // even if another member was shortened below the minimum cut length.
+        var eligible = [Set<Int>(), Set<Int>()]
+        _ = Self.merge(sorted(originals)) { group, members in
+            if group.confident {
+                for member in members { eligible[member.track].insert(member.first) }
+            }
+        }
+        for i in out.indices {
+            out[i].confident = out[i].confident && eligible[out[i].track].contains(out[i].first)
+        }
+        return Self.merge(sorted(out))
     }
 
     /// Touching or overlapping proposals on one track become one ("I I I").
-    static func merge(_ props: [Proposal]) -> [Proposal] {
+    static func merge(_ props: [Proposal], onGroup: (Proposal, ArraySlice<Proposal>) -> Void = { _, _ in }) -> [Proposal] {
         var out: [Proposal] = []
-        for x in props {
+        var groupStart = 0
+        for (i, x) in props.enumerated() {
             if var y = out.last, y.track == x.track, x.start <= y.end + 0.01 {
                 y.end = max(y.end, x.end)
                 y.words = x.kept - y.first
@@ -217,9 +269,12 @@ public struct RestartDetector: Sendable {
                 if !x.both { y.both = false }
                 out[out.count - 1] = y
             } else {
+                if let y = out.last { onGroup(y, props[groupStart..<i]) }
+                groupStart = i
                 out.append(x)
             }
         }
+        if let y = out.last { onGroup(y, props[groupStart...]) }
         return out
     }
 }

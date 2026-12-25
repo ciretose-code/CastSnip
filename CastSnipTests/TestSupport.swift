@@ -10,7 +10,22 @@ import AppKit
 #else
 import UIKit
 #endif
+import UniformTypeIdentifiers
 @testable import CastSnip
+
+extension PlatformPasteboard {
+    /// A copied web link: the URL with its plain text, as browsers write it.
+    func setLink(_ link: String) {
+        #if os(macOS)
+        base.clearContents()
+        base.declareTypes([.URL, .string], owner: nil)
+        base.setString(link, forType: .URL)
+        base.setString(link, forType: .string)
+        #else
+        base.setItems([[UTType.url.identifier: URL(string: link)!, UTType.utf8PlainText.identifier: link]])
+        #endif
+    }
+}
 
 enum TestImage {
     /// A `side` x `side` point image filled with `color`.
@@ -62,4 +77,13 @@ enum TestHost {
         }
         return tags.contains(.noun)
     }()
+}
+
+@MainActor
+extension EditDrafts {
+    /// When the readable kept draft last changed.
+    func keptDate(for url: URL) -> Date? {
+        if case .readable(let date) = keptStatus(for: url) { return date }
+        return nil
+    }
 }

@@ -84,6 +84,8 @@ final class ShowDefaultsStore {
     /// A copy of the chosen image lives in Application Support (no bookmark needed).
     let artworkURL: URL
     private(set) var artwork: PlatformImage?
+    /// The latest artwork action from any Settings view. An earlier one that finishes later is ignored.
+    @ObservationIgnored var artworkOperation = UUID()
 
     static var defaultArtworkURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -122,6 +124,29 @@ final class ShowDefaultsStore {
         try FileManager.default.createDirectory(at: artworkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try jpeg.write(to: artworkURL, options: .atomic)
         artwork = PlatformImage(data: jpeg)
+    }
+
+    static let unusableArtworkMessage = "That image couldn’t be used. Try another one."
+    static let emptyClipboardMessage = "The clipboard has no image to use."
+
+    /// Stores a chosen or dropped image file. Returns the message to show when it can't be used;
+    /// the previous artwork then stays.
+    func useArtwork(from url: URL?) -> String? {
+        guard let url, (try? setArtwork(from: url)) != nil else { return Self.unusableArtworkMessage }
+        return nil
+    }
+
+    /// The same for an image that is already loaded.
+    func useArtwork(image: PlatformImage?) -> String? {
+        guard let image, (try? setArtwork(image)) != nil else { return Self.unusableArtworkMessage }
+        return nil
+    }
+
+    /// The same for the clipboard's image.
+    @MainActor
+    func pasteArtwork(from pasteboard: PlatformPasteboard = .general) -> String? {
+        guard let data = ArtDrop.imageData(from: pasteboard) else { return Self.emptyClipboardMessage }
+        return useArtwork(image: PlatformImage(data: data))
     }
 
     func clearArtwork() {

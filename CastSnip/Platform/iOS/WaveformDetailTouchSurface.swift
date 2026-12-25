@@ -22,6 +22,14 @@ struct WaveformDetailRepresentable: UIViewRepresentable {
     var onMarkerMoveEnded: (UUID) -> Void
     var onAddChapter: (TimeInterval) -> Void
     var onZoom: (Double, TimeInterval?) -> Void
+    /// A tap, after its seek. A scrub doesn't call this.
+    var onTap: (TimeInterval) -> Void = { _ in }
+
+    func onTap(_ action: @escaping (TimeInterval) -> Void) -> Self {
+        var copy = self
+        copy.onTap = action
+        return copy
+    }
 
     func makeUIView(context: Context) -> WaveformDetailTouchSurface {
         let view = WaveformDetailTouchSurface()
@@ -40,12 +48,14 @@ struct WaveformDetailRepresentable: UIViewRepresentable {
         view.onMarkerMoveEnded = onMarkerMoveEnded
         view.onAddChapter = onAddChapter
         view.onZoom = onZoom
+        view.onTap = onTap
         view.applyModel(model)
     }
 }
 
 final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
     var onSeek: ((TimeInterval) -> Void)?
+    var onTap: ((TimeInterval) -> Void)?
     var onViewportPan: ((TimeInterval) -> Void)?
     var onMarkerMove: ((UUID, TimeInterval) -> Void)?
     var onMarkerMoveEnded: ((UUID) -> Void)?
@@ -122,7 +132,9 @@ final class WaveformDetailTouchSurface: UIView, UIGestureRecognizerDelegate, UIP
     // MARK: - Gestures
 
     @objc private func handleTap(_ g: UITapGestureRecognizer) {
-        if let t = renderer.time(atX: g.location(in: self).x) { onSeek?(t) }
+        guard let t = renderer.time(atX: g.location(in: self).x) else { return }
+        onSeek?(t)
+        onTap?(t)
     }
 
     @objc private func handleDoubleTap(_ g: UITapGestureRecognizer) {

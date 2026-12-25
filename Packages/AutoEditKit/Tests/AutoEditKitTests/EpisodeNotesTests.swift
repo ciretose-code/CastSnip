@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import PDFKit
 import XCTest
 @testable import AutoEditKit
 
@@ -396,12 +397,65 @@ final class EpisodeNotesTests: XCTestCase {
         context.closePDF()
         let bytes = data as Data
         XCTAssertTrue(bytes.starts(with: "%PDF".utf8))
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+        let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n\n")
+        let plain = EpisodeNotes.parse(markdown: text)
+        XCTAssertEqual(plain.topics.map { $0.heading }, headings)
         for name in ["notes.gdoc", "notes.docx"] {
             let notes = try EpisodeNotes.load(bytes, fileName: name)
             XCTAssertEqual(notes.sourceFormat, .text)
             XCTAssertEqual(notes.topics.map { $0.heading }, headings)
             XCTAssertEqual(notes.topics.compactMap { $0.links.first?.url }, links)
+            XCTAssertEqual(notes.topics.map { $0.body }, plain.topics.map { $0.body })
+            XCTAssertEqual(notes.topics.map { $0.links }, plain.topics.map { $0.links })
         }
+    }
+
+    func testPDFHeadingAndAnnotationRetainTheLinkedText() throws {
+        let data = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
+        var bounds = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        let address = try XCTUnwrap(URL(string: "https://example.org/lamps"))
+        let heading = "Lighthouse lamps"
+        let linkedLine = "Read the article for more."
+        context.beginPDFPage(nil)
+        for (text, size, y) in [(heading, 24.0, 350.0),
+                                ("Coastal lamps switch to solar panels.", 12.0, 320.0),
+                                (linkedLine, 12.0, 295.0)] {
+            let font = CTFontCreateWithName("Helvetica" as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(
+                string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]
+            ))
+            context.textPosition = CGPoint(x: 30, y: y)
+            CTLineDraw(line, context)
+            if text == linkedLine {
+                let start = CTLineGetOffsetForStringIndex(line, 5, nil)
+                let end = CTLineGetOffsetForStringIndex(line, 16, nil)
+                context.setURL(address as CFURL, for: CGRect(x: 30 + start, y: y - 3, width: end - start, height: 15))
+            }
+        }
+        context.endPDFPage()
+        context.closePDF()
+        let bytes = data as Data
+        let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        let text = try XCTUnwrap(page.string)
+        XCTAssertTrue(text.contains(heading))
+        XCTAssertTrue(text.contains(linkedLine))
+        XCTAssertTrue(EpisodeNotes.parse(markdown: text).topics.isEmpty)
+        let attributed = try XCTUnwrap(page.attributedString)
+        let headingRange = NSRange(try XCTUnwrap(attributed.string.range(of: heading)), in: attributed.string)
+        let bodyRange = NSRange(try XCTUnwrap(attributed.string.range(of: linkedLine)), in: attributed.string)
+        let headingSize = try XCTUnwrap(NotesRichText.pointSize(attributed.attribute(.font, at: headingRange.location, effectiveRange: nil)))
+        let bodySize = try XCTUnwrap(NotesRichText.pointSize(attributed.attribute(.font, at: bodyRange.location, effectiveRange: nil)))
+        XCTAssertTrue(headingSize > bodySize)
+        let annotation = try XCTUnwrap(page.annotations.first { $0.url == address })
+        XCTAssertEqual(page.selection(for: annotation.bounds)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), "the article")
+        let notes = try EpisodeNotes.load(bytes, fileName: "notes.gdoc")
+        XCTAssertEqual(notes.sourceFormat, .text)
+        XCTAssertEqual(notes.topics.map { $0.heading }, [heading])
+        XCTAssertEqual(notes.topics.flatMap { $0.links }, [.init(url: address.absoluteString, text: "the article")])
     }
 
     func testGoogleDocsLinkIDsAndResourceKeys() throws {

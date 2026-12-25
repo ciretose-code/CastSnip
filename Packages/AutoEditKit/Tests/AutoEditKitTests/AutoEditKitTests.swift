@@ -153,6 +153,28 @@ final class PlayerTests: XCTestCase {
 }
 
 final class ReviewLogTests: XCTestCase {
+    func testChangeDateRoundTripsAndIsNilInOlderFiles() throws {
+        let plan = EditPlan(sources: [SourceInfo(path: "/x/a.wav", sha256: "aa", sampleRate: 1000, frames: 10_000),
+                                      SourceInfo(path: "/x/b.wav", sha256: "bb", sampleRate: 1000, frames: 10_000)],
+                            settings: AutoEditSettings(), totalFrames: 10_000)
+        var log = ReviewLog(plan: plan, app: "test", exported: false, now: Date(timeIntervalSince1970: 2000))
+        let changed = Date(timeIntervalSince1970: 1000.1234567)
+        XCTAssertGreaterThan(changed, Date(timeIntervalSince1970: 1000))
+        log.changed = changed
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("review-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try log.write(to: url)
+        XCTAssertEqual(try ReviewLog.read(url).changed, changed)
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertNotNil(json.removeValue(forKey: "changed"))
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        XCTAssertNil(try ReviewLog.read(url).changed)
+        json["changed"] = "1970-01-01T00:16:40Z"
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        XCTAssertEqual(try ReviewLog.read(url).changed, Date(timeIntervalSince1970: 1000))
+    }
+
     func testDecisionsBecomeLabels() throws {
         var plan = EditPlan(sources: [SourceInfo(path: "/x/jon_episode_1.mp3", sha256: "aa", sampleRate: 1000, frames: 10_000),
                                       SourceInfo(path: "/x/mostly_eric_1.mp3", sha256: "bb", sampleRate: 1000, frames: 10_000)],

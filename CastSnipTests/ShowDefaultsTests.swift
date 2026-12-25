@@ -6,6 +6,7 @@ import UIKit
 #endif
 import Foundation
 import AutoEditKit
+import UniformTypeIdentifiers
 @testable import CastSnip
 
 struct ShowDefaultsTests {
@@ -25,6 +26,207 @@ struct ShowDefaultsTests {
     private func square(_ color: PlatformColor) -> PlatformImage {
         TestImage.solid(color, side: 8)
     }
+
+    @MainActor
+    private func pickerCenter() -> FilePickerCenter {
+        let suite = "ShowDefaultsTests-picker-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return FilePickerCenter(bookmarks: SecurityScopedBookmarkStore(defaults: defaults))
+    }
+
+    @MainActor
+    @Test func aPickedImageBecomesTheArtwork() throws {
+        let (show, _) = isolated()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("PickedArtwork-\(UUID().uuidString).png")
+        defer {
+            show.clearArtwork()
+            try? FileManager.default.removeItem(at: url)
+        }
+        try #require(square(.red).pngRepresentation()).write(to: url)
+        try #require(PlatformImage.contentsOf(url) != nil)
+        try #require(show.artwork == nil)
+        let center = pickerCenter()
+        let actions = ShowDefaultsView.ArtworkActions()
+        center.present(actions.artworkRequest(for: show))
+        try #require(center.isPresenting)
+        center.dismissed()
+        center.finish(.success([url]))
+        #expect(actions.message == nil)
+        #expect(show.artwork != nil)
+        #expect(FileManager.default.fileExists(atPath: show.artworkURL.path))
+    }
+
+    @MainActor
+    @Test func anUnusableFileKeepsTheArtworkAndSaysSo() throws {
+        let (show, _) = isolated()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("UnusableArtwork-\(UUID().uuidString).png")
+        defer {
+            show.clearArtwork()
+            try? FileManager.default.removeItem(at: url)
+        }
+        try show.setArtwork(square(.red))
+        let artwork = try #require(show.artwork)
+        let bytes = try Data(contentsOf: show.artworkURL)
+        try Data("not an image".utf8).write(to: url)
+        try #require(FileManager.default.fileExists(atPath: url.path))
+        try #require(PlatformImage.contentsOf(url) == nil)
+
+        let center = pickerCenter()
+        let actions = ShowDefaultsView.ArtworkActions()
+        center.present(actions.artworkRequest(for: show))
+        center.dismissed()
+        center.finish(.success([url]))
+        #expect(actions.message == ShowDefaultsStore.unusableArtworkMessage)
+        #expect(show.artwork === artwork)
+        #expect(try Data(contentsOf: show.artworkURL) == bytes)
+
+        center.present(actions.artworkRequest(for: show))
+        try #require(actions.message == nil)
+        center.dismissed()
+        center.finish(.failure(CocoaError(.fileReadNoPermission)))
+        #expect(actions.message == ShowDefaultsStore.unusableArtworkMessage)
+        #expect(show.artwork === artwork)
+        #expect(try Data(contentsOf: show.artworkURL) == bytes)
+        #expect(show.useArtwork(from: nil) == ShowDefaultsStore.unusableArtworkMessage)
+        #expect(show.useArtwork(image: nil) == ShowDefaultsStore.unusableArtworkMessage)
+        #expect(show.artwork === artwork)
+        #expect(try Data(contentsOf: show.artworkURL) == bytes)
+    }
+
+    @MainActor
+    @Test func pastedImageBecomesTheArtwork() throws {
+        let (show, _) = isolated()
+        let board = PlatformPasteboard.unique()
+        defer {
+            show.clearArtwork()
+            board.release()
+        }
+        try #require(show.artwork == nil)
+        board.setImageData(try #require(square(.red).pngRepresentation()), type: .png)
+        try #require(ArtDrop.imageData(from: board) != nil)
+        #expect(show.pasteArtwork(from: board) == nil)
+        let artwork = try #require(show.artwork)
+        #expect(FileManager.default.fileExists(atPath: show.artworkURL.path))
+        board.setString("Text on the clipboard")
+        try #require(ArtDrop.imageData(from: board) == nil)
+        #expect(show.pasteArtwork(from: board) == ShowDefaultsStore.emptyClipboardMessage)
+        #expect(show.artwork === artwork)
+    }
+
+    @MainActor
+    @Test func aDelayedDropCannotReplacePastedArtworkOrReportAnOldError() throws {
+        let (show, _) = isolated()
+        let board = PlatformPasteboard.unique()
+        let actions = ShowDefaultsView.ArtworkActions()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("DroppedArtwork-\(UUID().uuidString).png")
+        defer {
+            show.clearArtwork()
+            board.release()
+            try? FileManager.default.removeItem(at: url)
+        }
+        try #require(square(.red).pngRepresentation()).write(to: url)
+        actions.complete(actions.begin(in: show), in: show) { show.useArtwork(from: url) }
+        let original = try #require(show.artwork)
+        let originalBytes = try Data(contentsOf: show.artworkURL)
+        try #require(actions.message == nil)
+
+        let delayedDrop = actions.begin(in: show)
+        board.setImageData(try #require(square(.blue).pngRepresentation()), type: .png)
+        try #require(ArtDrop.imageData(from: board) != nil)
+        actions.paste(in: show, from: board)
+        let pasted = try #require(show.artwork)
+        let pastedBytes = try Data(contentsOf: show.artworkURL)
+        try #require(pasted !== original && pastedBytes != originalBytes && actions.message == nil)
+
+        actions.complete(delayedDrop, in: show) { show.useArtwork(from: url) }
+        #expect(show.artwork === pasted)
+        #expect(try Data(contentsOf: show.artworkURL) == pastedBytes)
+        actions.complete(delayedDrop, in: show) { show.useArtwork(image: nil) }
+        #expect(actions.message == nil)
+
+        let anotherDrop = actions.begin(in: show)
+        board.setString("Text on the clipboard")
+        try #require(ArtDrop.imageData(from: board) == nil)
+        actions.paste(in: show, from: board)
+        try #require(actions.message == ShowDefaultsStore.emptyClipboardMessage)
+        actions.complete(anotherDrop, in: show) { show.useArtwork(image: square(.red)) }
+        #expect(show.artwork === pasted)
+        #expect(actions.message == ShowDefaultsStore.emptyClipboardMessage)
+    }
+
+    @MainActor
+    @Test func clearingOrChoosingArtworkInvalidatesADelayedDrop() throws {
+        let (show, _) = isolated()
+        defer { show.clearArtwork() }
+        let actions = ShowDefaultsView.ArtworkActions()
+        try show.setArtwork(square(.red))
+        try #require(show.artwork != nil)
+
+        let beforeClear = actions.begin(in: show)
+        actions.clear(in: show)
+        try #require(show.artwork == nil)
+        actions.complete(beforeClear, in: show) { show.useArtwork(image: square(.blue)) }
+        #expect(show.artwork == nil)
+
+        let beforeChoose = actions.begin(in: show)
+        let center = pickerCenter()
+        center.present(actions.artworkRequest(for: show))
+        try #require(center.isPresenting && actions.message == nil)
+        actions.complete(beforeChoose, in: show) { show.useArtwork(image: nil) }
+        #expect(actions.message == nil)
+    }
+
+    @MainActor
+    @Test func aDropFromAnEarlierSettingsViewCannotReplaceNewerArtwork() throws {
+        let (show, _) = isolated()
+        let board = PlatformPasteboard.unique()
+        defer { show.clearArtwork(); board.release() }
+        let earlier = ShowDefaultsView.ArtworkActions()
+        let later = ShowDefaultsView.ArtworkActions()
+        let drop = earlier.begin(in: show)
+        try #require(show.artwork == nil)
+        board.setImageData(try #require(square(.blue).pngRepresentation()), type: .png)
+        try #require(ArtDrop.imageData(from: board) != nil)
+        later.paste(in: show, from: board)
+        let pasted = try #require(show.artwork)
+        let pastedBytes = try Data(contentsOf: show.artworkURL)
+        try #require(later.message == nil)
+
+        earlier.complete(drop, in: show) { show.useArtwork(image: square(.red)) }
+        #expect(show.artwork === pasted)
+        #expect(try Data(contentsOf: show.artworkURL) == pastedBytes)
+    }
+
+    #if os(macOS)
+    @MainActor
+    @Test func cancellingTheOpenPanelKeepsAPendingDrop() throws {
+        let (show, _) = isolated()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ChosenArtwork-\(UUID().uuidString).png")
+        defer {
+            show.clearArtwork()
+            try? FileManager.default.removeItem(at: url)
+        }
+        let actions = ShowDefaultsView.ArtworkActions()
+        let drop = actions.begin(in: show)
+        try #require(show.artwork == nil)
+        actions.choose(in: show) { nil }
+        actions.complete(drop, in: show) { show.useArtwork(image: square(.red)) }
+        let dropped = try #require(show.artwork)
+        let droppedBytes = try Data(contentsOf: show.artworkURL)
+
+        let anotherDrop = actions.begin(in: show)
+        try #require(square(.blue).pngRepresentation()).write(to: url)
+        try #require(PlatformImage.contentsOf(url) != nil)
+        actions.choose(in: show) { url }
+        let chosen = try #require(show.artwork)
+        let chosenBytes = try Data(contentsOf: show.artworkURL)
+        try #require(chosen !== dropped && chosenBytes != droppedBytes && actions.message == nil)
+        actions.complete(anotherDrop, in: show) { show.useArtwork(image: square(.red)) }
+        #expect(show.artwork === chosen)
+        #expect(try Data(contentsOf: show.artworkURL) == chosenBytes)
+    }
+    #endif
 
     @Test func showArtworkFillsEmptyShowFilesOnly() throws {
         let (show, autofill) = isolated()

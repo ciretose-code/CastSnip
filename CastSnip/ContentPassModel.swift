@@ -78,7 +78,7 @@ extension MultitrackEditorModel {
     /// Content pass: long restarts, edit cues, content sections (Settings choose which).
     /// Re-running replaces the suggestions and keeps your decisions on ones that come back.
     func detectContent() {
-        guard let plan else { return }
+        guard !isBusy, let plan else { return }
         let options = contentPass.options
         guard contentPass.anythingOn else {
             status = .failed("Turn on Long Restarts or Content Sections (or add edit cues) in the Content menu or Settings → Auto Edit.")

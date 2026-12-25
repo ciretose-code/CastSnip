@@ -12,6 +12,42 @@ import AutoEditKit
 import AutoEditTitles
 import FileProvider
 import Foundation
+import Observation
+
+/// Notes already in CastSnip's own Documents folder, available without the Files picker.
+@MainActor
+@Observable
+final class LocalNotesFiles {
+    static let shared = LocalNotesFiles()
+    private(set) var files: [URL] = []
+
+    func reload() async {
+        let found = await Task.detached(priority: .utility) {
+            Self.recent(in: .documentsDirectory)
+        }.value
+        if !Task.isCancelled { files = found }
+    }
+
+    nonisolated static func recent(in documents: URL) -> [URL] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        let folders = [documents, documents.appendingPathComponent("Imported", isDirectory: true)]
+        let files = folders.flatMap { folder in
+            (try? FileManager.default.contentsOfDirectory(at: folder.resolvingSymlinksInPath(),
+                                                          includingPropertiesForKeys: Array(keys),
+                                                          options: [.skipsHiddenFiles])) ?? []
+        }
+        let notes = files.compactMap { url -> (url: URL, modified: Date)? in
+            let ext = url.pathExtension.lowercased()
+            guard EpisodeNotes.fileExtensions.contains(ext) || ext == "pdf",
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }
+        return Array(notes.sorted {
+            $0.modified != $1.modified ? $0.modified > $1.modified : $0.url.path < $1.url.path
+        }.prefix(5).map { $0.url })
+    }
+}
 
 enum GoogleDocNotes {
     typealias Transport = @Sendable (URL) async throws -> (Data, HTTPURLResponse)
@@ -182,15 +218,17 @@ extension ChapterTitleOption {
         case .article: "doc.richtext"
         case .articleFull: "doc.plaintext"
         case .spoken: "quote.bubble"
+        case .generated: "sparkles"
         }
     }
 
     var help: String {
         switch source {
-        case .topic: "The matched topic's heading in the episode notes"
+        case .topic: full.map { "A short version of the topic heading “\($0)”" } ?? "The matched topic's heading in the episode notes"
         case .article: full.map { "A short version of the linked article's title \u{201C}\($0)\u{201D}" } ?? "The linked article's page title"
         case .articleFull: "The linked article's full page title (without dates or the site's name)"
         case .spoken: "Said in this chapter (an episode-title-style phrase)"
+        case .generated: "Suggested from the words in this chapter"
         }
     }
 }

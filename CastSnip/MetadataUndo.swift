@@ -55,6 +55,16 @@ extension AudioFile {
         }
     }
 
+    /// A chapter link chosen from the notes, or cleared (undoable).
+    @MainActor
+    func setChapterURL(_ url: String, for chapter: Chapter, undoManager: UndoManager?) {
+        let before = chapter.url
+        guard before != url else { return }
+        MetadataUndo.perform(url, old: before, target: self, undoManager: undoManager, actionName: "Chapter Link") { file, u in
+            file.urlBinding(for: chapter).wrappedValue = u
+        }
+    }
+
     /// The episode title from a suggestion (undoable).
     @MainActor
     func setEpisodeTitle(_ title: String, undoManager: UndoManager?) {

@@ -47,6 +47,26 @@ struct AudioFilePolicyTests {
         #expect(audioFile.podcast.chapters.isEmpty)
     }
 
+    @MainActor @Test func openingAnotherEpisodeClearsTheChapterSelection() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("first.wav")
+        let second = dir.appendingPathComponent("second.wav")
+        try ProductionAudioFixtures.writeSineWAV(to: first, duration: 1)
+        try ProductionAudioFixtures.writeSineWAV(to: second, duration: 1)
+        let audio = AudioFile()
+        await audio.loadPodcast(from: first)
+        try #require(audio.podcast.file != nil)
+        let chapter = Chapter(title: "First", startTime: 0, endTime: 1000)
+        audio.podcast.chapters = [chapter]
+        audio.selectedChapters = [chapter]
+        try #require(audio.selectedChapter === chapter)
+        await audio.loadPodcast(from: second)
+        try #require(audio.podcast.file != nil && audio.podcast.url == second)
+        #expect(audio.selectedChapters.isEmpty)
+    }
+
     @Test func selectedChaptersHoldsMultipleWhileSelectedChapterStaysThePrimary() {
         let audioFile = AudioFile()
         let intro = Chapter(title: "Intro", startTime: 0, endTime: 4_000)

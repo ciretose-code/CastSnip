@@ -97,6 +97,16 @@ enum HiddenMix {
         }.max { ($0.date, $0.name) < ($1.date, $1.name) }?.mix
     }
 
+    /// Every other mix file of the saved edit `review`, with or without its chapter sidecar, from the
+    /// folder that holds `mix`. Throws when a run cannot be listed.
+    static func others(than mix: URL, review: String) throws -> [URL] {
+        let run = mix.deletingLastPathComponent(), owner = run.deletingLastPathComponent()
+        guard owner.lastPathComponent == folder(forReview: review).lastPathComponent else { return [] }
+        return try runs(in: owner).filter { $0.lastPathComponent != run.lastPathComponent }
+            .flatMap { try regularFiles(in: $0) }
+            .filter { $0.pathExtension.lowercased() == "wav" }
+    }
+
     /// Deletes a saved edit's mix folder and its drafts, returning filesystem and draft cleanup errors.
     @MainActor @discardableResult
     static func remove(forReview review: String, in root: URL = MixCache.directory,
@@ -118,8 +128,9 @@ enum HiddenMix {
             // Keep the parent folders in place while resolving the drafts' keys.
             for mix in files where mix.pathExtension.lowercased() == "wav" {
                 guard try fm.attributesOfItem(atPath: mix.path)[.type] as? FileAttributeType == .typeRegular else { continue }
+                let identity = try? drafts?.identity(of: mix)
                 try fm.removeItem(at: mix)
-                if let failure = drafts?.importedFileDeleted(at: mix) { failures.append(failure) }
+                if let failure = drafts?.importedFileDeleted(at: mix, identity: identity) { failures.append(failure) }
             }
             try fm.removeItem(at: target)
         } catch let error as CocoaError where (error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile)

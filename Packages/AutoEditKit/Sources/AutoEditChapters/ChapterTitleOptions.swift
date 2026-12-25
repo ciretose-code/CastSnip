@@ -3,14 +3,13 @@ import AutoEditTitles
 import Foundation
 
 // Chapter title options, shared by CastSnip's multitrack editor and its main (metadata)
-// window: the linked article's short and full title, the notes topic's heading (short and
-// full), then episode-title-style phrases said in the chapter. UI-free; the same inputs
-// give the same options in both windows.
+// window: episode-title-style phrases said in the chapter, then short article and
+// topic titles. UI-free; the same inputs give the same options in both windows.
 
 /// A one-click chapter title.
 public struct ChapterTitleOption: Codable, Sendable, Equatable, Identifiable {
-    /// `article` is the linked page's short title, `articleFull` its whole (cleaned) title.
-    public enum Source: String, Codable, Sendable { case topic, article, articleFull = "article-full", spoken }
+    /// `articleFull` is retained for decoding choices recorded before short-only article options.
+    public enum Source: String, Codable, Sendable { case topic, article, articleFull = "article-full", spoken, generated }
     public var source: Source
     public var text: String
     /// e.g. "said at 12:34" or the article's host.
@@ -44,73 +43,68 @@ public struct ChapterTitleArticles: Codable, Sendable, Equatable {
         headingShortTitles = notes.headingShortTitles ?? [:]
     }
 
-    /// `other`'s entries win.
-    public func merging(_ other: ChapterTitleArticles) -> ChapterTitleArticles {
+    /// `other`'s entries win. A fetched title also replaces its previous description, even if absent.
+    public func merging(_ other: ChapterTitleArticles, replacingFetchedDescriptions: Bool = false) -> ChapterTitleArticles {
         var out = self
         out.titles.merge(other.titles) { _, new in new }
         out.descriptions.merge(other.descriptions) { _, new in new }
+        if replacingFetchedDescriptions {
+            for url in other.titles.keys where other.descriptions[url] == nil { out.descriptions[url] = nil }
+        }
         out.shortTitles.merge(other.shortTitles) { _, new in new }
         out.headingShortTitles.merge(other.headingShortTitles) { _, new in new }
         return out
     }
 
-    /// Merge `found` into the notes' cache (`found` wins; empty dictionaries stay as they were).
-    public static func merge(_ found: ChapterTitleArticles, into notes: inout EpisodeNotes) {
+    /// Merge `found` into the notes' cache, optionally replacing descriptions for fetched titles.
+    public static func merge(_ found: ChapterTitleArticles, into notes: inout EpisodeNotes, replacingFetchedDescriptions: Bool = false) {
         func m(_ a: [String: String]?, _ b: [String: String]) -> [String: String]? {
             b.isEmpty ? a : (a ?? [:]).merging(b) { _, new in new }
         }
         notes.articleTitles = m(notes.articleTitles, found.titles)
         notes.articleDescriptions = m(notes.articleDescriptions, found.descriptions)
+        if replacingFetchedDescriptions {
+            for url in found.titles.keys where found.descriptions[url] == nil { notes.articleDescriptions?[url] = nil }
+        }
         notes.articleShortTitles = m(notes.articleShortTitles, found.shortTitles)
         notes.headingShortTitles = m(notes.headingShortTitles, found.headingShortTitles)
     }
 }
 
 public enum ChapterTitleOptionsBuilder {
-    /// One-click title options for a chapter, in order: the article's short title, its full
-    /// page title (when different), for each of the chapter's link and its topic's first link;
-    /// the topic's heading (short, then full when different); then the spoken phrases with
-    /// sound-alike mishearings fixed from the topic's own words. All in title case; no two
-    /// options differ only in case.
-    ///
-    /// - Parameters:
-    ///   - url: the chapter's link.
-    ///   - topic: the notes topic the chapter is on.
-    ///   - articles: fetched titles and short titles (nil: no article or short-title cache).
-    ///   - spoken: `spokenOptions(in:from:to:)` for the chapter's range (or none yet).
+    /// Up to five spoken or generated titles, followed by one short article and heading.
+    /// The full article and heading titles are retained for tooltips.
     public static func options(url: String?, topic: EpisodeNotes.Topic?, articles: ChapterTitleArticles?,
-                               spoken: [ChapterTitleOption]) -> [ChapterTitleOption] {
+                               spoken: [ChapterTitleOption], excluding existingTitles: [String] = []) -> [ChapterTitleOption] {
         var out: [ChapterTitleOption] = []
-        func has(_ text: String) -> Bool { out.contains { $0.text.caseInsensitiveCompare(text) == .orderedSame } }
+        var seen = Set(existingTitles.map(ChapterTitleGenerator.identity))
+        func append(_ option: ChapterTitleOption) -> Bool {
+            guard (1...4).contains(ArticleTitleShortener.wordCount(option.text)),
+                  seen.insert(ChapterTitleGenerator.identity(option.text)).inserted else { return false }
+            out.append(option)
+            return true
+        }
+        let context = topic.map { spellingContext(topic: $0, articles: articles) } ?? ""
+        for var o in spoken {
+            if out.count == 5 { break }
+            if !context.isEmpty { o.text = ChapterTitleOptions.correctSpelling(o.text, using: context) }
+            o.text = TitleCase.apply(o.text)
+            _ = append(o)
+        }
         if let articles {
             let urls = [url, topic?.links.first?.url].compactMap { $0 }.filter { !$0.isEmpty }
             for u in urls {
                 guard let raw = articles.titles[u] else { continue }
-                let full = TitleCase.apply(raw)
-                let host = URLComponents(string: u)?.host
-                // saved before short titles existed: the rules' version
                 let short = TitleCase.apply(articles.shortTitles[u] ?? ArticleTitleShortener.shortenByRules(raw))
-                let differs = short.caseInsensitiveCompare(full) != .orderedSame
-                if !has(short) {
-                    out.append(ChapterTitleOption(source: .article, text: short, detail: host, full: differs ? full : nil))
+                if append(.init(source: .article, text: short, detail: URLComponents(string: u)?.host, full: TitleCase.apply(raw))) {
+                    break
                 }
-                if differs, !has(full) { out.append(ChapterTitleOption(source: .articleFull, text: full, detail: host)) }
             }
         }
         if let t = topic {
             let full = TitleCase.apply(ArticleTitleShortener.clean(t.heading))
             let short = TitleCase.apply(articles?.headingShortTitles[t.heading] ?? ArticleTitleShortener.shortenByRules(t.heading))
-            let differs = short.caseInsensitiveCompare(full) != .orderedSame
-            if !short.isEmpty, !has(short) {
-                out.append(ChapterTitleOption(source: .topic, text: short, detail: t.segment, full: differs ? full : nil))
-            }
-            if differs, !full.isEmpty, !has(full) { out.append(ChapterTitleOption(source: .topic, text: full, detail: t.segment)) }
-        }
-        let context = topic.map { spellingContext(topic: $0, articles: articles) } ?? ""
-        for var o in spoken {
-            if !context.isEmpty { o.text = ChapterTitleOptions.correctSpelling(o.text, using: context) }
-            o.text = TitleCase.apply(o.text)
-            if !has(o.text) { out.append(o) }
+            _ = append(.init(source: .topic, text: short, detail: t.segment, full: full))
         }
         return out
     }
@@ -127,8 +121,16 @@ public enum ChapterTitleOptionsBuilder {
 
     /// The title an untitled chapter on `topic` falls back to: the heading option (title case).
     public static func fallbackTitle(topic: EpisodeNotes.Topic, articles: ChapterTitleArticles?) -> String {
-        options(url: nil, topic: topic, articles: articles, spoken: []).first { $0.source == .topic }?.text
-            ?? TitleCase.apply(topic.heading)
+        let short = TitleCase.apply(articles?.headingShortTitles[topic.heading] ?? ArticleTitleShortener.shortenByRules(topic.heading))
+        let full = TitleCase.apply(ArticleTitleShortener.clean(topic.heading))
+        var articleTitles: [String] = []
+        if let url = topic.links.first?.url, let raw = articles?.titles[url] {
+            articleTitles = [TitleCase.apply(articles?.shortTitles[url] ?? ArticleTitleShortener.shortenByRules(raw)), TitleCase.apply(raw)]
+        }
+        for heading in [short, full] where !heading.isEmpty {
+            if !articleTitles.contains(where: { $0.caseInsensitiveCompare(heading) == .orderedSame }) { return heading }
+        }
+        return TitleCase.apply(topic.heading)
     }
 
     /// Phrases said from `start` to `end` (seconds on the transcript's timeline) that would make
@@ -248,6 +250,12 @@ public enum ChapterTitleOptions {
             guard core.count >= 3, !lower.contains(core.lowercased()),
                   let fix = byKey[soundKey(core)], abs(fix.count - core.count) <= 2,
                   fix.first == core.lowercased().first else { return word }
+            // Contractions and their apostrophe-free homographs are distinct words.
+            let original = core.lowercased().replacingOccurrences(of: "’", with: "'")
+            let replacement = fix.replacingOccurrences(of: "’", with: "'")
+            let withoutApostrophes = original.replacingOccurrences(of: "'", with: "")
+            if original != replacement, TitleCandidates.functionEdge.contains(withoutApostrophes),
+               withoutApostrophes == replacement.replacingOccurrences(of: "'", with: "") { return word }
             // keep the phrase's capitalisation
             let cased = core.first!.isUppercase ? fix.prefix(1).uppercased() + fix.dropFirst() : fix
             return word.replacingOccurrences(of: core, with: cased)

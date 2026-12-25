@@ -275,7 +275,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
 /// - `silenceMutes`: Remove Silence (bulk, per track)
 /// - `tightenCuts`: Tighten (bulk, shared)
 /// - `edits`: individual reviewable edits (fillers, false starts, repeats, manual)
-public struct EditPlan: Codable, Sendable {
+public struct EditPlan: Codable, Sendable, Equatable {
     public var sources: [SourceInfo]
     public var settings: AutoEditSettings
     public var modelID: String?
@@ -591,7 +591,7 @@ public struct EditPlan: Codable, Sendable {
     }
 
     /// A gap inside a cut is played where the cut ends. Keep the gap ID for timeline mapping.
-    private func orderedGaps(around cuts: [Cut]) -> [Gap] {
+    func orderedGaps(around cuts: [Cut]) -> [Gap] {
         gaps.map { g -> Gap in
             var g = g
             if let c = cuts.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }

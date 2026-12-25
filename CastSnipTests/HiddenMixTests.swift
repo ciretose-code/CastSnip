@@ -41,6 +41,13 @@ struct HiddenMixTests {
         return store
     }
 
+    private func writeDraft(for mix: URL, in store: EditDrafts) throws -> URL {
+        let draft = EditDraft(podcast: Podcast(), file: try store.identity(of: mix))
+        let url = store.draftURL(for: mix)
+        try JSONEncoder().encode(draft).write(to: url)
+        return url
+    }
+
     @Test func folderAndReviewRoundTrip() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -154,7 +161,7 @@ struct HiddenMixTests {
         let sidecar = try write(own.deletingLastPathComponent().appendingPathComponent("episode-mix.chapters.json"))
         let sibling = try write(mixURL(other, in: mixes))
         // a draft as earlier versions kept it: one file named for the audio file
-        let ownDraft = try write(store.draftURL(for: own))
+        let ownDraft = try writeDraft(for: own, in: store)
         let sidecarDraft = try write(store.draftURL(for: sidecar))
         let siblingDraft = try write(store.draftURL(for: sibling))
 
@@ -164,6 +171,40 @@ struct HiddenMixTests {
         #expect(exists(siblingDraft))
     }
 
+    @Test func removingAMixPreservesItsDamagedDraft() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try draftStore(in: root)
+        let mix = try write(mixURL(review, in: root))
+        let draft = try write(store.draftURL(for: mix))
+        let bytes = try Data(contentsOf: draft)
+        try #require(exists(mix) && exists(draft))
+        try #require((try? JSONDecoder().decode(EditDraft.self, from: bytes)) == nil)
+        let failures = HiddenMix.remove(forReview: review, in: root, drafts: store)
+        #expect(failures.count == 1)
+        #expect(!exists(mix))
+        #expect(try Data(contentsOf: draft) == bytes)
+    }
+
+    @Test func removingAReplacementMixPreservesItsOriginalTextDraft() throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try draftStore(in: root)
+        let mix = try write(mixURL(review, in: root))
+        let identity = try store.identity(of: mix)
+        let draft = try writeDraft(for: mix, in: store)
+        let bytes = try Data(contentsOf: draft)
+        try Data("longer replacement".utf8).write(to: mix)
+        let replacement = try store.identity(of: mix)
+        try #require(replacement.path == identity.path && replacement.size != identity.size)
+        try #require(try JSONDecoder().decode(EditDraft.self, from: bytes).file == identity)
+        let failures = HiddenMix.remove(forReview: review, in: root, drafts: store)
+        let failure = try #require(failures.first as? EditDrafts.ResolutionError)
+        #expect(!failure.canRetry)
+        #expect(!exists(mix))
+        #expect(try Data(contentsOf: draft) == bytes)
+    }
+
     @Test func removeDeletesTheMixDraftInsideAWAVNamedDirectory() throws {
         let root = try temp()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -171,7 +212,7 @@ struct HiddenMixTests {
         let folder = HiddenMix.folder(forReview: review, in: root)
         let run = folder.appendingPathComponent("take.wav", isDirectory: true)
         let mix = try write(run.appendingPathComponent("mix.wav"))
-        let mixDraft = try write(store.draftURL(for: mix))
+        let mixDraft = try writeDraft(for: mix, in: store)
         let directoryDraft = try write(store.draftURL(for: run))
 
         #expect(HiddenMix.remove(forReview: review, in: root, drafts: store).isEmpty)
@@ -186,7 +227,7 @@ struct HiddenMixTests {
         defer { try? fm.removeItem(at: root) }
         let store = try draftStore(in: root)
         let mix = try write(mixURL(review, in: root))
-        let draft = try write(store.draftURL(for: mix))
+        let draft = try writeDraft(for: mix, in: store)
         try fm.setAttributes([.immutable: true], ofItemAtPath: mix.path)
         defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: mix.path) }
 
@@ -227,7 +268,7 @@ struct HiddenMixTests {
         let mixes = root.appendingPathComponent("Mixes", isDirectory: true)
         let store = try draftStore(in: root)
         let own = try write(mixURL(review, in: mixes))
-        let draft = try write(store.draftURL(for: own))
+        let draft = try writeDraft(for: own, in: store)
         store.removeDraft = { _ in throw CocoaError(.fileWriteNoPermission) }
 
         let failures = HiddenMix.remove(forReview: review, in: mixes, drafts: store)

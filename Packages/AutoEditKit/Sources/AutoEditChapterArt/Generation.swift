@@ -130,6 +130,7 @@ public enum ArtProvider: String, CaseIterable, Sendable, Codable {
 
 public enum ArtGenerationError: Error, LocalizedError, Equatable {
     case missingKey(ArtProvider)
+    case keychainReadFailed(ArtProvider, OSStatus)
     /// The provider declined the prompt or the result (safety/moderation).
     case refused(ArtProvider, String)
     /// HTTP error with the provider's message.
@@ -141,6 +142,7 @@ public enum ArtGenerationError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .missingKey(let p): "No \(p.displayName) API key. Add one in Settings (or set \(p.environmentKey) for the CLI)."
+        case .keychainReadFailed(let p, let status): "Couldn't read the \(p.displayName) key from the Keychain (\(status)). Try again when the Keychain is accessible."
         case .refused(let p, let why): "\(p.displayName) declined to make this image: \(why)"
         case .http(let p, let code, let message): "\(p.displayName) error \(code): \(message)"
         case .noImage(let p, let text): "\(p.displayName) returned no image" + (text.map { ": \($0)" } ?? ".")
@@ -308,11 +310,24 @@ public enum ArtAPIKeys {
     }
 
     public static func keychainKey(for provider: ArtProvider) -> String? {
+        try? decodeKeychainKey(for: provider, result: keychainLookup(for: provider))
+    }
+
+    private static func keychainLookup(for provider: ArtProvider) -> (status: OSStatus, data: Data?) {
         let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
                                       kSecAttrAccount: provider.keychainAccount, kSecReturnData: true, kSecMatchLimit: kSecMatchLimitOne]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        return (status, out as? Data)
+    }
+
+    private static func decodeKeychainKey(for provider: ArtProvider, result: (status: OSStatus, data: Data?)) throws -> String? {
+        if result.status == errSecItemNotFound { return nil }
+        guard result.status == errSecSuccess else { throw ArtGenerationError.keychainReadFailed(provider, result.status) }
+        guard let data = result.data, let key = String(data: data, encoding: .utf8), !key.isEmpty else {
+            throw ArtGenerationError.keychainReadFailed(provider, errSecDecode)
+        }
+        return key
     }
 
     /// Store (or with `nil`, delete) a key. Returns the Security status.
@@ -333,8 +348,16 @@ public enum ArtAPIKeys {
         return SecItemAdd(add as CFDictionary, nil)
     }
 
-    public static func generator(_ provider: ArtProvider, model: String? = nil, key: String? = nil) throws -> any ChapterArtGenerator {
-        guard let k = key ?? Self.key(for: provider) else { throw ArtGenerationError.missingKey(provider) }
+    public static func generator(_ provider: ArtProvider, model: String? = nil, key: String? = nil,
+                                 environment: [String: String] = ProcessInfo.processInfo.environment) throws -> any ChapterArtGenerator {
+        try generator(provider, model: model, key: key, environment: environment, keychainLookup: Self.keychainLookup(for:))
+    }
+
+    static func generator(_ provider: ArtProvider, model: String? = nil, key: String? = nil, environment: [String: String],
+                          keychainLookup: (ArtProvider) -> (status: OSStatus, data: Data?)) throws -> any ChapterArtGenerator {
+        let k = try key ?? Self.key(for: provider, environment: environment, useKeychain: false)
+            ?? decodeKeychainKey(for: provider, result: keychainLookup(provider))
+        guard let k else { throw ArtGenerationError.missingKey(provider) }
         switch provider {
         case .gemini: return GeminiImageGenerator(apiKey: k, model: model ?? GeminiImageGenerator.defaultModel)
         case .openai: return OpenAIImageGenerator(apiKey: k, model: model ?? OpenAIImageGenerator.defaultModel)

@@ -429,6 +429,45 @@ struct EpisodeSummaryTests {
         #expect(requests[0].prompt.contains("4. Chapter title: Sound Experience (for fun)"))
     }
 
+    @Test(.timeLimit(.minutes(1))) func summaryWaitsForAnActiveChapterModelSession() async throws {
+        let calls = Calls()
+        let held = Calls()
+        let started = Calls()
+        let inputs = EpisodeSummaryInputs.make(chapters: [.init(start: 0, title: "Intro"), .init(start: 10, title: "Solar Panels")])
+        try #require(!inputs.topics.isEmpty)
+        let marker = EpisodeSummaryDrafter.Request(instructions: "", prompt: "", seed: nil)
+        let holder = Task {
+            try await ChapterTitleModelGate.shared.withSession {
+                _ = await held.add(marker)
+                try await Task.sleep(for: .seconds(20))
+            }
+        }
+        defer { holder.cancel() }
+        for _ in 0..<250 {
+            if await held.requests.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(await held.requests.count == 1)
+        let summary = Task {
+            _ = await started.add(marker)
+            return await EpisodeSummaryDrafter.draft(inputs, generate: { request in
+                _ = await calls.add(request)
+                return "Solar panels generate power for the coast, and the hosts discuss how the panels could be installed."
+            })
+        }
+        defer { summary.cancel() }
+        for _ in 0..<250 {
+            if await started.requests.count == 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(await started.requests.count == 1)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await calls.requests.isEmpty)
+        holder.cancel()
+        _ = await summary.value
+        #expect(await calls.requests.count > 0)
+    }
+
     @Test(.timeLimit(.minutes(1))) func inventedNamesAreRetriedThenTemplated() async {
         let calls = Calls()
         let inputs = EpisodeSummaryInputs.make(chapters: chapters)

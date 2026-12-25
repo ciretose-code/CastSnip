@@ -216,6 +216,18 @@ struct TrackLanesView: View {
         return CGRect(x: x - 3, y: y - 12, width: 6, height: 24)
     }
 
+    fileprivate static func collapsedCutHandles(_ edit: ReviewEdit, collapsed: Bool, start: CGFloat, end: CGFloat,
+                                                width: CGFloat) -> (start: CGFloat, end: CGFloat)? {
+        let offset: CGFloat = 8
+        let inset = offset + 3
+        guard collapsed, edit.isEnabled, edit.scope == .both, start == end else { return nil }
+        // Keep both handles visible when the join is within one inset of the viewport.
+        let center = if start >= -inset, start <= width + inset, width >= 2 * inset {
+            min(max(start, inset), width - inset)
+        } else { start }
+        return (center - offset, center + offset)
+    }
+
     /// With mutes hidden, an enabled mute draws nothing (unless selected). Cuts and skipped edits
     /// are not mutes: they stay.
     static func drawsEdit(_ e: ReviewEdit, showMutes: Bool, selectedID: UUID?) -> Bool {
@@ -551,8 +563,16 @@ struct TrackLanesView: View {
     /// Individual edits: an outline in the type color, with edge handles on the selected one.
     private func drawEdits(_ ctx: GraphicsContext, _ f: Frame) {
         let laneHeight = f.laneHeight
-        for e in f.plan.edits where f.visible(e.startFrame, e.endFrame) && model.showsEdit(e) && Self.drawsEdit(e, showMutes: model.showMutes, selectedID: model.selectedEditID) {
-            let x0 = f.xs(e.startFrame), x1 = max(f.xs(e.startFrame) + 2, f.xs(e.endFrame))
+        for e in f.plan.edits where model.showsEdit(e) && Self.drawsEdit(e, showMutes: model.showMutes, selectedID: model.selectedEditID) {
+            let selected = e.id == model.selectedEditID
+            #if os(iOS)
+            let splitHandles = selected ? Self.collapsedCutHandles(e, collapsed: model.collapsed,
+                                                                  start: f.xs(e.startFrame), end: f.xs(e.endFrame), width: f.width) : nil
+            #else
+            let splitHandles: (start: CGFloat, end: CGFloat)? = nil
+            #endif
+            guard splitHandles != nil || f.visible(e.startFrame, e.endFrame) else { continue }
+            let x0 = f.xs(e.startFrame), x1 = max(x0 + 2, f.xs(e.endFrame))
             let rect: CGRect
             switch e.scope {
             case .track(let t): rect = CGRect(x: x0, y: rulerHeight + CGFloat(t) * laneHeight + 2, width: x1 - x0, height: laneHeight - 4)
@@ -560,7 +580,6 @@ struct TrackLanesView: View {
             }
             // A selected edit stays visible at half opacity while its type is filtered out.
             let color = EditPalette.color(e.kind).opacity(model.kindFilter.contains(e.kind) ? 1 : 0.5)
-            let selected = e.id == model.selectedEditID
             let shape = Path(roundedRect: rect, cornerRadius: 3)
             if e.isEnabled {
                 // No fill: the gray (mute) or gray with slashes (cut) is already behind this, so
@@ -571,7 +590,7 @@ struct TrackLanesView: View {
             }
             if selected {
                 let centered = if case .track = e.scope { false } else { true }
-                for hx in [rect.minX, rect.maxX] {
+                for hx in [splitHandles?.start ?? rect.minX, splitHandles?.end ?? rect.maxX] {
                     let handle = Self.edgeHandle(at: hx, in: rect, centered: centered)
                     ctx.fill(Path(roundedRect: handle, cornerRadius: 2), with: .color(color))
                 }
@@ -683,15 +702,16 @@ final class LaneInteractionController {
     /// the lanes (`chapterLine`), and a chapter's flag in the ruler (`flagLeading`, `flagTrailing`).
     /// A press that moves no more than `slop` is a click. With
     /// `nearestHandle`, a press within reach of both edges takes the nearer one. The start edge wins
-    /// ties and takes precedence when `nearestHandle` is off.
+    /// ties except on split cut handles, and takes precedence when `nearestHandle` is off.
     struct Reach {
         var handle, chapterLine, flagLeading, flagTrailing, slop: CGFloat
         var nearestHandle = false
         /// Measures `flagTrailing` from the right edge of the flag as drawn instead of from the chapter's line.
         var flagAsDrawn = false
+        var isDirectTouch = false
         static let mouse = Reach(handle: 6, chapterLine: 3, flagLeading: 4, flagTrailing: 120, slop: 3)
-        static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 6, flagTrailing: 6, slop: 10, nearestHandle: true, flagAsDrawn: true)
-        static let pencil = Reach(handle: 8, chapterLine: 6, flagLeading: 6, flagTrailing: 6, slop: 4, nearestHandle: true, flagAsDrawn: true)
+        static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 6, flagTrailing: 6, slop: 10, nearestHandle: true, flagAsDrawn: true, isDirectTouch: true)
+        static let pencil = Reach(handle: 8, chapterLine: 6, flagLeading: 6, flagTrailing: 6, slop: 4, nearestHandle: true, flagAsDrawn: true, isDirectTouch: true)
     }
     let model: MultitrackEditorModel
     var geometry: Geometry
@@ -710,7 +730,7 @@ final class LaneInteractionController {
     private enum Drag {
         case none
         case select(start: Double, track: Int?)
-        case handle(id: UUID, isStart: Bool)
+        case handle(id: UUID, isStart: Bool, originalEdge: Double?)
         case silence(isStart: Bool)
         case audible(isStart: Bool)
         case clip(id: UUID, grab: Int64)
@@ -816,12 +836,27 @@ final class LaneInteractionController {
         return pressTarget(at: p)
     }
 
+    private func editHandlePositions(_ edit: ReviewEdit) -> (start: CGFloat, end: CGFloat, split: Bool) {
+        let start = xFor(model.displayTime(model.seconds(edit.startFrame)))
+        let end = xFor(model.displayTime(model.seconds(edit.endFrame)))
+        if reach.isDirectTouch,
+           let handles = TrackLanesView.collapsedCutHandles(edit, collapsed: model.collapsed,
+                                                           start: start, end: end, width: geometry.width) {
+            return (handles.start, handles.end, true)
+        }
+        return (start, end, false)
+    }
+
     /// Includes chapters and clips that can still be selected while editing is locked.
     private func pressTarget(at p: CGPoint) -> Grab? {
         if !model.isBusy, let e = model.selectedEdit, edit(e, coversLaneAt: p.y) {
-            let edges = [(true, e.startFrame), (false, e.endFrame)]
-                .map { (isStart: $0.0, distance: abs(xFor(model.displayTime(model.seconds($0.1))) - p.x)) }
+            let handles = editHandlePositions(e)
+            let edges = [(true, handles.start), (false, handles.end)]
+                .map { (isStart: $0.0, distance: abs($0.1 - p.x)) }
                 .filter { $0.distance <= reach.handle }
+            if handles.split, !edges.isEmpty {
+                return .handle(id: e.id, isStart: p.x < (handles.start + handles.end) / 2)
+            }
             if let h = reach.nearestHandle ? edges.min(by: { $0.distance < $1.distance }) : edges.first {
                 return .handle(id: e.id, isStart: h.isStart)
             }
@@ -873,8 +908,9 @@ final class LaneInteractionController {
         selectionStaysInAudio = false
         switch pressTarget(at: p) {
         case .handle(let id, let isStart)?:
-            guard model.beginDrag() else { return }
-            drag = .handle(id: id, isStart: isStart)
+            guard let edit = model.selectedEdit, model.beginDrag() else { return }
+            let originalEdge = editHandlePositions(edit).split ? model.seconds(isStart ? edit.startFrame : edit.endFrame) : nil
+            drag = .handle(id: id, isStart: isStart, originalEdge: originalEdge)
         case .audibleMove(let sel)?:
             let range = MultitrackEditorModel.RangeSelection(track: sel.track, start: model.seconds(sel.startFrame),
                                                              end: model.seconds(sel.endFrame))
@@ -919,8 +955,10 @@ final class LaneInteractionController {
     @discardableResult
     func move(to p: CGPoint) -> Bool {
         switch drag {
-        case .handle(let id, let isStart):
-            let st = model.sourceTime(time(p.x))
+        case .handle(let id, let isStart, let originalEdge):
+            // The join moves with the cut, so a split handle follows travel from touchdown in source time.
+            let st = originalEdge.map { $0 + Double((p.x - downPoint.x) / max(1, geometry.width)) * model.viewDuration }
+                ?? model.sourceTime(time(p.x))
             model.setBounds(id, start: isStart ? st : nil, end: isStart ? nil : st, commit: false)
         case .silence(let isStart):
             let st = model.sourceTime(time(p.x))
@@ -949,8 +987,8 @@ final class LaneInteractionController {
     /// The press ended at `p` with a click or tap count of `count`.
     func end(at p: CGPoint, count: Int) {
         switch drag {
-        case .handle(let id, _):
-            model.endDrag(id)
+        case .handle(let id, _, _):
+            model.endDrag(id, enableOnMove: !reach.isDirectTouch)
         case .silence:
             model.endSilenceDrag()
         case .audible:

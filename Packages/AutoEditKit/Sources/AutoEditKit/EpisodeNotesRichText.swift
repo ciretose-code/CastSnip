@@ -168,8 +168,12 @@ extension EpisodeNotes {
             }
         case .pdf:
             guard let pdf = PDFDocument(data: data), !pdf.isLocked else { throw LoadError.unreadable(file) }
-            let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n\n")
             format = .text
+            if let rich = NotesRichText.pdfBlocks(from: pdf),
+               let notes = try? makeNotes(rich, data: data, format: format, file: file, now: now) {
+                return notes
+            }
+            let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n\n")
             blocks = NotesMarkdown.blocks(from: text)
         case .rtf:
             format = .rtf
@@ -307,6 +311,40 @@ public enum NotesRichText {
         #else
         return 0
         #endif
+    }
+
+    /// PDF text with annotation links applied to the text selected by each link's rectangle.
+    /// Measure heading sizes across the whole document, including pages without headings.
+    fileprivate static func pdfBlocks(from pdf: PDFDocument) -> [NotesBlock]? {
+        let document = NSMutableAttributedString(string: "")
+        var hasLinks = false
+        for index in 0..<pdf.pageCount {
+            guard let page = pdf.page(at: index) else { continue }
+            let text = NSMutableAttributedString(attributedString: page.attributedString
+                                                 ?? NSAttributedString(string: page.string ?? ""))
+            for annotation in page.annotations {
+                guard let url = annotation.url, NotesLinks.normalized(url.absoluteString) != nil,
+                      let selection = page.selection(for: annotation.bounds) else { continue }
+                for index in 0..<selection.numberOfTextRanges(on: page) {
+                    let range = selection.range(at: index, on: page)
+                    guard range.location <= text.length, range.length <= text.length - range.location,
+                          range.length > 0 else { continue }
+                    text.addAttribute(.link, value: url, range: range)
+                }
+            }
+            text.enumerateAttribute(.link, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+                if value != nil { hasLinks = true; stop.pointee = true }
+            }
+            if document.length > 0 { document.append(NSAttributedString(string: "\n\n")) }
+            document.append(text)
+        }
+        let blocks = blocks(from: document)
+        // Uniform unlinked text retains the plain-text parser's Markdown and list handling.
+        guard hasLinks || blocks.contains(where: { block in
+            if case .heading = block.kind { return true }
+            return block.bold
+        }) else { return nil }
+        return blocks
     }
 
     /// Paragraphs of an attributed string as blocks.

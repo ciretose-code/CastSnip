@@ -1,7 +1,13 @@
 import AutoEditKit
 import Foundation
 import SwiftUI
+import Synchronization
 import Testing
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 @testable import CastSnip
 
 /// Hidden mixes and the multitrack editor's export actions on iPad.
@@ -30,7 +36,7 @@ struct PadMultitrackExportTests {
             for dir in [mixes, imported, folder] {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             }
-            drafts = EditDrafts(folder: folder, importedDirectory: imported)
+            drafts = EditDrafts(folder: folder, importedDirectory: imported, defaults: defaults)
         }
 
         func cleanUp() {
@@ -67,6 +73,551 @@ struct PadMultitrackExportTests {
             }
         }
         return files
+    }
+
+    private func savedEdit(updated: TimeInterval, changed: TimeInterval?) throws -> MultitrackEditorModel.SavedEdit {
+        let sources = try ["a", "b"].map { track in
+            try JSONDecoder().decode(SourceInfo.self, from: Data(
+                #"{"path":"/x/\#(track).wav","sha256":"\#(track)","sampleRate":48000,"frames":48000}"#.utf8))
+        }
+        var log = ReviewLog(plan: EditPlan(sources: sources, settings: AutoEditSettings(), totalFrames: 48000),
+                            app: "CastSnip", exported: false, now: Date(timeIntervalSince1970: updated))
+        log.changed = changed.map { Date(timeIntervalSince1970: $0) }
+        return MultitrackEditorModel.SavedEdit(url: URL(fileURLWithPath: "/x/\(review)"), log: log)
+    }
+
+    @discardableResult
+    private func keepDraft(for mix: URL, at seconds: TimeInterval, in f: Fixture) throws -> URL {
+        let folder = f.drafts.draftFolder(for: mix)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let json = folder.appendingPathComponent(EditDrafts.draftFileName)
+        let draft = EditDraft(podcast: Podcast(), file: try f.drafts.identity(of: mix))
+        try JSONEncoder().encode(draft).write(to: json)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: seconds)], ofItemAtPath: json.path)
+        return json
+    }
+
+    @Test func metadataNewerThanTheLastEditChange() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 3000, changed: 1000)
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000, in: f)
+        try #require(f.drafts.keptDate(for: mix) == Date(timeIntervalSince1970: 2000))
+        let target = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        #expect(target.opensMetadata)
+        #expect(target.mix == mix)
+    }
+
+    @Test(arguments: [3000.0, 2000.0])
+    func multitrackChangedAtOrAfterTheDraft(changed: TimeInterval) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 3000, changed: changed)
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000, in: f)
+        try #require(f.drafts.keptDate(for: mix) == Date(timeIntervalSince1970: 2000))
+        let target = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        #expect(!target.opensMetadata)
+        #expect(target.mix == mix)
+    }
+
+    @Test func olderReviewUsesItsUpdatedDate() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000, in: f)
+        var saved = try savedEdit(updated: 1000, changed: nil)
+        try #require(saved.log.changed == nil)
+        let first = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        #expect(first == .init(mix: mix, opensMetadata: true, hasKeptDraft: true))
+        saved.log.updated = Date(timeIntervalSince1970: 3000)
+        let second = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        #expect(second == .init(mix: mix, hasKeptDraft: true))
+    }
+
+    @Test func onlyTheLatestMixIsConsideredForContinue() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        let older = try f.completed(review, at: 1200)
+        try keepDraft(for: older, at: 1300, in: f)
+        try #require(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: older, opensMetadata: true, hasKeptDraft: true))
+        let newer = try f.completed(review, at: 1500)
+        try #require(HiddenMix.latest(forReview: review, in: f.mixes) == newer)
+        try #require(HiddenMix.isComplete(newer, review: review, in: f.mixes))
+        try #require(f.drafts.stored(for: newer) == .none)
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: newer))
+    }
+
+    @Test func continueWithoutADraftOffersMetadataManually() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        let mix = try f.completed(review, at: 1500)
+        try #require(HiddenMix.isComplete(mix, review: review, in: f.mixes))
+        try #require(f.drafts.stored(for: mix) == .none)
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: mix))
+    }
+
+    @Test(arguments: ["text only", "legacy folder", "newer text", "superseded text", "ambiguous"])
+    func continueUsesTheSameDraftAsOpeningTheMix(format: String) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let drafts = EditDrafts(folder: f.drafts.folder, importedDirectory: f.imported,
+                                paths: ContainerPaths(home: f.root.resolvingSymlinksInPath().path))
+        let saved = try savedEdit(updated: 1500, changed: 1500)
+        let mix = try f.completed(review, at: 1000)
+        var draft = EditDraft(podcast: Podcast(), file: try drafts.identity(of: mix))
+        try #require(draft.file.path.hasPrefix("container:/"))
+        let text = drafts.draftURL(for: mix)
+        let folder = drafts.draftFolder(for: mix)
+        let winnerDate: TimeInterval
+        let winnerTitle: String
+        if format == "legacy folder" {
+            draft.file.path = "/private/var/mobile/Containers/Data/Application/\(UUID().uuidString)/" +
+                String(draft.file.path.dropFirst("container:/".count))
+            let legacy = drafts.folder.appendingPathComponent(EditDrafts.digest(of: Data(draft.file.path.utf8)) + ".draft")
+            try #require(legacy != folder)
+            try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+            let json = legacy.appendingPathComponent(EditDrafts.draftFileName)
+            draft.title = "Legacy"
+            try JSONEncoder().encode(draft).write(to: json)
+            let date = Date(timeIntervalSince1970: 2000)
+            try fm.setAttributes([.modificationDate: date], ofItemAtPath: json.path)
+            try #require(try fm.attributesOfItem(atPath: json.path)[.modificationDate] as? Date == date)
+            try #require(!exists(folder) && !exists(text))
+            winnerDate = 2000
+            winnerTitle = "Legacy"
+        } else {
+            draft.title = "Text"
+            let bytes = try JSONEncoder().encode(draft)
+            try bytes.write(to: text)
+            let textDate = Date(timeIntervalSince1970: 2000)
+            try fm.setAttributes([.modificationDate: textDate], ofItemAtPath: text.path)
+            try #require(try fm.attributesOfItem(atPath: text.path)[.modificationDate] as? Date == textDate)
+            if format != "text only" {
+                draft.title = "Folder"
+                let destination: URL
+                if format == "superseded text" {
+                    draft.supersededTextDigest = EditDrafts.digest(of: bytes)
+                    draft.file.path = "/private/var/mobile/Containers/Data/Application/\(UUID().uuidString)/" +
+                        String(draft.file.path.dropFirst("container:/".count))
+                    destination = drafts.folder.appendingPathComponent(EditDrafts.digest(of: Data(draft.file.path.utf8)) + ".draft")
+                    try #require(destination != folder)
+                } else {
+                    destination = folder
+                }
+                try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                let json = destination.appendingPathComponent(EditDrafts.draftFileName)
+                try JSONEncoder().encode(draft).write(to: json)
+                let date = Date(timeIntervalSince1970: format == "ambiguous" ? 2000 : 1000)
+                try fm.setAttributes([.modificationDate: date], ofItemAtPath: json.path)
+                try #require(try fm.attributesOfItem(atPath: json.path)[.modificationDate] as? Date == date)
+            } else {
+                try #require(!exists(folder))
+            }
+            winnerDate = format == "superseded text" ? 1000 : 2000
+            winnerTitle = format == "superseded text" ? "Folder" : "Text"
+        }
+        try #require(HiddenMix.isComplete(mix, review: review, in: f.mixes))
+        let before = try snapshot(f.root)
+        try #require(before.keys.contains { $0.hasPrefix("Drafts/") })
+        let target = PadNavigation.continueTarget(for: saved, drafts: drafts, mixes: f.mixes)
+        #expect(try snapshot(f.root) == before)
+        if format == "ambiguous" {
+            #expect(target == .init())
+            guard case .unreadable = drafts.stored(for: mix) else {
+                Issue.record("Expected an ambiguous draft")
+                return
+            }
+        } else {
+            #expect(target == .init(mix: mix, opensMetadata: winnerDate > 1500, hasKeptDraft: true))
+            #expect(drafts.keptDate(for: mix) == Date(timeIntervalSince1970: winnerDate))
+            guard case .draft(let restored) = drafts.stored(for: mix) else {
+                Issue.record("Expected a readable draft")
+                return
+            }
+            #expect(restored.title == winnerTitle)
+            #expect(drafts.keptDate(for: mix) == Date(timeIntervalSince1970: winnerDate))
+        }
+    }
+
+    @Test func fractionalReviewChangeDateWinsAfterReload() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        var saved = try savedEdit(updated: 2000.8, changed: 2000.8)
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000.2, in: f)
+        let kept = try #require(f.drafts.keptDate(for: mix))
+        let changed = try #require(saved.log.changed)
+        try #require(kept > Date(timeIntervalSince1970: 2000) && kept < changed)
+        saved.url = f.root.appendingPathComponent(review)
+        try saved.log.write(to: saved.url)
+        saved.log = try ReviewLog.read(saved.url)
+        #expect(saved.log.changed == changed)
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: mix, hasKeptDraft: true))
+    }
+
+    @Test func continueWithoutAMixOpensMultitrack() throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        try fm.removeItem(at: f.mixes)
+        try #require(!exists(f.mixes))
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init())
+    }
+
+    @Test(arguments: ["missing audio", "missing sidecar", "invalid audio"])
+    func continueWithABrokenMixOpensMultitrack(damage: String) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000, in: f)
+        try #require(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: mix, opensMetadata: true, hasKeptDraft: true))
+        switch damage {
+        case "missing audio": try fm.removeItem(at: mix)
+        case "missing sidecar": try fm.removeItem(at: ChapterSidecar.url(forMix: mix))
+        default: try Data("broken audio".utf8).write(to: mix)
+        }
+        try #require(!HiddenMix.isComplete(mix, review: review, in: f.mixes))
+        let before = try snapshot(f.root)
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init())
+        #expect(try snapshot(f.root) == before)
+    }
+
+    @Test(arguments: ["invalid JSON", "missing picture", "damaged picture"])
+    func continueWithAnUnreadableDraftOpensMultitrack(damage: String) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        let mix = try f.completed(review, at: 1500)
+        let json = try keepDraft(for: mix, at: 2000, in: f)
+        var draft = try JSONDecoder().decode(EditDraft.self, from: Data(contentsOf: json))
+        let picture = try #require(f.drafts.encodePicture(TestImage.solid(.red, side: 2)))
+        let digest = EditDrafts.digest(of: picture)
+        draft.cover = digest
+        let cover = json.deletingLastPathComponent().appendingPathComponent(digest + ".png")
+        try picture.write(to: cover)
+        try JSONEncoder().encode(draft).write(to: json)
+        try #require(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init(mix: mix, opensMetadata: true, hasKeptDraft: true))
+        switch damage {
+        case "invalid JSON": try Data("invalid JSON".utf8).write(to: json)
+        case "missing picture": try fm.removeItem(at: cover)
+        default:
+            let replacement = try #require(f.drafts.encodePicture(TestImage.solid(.blue, side: 2)))
+            try #require(EditDrafts.digest(of: replacement) != digest)
+            try replacement.write(to: cover)
+        }
+        let before = try snapshot(f.root)
+        #expect(PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes) == .init())
+        #expect(try snapshot(f.root) == before)
+    }
+
+    @Test func continueRowTextNamesTheDestination() throws {
+        let saved = try savedEdit(updated: 1000, changed: 1000)
+        let metadata = PadNavigation.ContinueTarget(opensMetadata: true, hasKeptDraft: true)
+        let multitrack = PadNavigation.ContinueTarget()
+        #expect(metadata.detail(saved.summary) == "Metadata · \(saved.summary)")
+        #expect(multitrack.detail(saved.summary) == "Multitrack edit · \(saved.summary)")
+    }
+
+    @Test(arguments: [1000.0, 2000.0, 3000.0])
+    func aDraftResolvedAfterTheRowWasDrawnOpensMultitrack(changed: TimeInterval) throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let saved = try savedEdit(updated: changed, changed: changed)
+        let mix = try f.completed(review, at: 1500)
+        try keepDraft(for: mix, at: 2000, in: f)
+        try #require(f.drafts.keptDate(for: mix) == Date(timeIntervalSince1970: 2000))
+        let shown = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        try #require(shown.mix == mix && shown.opensMetadata == (changed < 2000))
+        func tapped(_ shown: PadNavigation.ContinueTarget, menu: Bool) -> URL? {
+            PadNavigation.continueMix(for: saved, shown: shown, fromMenu: menu, drafts: f.drafts, mixes: f.mixes)
+        }
+        try #require(tapped(shown, menu: true) == mix)
+        #expect(tapped(shown, menu: false) == (changed < 2000 ? mix : nil))
+
+        try fm.removeItem(at: f.drafts.draftFolder(for: mix))
+        try #require(f.drafts.keptDate(for: mix) == nil)
+        #expect(tapped(shown, menu: false) == nil && tapped(shown, menu: true) == nil)
+
+        // Drawn again, the menu can still open the mix.
+        let redrawn = PadNavigation.continueTarget(for: saved, drafts: f.drafts, mixes: f.mixes)
+        #expect(redrawn == .init(mix: mix))
+        #expect(tapped(redrawn, menu: false) == nil && tapped(redrawn, menu: true) == mix)
+        try fm.removeItem(at: mix)
+        #expect(tapped(redrawn, menu: true) == nil)
+    }
+
+    /// Opens `mix`, edits it and keeps its draft with the given write date.
+    private func keepDraft(for mix: URL, in f: Fixture, at seconds: TimeInterval, title: String) async throws {
+        let file = AudioFile()
+        await file.loadPodcast(from: mix, defaults: f.defaults)
+        try #require(file.podcast.file != nil && file.podcast.url == mix)
+        try #require(f.drafts.didLoad(file, from: mix) == .none)
+        file.podcast.title = title
+        file.podcast.logo = TestImage.solid(.red, side: 2)
+        file.podcast.chapters = [Chapter(title: "Typed", startTime: 0)]
+        file.markAsModified()
+        try #require(f.drafts.keep(file, window: mix) == .written)
+        let json = f.drafts.draftFolder(for: mix).appendingPathComponent(EditDrafts.draftFileName)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: seconds)], ofItemAtPath: json.path)
+    }
+
+    @Test func theLastKeptDraftOfTheSameEditIsCarriedOver() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let first = try f.completed(review, at: 100)
+        let second = try f.completed(review, at: 200)
+        let latest = try f.completed(review, at: 300)   // the latest earlier mix has no draft
+        let foreign = try f.completed(other, at: 400)
+        let mark = UUID()
+        try ChapterSidecar(cues: [ChapterCue(frame: 0, title: "First mix", markID: mark)], sampleRate: 8000)
+            .write(to: ChapterSidecar.url(forMix: first))
+        // Replacing the sidecar changes the run's date.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                             ofItemAtPath: first.deletingLastPathComponent().path)
+        try await keepDraft(for: second, in: f, at: 500, title: "Older draft")
+        try await keepDraft(for: first, in: f, at: 600, title: "Last draft")
+        try await keepDraft(for: foreign, in: f, at: 700, title: "Another edit")
+        // The folder dates disagree with the dates of the JSON files inside them.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                             ofItemAtPath: f.drafts.draftFolder(for: first).path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 200)],
+                             ofItemAtPath: f.drafts.draftFolder(for: second).path)
+        try #require(HiddenMix.latest(forReview: review, in: f.mixes)?.path == latest.path)
+        try #require(f.drafts.stored(for: latest) == .none)
+        // A changed audio timestamp does not prevent taking metadata from the draft.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 750)], ofItemAtPath: first.path)
+        guard case .draft(let kept) = f.drafts.stored(for: first) else {
+            Issue.record("Expected the first mix's draft to be readable")
+            return
+        }
+        let changedIdentity = try f.drafts.identity(of: first)
+        try #require(kept.file != changedIdentity)
+        let mix = try f.completed(review, at: 800)
+        try #require(Set([first, second, foreign, mix].map { $0.lastPathComponent }).count == 1)
+        try #require(f.drafts.stored(for: mix) == .none)
+
+        let snapshot = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        let carried = try #require(snapshot)
+        #expect(carried.title == "Last draft")
+        #expect(carried.logo != nil)
+        #expect(carried.chapters.first?.title == "Typed")
+        #expect(carried.chapters.first?.markID == mark)
+        #expect(carried.chapters.first?.editorEntry?.title == "First mix")
+    }
+
+    @Test func aDraftOfAnotherEditIsNotCarriedOver() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let earlier = try f.completed(review, at: 100)
+        let foreign = try f.completed(other, at: 200)
+        try await keepDraft(for: foreign, in: f, at: 300, title: "Another edit")
+        let mix = try f.completed(review, at: 400)
+        try #require(f.drafts.stored(for: earlier) == .none)
+        try #require(foreign.lastPathComponent == mix.lastPathComponent)
+        let carried = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        #expect(carried == nil)
+
+        let foreignMix = try f.completed(other, at: 500)
+        let foreignCarried = try await RemixCarryOver.keptDraftSnapshot(for: foreignMix, review: other, drafts: f.drafts, defaults: f.defaults)
+        #expect(foreignCarried?.title == "Another edit")
+    }
+
+    @Test(arguments: [false, true])
+    func anUnreadableDraftIsReportedAndLeftAlone(picture: Bool) async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let older = try f.completed(review, at: 100), newer = try f.completed(review, at: 200)
+        try await keepDraft(for: older, in: f, at: 300, title: "Older draft")
+        try await keepDraft(for: newer, in: f, at: 400, title: "Damaged draft")
+        let folder = f.drafts.draftFolder(for: newer)
+        let name = picture ? try #require(fm.contentsOfDirectory(atPath: folder.path).first { $0.hasSuffix(".png") })
+            : EditDrafts.draftFileName
+        try Data("damaged".utf8).write(to: folder.appendingPathComponent(name))
+        if !picture {
+            // Rewriting the file changed its date. Keep it the newest draft.
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 400)],
+                                 ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        guard case .draft = f.drafts.stored(for: older), case .unreadable = f.drafts.stored(for: newer) else {
+            Issue.record("Expected a readable older draft and an unreadable newer draft")
+            return
+        }
+        let mix = try f.completed(review, at: 500)
+        let before = try snapshot(f.root)
+        await #expect(throws: EditDrafts.UnreadableDraft.self) {
+            _ = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        }
+        #expect(RemixCarryOver.take(for: mix) == nil)
+        #expect(try snapshot(f.root) == before)
+    }
+
+    @Test func aKeptDraftUsesTheChaptersReturnedToTheEdit() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let mix = try f.completed(review, at: 100)
+        let mark = UUID()
+        let sidecarURL = ChapterSidecar.url(forMix: mix)
+        try ChapterSidecar(cues: [ChapterCue(frame: 0, title: "Start", markID: mark)], sampleRate: 8000)
+            .write(to: sidecarURL)
+        let file = AudioFile()
+        await file.loadPodcast(from: mix, defaults: f.defaults)
+        try #require(file.podcast.file != nil && file.podcast.url == mix)
+        try #require(f.drafts.didLoad(file, from: mix) == .none)
+        let chapter = Chapter(title: "Returned", startTime: 0)
+        chapter.sourceIdentity = .marker(startTime: 0, occurrence: 0)
+        file.podcast.chapters = [chapter]
+        file.markAsModified()
+
+        let sidecar = try ChapterSidecar.read(sidecarURL)
+        var baseline = MetadataChapterBaseline(sidecar: sidecar, mp3: false)
+        try #require(baseline.rows.count == 1)
+        baseline.returned = true
+        baseline.rows[0].title = "Returned"
+        baseline.documentID = file.chapterDocumentID
+        baseline.documentRevision = file.chapterDocumentRevision
+        MixOrigin.store(baseline, for: mix, defaults: f.defaults)
+        try #require(MixOrigin.baseline(for: mix, sidecar: sidecar, defaults: f.defaults)?.returned == true)
+        try #require(f.drafts.keep(file, window: mix) == .written)
+        let withoutReturn = MixMetadataSnapshot(podcast: file.podcast, previousSidecar: sidecar)
+        try #require(withoutReturn.chapters.first?.reconciled == false)
+
+        let newMix = try f.completed(review, at: 200)
+        let snapshot = try await RemixCarryOver.keptDraftSnapshot(for: newMix, review: review, drafts: f.drafts, defaults: f.defaults)
+        let carried = try #require(snapshot)
+        #expect(carried.chapters.first?.reconciled == true)
+        #expect(carried.chapters.first?.markID == mark)
+    }
+
+    @Test(arguments: [false, true])
+    func aDraftUnderAnOldContainerPathIsCarriedOver(competingDraft: Bool) async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let containers = f.root.resolvingSymlinksInPath().appendingPathComponent("Containers/Data/Application")
+        let formerHome = containers.appendingPathComponent(UUID().uuidString)
+        let currentHome = containers.appendingPathComponent(UUID().uuidString)
+        let old = EditDrafts(folder: f.drafts.folder, importedDirectory: f.imported, paths: ContainerPaths(home: nil))
+        let beforeMove = try f.completed(review, at: 100, in: formerHome.appendingPathComponent("Mixes"))
+        let podcast = Podcast()
+        podcast.title = "Legacy draft"
+        let draft = EditDraft(podcast: podcast, file: try old.identity(of: beforeMove))
+        let legacy = old.draftURL(for: beforeMove)
+        let bytes = try JSONEncoder().encode(draft)
+        try bytes.write(to: legacy)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 400)], ofItemAtPath: legacy.path)
+        try fm.moveItem(at: formerHome, to: currentHome)
+        let paths = ContainerPaths(home: currentHome.path)
+        let earlier = URL(fileURLWithPath: paths.resolve(draft.file.path))
+        let current = EditDrafts(folder: f.drafts.folder, importedDirectory: f.imported, paths: paths)
+        try #require(!exists(beforeMove) && exists(earlier))
+        try #require(paths.stored(draft.file.path) == current.key(for: earlier))
+        try #require(legacy != current.draftURL(for: earlier))
+        try #require(exists(legacy) && !exists(current.draftURL(for: earlier)))
+        if competingDraft {
+            podcast.title = "Older current draft"
+            let competing = EditDraft(podcast: podcast, file: try current.identity(of: earlier))
+            let text = current.draftURL(for: earlier)
+            try JSONEncoder().encode(competing).write(to: text)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 300)], ofItemAtPath: text.path)
+        }
+        // Another earlier mix makes legacy discovery span more than one relative key.
+        let mixes = currentHome.appendingPathComponent("Mixes")
+        let otherMix = try f.completed(review, at: 200, in: mixes)
+        try #require(current.key(for: otherMix).hasPrefix("container:/"))
+        let mix = try f.completed(review, at: 500, in: mixes)
+        try #require(try Set(HiddenMix.others(than: mix, review: review)) == Set([earlier, otherMix]))
+        let before = try snapshot(f.drafts.folder)
+        let threads = Mutex([Bool]())
+        let checkExists = current.draftExists
+        current.draftExists = { item in
+            threads.withLock { $0.append(Thread.isMainThread) }
+            return try checkExists(item)
+        }
+        try #require(Thread.isMainThread)
+        let carried = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: current, defaults: f.defaults)
+        #expect(carried?.title == "Legacy draft")
+        #expect(try Data(contentsOf: legacy) == bytes)
+        #expect(try snapshot(f.drafts.folder) == before)
+        let reads = threads.withLock { $0 }
+        try #require(!reads.isEmpty)
+        #expect(reads.allSatisfy { !$0 })
+    }
+
+    @Test(arguments: [false, true])
+    func onlyEligibleDraftDatesDetermineWhichMixWins(superseded: Bool) async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let first = try f.completed(review, at: 10)
+        let second = try f.completed(review, at: 20)
+        try await keepDraft(for: first, in: f, at: 100, title: "Older checkpoint")
+        try await keepDraft(for: second, in: f, at: 200, title: "Newer checkpoint")
+        let json = f.drafts.draftFolder(for: first).appendingPathComponent(EditDrafts.draftFileName)
+        var checkpoint = try JSONDecoder().decode(EditDraft.self, from: Data(contentsOf: json))
+        let podcast = Podcast()
+        podcast.title = "Future-dated text"
+        let text = f.drafts.draftURL(for: first)
+        let bytes = try JSONEncoder().encode(EditDraft(podcast: podcast, file: checkpoint.file))
+        try bytes.write(to: text)
+        checkpoint.supersededTextDigest = superseded ? EditDrafts.digest(of: bytes) : nil
+        try JSONEncoder().encode(checkpoint).write(to: json)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: json.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 300)], ofItemAtPath: text.path)
+        let readCheckpoint = try JSONDecoder().decode(EditDraft.self, from: Data(contentsOf: json))
+        try #require((readCheckpoint.supersededTextDigest == EditDrafts.digest(of: bytes)) == superseded)
+        let secondJSON = f.drafts.draftFolder(for: second).appendingPathComponent(EditDrafts.draftFileName)
+        let dates = try [json, secondJSON, text].map { file in
+            try #require(fm.attributesOfItem(atPath: file.path)[.modificationDate] as? Date)
+        }
+        try #require(dates == [100.0, 200.0, 300.0].map { Date(timeIntervalSince1970: $0) })
+        let mix = try f.completed(review, at: 40)
+        let before = try snapshot(f.drafts.folder)
+        let carried = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        #expect(carried?.title == (superseded ? "Newer checkpoint" : "Future-dated text"))
+        #expect(try snapshot(f.drafts.folder) == before)
+    }
+
+    @Test func aMissingSidecarOnTheNewestDraftedMixBlocksCarryOver() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let older = try f.completed(review, at: 100), newer = try f.completed(review, at: 200)
+        try await keepDraft(for: older, in: f, at: 300, title: "Older draft")
+        try await keepDraft(for: newer, in: f, at: 400, title: "Newer draft")
+        let mix = try f.completed(review, at: 500)
+        let intact = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        try #require(intact?.title == "Newer draft")
+
+        try fm.removeItem(at: ChapterSidecar.url(forMix: newer))
+        #expect(try Set(HiddenMix.others(than: mix, review: review)) == Set([older, newer]))
+        let before = try snapshot(f.root)
+        await #expect(throws: (any Error).self) {
+            _ = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        }
+        #expect(try snapshot(f.root) == before)
+    }
+
+    @Test func aDamagedEarlierSidecarBlocksCarryOver() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let earlier = try f.completed(review, at: 100)
+        let mark = UUID()
+        let sidecar = ChapterSidecar.url(forMix: earlier)
+        try ChapterSidecar(cues: [ChapterCue(frame: 0, title: "Original", markID: mark)], sampleRate: 8000).write(to: sidecar)
+        try await keepDraft(for: earlier, in: f, at: 200, title: "Kept metadata")
+        let mix = try f.completed(review, at: 300)
+        let intact = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        try #require(intact?.chapters.first?.markID == mark && intact?.chapters.first?.title == "Typed")
+        try Data("{".utf8).write(to: sidecar)
+        try #require(try HiddenMix.others(than: mix, review: review).contains(earlier))
+        #expect(throws: (any Error).self) { _ = try ChapterSidecar.read(sidecar) }
+        let before = try snapshot(f.root)
+        await #expect(throws: (any Error).self) {
+            _ = try await RemixCarryOver.keptDraftSnapshot(for: mix, review: review, drafts: f.drafts, defaults: f.defaults)
+        }
+        #expect(try snapshot(f.root) == before)
     }
 
     @Test func mixFileNameIsOneSafeComponent() {
@@ -437,6 +988,33 @@ struct PadMultitrackExportTests {
             #expect(f.defaults.dictionary(forKey: MixOrigin.key) == nil)
             #expect(try fm.contentsOfDirectory(atPath: f.mixes.path).isEmpty)
         }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func mixWithoutChaptersWaitsForOneAnswerThenOpensTheMix() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let model = try await loadedModel(f, frequency: 240)
+        model.deleteChapter(try #require(model.chapters.first?.id))
+        try #require(model.chapters.isEmpty)
+        let review = try #require(model.reviewFileName)
+        var requests: [DialogRequest] = []
+        var opened: [URL] = []
+        let view = editor(model) { url, _ in opened.append(url) }
+        view.padPerform(.mixAndOpen, root: f.mixes, defaults: f.defaults, ask: { requests.append($0) })
+        view.padPerform(.mixAndOpen, root: f.mixes, defaults: f.defaults, ask: { requests.append($0) })
+        try #require(requests.count == 1)
+        #expect(model.status == .ready)
+        #expect(opened.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: f.mixes.path).isEmpty)
+        #expect(requests[0].choices.map { $0.title } == ["Find Chapters", "Mix Without Chapters", "Cancel"])
+        requests[0].answer(1)
+        requests[0].answer(1)
+        try await waitReady(model)
+        try #require(opened.count == 1)
+        #expect(requests.count == 1)
+        #expect(HiddenMix.isComplete(opened[0], review: review, in: f.mixes))
+        #expect(try WAVCueChunks.read(opened[0]).isEmpty)
+        #expect(MixOrigin.review(for: opened[0], defaults: f.defaults) == review)
     }
 
     @Test(.timeLimit(.minutes(1))) func mixAndOpenHandsOffThePreviousSidecar() async throws {

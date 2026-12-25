@@ -2690,6 +2690,229 @@ struct LaneInteractionTests {
         #expect(model.plan?.chapters == plan.chapters)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func touchResizesAnOffCutUntilItIsExplicitlyApplied(withPencil: Bool, wasRejected: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        var cut = try proposed(model, .falseStart, .both, 4, 6)
+        if wasRejected { cut.decision = .rejected }
+        var plan = try #require(model.plan)
+        plan.edits = [cut]
+        model.editsChanged(plan, actionName: "Add Proposal")
+        model.selectedEditID = cut.id
+        try #require(model.selectedEdit == cut && !cut.isEnabled && !model.collapsed)
+
+        let touch = surface(model)
+        let begin = withPencil ? touch.pencilBegan(at:) : touch.touchBegan(at:)
+        let move = withPencil ? touch.pencilMoved(to:) : touch.touchMoved(to:)
+        let end = withPencil ? touch.pencilEnded(at:) : touch.touchEnded(at:)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        var beforeDrags: [ReviewEdit] = []
+        let drags: [(from: CGFloat, to: CGFloat, start: Double, end: Double)] = [(200, 150, 3, 6), (300, 350, 3, 7)]
+        for drag in drags {
+            beforeDrags.append(try #require(model.selectedEdit))
+            let landing = CGPoint(x: drag.from, y: 50), release = CGPoint(x: drag.to, y: 50)
+            begin(landing)
+            move(release)
+            undo.beginUndoGrouping()
+            end(release)
+            undo.endUndoGrouping()
+
+            let resized = try #require(model.selectedEdit)
+            #expect(resized.startFrame == model.frame(drag.start))
+            #expect(resized.endFrame == model.frame(drag.end))
+            #expect(!resized.isEnabled && resized.decision == cut.decision)
+            #expect(model.plan?.cuts.isEmpty == true)
+        }
+
+        let resized = try #require(model.selectedEdit)
+        undo.beginUndoGrouping()
+        model.judge(cut.id, isFiller: true)
+        undo.endUndoGrouping()
+        let applied = try #require(model.plan?.edits.first { $0.id == cut.id })
+        #expect(applied.isEnabled && applied.decision == .accepted)
+        #expect(model.plan?.cuts == [Cut(startFrame: model.frame(3), endFrame: model.frame(7))])
+
+        model.reviewsFolder = dir.appendingPathComponent("reviews", isDirectory: true)
+        model.savesReviews = true
+        model.saveReviewNow()
+        let reviewURL = try #require(model.reviewLogURL)
+        let log = try ReviewLog.read(reviewURL)
+        let record = try #require(log.records.first { $0.id == cut.id })
+        #expect(record.finalEnabled && record.finalStartFrame == model.frame(3) && record.finalEndFrame == model.frame(7))
+        model.savesReviews = false
+
+        undo.undo()
+        #expect(model.plan?.edits.first { $0.id == cut.id } == resized)
+        for before in beforeDrags.reversed() {
+            try #require(undo.canUndo)
+            undo.undo()
+            #expect(model.plan?.edits.first { $0.id == cut.id } == before)
+        }
+        #expect(!undo.canUndo)
+
+        model.selectedEditID = cut.id
+        let mouse = controller(model)
+        let landing = CGPoint(x: 300, y: 50), release = CGPoint(x: 350, y: 50)
+        try #require(model.selectedEdit == cut && mouse.grab(at: landing) == .handle(id: cut.id, isStart: false))
+        mouse.begin(at: landing, bothTracks: false)
+        mouse.move(to: release)
+        undo.beginUndoGrouping()
+        mouse.end(at: release, count: 1)
+        undo.endUndoGrouping()
+        let mouseResized = try #require(model.selectedEdit)
+        #expect(mouseResized.isEnabled && mouseResized.decision == .adjusted)
+        #expect(mouseResized.endFrame == model.frame(7))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func touchResizesBothEdgesOfACollapsedCutInBothDirections(withPencil: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 4, end: 6)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(model.collapsed && cut.isEnabled && cut.scope == .both && cut.decision != .adjusted)
+        try #require(model.displayTime(4) == model.displayTime(6) && model.sourceTime(4) == 6)
+
+        let reach: LaneInteractionController.Reach = withPencil ? .pencil : .touch
+        let lanes = controller(model, reach: reach)
+        let touch = surface(model)
+        let begin = withPencil ? touch.pencilBegan(at:) : touch.touchBegan(at:)
+        let move = withPencil ? touch.pencilMoved(to:) : touch.touchMoved(to:)
+        let end = withPencil ? touch.pencilEnded(at:) : touch.touchEnded(at:)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+
+        func expectHandles(startX: CGFloat, endX: CGFloat) {
+            #expect(lanes.grab(at: CGPoint(x: startX, y: 50)) == .handle(id: cut.id, isStart: true))
+            #expect(lanes.grab(at: CGPoint(x: endX, y: 50)) == .handle(id: cut.id, isStart: false))
+        }
+
+        expectHandles(startX: 199, endX: 201)
+        expectHandles(startX: 192 - reach.handle, endX: 208 + reach.handle)
+        #expect(lanes.grab(at: CGPoint(x: 192 - reach.handle - 1, y: 50)) == nil)
+        #expect(lanes.grab(at: CGPoint(x: 208 + reach.handle + 1, y: 50)) == nil)
+
+        var beforeDrags: [ReviewEdit] = []
+        let drags: [(isStart: Bool, moves: [(travel: CGFloat, edge: Double)])] = [
+            (false, [(25, 6.5), (50, 7), (50, 7)]),
+            (true, [(-50, 3)]),
+            (true, [(25, 3.5)]),
+            (false, [(-25, 6.5)])
+        ]
+        for drag in drags {
+            let before = try #require(model.selectedEdit)
+            beforeDrags.append(before)
+            let join = lanes.xFor(model.displayTime(model.seconds(before.startFrame)))
+            expectHandles(startX: join - 8, endX: join + 8)
+            let landing = CGPoint(x: join + (drag.isStart ? -8 : 8), y: 50)
+            begin(landing)
+            var release = landing
+            for step in drag.moves {
+                release.x = landing.x + step.travel
+                move(release)
+                let live = try #require(model.selectedEdit)
+                #expect(live.startFrame == (drag.isStart ? model.frame(step.edge) : before.startFrame))
+                #expect(live.endFrame == (drag.isStart ? before.endFrame : model.frame(step.edge)))
+            }
+            let live = try #require(model.selectedEdit)
+            undo.beginUndoGrouping()
+            end(release)
+            undo.endUndoGrouping()
+            let kept = try #require(model.selectedEdit)
+            #expect(kept.startFrame == live.startFrame && kept.endFrame == live.endFrame)
+            #expect(kept.isEnabled && kept.decision == .adjusted)
+        }
+        expectHandles(startX: 167, endX: 183)
+        #expect(model.plan?.cuts == [Cut(startFrame: model.frame(3.5), endFrame: model.frame(6.5))])
+        model.viewStart = 3.5
+        expectHandles(startX: 3, endX: 19)
+
+        for before in beforeDrags.reversed() {
+            try #require(undo.canUndo)
+            undo.undo()
+            #expect(model.selectedEdit == before)
+        }
+        #expect(!undo.canUndo)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func collapsedCutHandlesRemainReachableJustOutsideTheViewport(withPencil: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 9, end: 11)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(!model.isBusy && model.collapsed && cut.isEnabled && cut.scope == .both)
+        let joinTime = model.displayTime(model.seconds(cut.startFrame))
+        try #require(joinTime == model.displayTime(model.seconds(cut.endFrame)))
+
+        let lanes = controller(model, reach: withPencil ? .pencil : .touch)
+        lanes.geometry.width = 1024
+        model.viewDuration = 8   // 128 pt per second, so every test position is exact
+        let nearEdges: [(join: CGFloat, start: CGFloat, end: CGFloat)] = [
+            (-6, 3, 19), (-11, 3, 19), (1030, 1005, 1021), (1035, 1005, 1021)
+        ]
+        for edge in nearEdges {
+            model.viewStart = joinTime - Double(edge.join) / 128
+            try #require(lanes.xFor(joinTime) == edge.join)
+            #expect(lanes.grab(at: CGPoint(x: edge.start, y: 50)) == .handle(id: cut.id, isStart: true))
+            #expect(lanes.grab(at: CGPoint(x: edge.end, y: 50)) == .handle(id: cut.id, isStart: false))
+        }
+
+        let farEdges: [(join: CGFloat, innerHandle: CGFloat, viewportEdge: CGFloat, isStart: Bool)] = [
+            (-12, 19, 0, false), (1036, 1005, 1024, true)
+        ]
+        for edge in farEdges {
+            model.viewStart = joinTime - Double(edge.join) / 128
+            try #require(lanes.xFor(joinTime) == edge.join)
+            #expect(lanes.grab(at: CGPoint(x: edge.innerHandle, y: 50)) == nil)
+            #expect(lanes.grab(at: CGPoint(x: edge.viewportEdge, y: 50)) == .handle(id: cut.id, isStart: edge.isStart))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func collapsedCutHandleMidpointPicksTheEndHandle(withPencil: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: nil, start: 9, end: 11)
+        model.addManual(cut: true)
+        let cut = try #require(model.selectedEdit)
+        try #require(!model.isBusy && model.collapsed && cut.isEnabled && cut.scope == .both)
+        let joinTime = model.displayTime(model.seconds(cut.startFrame))
+        try #require(joinTime == model.displayTime(model.seconds(cut.endFrame)))
+
+        let lanes = controller(model, reach: withPencil ? .pencil : .touch)
+        lanes.geometry.width = 1024
+        model.viewDuration = 8
+        let positions: [(join: CGFloat, midpoint: CGFloat)] = [(6, 11), (1018, 1013), (512, 512)]
+        for position in positions {
+            model.viewStart = joinTime - Double(position.join) / 128
+            try #require(lanes.xFor(joinTime) == position.join)
+            try #require(lanes.grab(at: CGPoint(x: position.midpoint - 8, y: 50)) == .handle(id: cut.id, isStart: true))
+            try #require(lanes.grab(at: CGPoint(x: position.midpoint + 8, y: 50)) == .handle(id: cut.id, isStart: false))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint - 1, y: 50)) == .handle(id: cut.id, isStart: true))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint, y: 50)) == .handle(id: cut.id, isStart: false))
+            #expect(lanes.grab(at: CGPoint(x: position.midpoint + 1, y: 50)) == .handle(id: cut.id, isStart: false))
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func liftingAtTheLastMoveKeepsAResizedCollapsedCut() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2699,11 +2922,12 @@ struct LaneInteractionTests {
         model.rangeSelection = .init(track: nil, start: 4, end: 6)
         model.addManual(cut: true)
         let cut = try #require(model.selectedEdit)
-        try #require(model.collapsed)
+        try #require(model.collapsed && cut.isEnabled && model.displayTime(4) == model.displayTime(6))
 
         let touch = surface(model)
-        let last = CGPoint(x: 175, y: 50)   // 3.5 s, before the collapsed join
-        touch.touchBegan(at: CGPoint(x: 200, y: 50))
+        let start = CGPoint(x: 192, y: 50), last = CGPoint(x: 167, y: 50)   // half a second left of the start handle
+        try #require(touch.dragTarget(at: start) == .handle(id: cut.id, isStart: true))
+        touch.touchBegan(at: start)
         touch.touchMoved(to: last)
         let live = try #require(model.plan?.edits.first { $0.id == cut.id })
         #expect(live.startFrame == model.frame(3.5))
@@ -3163,19 +3387,19 @@ struct LaneInteractionTests {
         #expect(!model.isPlaying, "a two-finger tap pauses")
 
         struct Stopped: Error {}
-        model.run("Finding chapters…", actionName: "Find Chapters", chapterFind: true) { _, _ in throw Stopped() }
-        try #require(model.chapterFindRun != nil)
+        model.run("Auto editing…", actionName: "Auto Edit", autoEdit: .init(fillersSkipped: true)) { _, _ in throw Stopped() }
+        try #require(model.autoEditRun != nil)
         model.playbackDidStart(audition: nil)
         touch.twoFingerTapped()
         #expect(model.isPlaying, "the card blocks the tap just as it disables the Play button")
         model.stop()
 
         for _ in 0..<200 where model.isBusy { try await Task.sleep(nanoseconds: 50_000_000) }
-        try #require(model.chapterFindRun != nil, "the failed card is still up")
+        try #require(model.autoEditRun != nil, "the failed card is still up")
         model.playbackDidStart(audition: nil)
         touch.twoFingerTapped()
         #expect(model.isPlaying)
-        model.dismissChapterFindOverlay()
+        model.dismissAutoEditOverlay()
         touch.twoFingerTapped()
         #expect(!model.isPlaying, "the tap works again once the card is dismissed")
 

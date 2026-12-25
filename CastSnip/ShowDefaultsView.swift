@@ -6,11 +6,13 @@
 //
 
 import SwiftUI
+import Observation
 import UniformTypeIdentifiers
 
 struct ShowDefaultsView: View {
     @Bindable var store: ShowDefaultsStore
     @State private var isDropTarget = false
+    @State private var artwork = ArtworkActions()
     @State private var feedURLDraft = FeedURLDraft()
     @FocusState private var feedURLFocused: Bool
 
@@ -43,9 +45,22 @@ struct ShowDefaultsView: View {
                         .accessibilityLabel(store.artwork == nil ? "No show artwork" : "Show artwork")
                         VStack(alignment: .leading, spacing: 6) {
                             Button("Choose…") { choose() }
-                            Button("Clear") { store.clearArtwork() }.disabled(store.artwork == nil)
+                            #if os(iOS)
+                            Button("Paste Image") { artwork.paste(in: store) }
+                            #endif
+                            Button("Clear") {
+                                artwork.clear(in: store)
+                            }
+                            .disabled(store.artwork == nil)
                         }
+                        #if os(iOS)
+                        // Without a style of their own, buttons in one Form row can all fire from a single tap.
+                        .buttonStyle(.bordered)
+                        #endif
                     }
+                }
+                if let artworkMessage = artwork.message {
+                    Text(artworkMessage).foregroundStyle(.red).font(.caption)
                 }
             } footer: {
                 Text("Used as the cover image of this show's episodes that have none (drop an image or choose a file).")
@@ -103,16 +118,60 @@ struct ShowDefaultsView: View {
 
     private func choose() {
         #if os(iOS)
-        PlatformFilePicker.open(types: [.image]) { urls in
-            if let url = urls.first { try? store.setArtwork(from: url) }
-        }
+        FilePickerCenter.shared.present(artwork.artworkRequest(for: store))
         #else
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? store.setArtwork(from: url)
+        artwork.choose(in: store) {
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [.image]
+            panel.allowsMultipleSelection = false
+            return panel.runModal() == .OK ? panel.url : nil
+        }
         #endif
+    }
+
+    /// Runs artwork actions and keeps their message for this Settings view. The store tracks the latest
+    /// action, because a provider may finish loading after Settings was closed and opened again.
+    @MainActor
+    @Observable
+    final class ArtworkActions {
+        private(set) var message: String?
+
+        func begin(in store: ShowDefaultsStore) -> UUID {
+            store.artworkOperation = UUID()
+            message = nil
+            return store.artworkOperation
+        }
+
+        func complete(_ id: UUID, in store: ShowDefaultsStore, update: () -> String?) {
+            guard store.artworkOperation == id else { return }
+            message = update()
+        }
+
+        #if os(macOS)
+        /// Cancelling the open panel leaves an image that is still loading alone.
+        func choose(in store: ShowDefaultsStore, from pick: () -> URL?) {
+            guard let url = pick() else { return }
+            complete(begin(in: store), in: store) { store.useArtwork(from: url) }
+        }
+        #endif
+
+        func paste(in store: ShowDefaultsStore, from pasteboard: PlatformPasteboard = .general) {
+            complete(begin(in: store), in: store) { store.pasteArtwork(from: pasteboard) }
+        }
+
+        func clear(in store: ShowDefaultsStore) {
+            _ = begin(in: store)
+            store.clearArtwork()
+        }
+
+        func artworkRequest(for store: ShowDefaultsStore) -> FilePickerRequest {
+            let id = begin(in: store)
+            return FilePickerRequest(types: [.image], done: { urls in
+                self.complete(id, in: store) { store.useArtwork(from: urls.first) }
+            }, failed: {
+                self.complete(id, in: store) { ShowDefaultsStore.unusableArtworkMessage }
+            })
+        }
     }
 
     private func commitFeedURL() {
@@ -137,20 +196,22 @@ struct ShowDefaultsView: View {
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
+        let actions = artwork
+        let id = actions.begin(in: store)
         if provider.canLoadObject(ofClass: URL.self) {
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                guard let url else { return }
-                Task { @MainActor in try? store.setArtwork(from: url) }
+                Task { @MainActor in actions.complete(id, in: store) { store.useArtwork(from: url) } }
             }
             return true
         }
         if provider.canLoadObject(ofClass: PlatformImage.self) {
             _ = provider.loadObject(ofClass: PlatformImage.self) { image, _ in
-                guard let image = image as? PlatformImage else { return }
-                Task { @MainActor in try? store.setArtwork(image) }
+                let image = image as? PlatformImage
+                Task { @MainActor in actions.complete(id, in: store) { store.useArtwork(image: image) } }
             }
             return true
         }
+        actions.complete(id, in: store) { ShowDefaultsStore.unusableArtworkMessage }
         return false
     }
 }

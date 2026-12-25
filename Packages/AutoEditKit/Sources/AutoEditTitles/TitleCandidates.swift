@@ -95,7 +95,7 @@ public enum TitleCandidates {
     /// Longest silence allowed between two words of a candidate (seconds).
     public static let maxInnerGap = 0.8
 
-    static let stopwords: Set<String> = [
+    public static let stopwords: Set<String> = [
         "a", "an", "the", "and", "or", "but", "so", "of", "to", "in", "on", "at", "for", "with", "from", "by", "as",
         "is", "are", "was", "were", "be", "been", "being", "am", "im", "its", "it", "this", "that", "these", "those",
         "i", "you", "he", "she", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "our", "their",
@@ -106,7 +106,7 @@ public enum TitleCandidates {
         "mean", "think", "got", "get", "go", "going", "some", "all", "any", "one", "too", "also", "now", "into",
         "than", "because", "said", "say", "says", "mhm", "hmm", "yep", "ah", "huh",
     ]
-    static let badEnd: Set<String> = [
+    public static let badEnd: Set<String> = [
         "a", "an", "the", "and", "or", "but", "of", "to", "with", "for", "at", "from", "by", "as", "um", "uh",
         "my", "your", "our", "their", "his", "if", "because", "than", "so", "is", "are", "was", "were", "im",
         "youre", "theyre", "were", "thats", "theres", "ive", "id", "ill", "about", "in", "on", "into", "onto", "like",
@@ -115,7 +115,7 @@ public enum TitleCandidates {
     static let fillers: Set<String> = ["um", "uh", "mhm", "hmm", "ah", "er", "erm", "uhm", "umm", "uhh"]
     /// Pronouns (incl. possessives and contractions), auxiliaries and modals, conjunctions,
     /// prepositions: a title neither starts nor ends on one.
-    static let functionEdge: Set<String> = [
+    public static let functionEdge: Set<String> = [
         "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "its",
         "our", "their", "mine", "yours", "ours", "theirs", "myself", "yourself", "itself", "this", "that", "these",
         "those", "who", "whom", "whose", "which", "what", "im", "youre", "hes", "shes", "were", "theyre", "ive",

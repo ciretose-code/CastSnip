@@ -15,7 +15,7 @@ final class AutoEditSettingsStore {
     static let shared = AutoEditSettingsStore()
     static let key = "autoEditSettings"
 
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     var settings: AutoEditSettings {
         didSet {
             if let data = try? JSONEncoder().encode(settings) { defaults.set(data, forKey: Self.key) }
