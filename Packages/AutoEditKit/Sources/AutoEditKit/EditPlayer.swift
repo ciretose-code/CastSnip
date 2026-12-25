@@ -168,8 +168,12 @@ public final class EditPlayer: @unchecked Sendable {
         let installed = s
         let observer = lock.withLock {
             let source = sourcePosition()
+            if !bypass {
+                let gapOutput = playing ? snapshot.plan.flatMap { plan.outputFrame(inUnmovedGapAt: cursor, in: $0) } : nil
+                cursor = gapOutput ?? plan.outputFrame(ofSource: source)
+                segIndex = 0
+            }
             snapshot = installed
-            if !bypass { cursor = installed.plan?.outputFrame(ofSource: source) ?? 0; segIndex = 0 }
             return planUpdateObserver
         }
         observer?(plan)
@@ -260,10 +264,15 @@ public final class EditPlayer: @unchecked Sendable {
                 (observer, PlaybackRequest(startFrame: cursor, endFrame: stopAt, original: bypass, plan: snapshot.plan))
             }
         }
-        if let observed {
-            try observed.0(observed.1)
-        } else {
-            try startEngine()
+        do {
+            if let observed {
+                try observed.0(observed.1)
+            } else {
+                try startEngine()
+            }
+        } catch {
+            pause()
+            throw error
         }
     }
 

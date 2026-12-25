@@ -161,6 +161,31 @@ struct LaneInteractionTests {
         #expect(model.playhead == 10, "selecting room leaves the playhead where it was")
     }
 
+    @Test(.timeLimit(.minutes(1))) func selectingRoomOrAMovedClipClearsTheOther() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        try #require(model.selectedGap == nil)
+
+        model.playhead = 10
+        model.insertGap()
+        let room = try #require(model.plan?.gaps.first)
+        #expect(model.selectedGap == room)
+        #expect(model.selectedMove == nil)
+
+        model.selectedMoveID = nil
+        try #require(model.selectedGap == room)
+        model.selectedMoveID = clip.id
+        #expect(model.selectedMove == clip)
+        #expect(model.selectedGap == nil)
+
+        model.selectedGapID = nil
+        #expect(model.selectedMove == clip)
+    }
+
     @Test(.timeLimit(.minutes(1))) func tapInsideAnEditKeepsTheView() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1452,7 +1477,7 @@ struct LaneInteractionTests {
         let press = try #require(touch.capturePress(at: point))
         touch.touchBegan(at: point)
         #expect(player.position == model.frame(12))
-        touch.touchEnded(at: point)
+        touch.fingerContactEnded()
 
         player.seek(to: model.frame(13))
         for _ in 0..<100 where model.playhead != 13 {
@@ -1465,6 +1490,31 @@ struct LaneInteractionTests {
         touch.press(press, count: 1)
         #expect(player.position == model.frame(13))
         #expect(model.playhead == 13)
+        #expect(model.pausedPlayheadRevision == revision)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPausedFingerTapDoesNotSeekAfterPlaybackStarts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        defer { model.stop() }
+        try #require(!model.isPlaying)
+
+        let point = CGPoint(x: 600, y: 10)
+        let press = try #require(touch.capturePress(at: point))
+        touch.touchBegan(at: point)
+        try #require(model.playhead == 12 && !model.isPlaying)
+        touch.fingerContactEnded()
+
+        model.play(from: 3)
+        try await advancePlayback(model, player: player, to: 4)
+        try #require(player.position == model.frame(4) && player.position != model.frame(12))
+        let revision = model.pausedPlayheadRevision
+        touch.press(press, count: 1)
+        #expect(player.position == model.frame(4))
+        #expect(model.playhead == 4)
         #expect(model.pausedPlayheadRevision == revision)
     }
 
@@ -1734,16 +1784,137 @@ struct LaneInteractionTests {
         }
         try #require(model.playhead == 9.6 && model.viewStart == 0)
 
-        let start = CGPoint(x: 970, y: 10), translation = CGPoint(x: 20, y: 5)
+        let start = CGPoint(x: 970, y: 10)
+        let press = try #require(touch.capturePress(at: start))
         touch.touchBegan(at: start)
-        #expect(abs(model.playhead - 9.7) < 0.001)
-        #expect(player.position == model.frame(9.7))
-        touch.twoFingerMoved(from: start, by: translation, scale: 1, around: start.x)
-        touch.twoFingerEnded(by: translation, cancelled: false)
-        for _ in 0..<100 where model.viewStart == 0 {
-            try await Task.sleep(for: .milliseconds(20))
-        }
+        try #require(model.playhead == 9.7 && player.position == model.frame(9.7))
+        touch.fingerContactEnded()
+        try await advancePlayback(model, player: player, to: 9.65)
+        #expect(model.viewStart == 0, "the audition still holds the view before the tap report")
+
+        touch.press(press, count: 1)
+        #expect(player.position == model.frame(9.65))
+        try await advancePlayback(model, player: player, to: 9.7)
         #expect(abs(model.viewStart - 8.7) < 0.001)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aDelayedTimeBarTapLeavesANewerAuditionsViewHeld(keepsView: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        model.settings.auditionSeconds = 2
+        model.settings.autoPlayOnJump = true
+        model.rangeSelection = .init(track: 0, start: 4, end: 5)
+        model.addManual(cut: false)
+        let first = try #require(model.selectedEdit)
+        model.rangeSelection = .init(track: 0, start: 8, end: 9.8)
+        model.addManual(cut: false)
+        let second = try #require(model.selectedEdit)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.viewDuration = 10
+        model.select(first.id, audition: true)
+        defer { model.stop() }
+        try #require(model.isPlaying && model.selectedEditID == first.id && model.viewStart == 0)
+
+        let point = CGPoint(x: 450, y: 10)
+        let press = try #require(touch.capturePress(at: point))
+        touch.touchBegan(at: point)
+        try #require(player.position == model.frame(4.5))
+        touch.fingerContactEnded()
+
+        if keepsView { model.select(second.id, audition: true, keepsView: true) }
+        else { model.step(1) }
+        try #require(model.isPlaying && model.selectedEditID == second.id && player.position == model.frame(6))
+        try await advancePlayback(model, player: player, to: 9.6)
+        try #require(model.viewStart == 0 && model.playbackRevealID == second.id)
+        try #require(9.6 > model.viewStart + model.viewDuration * 0.95, "ordinary playback would page")
+
+        touch.press(press, count: 1)
+        #expect(player.position == model.frame(9.6))
+        try await advancePlayback(model, player: player, to: 9.7)
+        #expect(model.viewStart == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func aTwoFingerGestureFromTheTimeBarKeepsTheAuditionView(keepsView: Bool, pinches: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        model.settings.auditionSeconds = 2
+        model.settings.autoPlayOnJump = true
+        model.rangeSelection = .init(track: 0, start: 8, end: 9.8)
+        model.addManual(cut: false)
+        let edit = try #require(model.selectedEdit)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.viewDuration = 10
+        model.select(edit.id, audition: true, keepsView: keepsView)
+        defer { model.stop() }
+        try #require(model.isPlaying && model.playhead == 6)
+        try await advancePlayback(model, player: player, to: 9.6)
+        try #require(model.viewStart == 0, "the audition already protects the view from paging")
+
+        let first = CGPoint(x: 970, y: 10)
+        touch.touchBegan(at: first)
+        try #require(model.playhead == 9.7 && player.position == model.frame(9.7))
+        touch.twoFingerBegan(pinch: pinches)
+        if pinches {
+            let centroid = CGPoint(x: 850, y: 10)
+            try #require(touch.twoFingerMoved(from: centroid, by: .zero, scale: 1.1, around: centroid.x))
+            touch.pinchEnded()
+        } else {
+            let translation = CGPoint(x: 20, y: 5)
+            touch.twoFingerMoved(from: first, by: translation, scale: 1, around: first.x)
+            touch.twoFingerEnded(by: translation, cancelled: false)
+            try #require(selection(model, is: nil, 9.7, 9.9))
+        }
+        let start = model.viewStart
+        try #require(start <= 6 && start + model.viewDuration >= 9.8, "the audition span is still visible")
+        try #require(9.75 > start + model.viewDuration * 0.95, "ordinary playback would page")
+        try await advancePlayback(model, player: player, to: 9.75)
+        #expect(model.viewStart == start)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aTimeBarLandingBeforeTheLeadInKeepsTheAuditionViewForTwoFingerSelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.settings = AutoEditSettingsStore(defaults: freshDefaults())
+        model.settings.auditionSeconds = 2
+        model.settings.autoPlayOnJump = true
+        model.rangeSelection = .init(track: 0, start: 8, end: 9.8)
+        model.addManual(cut: false)
+        let edit = try #require(model.selectedEdit)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.viewDuration = 10
+        model.select(edit.id, audition: true)
+        defer { model.stop() }
+        try #require(model.isPlaying && model.playhead == 6)
+        try await advancePlayback(model, player: player, to: 9.6)
+        try #require(model.viewStart == 0 && 9.6 > model.viewStart + model.viewDuration * 0.95)
+
+        let first = CGPoint(x: 590, y: 10)
+        touch.touchBegan(at: first)
+        try #require(abs(model.playhead - 5.9) < 0.001 && player.position == model.frame(5.9))
+        try await advancePlayback(model, player: player, to: 5.95)
+        try #require(model.displayPlayhead < 6 - 1.0 / model.rate)
+        try await advancePlayback(model, player: player, to: 6.1)
+        let translation = CGPoint(x: 20, y: 5)
+        touch.twoFingerBegan(pinch: false)
+        touch.twoFingerMoved(from: first, by: translation, scale: 1, around: first.x)
+        touch.twoFingerEnded(by: translation, cancelled: false)
+        try #require(selection(model, is: nil, 5.9, 6.1))
+        try #require(!model.isViewportGestureActive)
+
+        try await advancePlayback(model, player: player, to: 9.6)
+        #expect(model.viewStart == 0)
+        try await advancePlayback(model, player: player, to: 9.85)
+        #expect(abs(model.viewStart - 8.85) < 0.001, "paging resumes beyond the end handle")
     }
 
     @Test(.timeLimit(.minutes(1))) func aTimeBarTapOverATightenedPauseSeeksWithoutSelectingIt() async throws {
@@ -1794,6 +1965,51 @@ struct LaneInteractionTests {
         #expect(model.selectedEditID == nil)
         #expect(model.playheadEditID == first.id)
         #expect(model.pausedPlayheadRevision == revision + 1)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aPlayingFingerLandingDefersEditsListFollowingUntilTheTapResolves(reportsTap: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        model.addManual(cut: false)
+        let first = try #require(model.selectedEdit)
+        model.rangeSelection = .init(track: 0, start: 12, end: 14)
+        model.addManual(cut: false)
+        let second = try #require(model.selectedEdit)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.play(from: 2)
+        defer { model.stop() }
+        try await advancePlayback(model, player: player, to: 5)
+        try #require(first.id != second.id && model.playbackRevealID == first.id)
+        try #require(MultitrackEditorModel.editToFollow(in: model.visibleEdits, at: model.frame(13)) == second.id)
+        try #require(!model.timelineSeekJumpsList)
+
+        let point = CGPoint(x: 650, y: 10)
+        let press = try #require(touch.capturePress(at: point))
+        touch.touchBegan(at: point)
+        try #require(model.playhead == 13 && player.position == model.frame(13))
+        // Observe eight distinct playback ticks before lift and eight more while the tap is pending.
+        for tick in 1...16 {
+            if tick == 9 { touch.fingerContactEnded() }
+            let frame = model.frame(13 + Double(tick) / 32)
+            try await advancePlayback(model, player: player, to: model.seconds(frame))
+            #expect(model.playbackRevealID == first.id)
+        }
+        #expect(!model.timelineSeekJumpsList)
+
+        if reportsTap {
+            touch.press(press, count: 1)
+        } else {
+            touch.tapRecognitionEnded()
+            for _ in 0..<100 where model.playbackRevealID != second.id {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        #expect(model.playbackRevealID == second.id)
+        #expect(model.timelineSeekJumpsList == reportsTap)
     }
 
     @Test(.timeLimit(.minutes(1))) func aFingerDragsOnlyWhatIsSelectedOrAChapterFlag() async throws {
@@ -1869,6 +2085,37 @@ struct LaneInteractionTests {
         #expect(model.selectedChapterID == mark.id)
         #expect(model.selectedMoveID == nil)
         #expect(model.selectedEditID == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFingerPressSwitchesBetweenRoomAndAMovedClip() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let restore = setTightened(false, model)
+        defer { restore() }
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        model.playhead = 10
+        model.rangeSelection = .init(track: nil, start: 0, end: 1)
+        model.insertGap()
+        let room = try #require(model.selectedGap)
+        try #require(model.collapsed)
+        let dest = try #require(model.plan?.destination(clip))
+        let clipX = controller(model).xFor(model.displayTime(ofOutput: dest)) + 10
+        let touch = surface(model)
+
+        model.selectedMoveID = nil
+        try #require(model.selectedGap == room && model.selectedMove == nil)
+        tap(touch, at: CGPoint(x: clipX, y: 150))
+        #expect(model.selectedMove == clip)
+        #expect(model.selectedGap == nil)
+
+        model.selectedGapID = nil
+        try #require(model.selectedMove == clip && model.selectedGap == nil)
+        tap(touch, at: CGPoint(x: 525, y: 50))   // 10.5 s, inside the room
+        #expect(model.selectedGap == room)
+        #expect(model.selectedMove == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func aTapInsideHandleReachOfAShortSelectedEditRegistersNoUndoStep() async throws {
@@ -2158,7 +2405,7 @@ struct LaneInteractionTests {
             let point = CGPoint(x: 980, y: 10)
             let press = try #require(touch.capturePress(at: point))
             touch.touchBegan(at: point)
-            touch.touchEnded(at: point)
+            touch.fingerContactEnded()   // a tap lifts without a recognized pan
             touch.press(press, count: 1)
         }
         try #require(player.position == model.frame(target))
@@ -2243,6 +2490,59 @@ struct LaneInteractionTests {
         #expect(model.viewStart == 16, "paging resumes once playback catches up after the gesture ends")
     }
 
+    enum FingerContactEnding: CaseIterable {
+        case lift, tap, longHold, cancel, twoFingers, pencil, removeSurface
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: FingerContactEnding.allCases)
+    func playbackWaitsFromFingerLandingUntilTheContactEnds(ending: FingerContactEnding) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.viewDuration = 10
+        model.play(from: 2)
+        defer { model.stop() }
+        try await advancePlayback(model, player: player, to: 14)
+        try #require(model.viewStart == 13 && !model.isViewportGestureActive)
+        model.viewStart = 0
+
+        let start = CGPoint(x: 700, y: 50)
+        try #require(touch.dragTarget(at: start) == nil)
+        let press = try #require(touch.capturePress(at: start))
+        touch.touchBegan(at: start)
+        #expect(model.isViewportGestureActive)
+        try await advancePlayback(model, player: player, to: 15)
+        #expect(model.viewStart == 0, "the finger has not moved yet")
+
+        switch ending {
+        case .lift: touch.fingerContactEnded()
+        case .tap:
+            let taps = (touch.gestureRecognizers ?? []).compactMap { $0 as? UITapGestureRecognizer }
+            try #require(taps.contains { $0.numberOfTapsRequired == 2 })
+            #expect(taps.allSatisfy { !$0.delaysTouchesEnded })
+            touch.fingerContactEnded()
+            touch.press(press, count: 1)
+        case .longHold:
+            try await Task.sleep(for: .milliseconds(650))
+            #expect(model.viewStart == 0)
+            touch.fingerContactEnded()
+        case .cancel: touch.touchCancelled(at: start)
+        case .twoFingers:
+            touch.twoFingerBegan(pinch: false)
+            touch.twoFingerEnded(by: .zero, cancelled: true)
+        case .pencil:
+            touch.pencilBegan(at: start)
+            #expect(!model.isViewportGestureActive, "the Pencil released the finger's hold at touchdown")
+            touch.pencilLifted()
+        case .removeSurface: LaneTouchLayer.dismantleUIView(touch, coordinator: ())
+        }
+        #expect(!model.isViewportGestureActive)
+        try await advancePlayback(model, player: player, to: 16)
+        #expect(model.viewStart == 15, "touchdown without movement leaves no lasting hold")
+    }
+
     @Test(.timeLimit(.minutes(1))) func auditionProtectionDoesNotKeepAHoldAfterPlaybackCatchesUp() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2295,6 +2595,39 @@ struct LaneInteractionTests {
         touch.touchBegan(at: start)
         touch.touchMoved(to: earlier)
         #expect(model.viewStart == 16)
+        touch.touchEnded(at: later)
+        #expect(model.viewStart == 18)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aFingerPanKeepsItsPartialWindowWhenPlaybackEnds(endsBeforeMovement: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        let touch = surface(model)
+        let player = try playsSilently(model)
+        model.viewDuration = 10
+        model.play(from: 8)
+        defer { model.stop() }
+        try await advancePlayback(model, player: player, to: 18)
+        let lastFullStart = model.displayDuration - model.viewDuration
+        try #require(model.viewStart == 17 && model.viewStart > lastFullStart)
+
+        let start = CGPoint(x: 500, y: 50), earlier = CGPoint(x: 600, y: 50), later = CGPoint(x: 400, y: 50)
+        try #require(touch.dragTarget(at: start) == nil)
+        touch.touchBegan(at: start)
+        if !endsBeforeMovement {
+            touch.touchMoved(to: earlier)
+            try #require(model.viewStart == 16)
+        }
+
+        player.pause()
+        for _ in 0..<100 where model.isPlaying { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(!model.isPlaying && model.viewStart > lastFullStart)
+        if endsBeforeMovement {
+            touch.touchMoved(to: earlier)
+            #expect(model.viewStart == 16)
+        }
         touch.touchEnded(at: later)
         #expect(model.viewStart == 18)
     }

@@ -59,6 +59,7 @@ extension CastSnipApp {
     /// audio shows in the Imported list, highlighted.
     func receive(_ url: URL) {
         guard url.isFileURL else { return }
+        workspace.cancelTrackReopen()
         pad.restoreGate.noteIncoming()
         Task {
             do {
@@ -103,6 +104,7 @@ extension CastSnipApp {
 
     /// A file picked or dropped: copy it in the background (unless it's already ours), then open it.
     func importAndOpen(_ url: URL) {
+        workspace.cancelTrackReopen()
         if Self.isOwnFile(url) { request(.open(url)); return }
         Task {
             do {

@@ -42,7 +42,11 @@ final class LaneTouchSurface: UIView {
             if hit == nil, let first = touches.first { hit = (view as? LaneTouchSurface)?.capturePress(at: first.location(in: view)) }
             super.touchesBegan(touches, with: event)
         }
-        override func reset() { super.reset(); hit = nil }
+        override func reset() {
+            super.reset()
+            hit = nil
+            if numberOfTapsRequired == 1 { (view as? LaneTouchSurface)?.tapRecognitionEnded() }
+        }
     }
 
     /// Measures the spread of direct touches even while the pinch recognizer is still possible.
@@ -116,7 +120,9 @@ final class LaneTouchSurface: UIView {
     }
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
+    private weak var finger: UITouch?
     private let drag = UIPanGestureRecognizer()
+    private let tap = TapRecognizer(target: nil, action: nil)
     private enum PanBounds {
         case fullWindow, partialWindow
 
@@ -134,8 +140,9 @@ final class LaneTouchSurface: UIView {
     static let pencilRangeTravel: CGFloat = 6
     private var pencil = PencilRole.idle
     private var pencilCanDelete = false
+    private enum TimeBarLanding: Equatable { case pencil, pausedFinger, playingFinger(UUID), previewFinger }
     /// Source time and seek state from the last time bar landing, until a tap report uses them.
-    private var landedSeek: (time: Double, pencil: Bool, didSeek: Bool)?
+    private var landedSeek: (time: Double, kind: TimeBarLanding)?
     private let pencilStroke = PencilStroke()
     private let pinch = UIPinchGestureRecognizer(), twoFingerPan = TwoFingerPan()
     private var twoFinger = TwoFingerIntent.undecided
@@ -147,9 +154,10 @@ final class LaneTouchSurface: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        isMultipleTouchEnabled = true   // the Pencil can land while a finger is still down
         let doubleTap = TapRecognizer(target: self, action: #selector(handleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
-        let tap = TapRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.addTarget(self, action: #selector(handleTap(_:)))
         tap.require(toFail: doubleTap)
         drag.addTarget(self, action: #selector(handleDrag(_:)))
         drag.maximumNumberOfTouches = 1
@@ -164,6 +172,7 @@ final class LaneTouchSurface: UIView {
         twoFingerPan.delegate = self   // recognizes together with the pinch
         let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap))
         twoFingerTap.numberOfTouchesRequired = 2
+        for g in [doubleTap, tap, twoFingerTap] { g.delaysTouchesEnded = false }
         for g: UIGestureRecognizer in [twoFingerPan, twoFingerTap] { g.allowedTouchTypes = drag.allowedTouchTypes }
         for g: UIGestureRecognizer in [pinch, twoFingerPan] { g.addTarget(self, action: #selector(handleTwoFinger(_:))) }
         pencilStroke.addTarget(self, action: #selector(handlePencil(_:)))
@@ -189,8 +198,36 @@ final class LaneTouchSurface: UIView {
     /// Record where a finger or Pencil lands before its recognizer reports movement, while the lanes are idle.
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        guard drag.state == .possible, case .idle = pencil, let first = touches.first else { return }
-        if first.type == .pencil { pencilBegan(at: first.location(in: self)) } else { touchBegan(at: first.location(in: self)) }
+        guard case .idle = pencil else { return }
+        if let tip = touches.first(where: { $0.type == .pencil }), drag.state == .possible || fingerPan != nil {
+            pencilBegan(at: tip.location(in: self))
+            return
+        }
+        guard drag.state == .possible, finger == nil, !pinchOpen, !panOpen,
+              let first = touches.first(where: { $0.type != .pencil }) else { return }
+        finger = first
+        touchBegan(at: first.location(in: self))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        if let finger, touches.contains(finger) { fingerContactEnded(awaitsTap: tap.hit != nil) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesCancelled(touches, with: event)
+        if let finger, touches.contains(finger) { fingerContactEnded(awaitsTap: tap.hit != nil) }
+    }
+
+    func fingerContactEnded(awaitsTap: Bool = true) {
+        finger = nil
+        // A recognized pan cancels the view's touches and reports its own final movement.
+        if drag.state == .possible || drag.state == .failed { endFingerPan(awaitsTap: awaitsTap) }
+    }
+
+    func tapRecognitionEnded() {
+        // Tap recognition can fail while a finger is still holding the time bar.
+        if finger == nil { abandonPendingTimelineSeek() }
     }
 
     @objc private func handleTap(_ g: TapRecognizer) { if let hit = g.hit { press(hit, count: g.numberOfTapsRequired) } }
@@ -261,14 +298,23 @@ final class LaneTouchSurface: UIView {
     private func placePlayheadOnLanding(at p: CGPoint, pencil: Bool) {
         guard let lanes else { return }
         let model = lanes.model, t = model.sourceTime(lanes.time(p.x))
-        let didSeek = pencil || model.isPlaying
-        landedSeek = (t, pencil, didSeek)
-        if didSeek {
+        if pencil {
+            landedSeek = (t, .pencil)
             model.seek(to: t)
+            model.pencilHoldsTimeBar = true
+        } else if model.isPlaying {
+            if model.previewingPlan {
+                landedSeek = (t, .previewFinger)
+                model.seek(to: t)
+            } else {
+                let id = UUID()
+                landedSeek = (t, .playingFinger(id))
+                model.seek(to: t, deferringEffectsFor: id)
+            }
         } else {
+            landedSeek = (t, .pausedFinger)
             model.placePlayhead(at: t)
         }
-        if pencil { model.pencilHoldsTimeBar = true }
     }
 
     /// Clears what a tap on an empty stretch clears. A selected chapter stays selected.
@@ -289,6 +335,7 @@ final class LaneTouchSurface: UIView {
         endFingerPan()
         if isOpenTimeBar(p) { placePlayheadOnLanding(at: p, pencil: false) }
         touch = dragTarget(at: p).map { Touch.pending(p, $0, lanes?.model.selectedSilence, lanes?.model.selectedAudible) } ?? .panning(p.x)
+        if case .panning = touch, let model = lanes?.model { fingerPan = PanBounds(model: model) }
     }
     /// The finger moved to `p`. A drag begins only past the slop, and only on what the finger landed on.
     func touchMoved(to p: CGPoint) {
@@ -307,8 +354,8 @@ final class LaneTouchSurface: UIView {
         case .dragging(let last):
             guard t != last else { return }   // the display time the last move used: nothing new to apply
         case .panning(let x):
-            let bounds = fingerPan ?? PanBounds(model: lanes.model)
-            if fingerPan == nil { fingerPan = bounds }
+            guard let bounds = fingerPan else { return }
+            abandonPendingTimelineSeek()
             pan(byPoints: p.x - x, bounds: bounds)
             touch = .panning(p.x)
             return
@@ -440,7 +487,12 @@ final class LaneTouchSurface: UIView {
         lanes?.model.isViewportGestureActive = fingerPan != nil || scrollPan != nil
     }
 
-    private func endFingerPan() {
+    private func abandonPendingTimelineSeek() {
+        if case .playingFinger(let id) = landedSeek?.kind { lanes?.model.resolveTimelineSeek(id, tapped: false) }
+    }
+
+    private func endFingerPan(awaitsTap: Bool = false) {
+        if !awaitsTap { abandonPendingTimelineSeek() }
         if case .panning = touch { touch = .idle }
         fingerPan = nil
     }
@@ -464,7 +516,7 @@ final class LaneTouchSurface: UIView {
         let model = lanes.model
         let seconds = -Double(dx / max(1, lanes.geometry.width)) * model.viewDuration
         // Playback can page into a partial window at the end of the audio.
-        if bounds == .partialWindow && model.isPlaying {
+        if bounds == .partialWindow {
             model.viewStart = max(0, min(model.viewStart + seconds, model.displayDuration))
         } else {
             model.pan(by: seconds)
@@ -625,15 +677,16 @@ final class LaneTouchSurface: UIView {
         case .timeBar:
             let landed = landedSeek
             landedSeek = nil
-            if landed?.pencil != true { clearSelection() }
-            if let landed {
-                if landed.pencil {
-                    if case .scrub = pencil { pencilLifted() }
-                } else if !landed.didSeek {
-                    if model.isPlaying { model.seek(to: landed.time) }
-                    else { model.revealPausedPlayheadEdit() }
-                }
-            } else {
+            if landed?.kind != .pencil { clearSelection() }
+            switch landed?.kind {
+            case .pencil:
+                if case .scrub = pencil { pencilLifted() }
+            case .pausedFinger:
+                if !model.isPlaying { model.revealPausedPlayheadEdit() }
+            case .playingFinger(let id):
+                model.resolveTimelineSeek(id, tapped: true)
+            case .previewFinger: break
+            case nil:
                 model.seek(to: press.sourceTime)
             }
             if count >= 2 { model.play(from: landed?.time ?? press.sourceTime) }

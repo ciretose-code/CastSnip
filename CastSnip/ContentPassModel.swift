@@ -142,10 +142,17 @@ extension MultitrackEditorModel {
         preview.trackOffsetDB = plan.trackOffsetDB
         player.update(preview)
         let rate = preview.sampleRate
-        let context = Self.contentKinds.contains(edit.kind) ? Self.acrossContext : auditionContext
-        let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
-        let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
-        let start = max(0, a - context), end = b + context
+        let start: Double, end: Double
+        if Self.contentKinds.contains(edit.kind) {
+            let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
+            let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
+            start = max(0, a - Self.acrossContext)
+            end = b + Self.acrossContext
+        } else {
+            let range = auditionRange(for: edit)
+            start = Double(preview.outputFrame(ofSource: frame(range.lowerBound))) / rate
+            end = Double(preview.outputFrame(ofSource: frame(range.upperBound))) / rate
+        }
         let sourceStart = preview.sourceFrame(ofOutput: frame(start))
         let sourceEnd = preview.sourceFrame(ofOutput: frame(end))
         let sourceFrames = sourceStart...max(sourceStart, sourceEnd)
@@ -166,12 +173,23 @@ extension MultitrackEditorModel {
         return p
     }
 
-    /// Explain why the time stays after a mute-both edit is played or applied and no
-    /// current Tighten cut shortens its span.
-    func gapStaysNote(_ e: ReviewEdit) -> String? {
-        guard e.scope == .muteBoth, e.isEnabled || e.auditioned, let plan else { return nil }
+    /// Warn about long silence before auditioning. Short gaps get a note after playback or apply.
+    func gapStaysNote(_ e: ReviewEdit) -> (text: String, offersTimeCut: Bool)? {
+        guard e.scope == .muteBoth, let plan else { return nil }
+        var remainingFrames = e.endFrame - e.startFrame
+        for cut in plan.cuts {
+            let start = max(cut.startFrame, e.startFrame)
+            let end = min(cut.endFrame, e.endFrame)
+            if end > start { remainingFrames -= end - start }
+        }
+        let remaining = Double(remainingFrames) / plan.sampleRate
+        if remaining > 5 {
+            return ("\(Self.clock(remaining)) of silence stays until you run Tighten.", true)
+        }
+
+        guard e.isEnabled || e.auditioned else { return nil }
         let shortened = plan.tightenCuts.contains { $0.startFrame < e.endFrame && $0.endFrame > e.startFrame }
-        return shortened ? nil : "The gap stays until you run Tighten."
+        return shortened ? nil : ("The gap stays until you run Tighten.", false)
     }
 
     /// Help text for the warning marker on an Edits list row: every join-check warning in full.

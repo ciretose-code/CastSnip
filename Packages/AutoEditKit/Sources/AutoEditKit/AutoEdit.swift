@@ -651,14 +651,28 @@ public struct EditPlan: Codable, Sendable {
     /// Map the player's position onto this timeline, keeping its offset within a shared gap.
     func outputFrame(matching output: Int64, source: Int64, in preview: EditPlan) -> Int64 {
         if segments == preview.segments { return output }
-        if !gaps.isEmpty, let segment = preview.gapSegment(atOutput: output),
-           let (gap, _) = zip(preview.orderedGaps(around: preview.cuts), preview.segments.lazy.filter { $0.isGap })
-               .first(where: { $0.1 == segment }),
-           let (_, target) = zip(orderedGaps(around: cuts), segments.lazy.filter { $0.isGap })
-               .first(where: { $0.0.id == gap.id }) {
-            return target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
+        return outputFrame(inMatchingGapAt: output, in: preview, requiresSameSource: false) ?? outputFrame(ofSource: source)
+    }
+
+    /// Keep an output position inside the same gap if its source position is unchanged.
+    public func outputFrame(inUnmovedGapAt output: Int64, in previous: EditPlan) -> Int64? {
+        outputFrame(inMatchingGapAt: output, in: previous, requiresSameSource: true)
+    }
+
+    private func outputFrame(inMatchingGapAt output: Int64, in previous: EditPlan, requiresSameSource: Bool) -> Int64? {
+        guard !gaps.isEmpty, let segment = previous.gapSegment(atOutput: output) else { return nil }
+        let previousGaps = previous.orderedGaps(around: previous.cuts).lazy.filter { $0.lengthFrames > 0 }
+        let targetGaps = orderedGaps(around: cuts).lazy.filter { $0.lengthFrames > 0 }
+        guard let (gap, _) = zip(previousGaps, previous.segments.lazy.filter { $0.isGap })
+                  .first(where: { $0.1 == segment }),
+              let (_, target) = zip(targetGaps, segments.lazy.filter { $0.isGap })
+                  .first(where: { $0.0.id == gap.id }) else { return nil }
+        if requiresSameSource {
+            let previousAnchor = previous.gaps.first { $0.id == gap.id }?.atFrame
+            let targetAnchor = gaps.first { $0.id == gap.id }?.atFrame
+            guard segment.sourceStart == target.sourceStart, previousAnchor == targetAnchor else { return nil }
         }
-        return outputFrame(ofSource: source)
+        return target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
     }
 }
 

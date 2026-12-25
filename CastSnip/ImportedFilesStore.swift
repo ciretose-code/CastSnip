@@ -408,14 +408,20 @@ enum SessionRestore {
         }
     }
 
-    /// Records the open multitrack edit by its review log's file name, or nil when none is open.
-    /// A name, not a path: the app container can move when the app is updated.
-    static func saveMultitrack(_ reviewFileName: String?, defaults: UserDefaults = .standard) {
-        defaults.set(reviewFileName, forKey: multitrackKey)
+    /// Uses the review file name because the app container can move when the app is updated.
+    static func saveMultitrack(_ name: String?, outputFrame: Int64? = nil, defaults: UserDefaults = .standard) {
+        if let name, let outputFrame {
+            defaults.set(["name": name, "outputFrame": outputFrame], forKey: multitrackKey)
+        } else {
+            defaults.set(name, forKey: multitrackKey)
+        }
     }
 
-    static func multitrack(defaults: UserDefaults = .standard) -> String? {
-        defaults.string(forKey: multitrackKey)
+    static func multitrack(defaults: UserDefaults = .standard) -> (name: String, outputFrame: Int64?)? {
+        if let record = defaults.dictionary(forKey: multitrackKey), let name = record["name"] as? String {
+            return (name, record["outputFrame"] as? Int64)
+        }
+        return defaults.string(forKey: multitrackKey).map { ($0, nil) }
     }
 
     /// The last document, if it still exists.

@@ -335,7 +335,11 @@ extension EditPlan {
             $0.decision != nil && ($0.isDetectedFlag || $0.kind == .flaggedWord)
         } : []
         let decidedIDs = Set(decidedFlags.map(\.id))
-        let decidedProposals = Dictionary(grouping: decidedFlags.filter(\.isDetectedFlag).compactMap(\.proposal), by: detectedTrack)
+        let decidedDeletions = preservesDecidedEdits ? deletedEdits.filter { $0.decision != nil } : []
+        let decidedProposals = Dictionary(
+            grouping: (decidedFlags + decidedDeletions).filter(\.isDetectedFlag).compactMap(\.proposal),
+            by: detectedTrack
+        )
         let rate = sampleRate
         var fresh: [ReviewEdit] = []
         let aligned = transcript.aligned(to: self)
@@ -343,7 +347,7 @@ extension EditPlan {
             let s = Int64((max(0, m.start - FlaggedWordDetector.pad) * rate).rounded())
             let e = min(totalFrames, Int64(((m.end + FlaggedWordDetector.pad) * rate).rounded()))
             guard e > s else { continue }
-            // A kept proposal can span several words even when only one still matches.
+            // Skip decided matches before merging so they cannot become part of a new suggestion.
             if decidedProposals["track\(m.track)"]?.contains(where: { $0.startFrame <= s && e <= $0.endFrame }) == true {
                 continue
             }

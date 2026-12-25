@@ -357,6 +357,23 @@ final class EpisodeNotesTests: XCTestCase {
         }
     }
 
+    func testMarkdownAndTextFallBackToHTMLWhenFragmentHasNoMarkdownTopics() throws {
+        let html = """
+            <h2>Solar lamps</h2>
+            <p>Coastal lamps are switching to solar panels. <a href="https://example.org/lamps">Read the article</a></p>
+            """
+        let data = Data(html.utf8)
+        XCTAssertTrue(EpisodeNotes.startsWithHTML(data))
+        XCTAssertTrue(EpisodeNotes.parse(markdown: html).topics.isEmpty)
+
+        for name in ["notes.md", "notes.txt"] {
+            let notes = try EpisodeNotes.load(data, fileName: name)
+            XCTAssertEqual(notes.sourceFormat, .html)
+            XCTAssertEqual(notes.topics.map { $0.heading }, ["Solar lamps"])
+            XCTAssertEqual(notes.topics.flatMap { $0.links }, [.init(url: "https://example.org/lamps", text: "Read the article")])
+        }
+    }
+
     func testPDFWithMisleadingExtensionReadsTextFromEveryPage() throws {
         let data = NSMutableData()
         let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
@@ -438,6 +455,27 @@ final class EpisodeNotesTests: XCTestCase {
         }
     }
 
+    func testGoogleDocsLinkIgnoresValuelessResourceKeys() throws {
+        let examples: [(String, String?)] = [
+            ("resourcekey", nil),
+            ("resourcekey&resourcekey=&resourcekey=url_key", "url_key"),
+        ]
+        for (query, key) in examples {
+            let address = "https://docs.google.com/document/d/Notes_01/edit?\(query)"
+            let components = try XCTUnwrap(URLComponents(string: address))
+            XCTAssertTrue(components.queryItems?.contains { $0.name == "resourcekey" && $0.value == nil } == true)
+            let data = try JSONSerialization.data(withJSONObject: ["url": address])
+
+            XCTAssertThrowsError(try loadAsGoogleDoc(data)) { error in
+                guard case EpisodeNotes.LoadError.googleDoc(let link) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(link.id, "Notes_01")
+                XCTAssertEqual(link.resourceKey, key)
+                XCTAssertEqual(link.exportURL.absoluteString,
+                               "https://docs.google.com/document/d/Notes_01/export?format=md" + (key.map { "&resourcekey=\($0)" } ?? ""))
+            }
+        }
+    }
+
     func testGoogleDocsLinkRejectsInvalidIDsAddressesAndKeys() throws {
         for json in [
             #"{"doc_id":"id/extra","resource_id":"document:Valid"}"#,
@@ -508,6 +546,24 @@ final class EpisodeNotesTests: XCTestCase {
                 XCTAssertTrue(message.contains("(.gdoc, \(data.count) bytes, text)"), message)
                 XCTAssertTrue(message.contains("headings, bold lines or numbered items, with their links"), message)
                 if !content.isEmpty { XCTAssertFalse(message.contains(content), message) }
+            }
+        }
+    }
+
+    func testFilesWithoutTopicsReportFileDetailsForUnknownAndMissingExtensions() {
+        let content = "A paragraph without topics."
+        let data = Data(content.utf8)
+        XCTAssertTrue(EpisodeNotes.parse(markdown: content).topics.isEmpty)
+
+        let examples = [
+            ("notes.download", "notes.download (.download, \(data.count) bytes, text)"),
+            ("notes", "notes (no extension, \(data.count) bytes, text)"),
+            ("notes.txt", "notes.txt"),
+        ]
+        for (name, details) in examples {
+            XCTAssertThrowsError(try EpisodeNotes.load(data, fileName: name)) { error in
+                guard case EpisodeNotes.LoadError.empty(let description) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(description, details)
             }
         }
     }
