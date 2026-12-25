@@ -1,6 +1,7 @@
 import AutoEditKit
 import AutoEditTitles
 import Foundation
+import NaturalLanguage
 import Testing
 @testable import AutoEditChapters
 
@@ -117,6 +118,154 @@ struct EpisodeSummaryTests {
         #expect(inputs.topics[0].notesHeading == "Agents edit wiki pages")
         #expect(inputs.topics[1].said?.hasPrefix("chrome has another") == true)
         #expect(inputs.transcriptSource == "editor")
+    }
+
+    @Test(arguments: [1, 2]) func introTextIsWhatIsSaidBeforeTheFirstTopic(_ wordsPerRun: Int) {
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, transcript: transcript())
+        #expect(inputs.topics.first?.start == 391)
+        #expect(inputs.introText(transcript()) == "hello there how is the week going")
+        #expect(inputs.introText(nil) == nil)
+        #expect(EpisodeSummaryInputs.make(chapters: [chapters[0]]).introText(transcript()) == nil, "no topic ends the intro")
+        #expect(EpisodeSummaryInputs.make(chapters: [.init(start: 0, title: "Mimic Systems")]).introText(transcript()) == nil,
+                "a topic at 0:00 leaves no intro")
+
+        let count = EpisodeSummaryInputs.introWords / wordsPerRun + 50
+        let long = ChapterTranscript(audioSHA256: "t", duration: 1300, recognizer: "test", locale: "en-US", phrases: [
+            .init(words: (0..<count).map { i in
+                .init(text: (0..<wordsPerRun).map { " w\(i * wordsPerRun + $0)" }.joined(),
+                      start: Double(i) * 0.3, end: Double(i) * 0.3 + 0.25)
+            }),
+        ])
+        let (runs, _) = ChapterTitleOptions.words(in: long, from: 0, to: 391)
+        #expect(runs.count == count, "all of it is before the first topic")
+        let spoken = ChapterText.join(runs.map { $0.text })
+        #expect(EpisodeSummaryGrounding.wordCount(spoken) > EpisodeSummaryInputs.introWords)
+        #expect(inputs.introText(long) == (0..<900).map { "w\($0)" }.joined(separator: " "))
+    }
+
+    @Test func hostNamesOneLetterOffAreSpelledAsConfigured() {
+        let said = "They said In spring we met Lyn and Lyn's sister Linda in the rain, and Ada waved."
+        // "In" is capitalized mid-sentence and also one letter off "Lin".
+        #expect(Set(EpisodeSummaryGrounding.entities(in: said)).isSuperset(of: ["In", "Lyn", "Linda"]))
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ada", "Lin"], in: said)
+                == "They said In spring we met Lin and Lin's sister Linda in the rain, and Ada waved.")
+        #expect(EpisodeSummaryInputs.spellingHosts([], in: said) == said)
+        #expect(EpisodeSummaryGrounding.entities(in: "Then we asked AI twice.").contains("AI"))
+        #expect(EpisodeSummaryInputs.spellingHosts(["Al"], in: "Then we asked AI twice.") == "Then we asked AI twice.")
+        #expect(EpisodeSummaryGrounding.entities(in: "Then we met Den.").contains("Den"))
+        #expect(EpisodeSummaryInputs.spellingHosts(["Dan", "Don"], in: "Then we met Den.") == "Then we met Den.", "as close to two hosts")
+
+        // introText applies the repair
+        let heard = ChapterTranscript(audioSHA256: "t", duration: 1300, recognizer: "test", locale: "en-US", phrases: [
+            .init(words: [.init(text: " then", start: 1, end: 1.2), .init(text: " Lyn", start: 1.3, end: 1.5), .init(text: " sails", start: 1.6, end: 1.8)]),
+        ])
+        #expect(EpisodeSummaryGrounding.entities(in: "then Lyn sails").contains("Lyn"))
+        #expect(EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Lin"]).introText(heard) == "then Lin sails")
+    }
+
+    @Test(arguments: [
+        ("Rose", "Rome", "We spent the weekend in Rome."),
+        ("Dan", "Jan", "We plan to travel on Jan 12."),
+    ]) func spellingHostsPreservesPlacesAndDates(host: String, entity: String, said: String) {
+        #expect(EpisodeSummaryGrounding.entities(in: said).contains(entity))
+        #expect(FlaggedWordDetector.levenshtein(host.lowercased(), entity.lowercased(), limit: 1) == 1)
+        #expect(!ArticleTitleShortener.tokens(said).contains(entity.lowercased()))
+        #expect(EpisodeSummaryInputs.spellingHosts([host], in: said) == said)
+    }
+
+    @Test func hyphenatedHostNamesAreRepairedAsAWhole() {
+        let said = "Yesterday Ann-Marie finished the race."
+        let host = "Anne-Marie"
+        #expect(Set(EpisodeSummaryGrounding.entities(in: said)).isSuperset(of: ["Ann", "Marie"]))
+        #expect(FlaggedWordDetector.levenshtein(host, "Ann-Marie", limit: 1) == 1)
+        #expect(EpisodeSummaryInputs.spellingHosts([host], in: said) == "Yesterday Anne-Marie finished the race.")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ada", "Anne"], in: said) == said, "do not repair part of the name")
+        let lowercase = said + " The results say ann-marie."
+        #expect(EpisodeSummaryInputs.spellingHosts([host], in: lowercase) == lowercase)
+    }
+
+    @Test func surnamesAreNeverRepaired() {
+        let said = "I'm your host Ada Liu and this is the show."
+        #expect(EpisodeSummaryGrounding.taggedNames(said).isSuperset(of: ["Ada", "Liu"]))
+        #expect(FlaggedWordDetector.levenshtein("lin", "liu", limit: 1) == 1)
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ada", "Lin"], in: said) == said)
+        // The first word of the same name is repaired.
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ida", "Lin"], in: said) == "I'm your host Ida Liu and this is the show.")
+
+        // On its own the word is repaired; after the full name it is known to be a surname.
+        let alone = "Then we met Liu in the rain."
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ada", "Lin"], in: alone) == "Then we met Lin in the rain.")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Ada", "Lin"], in: said + " " + alone) == said + " " + alone)
+    }
+
+    @Test(arguments: [
+        ("Our host D'Andra went sailing.", "Our host D'Andre went sailing."),
+        ("Our host D\u{2019}Andra went sailing.", "Our host D'Andre went sailing."),
+        ("Our host D\u{2019}Andra\u{2019}s boat went sailing.", "Our host D'Andre\u{2019}s boat went sailing."),
+    ]) func hostNamesWithAnApostropheAreRepairedAsAWhole(said: String, repaired: String) {
+        #expect(EpisodeSummaryGrounding.taggedNames(said).contains("D'Andra"))
+        #expect(FlaggedWordDetector.levenshtein("D'Andre", "D'Andra", limit: 1) == 1)
+        #expect(EpisodeSummaryInputs.spellingHosts(["D'Andre"], in: said) == repaired)
+        #expect(EpisodeSummaryInputs.spellingHosts(["D\u{2019}Andre"], in: said)
+                == repaired.replacingOccurrences(of: "D'Andre", with: "D\u{2019}Andre"), "written as configured")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Andre"], in: said) == said, "do not repair part of the name")
+        let correct = "Our host D\u{2019}Andre went sailing."
+        #expect(EpisodeSummaryInputs.spellingHosts(["D'Andre"], in: correct) == correct, "the apostrophe's style is not a misspelling")
+    }
+
+    @Test(arguments: ["I'm your host", "Hello, I'm", "Hello, I\u{2019}m", "Hello, I am"])
+    func anIntroducedHostIsRepairedDespiteTheLowercaseWord(_ opening: String) {
+        let rest = " and we just passed the hundred-episode mark."
+        let said = opening + " Mark" + rest
+        #expect(EpisodeSummaryGrounding.taggedNames(said).contains("Mark"))
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = said
+        let (tag, _) = tagger.tag(at: said.index(said.startIndex, offsetBy: opening.count + 1), unit: .word, scheme: .nameType)
+        #expect(tag == .personalName)
+        #expect(ArticleTitleShortener.tokens(said).contains("mark"))
+        #expect(EpisodeSummaryInputs.spellingHosts(["Marc"], in: said) == opening + " Marc" + rest)
+
+        // Anywhere else the lowercase word still leaves the name alone.
+        let met = "Then we met Mark in the rain."
+        #expect(EpisodeSummaryInputs.spellingHosts(["Marc"], in: met) == "Then we met Marc in the rain.")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Marc"], in: met + " We passed the mark.") == met + " We passed the mark.")
+    }
+
+    @Test(arguments: ["D'Andra", "D\u{2019}Andra"])
+    func configuredHostNamesMatchIgnoringCaseAndApostropheStyle(_ name: String) {
+        let said = "Our host \(name) went sailing."
+        #expect(EpisodeSummaryInputs.spellingHosts(["D'Andre"], in: said) == "Our host D'Andre went sailing.",
+                "the name is eligible for repair when only the nearby spelling is configured")
+        #expect(EpisodeSummaryInputs.spellingHosts(["D'andra", "D'Andre"], in: said) == said)
+    }
+
+    @Test func surnameAfterPartiallyTaggedCompoundNameIsProtected() {
+        let said = "We met ann-Marie Liu yesterday."
+        #expect(personalNameSpans(in: said).contains("Marie Liu"), "only part of the compound first name is tagged")
+        #expect(FlaggedWordDetector.levenshtein("lin", "liu", limit: 1) == 1)
+        #expect(EpisodeSummaryInputs.spellingHosts(["Lin"], in: said) == said)
+    }
+
+    @Test func ordinaryWordMatchingHostDoesNotMakeFollowingNameASurname() {
+        let said = "Will Mark be joining us? Hello, I'm Mark and we just passed the hundred-episode mark."
+        let repaired = "Will Mark be joining us? Hello, I'm Marc and we just passed the hundred-episode mark."
+        let names = personalNameSpans(in: said)
+        #expect(!names.contains { $0.contains("Will") }, "the opening Will is a modal verb")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Marc"], in: said) == repaired,
+                "the introduction is eligible for repair without the additional host")
+        #expect(EpisodeSummaryInputs.spellingHosts(["Will", "Marc"], in: said) == repaired)
+    }
+
+    private func personalNameSpans(in text: String) -> [String] {
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        var names: [String] = []
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType,
+                             options: [.omitWhitespace, .omitPunctuation, .joinNames]) { tag, range in
+            if tag == .personalName { names.append(String(text[range])) }
+            return true
+        }
+        return names
     }
 
     @Test func withoutNotesTheLastTwoOfFourAreForFun() {
@@ -454,13 +603,117 @@ struct EpisodeSummaryTests {
         #expect(draft.attempts[0].problems.contains { $0.contains("it mentions Ada or Lin; leave the hosts out") })
     }
 
-    @Test(.timeLimit(.minutes(1))) func hostsNoteLetsTheModelWriteTheHostsLine() async {
-        var inputs = EpisodeSummaryInputs.make(chapters: chapters)
-        inputs.hostsNote = "Eric took the train to Seattle and Jon repainted the porch."
-        let text = "Eric rides to Seattle and Jon paints a porch. " + Self.good
-        let draft = await EpisodeSummaryDrafter.draft(inputs, generate: { _ in text })
+    static let intro = "so Ada took the train to the coast and Lin repainted the porch"
+    static let line = "Ada rides a train to the coast and Lin paints a porch."
+
+    @Test(.timeLimit(.minutes(1))) func hostsLineIsItsOwnRequestFromTheIntro() async {
+        let calls = Calls()
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin", "Mei"])
+        let draft = await EpisodeSummaryDrafter.draft(inputs, intro: Self.intro, generate: { r in
+            await calls.add(r) == 1 ? String(Self.line.dropLast()) : Self.good
+        })
         #expect(draft.source == .model && !draft.hasHostsPlaceholder)
-        #expect(draft.paragraph == text)
+        #expect(draft.paragraph == Self.line + " " + Self.good)
+        let requests = await calls.requests
+        #expect(requests.count == 2)
+        #expect(requests.first?.prompt == "Said in the intro: \"\(Self.intro)\"\n\nWrite the sentence.")
+        #expect(requests.first?.instructions.contains("what Ada and Lin are up to") == true, "only the hosts the intro names")
+        // the topics request is the one made without an intro
+        #expect(requests.last == .init(instructions: EpisodeSummaryDrafter.instructions(inputs),
+                                       prompt: EpisodeSummaryDrafter.prompt(inputs), seed: nil))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hostsNoteIsUsedForTheHostsLineOnly() async {
+        let calls = Calls()
+        var inputs = EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin"])
+        let withoutNote = EpisodeSummaryDrafter.prompt(inputs)
+        inputs.hostsNote = "Ada took the train to the coast and Lin repainted the porch."
+        #expect(EpisodeSummaryDrafter.prompt(inputs) != withoutNote)
+        let draft = await EpisodeSummaryDrafter.draft(inputs, generate: { r in
+            await calls.add(r) == 1 ? Self.line : Self.good
+        })
+        #expect(draft.paragraph == Self.line + " " + Self.good && !draft.hasHostsPlaceholder)
+        let requests = await calls.requests
+        #expect(requests.count == 2)
+        #expect(requests.first?.prompt == "The hosts' note: \(inputs.hostsNote ?? "")\n\nWrite the sentence.")
+        #expect(requests.last?.prompt == withoutNote)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aStoryMatchedToTheIntroCannotGroundTheHostsLine() async throws {
+        let notes = EpisodeNotes.parse(markdown: "## Festival opens in Oslo\nThe festival is this weekend.")
+        let story = try #require(notes.topics.first)
+        let transcript = ChapterTranscript(audioSHA256: "t", duration: 1300, recognizer: "test", locale: "en-US", phrases: [
+            .init(words: [.init(text: "we mentioned the festival", start: 1, end: 3)]),
+        ])
+        let matches = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: transcript, starts: chapters.map { $0.start })
+        #expect(matches.first?.topicID == story.id, "the ordinary story is matched to the intro")
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, notes: notes, transcript: transcript)
+        let intro = try #require(inputs.introText(transcript))
+        let line = "The hosts visit Oslo this weekend."
+        #expect(EpisodeSummaryGrounding.ungrounded(line, sources: [intro]) == ["Oslo"])
+        #expect(EpisodeSummaryGrounding.ungrounded(line, sources: [intro, story.text]).isEmpty)
+        #expect(inputs.hostsNote == nil)
+
+        let calls = Calls()
+        let draft = await EpisodeSummaryDrafter.draft(inputs, intro: intro, generate: { r in
+            await calls.add(r) == 1 ? line : Self.good
+        })
+        let requests = await calls.requests
+        #expect(requests.count == 2)
+        #expect(requests.first?.prompt == "Said in the intro: \"\(intro)\"\n\nWrite the sentence.")
+        #expect(draft.source == .model && draft.hasHostsPlaceholder)
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts) + " " + Self.good)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func shortIntroNotesCanDraftTheHostsLine() async throws {
+        let notes = EpisodeNotes.parse(markdown: "# Intro\nAda moved.")
+        let topic = try #require(notes.topics.first)
+        #expect(topic.heading == "Intro" && topic.body == "Ada moved.")
+        #expect(EpisodeSummaryGrounding.wordCount(topic.body) == 2)
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, notes: notes, hosts: ["Ada"])
+        #expect(inputs.hostsNote == "Ada moved.")
+        let calls = Calls()
+        let line = "Ada moves house."
+        let draft = await EpisodeSummaryDrafter.draft(inputs, generate: { r in
+            await calls.add(r) == 1 ? line : Self.good
+        })
+        let requests = await calls.requests
+        #expect(requests.count == 2)
+        #expect(requests.first?.prompt == "The hosts' note: Ada moved.\n\nWrite the sentence.")
+        #expect(draft.source == .model && !draft.hasHostsPlaceholder)
+        #expect(draft.paragraph == line + " " + Self.good)
+    }
+
+    // A name from nowhere, one only in a chapter title, a host the intro doesn't name, no answer, too many words, an error.
+    @Test(.timeLimit(.minutes(1)), arguments: ["Ada and Lin fly to Paris for a week", "Ada and Lin read about Wikipedia",
+                                               "Ada took the train with Mei to the coast", "None.",
+                                               Array(repeating: "painting", count: 41).joined(separator: " "), nil] as [String?])
+    func aFailedHostsLineLeavesThePlaceholder(_ answer: String?) async {
+        struct Down: Error {}
+        let calls = Calls()
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin", "Mei"])
+        let draft = await EpisodeSummaryDrafter.draft(inputs, intro: Self.intro, generate: { r in
+            guard await calls.add(r) == 1 else { return Self.good }
+            guard let answer else { throw Down() }
+            return answer
+        })
+        #expect(await calls.requests.count == 2, "the line was asked for, then the topics")
+        #expect(draft.source == .model && draft.hasHostsPlaceholder)
+        #expect(draft.paragraph == EpisodeSummaryDrafter.hostsPlaceholder(inputs.hosts) + " " + Self.good)
+        #expect(draft.attempts.map { $0.text } == [Self.good], "the failed line is not kept")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aFailedTopicsParagraphKeepsTheHostsLine() async {
+        let calls = Calls()
+        let inputs = EpisodeSummaryInputs.make(chapters: chapters, hosts: ["Ada", "Lin"])
+        let draft = await EpisodeSummaryDrafter.draft(inputs, intro: Self.intro, generate: { r in
+            await calls.add(r) == 1 ? Self.line : "Too short."
+        })
+        #expect(await calls.requests.count == 3, "the hosts' line and both topics attempts")
+        #expect(draft.source == .template && draft.attempts.count == 2, "both topics answers failed")
+        #expect(!draft.hasHostsPlaceholder)
+        #expect(draft.paragraph == Self.line
+                + " This week: Vandalizing Wikipedia and More Chrome Bug Fun. For fun: Mimic Systems and Sound Experience.")
     }
 
     @Test(.timeLimit(.minutes(1))) func modelErrorsAndNoModelUseTheTemplate() async {

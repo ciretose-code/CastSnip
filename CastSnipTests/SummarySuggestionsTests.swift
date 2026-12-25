@@ -137,6 +137,39 @@ struct SummarySuggestionsTests {
         #expect(summary.draft?.paragraph == EpisodeSummaryDrafter.hostsPlaceholder([]) + " This week: Solar Lamps and Cloud Ovens.")
         #expect(titles.transcript == nil, "never transcribes on its own")
         #expect(summary.inputs?.transcriptSource == nil)
+        #expect(summary.draft.map { SummarySuggestionModel.hostsPrompt($0) } == "Fill in what the hosts are up to (the bracketed part).")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func hostsLineIsDraftedFromTheIntroAndTheTranscriptStaysOutOfTheLabels() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let line = "The keepers watch the coastal panels glow."
+        let prompts = PromptLog()
+        let (titles, summary) = models(dir, generate: { r in
+            prompts.add(r.prompt)
+            return r.prompt.hasSuffix("Write the sentence.") ? line : "Too short."
+        })
+        let file = try episode(dir)
+        file.podcast.chapters[1].isHidden = true   // the first topic shown is now the one at 10.5 s
+        titles.open(url: file.podcast.url, duration: 20)
+        let sha = try #require(await titles.ensurePrepared())
+        titles.transcribe()
+        for _ in 0..<250 where titles.transcript == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+        try #require(titles.transcript != nil)
+
+        summary.suggest(for: file)
+        await summary.work()
+        let draft = try #require(summary.draft)
+        #expect(summary.inputs?.topics.map { $0.start } == [10.5])
+        #expect(prompts.all.first == "Said in the intro: \"\(Self.lamps)\"\n\nWrite the sentence.")
+        #expect(draft.source == .template)
+        #expect(draft.paragraph == line + " This week: cloud ovens.")
+        #expect(SummarySuggestionModel.hostsPrompt(draft).hasPrefix("Check what the hosts are up to"))
+
+        let labels = summary.labelsDirectory.appendingPathComponent(EpisodeSummaryLabelLog.fileName(audioSHA256: sha))
+        let saved = try String(contentsOf: labels, encoding: .utf8)
+        #expect(saved.contains(line), "the draft is recorded")
+        #expect(!saved.contains("the lighthouse keepers put"), "the intro's transcript is not")
     }
 
     @Test(.timeLimit(.minutes(1))) func hostsComeFromTheArtistElseTheShowAuthors() async throws {
