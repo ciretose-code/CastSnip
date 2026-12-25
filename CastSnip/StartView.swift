@@ -76,7 +76,7 @@ final class Workspace {
     /// `reopening`: the review log an automatic reopen expects to restore.
     @discardableResult
     func openHostTracks(_ urls: [URL], restore: Bool? = nil, reopening reviewFileName: String? = nil,
-                        outputFrame: Int64? = nil) -> Bool {
+                        outputFrame: Int64? = nil, returning chapters: MetadataChapterReturn? = nil) -> Bool {
         guard urls.count == 2 else { return false }
         #if os(iOS)
         cancelTrackReopen()
@@ -85,9 +85,9 @@ final class Workspace {
         if let open = multitrack, open.detachesOnClose, !open.close() { explain(open); return false }
         multitrack?.stop()
         let model = MultitrackEditorModel(listDefaults: .standard)
+        model.reviewsFolder = reviewsFolder
         #if os(iOS)
         SessionRestore.saveMultitrack(nil, defaults: defaults)   // the previous edit has closed
-        model.reviewsFolder = reviewsFolder
         // Changed tracks can load a different review. Allow saves only after checking its name.
         model.savesReviews = reviewFileName == nil
         model.transcribesInBackground = transcribesInBackground
@@ -96,7 +96,10 @@ final class Workspace {
             SessionRestore.saveMultitrack(name, outputFrame: frame, defaults: self.defaults)
         }
         #endif
-        model.importTracks(urls, restore: restore, holdsBackgroundTranscript: reviewFileName != nil)
+        model.importTracks(urls, restore: restore, holdsBackgroundTranscript: reviewFileName != nil) { [weak self] loaded in
+            guard self?.multitrack === loaded, let chapters else { return }
+            loaded.returnChapters(chapters)
+        }
         multitrack = model
         savedEditCache = [:]
         #if os(iOS)
@@ -106,9 +109,15 @@ final class Workspace {
         return true
     }
 
-    func continueEdit(_ saved: MultitrackEditorModel.SavedEdit) {
+    func backToEdit(_ saved: MultitrackEditorModel.SavedEdit, audioFile: AudioFile, file: URL?) {
+        let chapters = MetadataChapterReturn(audioFile: audioFile, file: file, review: saved.url.lastPathComponent,
+                                             defaults: defaults)
+        continueEdit(saved, returning: chapters)
+    }
+
+    func continueEdit(_ saved: MultitrackEditorModel.SavedEdit, returning chapters: MetadataChapterReturn? = nil) {
         let open: @MainActor @Sendable (Workspace, [URL]?) -> Bool = { workspace, urls in
-            if let urls { return workspace.openHostTracks(urls, restore: true) }
+            if let urls { return workspace.openHostTracks(urls, restore: true, returning: chapters) }
             PlatformDialog.inform("Choose the tracks again",
                                   message: "This edit was saved before tracks could be reopened automatically. Drop or choose \(saved.title) once; your edit will be restored.")
             return false

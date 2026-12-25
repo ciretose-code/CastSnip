@@ -148,10 +148,34 @@ struct ChapterNotesSection: View {
     var onApply: (String) -> Void
     @State private var urlDraft = ""
     @FocusState private var urlFocused: Bool
+    #if os(iOS)
+    var onURLFocus: (Bool) -> Void = { _ in }
+    @State private var showsAllOptions = false
+    #endif
 
     var body: some View {
+        Group {
+            #if os(iOS)
+            touchNotes
+            #else
+            macNotes
+            #endif
+        }
+        .onAppear {
+            urlDraft = mark.url ?? ""
+            #if os(iOS)
+            if let pending = model.pendingChapterURL, pending.id == mark.id { urlDraft = pending.text }
+            #endif
+            model.computeSpokenOptions(mark.id)
+        }
+        .onChange(of: model.chapters.map(\.anchorFrame)) { model.computeSpokenOptions(mark.id) }
+        .onDisappear(perform: commitURL)
+    }
+
+    #if os(macOS)
+    private var macNotes: some View {
         let options = model.titleOptions(for: mark)
-        VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 4) {
             if let notes = model.notes {
                 HStack(spacing: 4) {
                     Picker("Topic", selection: Binding(get: { mark.topicID }, set: { model.setTopic(mark.id, to: $0) })) {
@@ -172,14 +196,7 @@ struct ChapterNotesSection: View {
                     }
                 }
                 HStack(spacing: 4) {
-                    #if os(iOS)
-                    let urlText = Binding<String>(get: { urlDraft }, set: { text in
-                        urlDraft = text
-                        model.pendingChapterURL = (mark.id, text)
-                    })
-                    #else
                     let urlText = $urlDraft
-                    #endif
                     TextField("Chapter link (URL)", text: urlText)
                         .textFieldStyle(.roundedBorder)
                         .focused($urlFocused)
@@ -233,16 +250,136 @@ struct ChapterNotesSection: View {
                     .help("Fetch the linked articles' page titles (one request per link, no cookies)")
             }
         }
-        .onAppear {
-            urlDraft = mark.url ?? ""
-            #if os(iOS)
-            if let pending = model.pendingChapterURL, pending.id == mark.id { urlDraft = pending.text }
-            #endif
-            model.computeSpokenOptions(mark.id)
-        }
-        .onChange(of: model.chapters.map(\.anchorFrame)) { model.computeSpokenOptions(mark.id) }
-        .onDisappear(perform: commitURL)
     }
+    #else
+    private var touchNotes: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                ChapterTitleOptionRows(options: model.titleOptions(for: mark), selectedTitle: mark.title,
+                                       showsAll: $showsAllOptions) { option in
+                    model.applyTitleOption(mark.id, option)
+                    onApply(option.text)
+                }
+                .disabled(model.isBusy)
+                if model.notes != nil, model.topic(for: mark).map({ model.notes?.articleTitle(for: $0) == nil && !$0.links.isEmpty }) == true {
+                    Button { model.fetchArticleTitles() } label: {
+                        Text(model.fetchingArticleTitles ? "Fetching Article Titles…" : "Fetch Article Titles")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.fetchingArticleTitles || model.isBusy)
+                }
+            }
+            .chapterDetailFrame("options")
+            if let notes = model.notes {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Topic").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    touchTopic(notes)
+                        .chapterDetailFrame("topic")
+                }
+                touchLink
+                    .id("chapter-link")
+                    .chapterDetailFrame("link")
+            }
+        }
+    }
+
+    private func topicName(_ topic: EpisodeNotes.Topic, index: Int) -> String {
+        "\(index + 1). \(topic.heading)"
+    }
+
+    private func touchTopic(_ notes: EpisodeNotes) -> some View {
+        let selected = notes.topics.enumerated().first { $0.element.id == mark.topicID }
+        let name = selected.map { topicName($0.element, index: $0.offset) } ?? "No topic"
+        let matched = mark.topicID != nil && mark.topicID == mark.matchedTopicID
+        return Menu {
+            Button { model.setTopic(mark.id, to: nil) } label: {
+                if mark.topicID == nil { Label("No topic", systemImage: "checkmark") }
+                else { Text("No topic") }
+            }
+            Divider()
+            ForEach(Array(notes.topics.enumerated()), id: \.element.id) { index, topic in
+                let heading = topicName(topic, index: index) + (topic.id == mark.matchedTopicID ? " (matched)" : "")
+                Button { model.setTopic(mark.id, to: topic.id) } label: {
+                    if topic.id == mark.topicID { Label(heading, systemImage: "checkmark") }
+                    else { Text(heading) }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(name)
+                    .lineLimit(1).truncationMode(.tail)
+                    .chapterDetailFrame("topicText")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if matched { Image(systemName: "checkmark.circle").font(.system(size: 18)).accessibilityHidden(true) }
+                if mark.topicSource == "match", let confidence = mark.matchConfidence {
+                    Text(confidence, format: .percent.precision(.fractionLength(0)))
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(confidence < 0.35 ? .orange : .secondary)
+                        .lineLimit(1).fixedSize()
+                } else if mark.topicSource == "user" {
+                    Image(systemName: "person.fill.checkmark").font(.system(size: 18)).accessibilityHidden(true)
+                }
+                Image(systemName: "chevron.up.chevron.down").font(.system(size: 14))
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 44)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Topic, \(name)\(matched ? ", matched" : "")")
+        .accessibilityValue(mark.topicSource == "match" ? mark.matchConfidence.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "" : "")
+        .disabled(model.isBusy)
+    }
+
+    private var touchLink: some View {
+        HStack(spacing: 4) {
+            TextField("Chapter link (URL)", text: Binding(get: { urlDraft }, set: { text in
+                urlDraft = text
+                model.pendingChapterURL = (mark.id, text)
+            }))
+            .textFieldStyle(.plain)
+            .keyboardType(.URL)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($urlFocused)
+            .onSubmit(commitURL)
+            .onChange(of: urlFocused) {
+                if !urlFocused { commitURL() }
+                onURLFocus(urlFocused)
+            }
+            .onChange(of: mark.url) { if !urlFocused { urlDraft = mark.url ?? "" } }
+            .padding(8)
+            .frame(minHeight: 44)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            .accessibilityLabel("Chapter link")
+            .disabled(model.isBusy)
+            if let links = model.topic(for: mark)?.links, links.count > 1 || mark.urlEdited == true {
+                Menu {
+                    if mark.urlEdited == true { Button("Use the Topic's Link") { model.useTopicLink(mark.id) } }
+                    ForEach(links, id: \.url) { link in
+                        Button((link.label.map { "\($0): " } ?? "") + link.text) { model.useLink(mark.id, link.url) }
+                    }
+                } label: {
+                    Image(systemName: "link").font(.system(size: 20)).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).menuIndicator(.hidden)
+                .accessibilityLabel("Choose chapter link")
+                .disabled(model.isBusy)
+            }
+            if let url = mark.url.flatMap(URL.init(string:)), !(mark.url ?? "").isEmpty {
+                Button { PlatformWorkspace.open(url) } label: {
+                    Image(systemName: "arrow.up.right.square").font(.system(size: 20)).frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open chapter link")
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+    #endif
 
     private func commitURL() {
         #if os(iOS)
@@ -252,3 +389,67 @@ struct ChapterNotesSection: View {
         if urlDraft.trimmingCharacters(in: .whitespaces) != (mark.url ?? "") { model.setChapterURL(mark.id, to: urlDraft) }
     }
 }
+
+#if os(iOS)
+/// The first title choices are always shown; the rest can be expanded in place.
+struct ChapterTitleOptionRows: View {
+    let options: [ChapterTitleOption]
+    let selectedTitle: String
+    @Binding var showsAll: Bool
+    let apply: (ChapterTitleOption) -> Void
+
+    var body: some View {
+        if !options.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Title options").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(showsAll ? options : Array(options.prefix(4))) { option in
+                    Button { apply(option) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: option.icon).font(.system(size: 18)).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.text).font(.body).lineLimit(2)
+                                Text(sourceLabel(option)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if option.text == selectedTitle {
+                                Image(systemName: "checkmark").font(.system(size: 18)).foregroundStyle(.green)
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .background(option.text == selectedTitle ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(option.text == selectedTitle ? .isSelected : [])
+                    .chapterDetailFrame("option-" + option.id)
+                }
+                if options.count > 4 {
+                    Button { showsAll.toggle() } label: {
+                        Label(showsAll ? "Less" : "More (\(options.count - 4))", systemImage: showsAll ? "chevron.up" : "chevron.down")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityLabel(showsAll ? "Less" : "More (\(options.count - 4))")
+                    .chapterDetailFrame("more")
+                }
+            }
+        }
+    }
+
+    private func sourceLabel(_ option: ChapterTitleOption) -> String {
+        let source: String
+        switch option.source {
+        case .topic: source = "Topic heading"
+        case .article: source = "Article title"
+        case .articleFull: source = "Full article title"
+        case .spoken: source = "Spoken phrase"
+        }
+        return option.detail.map { "\(source) · \($0)" } ?? source
+    }
+}
+#endif

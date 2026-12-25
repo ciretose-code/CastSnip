@@ -29,6 +29,7 @@ struct ChapterArtStrip: View {
     let onPick: (ArtCandidate, URL, PlatformImage) -> Void
     /// Clear the chapter's picture (undoable), when Hide This Art leaves no visible candidate.
     let onClear: () -> Void
+    var touchControls = false
     @Environment(\.isEnabled) private var isEnabled
 
     static let thumb: CGFloat = 64
@@ -46,22 +47,26 @@ struct ChapterArtStrip: View {
         let entry = model.entry(request)
         let candidates = model.candidates(request, includeHidden: showHidden)
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text("Art").font(.caption).foregroundStyle(.secondary)
-                if entry?.loading == true {
-                    ProgressView().controlSize(.mini)
-                    Text("Finding images…").font(.caption2).foregroundStyle(.secondary)
-                } else if entry?.generating == true {
-                    ProgressView().controlSize(.mini)
-                    Text("Generating…").font(.caption2).foregroundStyle(.secondary)
-                } else if entry?.snapshotting == true {
-                    ProgressView().controlSize(.mini)
-                    Text("Snapshotting page…").font(.caption2).foregroundStyle(.secondary)
+            if touchControls {
+                HStack(spacing: 6) {
+                    Text("Art").font(.caption).foregroundStyle(.secondary)
+                    artStatus
                 }
-                Spacer()
-                copyPromptButton
-                generateButton
-                menu
+                HStack(spacing: 6) {
+                    copyPromptButton
+                    generateButton
+                    menu
+                    Spacer(minLength: 0)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text("Art").font(.caption).foregroundStyle(.secondary)
+                    artStatus
+                    Spacer()
+                    copyPromptButton
+                    generateButton
+                    menu
+                }
             }
             if !candidates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -111,6 +116,20 @@ struct ChapterArtStrip: View {
                     if let region, let (url, picked) = model.pickCrop(c, for: request, region: region) { onPick(c, url, picked) }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var artStatus: some View {
+        let entry = model.entry(request)
+        if entry?.loading == true {
+            ProgressView().controlSize(.mini)
+            Text("Finding images…").font(.caption2).foregroundStyle(.secondary)
+        } else if entry?.generating == true {
+            ProgressView().controlSize(.mini)
+            Text("Generating…").font(.caption2).foregroundStyle(.secondary)
+        } else if entry?.snapshotting == true {
+            ProgressView().controlSize(.mini)
+            Text("Snapshotting page…").font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -214,6 +233,8 @@ struct ChapterArtStrip: View {
             model.copyPrompt(request)
         } label: {
             Label("Copy Prompt", systemImage: "doc.on.clipboard")
+                .frame(minWidth: touchControls ? 44 : nil, minHeight: touchControls ? 44 : nil)
+                .contentShape(Rectangle())
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
@@ -228,6 +249,8 @@ struct ChapterArtStrip: View {
             if model.source == .imagePlayground { showPlayground = true } else { model.generate(request) }
         } label: {
             Label("Generate", systemImage: "wand.and.stars")
+                .frame(minWidth: touchControls ? 44 : nil, minHeight: touchControls ? 44 : nil)
+                .contentShape(Rectangle())
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
@@ -248,6 +271,8 @@ struct ChapterArtStrip: View {
             Button("Paste Image") { pasteImage() }
         } label: {
             Image(systemName: "ellipsis.circle")
+                .frame(minWidth: touchControls ? 44 : nil, minHeight: touchControls ? 44 : nil)
+                .contentShape(Rectangle())
         }
         .borderlessMenuStyle().menuIndicator(.hidden).fixedSize()
         .help("Chapter art options")
@@ -324,28 +349,53 @@ struct ChapterArtEditorSection: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            if let path = mark.artPath, let image = PlatformImage(contentsOfFile: path) {
-                Image(platformImage: image).resizable().aspectRatio(1, contentMode: .fill)
-                    .frame(width: ChapterArtStrip.thumb, height: ChapterArtStrip.thumb)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                    .overlay(alignment: .topTrailing) {
-                        Button { model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil) } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6))
-                        }
-                        .buttonStyle(.plain).padding(2).help("Remove this chapter's art")
-                    }
-                    .padding(.top, 18)
-                    .help("This chapter's art (goes into the mix)")
-            }
-            ChapterArtStrip(request: request, isCurrent: { url in
-                mark.artPath == url.path
-            }, onPick: { c, url, _ in
-                model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
-            }, onClear: {
-                model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil)
-            })
+        #if os(iOS)
+        VStack(alignment: .leading, spacing: 6) {
+            currentArt
+            strip
         }
+        #else
+        HStack(alignment: .top, spacing: 6) {
+            currentArt
+            strip
+        }
+        #endif
+    }
+
+    private var touchControls: Bool {
+        #if os(iOS)
+        true
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder private var currentArt: some View {
+        if let path = mark.artPath, let image = PlatformImage(contentsOfFile: path) {
+            Image(platformImage: image).resizable().aspectRatio(1, contentMode: .fill)
+                .frame(width: ChapterArtStrip.thumb, height: ChapterArtStrip.thumb)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .overlay(alignment: .topTrailing) {
+                    Button { model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil) } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.white, .black.opacity(0.6))
+                            .frame(minWidth: touchControls ? 44 : nil, minHeight: touchControls ? 44 : nil)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).padding(2).help("Remove this chapter's art")
+                }
+                .padding(.top, touchControls ? 0 : 18)
+                .help("This chapter's art (goes into the mix)")
+        }
+    }
+
+    private var strip: some View {
+        ChapterArtStrip(request: request, isCurrent: { url in
+            mark.artPath == url.path
+        }, onPick: { c, url, _ in
+            model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
+        }, onClear: {
+            model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil)
+        }, touchControls: touchControls)
     }
 }
 

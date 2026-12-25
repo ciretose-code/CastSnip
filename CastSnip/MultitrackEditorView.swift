@@ -202,12 +202,16 @@ struct MultitrackEditorView: View {
         guard model.notesProgress == nil else { return }
         #if os(macOS)
         switch action {
-        case .mixAndOpen: mixAndOpen()
+        case .mixAndOpen: mixWithChapterCheck { mixAndOpen() }
         case .exportTracks: exportTracks()
         }
         #else
         padPerform(action)
         #endif
+    }
+
+    func mixWithChapterCheck(ask: (@MainActor (DialogRequest) -> Void)? = nil, mix: @escaping () -> Void) {
+        model.confirmMixAndFinish(ask: ask, showInspector: { showsEditList = true }, mix: mix)
     }
 
     #if os(macOS)
@@ -713,19 +717,110 @@ struct EditListView: View {
         var translation: CGSize
     }
     @State private var rowSwipe: RowSwipe?
+    @Environment(\.dynamicTypeSize) private var chapterTypeSize
+    @ScaledMetric(relativeTo: .caption) private var chapterRowTextHeight: CGFloat = 52
+    @ScaledMetric(relativeTo: .body) private var chapterFieldTextHeight: CGFloat = 21
+    @State private var chapterRowHeights: [UUID: ChapterRowLayout.Measurement] = [:]
+    @State private var chapterFieldHeight: CGFloat = 0
+
+    struct ChapterRowLayout {
+        struct Content: Equatable, Sendable {
+            let time: String
+            let score: Float?
+            let title: String
+            let topic: String?
+            let confidence: Float?
+        }
+
+        struct Measurement: Equatable, Sendable {
+            let width: CGFloat
+            let typeSize: DynamicTypeSize
+            let content: Content
+            let height: CGFloat
+        }
+
+        let width: CGFloat
+        let typeSize: DynamicTypeSize
+        let rows: [UUID: Content]
+
+        /// Offscreen rows contribute only if their last measurement matches the current layout.
+        func validHeights(_ measurements: [UUID: Measurement]) -> [UUID: CGFloat] {
+            measurements.filter {
+                $0.value.width == width && $0.value.typeSize == typeSize && $0.value.content == rows[$0.key]
+            }.mapValues { $0.height }
+        }
+    }
+
+    /// Fit the chrome into the space left after reserving the compact chapter header.
+    private struct ChapterInspectorLayout: Layout {
+        let minimumContentHeight: CGFloat
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            if let width = proposal.width, width.isFinite, let height = proposal.height, height.isFinite {
+                return CGSize(width: width, height: height)
+            }
+            let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+                ?? max(subviews[0].sizeThatFits(.unspecified).width, subviews[1].sizeThatFits(.unspecified).width)
+            let height = proposal.height.flatMap { $0.isFinite ? $0 : nil }
+                ?? subviews[0].sizeThatFits(.init(width: width, height: nil)).height + minimumContentHeight
+            return CGSize(width: width, height: height)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let available = max(0, bounds.height - minimumContentHeight)
+            let chromeHeight = min(available, subviews[0].sizeThatFits(.init(width: bounds.width, height: available)).height)
+            subviews[0].place(at: bounds.origin, anchor: .topLeading,
+                              proposal: .init(width: bounds.width, height: chromeHeight))
+            subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + chromeHeight), anchor: .topLeading,
+                              proposal: .init(width: bounds.width, height: bounds.height - chromeHeight))
+        }
+    }
     #endif
 
     var body: some View {
+        #if os(iOS)
+        let keepsHeader = model.inspectorTab == .chapters && detailChapter != nil
+        let layout = keepsHeader
+            ? AnyLayout(ChapterInspectorLayout(minimumContentHeight: ChapterPanel.compactHeaderReserve + 1))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+        layout {
+            if keepsHeader {
+                ViewThatFits(in: .vertical) {
+                    inspectorChrome.fixedSize(horizontal: false, vertical: true)
+                    inspectorTabBar.fixedSize(horizontal: false, vertical: true)
+                    Color.clear.frame(height: 0)
+                }
+                .clipped()
+            } else {
+                inspectorChrome
+            }
+            inspectorContent
+        }
+        #else
         VStack(alignment: .leading, spacing: 0) {
             inspectorTabBar
-            switch model.inspectorTab {
-            case .notes:
-                if let notes = model.notes { NotesPanel(notes: notes, model: model) } else { editList }
-            case .chapters:
-                chaptersTab
-            case .edits:
-                editList
-            }
+            inspectorContent
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private var inspectorChrome: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            inspectorTabBar
+            if model.inspectorTab == .chapters { chapterSummary }
+        }
+    }
+    #endif
+
+    @ViewBuilder private var inspectorContent: some View {
+        switch model.inspectorTab {
+        case .notes:
+            if let notes = model.notes { NotesPanel(notes: notes, model: model) } else { editList }
+        case .chapters:
+            chaptersTab
+        case .edits:
+            editList
         }
     }
 
@@ -824,8 +919,8 @@ struct EditListView: View {
         }
     }
 
-    /// The Chapters tab: what is still to review, then the chapter list and the selection's panel.
-    private var chaptersTab: some View {
+    /// What is still to review in the Chapters tab.
+    private var chapterSummary: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 let accepted = model.chapters.filter { $0.status == .accepted }.count
@@ -848,15 +943,85 @@ struct EditListView: View {
                     .padding([.horizontal, .bottom], 8)
             }
             Divider()
-            chapterPane
-            Divider()
-            detailScroller
         }
     }
 
-    private var detailScroller: some View {
+    /// The chapter list and the selection's panel.
+    private var chaptersTab: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            #if os(iOS)
+            GeometryReader { geometry in
+                let height = max(0, geometry.size.height - 1)
+                let showsChapter = detailChapter != nil
+                let rows = Dictionary(model.chapters.map { ($0.id, chapterRowContent(for: $0)) }, uniquingKeysWith: { first, _ in first })
+                let layout = ChapterRowLayout(width: geometry.size.width, typeSize: chapterTypeSize, rows: rows)
+                let measuredRows = layout.validHeights(chapterRowHeights)
+                let rowHeight = max(chapterRowTextHeight, measuredRows.values.max() ?? 0)
+                // Include list row insets and the inset list's margins.
+                let listReserve = 2 * max(44, rowHeight + 16) + 24
+                let fieldMinimum = max(44, chapterFieldTextHeight + 16, chapterFieldHeight) + 16
+                // Reserve a pinned decision header and a scrollable field before reserving list rows.
+                let detailMinimum = min(height, fieldMinimum + ChapterPanel.compactHeaderReserve)
+                let reservedListHeight = min(listReserve, height - detailMinimum)
+                let detailHeight = min(height - reservedListHeight, max(detailMinimum, height * 0.6))
+                VStack(spacing: 0) {
+                    chapterPane(width: layout.width)
+                        .frame(height: showsChapter ? height - detailHeight : nil)
+                        .clipped()
+                        .chapterDetailFrame("list")
+                    Divider()
+                    detailScroller
+                        .frame(height: showsChapter ? detailHeight : nil)
+                        .clipped()
+                        .chapterDetailFrame("panel")
+                }
+                .onChange(of: Set(rows.keys)) { _, ids in
+                    chapterRowHeights = chapterRowHeights.filter { ids.contains($0.key) }
+                }
+            }
+            #else
+            chapterSummary
+            chapterPane()
+            Divider()
+            detailScroller
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    private func chapterRowContent(for mark: ChapterMark) -> ChapterRowLayout.Content {
+        ChapterRowLayout.Content(time: MultitrackEditorModel.clock(model.displayTime(mark), tenths: true),
+            score: mark.score, title: model.fallbackTitle(for: mark) ?? mark.displayTitle,
+            topic: model.topic(for: mark)?.heading, confidence: mark.topicSource == "user" ? nil : mark.matchConfidence)
+    }
+
+    /// Match the precedence in detailPanel when deciding whether to give a chapter
+    /// its own scrolling layout. A waveform range can coexist with a selected chapter.
+    private var detailChapter: ChapterMark? {
+        guard model.rangeSelection == nil, model.selectedMove == nil, model.selectedGap == nil,
+              model.selectedTightenCut == nil, model.selectedEdit == nil else { return nil }
+        if let id = model.selectedTightenOverrideID,
+           model.plan?.tightenOverrides.contains(where: { $0.id == id }) == true { return nil }
+        return model.selectedChapter
+    }
+    #endif
+
+    @ViewBuilder private var detailScroller: some View {
+        #if os(iOS)
+        if let chapter = detailChapter {
+            ChapterPanel(mark: chapter, model: model, onFieldHeight: { chapterFieldHeight = $0 }).id(chapter.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            standardDetailScroller
+        }
+        #else
+        standardDetailScroller
+        #endif
+    }
+
+    private var standardDetailScroller: some View {
         VStack(spacing: 0) {
-            // #202: the detail panel scrolls inside a bounded height. Unbounded, a tall panel
+            // The detail panel scrolls inside a bounded height. Unbounded, a tall panel
             // (a chapter with notes attached) set the inspector's minimum height above the
             // window's, which pushed the editor out of the window and crashed on sidebar toggle.
             ScrollView(.vertical) {
@@ -874,19 +1039,7 @@ struct EditListView: View {
     /// Details for the current selection (range, move, gap, pause, edit or chapter).
     @ViewBuilder private var detailPanel: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.chapterReviewStyle == .sidebar && model.inspectorTab == .chapters {
-                if let c = model.selectedChapter {
-                    ChapterPanel(mark: c, model: model).id(c.id)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Select a chapter to play from its start.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Add Chapter at Playhead") { model.addChapterAtPlayhead() }.controlSize(.small)
-                            .disabled(model.isBusy)
-                    }
-                    .padding(8)
-                }
-            } else if let sel = model.rangeSelection {
+            if let sel = model.rangeSelection {
                 selectionPanel(sel)
             } else if let m = model.selectedMove {
                 movePanel(m)
@@ -902,19 +1055,39 @@ struct EditListView: View {
             } else if let c = model.selectedChapter {
                 ChapterPanel(mark: c, model: model).id(c.id)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Select an edit. To remove something that wasn't found, drag across it on a track, then press F (missed filler), M (mute) or X (cut).")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button(model.chapterReviewStyle == .sidebar ? "Add Chapter at Playhead" : "Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
+                #if os(iOS)
+                if model.inspectorTab == .chapters {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Select a chapter.").foregroundStyle(.secondary)
+                        Button { model.addChapterAtPlayhead() } label: {
+                            Text("Add Chapter at Playhead").frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
                         .disabled(model.isBusy)
+                    }
+                    .padding(8)
+                } else {
+                    emptyEditDetail
                 }
-                .padding(8)
+                #else
+                emptyEditDetail
+                #endif
             }
         }
     }
 
+    private var emptyEditDetail: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Select an edit. To remove something that wasn't found, drag across it on a track, then press F (missed filler), M (mute) or X (cut).")
+                .font(.caption).foregroundStyle(.secondary)
+            Button(model.chapterReviewStyle == .sidebar ? "Add Chapter at Playhead" : "Add Chapter at Playhead (⌘N)") { model.addChapterAtPlayhead() }.controlSize(.small)
+                .disabled(model.isBusy)
+        }
+        .padding(8)
+    }
+
     /// The chapter list: it fills the Chapters tab and scrolls inside itself.
-    private var chapterPane: some View {
+    private func chapterPane(width: CGFloat = 0) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollViewReader { proxy in
                 List(selection: model.chapterReviewStyle == .card ? chapterSelection : nil) {
@@ -923,7 +1096,19 @@ struct EditListView: View {
                             .font(.caption).foregroundStyle(.tertiary)
                     } else {
                         ForEach(model.chapters) { c in
-                            ChapterRow(mark: c, model: model).tag(c.id).id(c.id)
+                            #if os(iOS)
+                            let content = chapterRowContent(for: c)
+                            let typeSize = chapterTypeSize
+                            #endif
+                            ChapterRow(mark: c, model: model)
+                                #if os(iOS)
+                                .onGeometryChange(for: ChapterRowLayout.Measurement.self) {
+                                    ChapterRowLayout.Measurement(width: width, typeSize: typeSize, content: content, height: $0.size.height)
+                                } action: {
+                                    chapterRowHeights[c.id] = $0
+                                }
+                                #endif
+                                .tag(c.id).id(c.id)
                         }
                     }
                 }
@@ -1149,6 +1334,9 @@ struct EditListView: View {
         .controlSize(.small)
         .disabled(model.isBusy)
         .padding(8)
+        #if os(iOS)
+        .chapterDetailFrame("range")
+        #endif
     }
 
     private func movePanel(_ m: Move) -> some View {
@@ -1559,14 +1747,18 @@ private struct EditRow: View {
 
 
 /// One chapter mark in the list: status, time, title (the keyword hint in grey until named).
-private struct ChapterRow: View {
+struct ChapterRow: View {
     let mark: ChapterMark
     let model: MultitrackEditorModel
+
+    var acceptance: Binding<Bool> {
+        Binding(get: { mark.status == .accepted }, set: { _ in model.toggleChapterAccepted(mark.id) })
+    }
 
     var body: some View {
         HStack(spacing: 8) {
             // The same checkbox the edit rows use: checked is accepted, unchecked is proposed or rejected.
-            Toggle("", isOn: Binding(get: { mark.status == .accepted }, set: { _ in model.toggleChapterAccepted(mark.id) }))
+            Toggle("", isOn: acceptance)
                 .labelsHidden().checkboxToggleStyle()
                 .disabled(!mark.isDetected || model.isBusy)
                 .help(mark.isDetected ? (mark.status == .accepted ? "Click to move back to proposed" : "Click to accept this chapter") : "Your own chapter")
@@ -1639,13 +1831,45 @@ private struct ChapterRow: View {
 }
 
 /// The selected chapter: decide, name, retime and hear it.
-private struct ChapterPanel: View {
+struct ChapterPanel: View {
     let mark: ChapterMark
     let model: MultitrackEditorModel
     @State private var draft = ""
     @FocusState private var titleFocused: Bool
 
+    #if os(iOS)
+    var onFieldHeight: (CGFloat) -> Void = { _ in }
+    @State private var linkFocused = false
+    @State private var headerHeight: CGFloat?
+    @State private var fieldHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .body) private var fieldTextHeight: CGFloat = 21
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// Room for the compact header's touch targets, button styles and padding.
+    static let compactHeaderReserve: CGFloat = 80
+    #endif
+
     var body: some View {
+        Group {
+            #if os(iOS)
+            touchPanel
+            #else
+            macPanel
+            #endif
+        }
+        .onAppear {
+            #if os(iOS)
+            if let pending = model.pendingChapterTitle, pending.id == mark.id {
+                draft = pending.text
+                return
+            }
+            #endif
+            draft = mark.title
+        }
+        .onDisappear(perform: commit)
+    }
+
+    #if os(macOS)
+    private var macPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Chapter · \(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true))").font(.headline).monospacedDigit()
@@ -1655,14 +1879,7 @@ private struct ChapterPanel: View {
                     .help(mark.isDetected ? "Remove (kept as a rejected suggestion)" : "Remove this chapter")
                     .disabled(model.isBusy)
             }
-            #if os(iOS)
-            let titleText = Binding<String>(get: { draft }, set: { text in
-                draft = text
-                model.pendingChapterTitle = (mark.id, text)
-            })
-            #else
             let titleText = $draft
-            #endif
             // the model's keywords are only a hint, shown as placeholder text
             TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: titleText)
                 .textFieldStyle(.roundedBorder)
@@ -1679,9 +1896,6 @@ private struct ChapterPanel: View {
             }
             ChapterNotesSection(mark: mark, model: model, onApply: {
                 draft = $0
-                #if os(iOS)
-                if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
-                #endif
             })
             ChapterArtEditorSection(mark: mark, model: model, title: draft)
                 .disabled(model.isBusy)
@@ -1720,17 +1934,226 @@ private struct ChapterPanel: View {
         }
         .controlSize(.small)
         .padding(8)
-        .onAppear {
-            #if os(iOS)
-            if let pending = model.pendingChapterTitle, pending.id == mark.id {
-                draft = pending.text
-                return
-            }
-            #endif
-            draft = mark.title
-        }
-        .onDisappear(perform: commit)
     }
+    #else
+    private var touchPanel: some View {
+        GeometryReader { geometry in
+            let fieldMinimum = max(fieldHeight, fieldTextHeight + 16) + 16
+            let compact = geometry.size.height < (headerHeight ?? 136) + fieldMinimum
+            VStack(spacing: 0) {
+                measuredTouchHeader(compact: compact)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        touchContent
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .scrollDismissesKeyboard(.interactively)
+                    .onChange(of: titleFocused) { if titleFocused { proxy.scrollTo("chapter-title", anchor: .center) } }
+                    .onChange(of: linkFocused) { if linkFocused { proxy.scrollTo("chapter-link", anchor: .center) } }
+                    .onChange(of: compact) { revealFocusedField(proxy) }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in
+                        // The keyboard changes the viewport after focus is assigned.
+                        revealFocusedField(proxy)
+                    }
+                    .clipped()
+                    .chapterDetailFrame("scroll")
+                }
+            }
+        }
+        .onChange(of: typeSize) { headerHeight = nil }
+    }
+
+    private func revealFocusedField(_ proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            if titleFocused { proxy.scrollTo("chapter-title", anchor: .center) }
+            if linkFocused { proxy.scrollTo("chapter-link", anchor: .center) }
+        }
+    }
+
+    private func measuredTouchHeader(compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            touchHeader(compact: compact)
+                .padding(8)
+                .fixedSize(horizontal: false, vertical: true)
+                .chapterDetailFrame("header")
+            Divider()
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+            if !compact { headerHeight = $0 }
+        }
+    }
+
+    private var touchContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                touchTitleField
+                    .id("chapter-title")
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                        fieldHeight = $0
+                        onFieldHeight($0)
+                    }
+                    .chapterDetailFrame("titleField")
+                if mark.title.isEmpty {
+                    Text(touchUntitledNote)
+                        .font(.caption).foregroundStyle(.orange).lineLimit(1)
+                }
+            }
+            .chapterDetailFrame("title")
+            ChapterNotesSection(mark: mark, model: model, onApply: {
+                draft = $0
+                if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
+            }, onURLFocus: { linkFocused = $0 })
+            ChapterArtEditorSection(mark: mark, model: model, title: draft)
+                .disabled(model.isBusy)
+                .chapterDetailFrame("art")
+            touchTiming
+                .chapterDetailFrame("timing")
+            Button { commit(); model.addChapterAtPlayhead() } label: {
+                Text("Add Chapter at Playhead")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.isBusy)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+    }
+
+    var touchUntitledNote: String {
+        let title = model.fallbackTitle(for: mark) ?? mark.displayTitle
+        switch mark.status {
+        case .pending: return "No title yet · If accepted: \(title)"
+        case .accepted: return "No title yet · Exports as \(title)"
+        case .rejected: return "No title yet · Excluded from export"
+        }
+    }
+
+    @ViewBuilder private func touchHeader(compact: Bool) -> some View {
+        if compact {
+            HStack(spacing: 4) {
+                Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true))
+                    .font(.system(size: 17, weight: .semibold)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                Spacer(minLength: 0)
+                touchPlayButton
+                touchDecisionButtons(compact: true)
+            }
+            .dynamicTypeSize(.large)
+        } else {
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(MultitrackEditorModel.clock(model.displayTime(mark), tenths: true))
+                            .font(.headline).monospacedDigit()
+                        Text(statusText.capitalized).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                    Spacer(minLength: 0)
+                    Button { model.hearChapter(mark.id) } label: {
+                        Image(systemName: "ear").font(.system(size: 20)).frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Hear around chapter")
+                    touchPlayButton
+                }
+                HStack(spacing: 8) {
+                    touchDecisionButtons(compact: false)
+                }
+            }
+        }
+    }
+
+    private var touchPlayButton: some View {
+        Button { model.playFromChapter(mark.id) } label: {
+            Image(systemName: "play.fill").font(.system(size: 20)).frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel("Play from chapter")
+        .chapterDetailFrame("play")
+    }
+
+    private func touchDecisionLabel(_ title: String, icon: String, compact: Bool) -> some View {
+        Group {
+            if compact {
+                Image(systemName: icon).font(.system(size: 20)).frame(width: 44, height: 44)
+            } else {
+                Text(title).frame(maxWidth: .infinity, minHeight: 44)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private func touchDecisionButtons(compact: Bool) -> some View {
+        Group {
+            if mark.status == .pending {
+                Button { commit(); model.rejectChapter(mark.id) } label: {
+                    touchDecisionLabel("Reject", icon: "xmark", compact: compact)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .accessibilityLabel("Reject")
+                .chapterDetailFrame("reject")
+                Button { commit(); model.acceptChapter(mark.id) } label: {
+                    touchDecisionLabel("Accept", icon: "checkmark", compact: compact)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel("Accept")
+                .chapterDetailFrame("accept")
+            } else if mark.isDetected {
+                Button { commit(); model.reopenChapter(mark.id) } label: {
+                    touchDecisionLabel("Undo", icon: "arrow.uturn.backward", compact: compact)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Undo")
+                .chapterDetailFrame("undo")
+            } else {
+                Button(role: .destructive) { model.deleteChapter(mark.id) } label: {
+                    touchDecisionLabel("Delete", icon: "trash", compact: compact)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Delete")
+                .chapterDetailFrame("delete")
+            }
+        }
+        .lineLimit(1).minimumScaleFactor(0.6)
+        .disabled(model.isBusy)
+    }
+
+    private var touchTitleField: some View {
+        TextField(mark.keywords.isEmpty ? "Chapter title" : mark.keywords, text: Binding(get: { draft }, set: { text in
+            draft = text
+            model.pendingChapterTitle = (mark.id, text)
+        }))
+        .textFieldStyle(.plain)
+        .focused($titleFocused)
+        .padding(8)
+        .frame(minHeight: 44)
+        .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+        .onSubmit(commit)
+        .onChange(of: titleFocused) { if !titleFocused { commit() } }
+        .onChange(of: mark.title) {
+            if model.pendingChapterTitle?.id != mark.id { draft = mark.title }
+        }
+        .accessibilityLabel("Chapter title")
+        .disabled(model.isBusy)
+    }
+
+    private var touchTiming: some View {
+        HStack(spacing: 8) {
+            Button { model.nudgeChapter(mark.id, by: -0.5) } label: {
+                Text("0.5 s earlier").frame(maxWidth: .infinity, minHeight: 44)
+            }
+            Button { model.nudgeChapter(mark.id, by: 0.5) } label: {
+                Text("0.5 s later").frame(maxWidth: .infinity, minHeight: 44)
+            }
+        }
+        .buttonStyle(.bordered)
+        .multilineTextAlignment(.center)
+        .disabled(model.isBusy)
+    }
+    #endif
 
     private var untitledNote: String {
         if let t = model.fallbackTitle(for: mark) { return "No title yet: exported as \"\(t)\" (the topic heading) unless you pick or type one." }
@@ -1747,12 +2170,36 @@ private struct ChapterPanel: View {
 
     private func commit() {
         #if os(iOS)
-        guard !model.isClosed, !model.isBusy else { return }
-        if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
+        guard !model.isClosed, !model.isBusy, model.pendingChapterTitle?.id == mark.id else { return }
+        model.pendingChapterTitle = nil
         #endif
         if draft.trimmingCharacters(in: .whitespacesAndNewlines) != mark.title { model.renameChapter(mark.id, to: draft) }
     }
 }
+
+
+#if os(iOS)
+#if DEBUG
+struct ChapterDetailFrameKey: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGRect>] = [:]
+
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+#endif
+
+extension View {
+    /// Bounds of the inspector's sections for layout checks.
+    func chapterDetailFrame(_ name: String) -> some View {
+        #if DEBUG
+        transformAnchorPreference(key: ChapterDetailFrameKey.self, value: .bounds) { $0[name] = $1 }
+        #else
+        self
+        #endif
+    }
+}
+#endif
 
 
 /// The editor's Export split button: clicking runs `primary`; the arrow lists every action.

@@ -51,12 +51,16 @@ struct EditDraft: Codable, Equatable, Sendable {
     var chapters: [ChapterValues]
     /// The SHA-256 of the cover picture in the draft folder.
     var cover: String?
+    var chapterDocumentID: UUID?
+    var chapterDocumentRevision: UInt64?
+    var chapterBaselineDocumentID: UUID?
+    var chapterBaselineRevision: UInt64?
     /// The draft folder's pictures by SHA-256, each checked against its name. Nil for a text-only
     /// draft from an earlier version, whose chapters take the loaded chapters' art.
     var pictures: [String: PlatformImage]?
 
     private enum CodingKeys: String, CodingKey {
-        case file, title, episode, summary, artist, year, chapters, cover
+        case file, title, episode, summary, artist, year, chapters, cover, chapterDocumentID, chapterDocumentRevision, chapterBaselineDocumentID, chapterBaselineRevision
     }
 
     init(podcast: Podcast, file: FileIdentity) {
@@ -104,6 +108,7 @@ struct EditDraft: Codable, Equatable, Sendable {
                                   endTime: values.endTime, podcastDuration: duration, isHidden: values.isHidden,
                                   id: values.id ?? UUID())
             chapter.elementID = values.elementID
+            chapter.sourceIdentity = values.sourceIdentity ?? (values.elementID.isEmpty ? nil : .elementID(values.elementID))
             if let pictures {
                 chapter.image = values.art.flatMap { pictures[$0] }
                 chapter.imageDescription = values.imageDescription ?? ""
@@ -139,6 +144,7 @@ final class EditDrafts {
 
     let folder: URL
     let importedDirectory: URL
+    private let defaults: UserDefaults
     /// Writes one file of a staged draft.
     var writeData: (Data, URL) throws -> Void = { data, url in try data.write(to: url, options: .atomic) }
     var readAttributes: (URL) throws -> [FileAttributeKey: Any] = {
@@ -177,9 +183,10 @@ final class EditDrafts {
     private let pictureDigests = NSMapTable<PlatformImage, NSString>(
         keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
 
-    init(folder: URL, importedDirectory: URL) {
+    init(folder: URL, importedDirectory: URL, defaults: UserDefaults = .standard) {
         self.folder = folder
         self.importedDirectory = importedDirectory
+        self.defaults = defaults
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasPrefix(Self.scratchPrefix) {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
@@ -514,6 +521,7 @@ final class EditDrafts {
             return .none
         case .unreadable(let why):
             session?.unreadDraft = true
+            audioFile.invalidateChapterMetadataRead()
             return .unreadable(why)
         case .draft(let draft):
             guard draft.file == loadedIdentity else {
@@ -634,6 +642,10 @@ final class EditDrafts {
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             let podcast = audioFile.podcast
             var draft = EditDraft(podcast: podcast, file: session.identity)
+            draft.chapterDocumentID = audioFile.chapterDocumentID
+            draft.chapterDocumentRevision = audioFile.chapterDocumentRevision
+            draft.chapterBaselineDocumentID = audioFile.loadedChapterBaseline?.documentID
+            draft.chapterBaselineRevision = audioFile.loadedChapterBaseline?.documentRevision
             draft.cover = try stage(podcast.logo)
             for (index, chapter) in podcast.chapters.enumerated() {
                 draft.chapters[index].art = try stage(chapter.image)
@@ -773,6 +785,25 @@ final class EditDrafts {
 
     private func put(_ draft: EditDraft, on audioFile: AudioFile) {
         draft.apply(to: audioFile.podcast)
+        if draft.file != session?.identity {
+            audioFile.invalidateChapterMetadataRead()
+        } else if let file = audioFile.podcast.url, let sidecar = audioFile.loadedChapterBaseline?.sidecar,
+                  let baseline = MixOrigin.baseline(for: file, sidecar: sidecar, defaults: defaults), baseline.returned {
+            if let documentID = draft.chapterDocumentID, documentID == baseline.documentID,
+               let revision = draft.chapterDocumentRevision, let returnedRevision = baseline.documentRevision,
+               revision >= returnedRevision {
+                audioFile.loadedChapterBaseline = baseline
+            } else if draft.chapterBaselineDocumentID == nil || draft.chapterBaselineDocumentID != baseline.documentID
+                       || draft.chapterBaselineRevision != baseline.documentRevision {
+                // A draft from before the last return cannot establish which metadata changes
+                // were subsequently accepted in the multitrack edit.
+                audioFile.invalidateChapterMetadataRead()
+            }
+        }
+        if let documentID = draft.chapterDocumentID, let revision = draft.chapterDocumentRevision {
+            audioFile.chapterDocumentID = documentID
+            audioFile.chapterDocumentRevision = revision
+        }
         // Restored pictures already have files in the draft folder.
         pictureDigests.removeAllObjects()
         for (digest, picture) in draft.pictures ?? [:] { pictureDigests.setObject(digest as NSString, forKey: picture) }

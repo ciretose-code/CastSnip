@@ -91,6 +91,41 @@ final class RestartDetectorTests: XCTestCase {
         }
     }
 
+    func testEarlierQuietIncludesIntegralMidpointFrame() throws {
+        let w = words([(" the", 0.90, 1.30), (" the", 1.30, 1.60)])
+        var level = peaks(w)
+        let midpointFrame = (w[0].start + w[0].end) / 2 * Double(RestartDetector.fps)
+        XCTAssertGreaterThan(midpointFrame, 110)
+        XCTAssertEqual(midpointFrame.rounded(.up), 111)
+        let fallback = try XCTUnwrap(detector.detect(tracks: [w, []], peaks: [level, silent]).first)
+        XCTAssertEqual(fallback.end, 1.25, accuracy: 1e-9)
+        XCTAssertEqual(fallback.flags, ["no_quiet_end"])
+
+        for f in 110..<113 { level[f] = 0.001 }
+        let recovered = try XCTUnwrap(detector.detect(tracks: [w, []], peaks: [level, silent]).first)
+        XCTAssertEqual(recovered.end, 1.12, accuracy: 1e-9)
+        XCTAssertTrue(recovered.flags.isEmpty)
+        XCTAssertFalse(recovered.confident)
+    }
+
+    func testEarlierQuietRecoversWhenOriginalWindowIsPastPeaks() throws {
+        for keptStart in [1.55, 1.56] {
+            let w = words([(" the", 0.80, keptStart), (" the", keptStart, 1.75)])
+            var level = [Float](repeating: 0.001, count: 150)
+            for f in 80..<150 { level[f] = 0.3 }
+            XCTAssertGreaterThanOrEqual(RestartDetector.frame(w[0].end - 0.05), level.count)
+            let fallback = try XCTUnwrap(detector.detect(tracks: [w, []], peaks: [level, silent]).first)
+            XCTAssertEqual(fallback.end, 1.50, accuracy: 1e-9)
+            XCTAssertEqual(fallback.flags, ["no_quiet_end"])
+
+            for f in 134..<142 { level[f] = 0.001 }
+            let recovered = try XCTUnwrap(detector.detect(tracks: [w, []], peaks: [level, silent]).first)
+            XCTAssertEqual(recovered.end, 1.38, accuracy: 1e-9)
+            XCTAssertTrue(recovered.flags.isEmpty)
+            XCTAssertFalse(recovered.confident)
+        }
+    }
+
     func testEarlierQuietCannotProduceAnEmptyRepeatCut() {
         let w = words([(" the", 1.0, 1.4), (" the", 1.4, 1.7)])
         var level = [Float](repeating: 0.3, count: 600)
@@ -147,6 +182,34 @@ final class RestartDetectorTests: XCTestCase {
         let r = detector.detect(tracks: [w, []], peaks: [peaks(w), silent])
         XCTAssertEqual(r.count, 1)
         XCTAssertEqual(r[0].first, 0); XCTAssertEqual(r[0].kept, 2); XCTAssertEqual(r[0].words, 2)
+    }
+
+    func testShortenedRepeatCannotGrantNeighborConfidence() throws {
+        let w = words([(" the", 0.50, 1.00), (" the", 1.00, 1.35), (" the", 1.35, 1.70)])
+        var level = peaks(w)
+        for f in 118..<126 { level[f] = 0.001 }
+        XCTAssertEqual(detector.candidates(w).count, 2)
+        let first = try XCTUnwrap(detector.detect(tracks: [Array(w.prefix(2)), []], peaks: [level, silent]).first)
+        XCTAssertEqual(first.start, 0.38, accuracy: 1e-9)
+        XCTAssertEqual(first.end, 1.22, accuracy: 1e-9)
+        XCTAssertTrue(first.confident)
+
+        let loud = level.map { $0 >= detector.params.threshold }
+        XCTAssertTrue(loud[130...160].allSatisfy { $0 })
+        let shared = detector.boundary(w, 1, peaks: level, loud: loud)
+        let shortened = detector.boundary(w, 2, peaks: level, loud: loud)
+        XCTAssertEqual(shared.frame, 122)
+        XCTAssertEqual(shortened.frame, shared.frame)
+        XCTAssertTrue(shortened.extended)
+
+        let proposals = detector.detect(tracks: [w, []], peaks: [level, silent])
+        XCTAssertEqual(proposals.count, 1)
+        let surviving = try XCTUnwrap(proposals.first)
+        XCTAssertEqual(surviving.start, first.start, accuracy: 1e-9)
+        XCTAssertEqual(surviving.end, first.end, accuracy: 1e-9)
+        XCTAssertEqual(surviving.kept, 1)
+        XCTAssertFalse(surviving.confident)
+        XCTAssertFalse(ReviewEdit(surviving, rate: 16000).isEnabled)
     }
 
     // MARK: Plan layer and labels

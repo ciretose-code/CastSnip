@@ -193,6 +193,47 @@ struct ChapterTitlesModelTests {
         for (r, expected) in zip(ranges, editorOptions) { #expect(model.options(for: r) == expected) }
     }
 
+    @Test(arguments: [false, true])
+    func emptyMixShowsAttachedOrReplacedNotes(hadSavedNotes: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mix = dir.appendingPathComponent("episode-mix.wav")
+        try Data("audio".utf8).write(to: mix)
+        let savedNotes = hadSavedNotes ? EpisodeNotes.parse(markdown: "## Original topic\n\nOriginal details.") : nil
+        let savedHeadings = savedNotes?.topics.map { $0.heading } ?? []
+        try #require(savedHeadings == (hadSavedNotes ? ["Original topic"] : []))
+        var sidecar = ChapterSidecar(cues: [], sampleRate: 8000)
+        sidecar.notes = savedNotes
+        try sidecar.write(to: ChapterSidecar.url(forMix: mix))
+        try #require(sidecar.chapters.isEmpty)
+
+        let titles = model(dir)
+        titles.open(url: mix, duration: 20)
+        titles.prepare()
+        try #require(titles.phase == .hashing && titles.notes == nil)
+        #expect(ChapterListView.emptyMixNotes(for: mix, titles: titles, savedNotes: savedNotes) == savedNotes)
+        try #require(await titles.ensurePrepared() != nil)
+        try #require((titles.notes?.topics.map { $0.heading } ?? []) == savedHeadings)
+
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let attached = try #require(titles.notes)
+        let headings = attached.topics.map { $0.heading }
+        try #require(headings == ["Lighthouse keepers adopt solar lamps", "Bakery ovens reach the cloud"])
+        try #require(headings != savedHeadings)
+        #expect(ChapterListView.emptyMixNotes(for: mix, titles: titles, savedNotes: savedNotes) == attached)
+
+        let reopened = model(dir)
+        reopened.open(url: mix, duration: 20)
+        try #require(await reopened.ensurePrepared() != nil)
+        #expect(ChapterListView.emptyMixNotes(for: mix, titles: reopened, savedNotes: savedNotes)?.topics.map { $0.heading } == headings)
+        let other = dir.appendingPathComponent("other.wav")
+        #expect(ChapterListView.emptyMixNotes(for: other, titles: reopened, savedNotes: savedNotes) == savedNotes)
+
+        reopened.removeNotes()
+        try #require(reopened.notes == nil)
+        #expect(ChapterListView.emptyMixNotes(for: mix, titles: reopened, savedNotes: savedNotes) == nil)
+    }
+
     @Test func encodedNotesAndTranscriptOnlyFollowTheOutput() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

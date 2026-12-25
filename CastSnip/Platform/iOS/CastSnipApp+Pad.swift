@@ -353,13 +353,16 @@ extension CastSnipApp {
                 self.pad.saveByEncoding.finish(saveID, saved: false)
                 return
             }
+            let sourceReview = MixOrigin.review(for: source)
+            let chapterOrigin = snapshot == nil ? nil : MetadataChapterBaseline.forEncoding(audioFile, source: source)
             self.runEncode(from: source, format: format, podcast: podcast, snapshot: snapshot,
-                           saveID: saveID, isSaveAs: isSaveAs)
+                           chapterOrigin: chapterOrigin, sourceReview: sourceReview, saveID: saveID, isSaveAs: isSaveAs)
         }
     }
 
     private func runEncode(from source: URL, format: EncodeFormat, podcast: Podcast,
-                           snapshot: EditDrafts.EncodeSnapshot?, saveID: UUID?, isSaveAs: Bool) {
+                           snapshot: EditDrafts.EncodeSnapshot?, chapterOrigin: MetadataChapterBaseline?,
+                           sourceReview: String?, saveID: UUID?, isSaveAs: Bool) {
         let name = source.deletingPathExtension().lastPathComponent + ".mp3"
         let dest = isSaveAs ? ExportsFolder.url.appendingPathComponent(name) : (try? ExportsFolder.destination(for: name))
         guard let dest else {
@@ -390,8 +393,9 @@ extension CastSnipApp {
                                                     })
                 }
                 outputWritten = true
+                MixOrigin.carry(from: source, to: written, chapters: chapterOrigin, includesChapters: chapterOrigin != nil,
+                                sourceReview: sourceReview)
                 try await workspace.chapterTitles.carryOver(from: source, to: written)
-                MixOrigin.carry(from: source, to: written)
                 success = true
                 let resolutionError = drafts.encodeFinished(snapshot, written: written)
                 if let resolutionError { drafts.offerResolutionRetry(resolutionError, in: .shared) }
@@ -435,7 +439,8 @@ extension CastSnipApp {
                                           resume: {
                                               guard !outputWritten else { return }
                                               self.runEncode(from: source, format: format, podcast: podcast,
-                                                             snapshot: snapshot, saveID: saveID, isSaveAs: isSaveAs)
+                                                             snapshot: snapshot, chapterOrigin: chapterOrigin,
+                                                             sourceReview: sourceReview, saveID: saveID, isSaveAs: isSaveAs)
                                           })
     }
 

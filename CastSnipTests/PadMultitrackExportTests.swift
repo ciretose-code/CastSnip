@@ -439,6 +439,33 @@ struct PadMultitrackExportTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func mixWithoutChaptersWaitsForOneAnswerThenOpensTheMix() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let model = try await loadedModel(f, frequency: 240)
+        model.deleteChapter(try #require(model.chapters.first?.id))
+        try #require(model.chapters.isEmpty)
+        let review = try #require(model.reviewFileName)
+        var requests: [DialogRequest] = []
+        var opened: [URL] = []
+        let view = editor(model) { url, _ in opened.append(url) }
+        view.padPerform(.mixAndOpen, root: f.mixes, defaults: f.defaults, ask: { requests.append($0) })
+        view.padPerform(.mixAndOpen, root: f.mixes, defaults: f.defaults, ask: { requests.append($0) })
+        try #require(requests.count == 1)
+        #expect(model.status == .ready)
+        #expect(opened.isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: f.mixes.path).isEmpty)
+        #expect(requests[0].choices.map { $0.title } == ["Find Chapters", "Mix Without Chapters", "Cancel"])
+        requests[0].answer(1)
+        requests[0].answer(1)
+        try await waitReady(model)
+        try #require(opened.count == 1)
+        #expect(requests.count == 1)
+        #expect(HiddenMix.isComplete(opened[0], review: review, in: f.mixes))
+        #expect(try WAVCueChunks.read(opened[0]).isEmpty)
+        #expect(MixOrigin.review(for: opened[0], defaults: f.defaults) == review)
+    }
+
     @Test(.timeLimit(.minutes(1))) func mixAndOpenHandsOffThePreviousSidecar() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }

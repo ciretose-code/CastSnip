@@ -55,6 +55,19 @@ struct ChapterTimelineTests {
         #expect(Podcast.chaptersDoNotOverlap(chapters))
     }
 
+    @MainActor
+    @Test func iPadEmptyChapterHintDescribesInsertionAtTheBeginning() throws {
+        var chapters: [Chapter] = []
+        let playhead: UInt32 = 30_000
+        let duration: UInt32 = 60_000
+        try #require(chapters.isEmpty && playhead > 0 && playhead < duration)
+        let added = ChapterTimeline.insertChapter(into: &chapters, atPlayhead: playhead, durationMillis: duration)
+        try #require(added.startTime == 0 && added.endTime == duration)
+
+        #expect(ChapterListView.iPadEmptyChapterHint.contains("at the beginning"))
+        #expect(!ChapterListView.iPadEmptyChapterHint.contains("at the playhead"))
+    }
+
     @Test func insertAtPlayheadSplitsContainingChapter() {
         var chapters = [
             Chapter(title: "Intro", startTime: 0, endTime: 10_000, podcastDuration: 10_000)

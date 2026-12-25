@@ -269,7 +269,7 @@ struct CastSnipApp: App {
                     .keyboardShortcut("N", modifiers: [.command, .shift])
                 Button("Back to Multitrack Edit") {
                     if let url = podcastAudioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
-                        workspace.continueEdit(saved)
+                        workspace.backToEdit(saved, audioFile: podcastAudioFile, file: fileURL)
                     }
                 }
                 .keyboardShortcut("E", modifiers: [.command, .shift])
@@ -422,7 +422,7 @@ struct CastSnipApp: App {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(platformColor: .platformWindowBackground))
             } else {
-                ContentView()
+                ContentView(documentURL: fileURL)
             }
         }
     }

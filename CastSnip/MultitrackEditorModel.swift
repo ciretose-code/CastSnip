@@ -692,7 +692,24 @@ final class MultitrackEditorModel {
     var muteA = false
     var muteB = false
 
-    var undoManager: UndoManager?
+    var undoManager: UndoManager? {
+        didSet {
+            guard let undoManager, let deferredMetadataUndo else { return }
+            self.deferredMetadataUndo = nil
+            // The import may have completed before the new editor's view supplied its undo manager.
+            undoManager.removeAllActions()
+            undoManager.beginUndoGrouping()
+            undoManager.registerUndo(withTarget: self) { target in
+                target.restore(deferredMetadataUndo.plan, tightenActive: deferredMetadataUndo.tightened,
+                               lastTighten: deferredMetadataUndo.lastTighten)
+            }
+            undoManager.setActionName("Chapter Changes from Metadata")
+            undoManager.endUndoGrouping()
+        }
+    }
+    @ObservationIgnored private var deferredMetadataUndo: (plan: EditPlan, tightened: Bool, lastTighten: TightenInputs?)?
+    @ObservationIgnored private var pendingMetadataReturn: (request: MetadataChapterReturn, baseline: MetadataChapterBaseline)?
+    @ObservationIgnored private var restoredChapterArtKnown = true
     private var timer: Timer?
 
     @ObservationIgnored var settings: AutoEditSettingsStore
@@ -907,7 +924,8 @@ final class MultitrackEditorModel {
     // MARK: Import
 
     /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
-    func importTracks(_ urls: [URL], restore: Bool? = nil, holdsBackgroundTranscript: Bool = false) {
+    func importTracks(_ urls: [URL], restore: Bool? = nil, holdsBackgroundTranscript: Bool = false,
+                      didRestore: (@MainActor @Sendable (MultitrackEditorModel) -> Void)? = nil) {
         guard !isBusy, urls.count == 2 else { return }
         cancelNotesAttachment()
         stop()
@@ -926,6 +944,9 @@ final class MultitrackEditorModel {
         lastTighten = nil
         exported = false
         reviewLogURL = nil
+        deferredMetadataUndo = nil
+        pendingMetadataReturn = nil
+        restoredChapterArtKnown = true
         transcript = nil
         transcriptTask?.cancel()
         transcriptTask = nil
@@ -982,6 +1003,7 @@ final class MultitrackEditorModel {
                     if tightened { self.markTightened() }
                     if resume {
                         self.reviewLogURL = saved?.url
+                        self.restoredChapterArtKnown = saved?.log.chapterArtSaved == true
                         self.notes = saved?.log.notes
                         self.makeShortTitles()
                         self.lastAction = "Continued your saved edit"
@@ -1002,6 +1024,7 @@ final class MultitrackEditorModel {
                     }
                     self.status = .ready
                     self.undoManager?.removeAllActions()
+                    if resume { didRestore?(self) }
                     if !holdsBackgroundTranscript { self.startBackgroundTranscript() }
                 }
             } catch {
@@ -1863,6 +1886,241 @@ final class MultitrackEditorModel {
         if let actionName { setPlan(p, actionName: actionName) } else { plan = p; scheduleReviewSave() }
     }
 
+    /// Reconcile all chapter fields in one plan change, after the saved edit has been restored.
+    func returnChapters(_ request: MetadataChapterReturn, artDirectory: URL? = nil) {
+        guard status == .ready, !isClosed, request.isCurrent,
+              reviewLogURL?.lastPathComponent == request.review, var p = plan else { return }
+        if pendingMetadataReturn != nil {
+            saveReviewNow()
+            guard pendingMetadataReturn == nil else { return }
+        }
+        let before = p.chapters
+        var baseline = request.baseline()
+        let metadata = request.podcast.chapters
+        let matches = baseline.matches(metadata, mp3: AudioFile.isMP3(request.file))
+        let artDigests = metadata.map { MetadataChapterBaseline.artDigest($0.image) }
+        let canDelete = request.canDeleteChapters
+        let metadataChanged = matches.count != metadata.count || (canDelete && baseline.rows.indices.contains {
+            !baseline.rows[$0].synthetic && !matches.values.contains($0)
+        }) || matches.contains { i, j in
+            let row = baseline.rows[j], chapter = metadata[i]
+            return row.title != chapter.title || row.url != chapter.url || row.start != chapter.startTime
+                || !row.matchesArt(artDigests[i])
+        }
+        let duration = request.sidecar.mixDuration ?? request.podcast.file.map {
+            Double($0.length) / $0.processingFormat.sampleRate
+        } ?? 0
+        let timeline = request.sidecar.timeline ?? (abs(duration * p.sampleRate - Double(p.outputFrames)) <= 1
+            ? ChapterSidecar.Timeline(plan: p) : nil)
+        let exported = exportPlan(p)
+        var rows: [MetadataChapterBaseline.Row] = []
+        var added = 0, removed = 0, changed = 0, unplaced = 0, artFailures = 0, kept = 0
+
+        // Older sidecars can lack mark IDs. Only use an unambiguous accepted mark.
+        let knownIDs = Set(baseline.rows.compactMap { $0.markID })
+        func markID(for row: MetadataChapterBaseline.Row) -> UUID? {
+            if let id = row.markID { return id }
+            guard !row.synthetic, !baseline.returned || !row.identityOnly else { return nil }
+            let candidates = exported.chapters.filter { mark in
+                mark.status == .accepted && mark.displayTitle == row.title && !knownIDs.contains(mark.id)
+            }
+            if let timeline {
+                let anchor = timeline.anchor(at: Double(row.start) / 1000)
+                let timed = candidates.filter {
+                    abs($0.anchorFrame - anchor.frame) <= Int64(p.sampleRate / 1000) + 1
+                        && abs($0.offsetFrames - anchor.offset) <= Int64(p.sampleRate / 1000) + 1
+                }
+                if timed.count == 1 { return timed[0].id }
+            }
+            let sameTitle = baseline.rows.filter { !$0.synthetic && $0.markID == nil && $0.title == row.title }
+            return candidates.count == 1 && sameTitle.count == 1 ? candidates[0].id : nil
+        }
+
+        for j in baseline.rows.indices where !matches.values.contains(j) {
+            var row = baseline.rows[j]
+            if let id = markID(for: row), let i = p.chapters.firstIndex(where: { $0.id == id }),
+               p.chapters[i].status == .accepted {
+                if canDelete {
+                    p.chapters.remove(at: i)
+                    removed += 1
+                } else {
+                    kept += 1
+                    row.markID = id
+                    rows.append(row)
+                }
+            }
+        }
+
+        for (i, chapter) in metadata.enumerated() {
+            let old = matches[i].map { baseline.rows[$0] }
+            let digest = artDigests[i]
+            let titleChanged = old.map { $0.title != chapter.title } ?? true
+            let linkChanged = old.map { $0.url != chapter.url } ?? true
+            let artChanged = old.map { !$0.matchesArt(digest) } ?? true
+            let timeChanged = old.map { $0.start != chapter.startTime } ?? true
+            var row = MetadataChapterBaseline.Row(id: chapter.id, identity: chapter.sourceIdentity,
+                start: chapter.startTime, title: chapter.title, url: chapter.url, art: digest,
+                equivalentArt: artChanged ? nil : (old?.art == digest ? old?.equivalentArt : old?.art),
+                markID: old.flatMap(markID), editor: old?.editor, editorTitle: old?.editorTitle,
+                editorArtHash: old?.editorArtHash,
+                synthetic: old?.synthetic ?? false,
+                unplaced: old?.unplaced ?? false, identityOnly: true)
+            let newMark = old == nil || (row.synthetic && (titleChanged || linkChanged || artChanged))
+                || (old?.unplaced == true && row.markID == nil && (titleChanged || linkChanged || artChanged || timeChanged))
+            if newMark {
+                // An edited synthetic Intro becomes an ordinary, accepted chapter at the start.
+                let anchor: (Int64, Int64)? = row.synthetic ? p.anchor(forOutput: 0) : timeline?.anchor(at: Double(chapter.startTime) / 1000, in: p)
+                if let anchor {
+                    let mark = ChapterMark(anchorFrame: anchor.0, offsetFrames: anchor.1, status: .accepted)
+                    p.chapters.append(mark)
+                    row.markID = mark.id
+                    row.synthetic = false
+                    row.unplaced = false
+                    added += 1
+                } else {
+                    row.unplaced = true
+                    unplaced += 1
+                }
+            }
+            if let id = row.markID, let j = p.chapters.firstIndex(where: { $0.id == id }),
+               p.chapters[j].status == .accepted {
+                let original = p.chapters[j]
+                var mark = original
+                // Compare with the editor at the last successful return, or at export for a first return.
+                let editorTitle = exported.chapters.first { $0.id == id }?.displayTitle
+                let titleUnchanged = newMark || (editorTitle == (old?.editorTitle ?? old?.title)
+                    && (old?.editor.map { $0.title == mark.title && $0.keywords == mark.keywords } ?? true))
+                let linkUnchanged = newMark || (old?.editor.map { ($0.url ?? "") == (mark.url ?? "") }
+                    ?? ((mark.url ?? "") == old?.url))
+                let entry = request.sidecar.chapters.first {
+                    $0.markID == id || ($0.markID == nil && MetadataChapterBaseline.millis($0.start) == old?.start)
+                }
+                let legacyArtUnknown = !newMark && mark.artPath == nil
+                    && (!restoredChapterArtKnown || old?.editorArtUnknown == true)
+                let artUnchanged = newMark || legacyArtUnknown
+                    || ((old?.editor.map { $0.artPath == mark.artPath } ?? (mark.artPath == entry?.image))
+                        && (old?.editorArtHash.map { $0 == ChapterSidecar.Entry.hashImage(at: mark.artPath) } ?? true))
+                // A successful change refreshes only its own conflict baseline. An edit-side
+                // change to another field must still stand on a subsequent return.
+                var editorBaseline = old?.editor ?? original
+                if let old, old.editor == nil, !newMark {
+                    editorBaseline.url = old.url
+                    editorBaseline.artPath = entry?.image
+                    if let timeline {
+                        let anchor = timeline.anchor(at: Double(old.start) / 1000)
+                        let tolerance = Int64(p.sampleRate / 1000) + 1
+                        if abs(anchor.frame - original.anchorFrame) > tolerance
+                            || abs(anchor.offset - original.offsetFrames) > tolerance {
+                            editorBaseline.anchorFrame = anchor.frame
+                            editorBaseline.offsetFrames = anchor.offset
+                        }
+                    }
+                }
+                if (titleChanged || newMark), titleUnchanged {
+                    mark.title = chapter.title
+                    mark.titleSource = "typed"
+                    mark.titleOption = nil
+                    editorBaseline.title = mark.title
+                    editorBaseline.keywords = mark.keywords
+                    row.editorTitle = mark.displayTitle
+                }
+                if (newMark ? !chapter.url.isEmpty : linkChanged), linkUnchanged {
+                    mark.url = chapter.url
+                    mark.urlEdited = true
+                    editorBaseline.url = mark.url
+                }
+                if legacyArtUnknown {
+                    // Older logs did not save artwork. Keep the unknown state across an
+                    // unchanged return; restore the kept image when applying metadata changes.
+                    editorBaseline.artPath = nil
+                    row.editorArtHash = nil
+                    row.editorArtUnknown = true
+                    if metadataChanged, !artChanged, let image = entry?.image {
+                        mark.artPath = image
+                        mark.artSource = old?.editor?.artSource ?? "file"
+                        mark.artImageURL = old?.editor?.artImageURL
+                        editorBaseline.artPath = image
+                        row.editorArtHash = ChapterSidecar.Entry.hashImage(at: image)
+                        row.editorArtUnknown = nil
+                    }
+                }
+                if (artChanged || (newMark && chapter.image != nil)), artUnchanged {
+                    do {
+                        mark.artPath = try chapter.image.map { try ChapterArtModel.keepMetadataImage($0, in: artDirectory ?? ChapterArtModel.shared.chosenDirectory).path }
+                        mark.artSource = mark.artPath == nil ? nil : "file"
+                        mark.artImageURL = nil
+                        editorBaseline.artPath = mark.artPath
+                        row.editorArtHash = ChapterSidecar.Entry.hashImage(at: mark.artPath)
+                        row.editorArtUnknown = nil
+                    } catch {
+                        row.art = old?.art
+                        row.equivalentArt = old?.equivalentArt
+                        artFailures += 1
+                    }
+                }
+                if !newMark, timeChanged, let old {
+                    if let timeline {
+                        let previous = timeline.anchor(at: Double(old.start) / 1000)
+                        let tolerance = Int64(p.sampleRate / 1000) + 1
+                        let timeUnchanged = old.editor.map {
+                            $0.anchorFrame == mark.anchorFrame && $0.offsetFrames == mark.offsetFrames
+                        } ?? (abs(previous.frame - mark.anchorFrame) <= tolerance
+                            && abs(previous.offset - mark.offsetFrames) <= tolerance)
+                        if timeUnchanged {
+                            let anchor = timeline.anchor(at: Double(chapter.startTime) / 1000, in: p)
+                            mark.anchorFrame = anchor.frame
+                            mark.offsetFrames = anchor.offset
+                            editorBaseline.anchorFrame = mark.anchorFrame
+                            editorBaseline.offsetFrames = mark.offsetFrames
+                        }
+                        row.unplaced = false
+                    } else {
+                        row.unplaced = true
+                        unplaced += 1
+                    }
+                }
+                if mark != original {
+                    p.chapters[j] = mark
+                    if !newMark { changed += 1 }
+                }
+                row.editor = newMark ? mark : editorBaseline
+            }
+            rows.append(row)
+        }
+
+        // Keep the original marker identities for reloading the old WAV, and the metadata
+        // values just compared for the next trip back from that window.
+        baseline.rows = rows
+        baseline.returned = true
+        if p.chapters != before {
+            if undoManager == nil, let plan {
+                deferredMetadataUndo = (plan, tightenActive, lastTighten)
+            }
+            undoManager?.beginUndoGrouping()
+            setPlan(p, actionName: "Chapter Changes from Metadata")
+            undoManager?.endUndoGrouping()
+            if let selectedChapterID, !p.chapters.contains(where: { $0.id == selectedChapterID }) {
+                self.selectedChapterID = nil
+            }
+            // Publish the new comparison baseline only with a successful review-log save.
+            // A failed save can be retried by the normal save or close action.
+            pendingMetadataReturn = (request, baseline)
+            saveReviewNow()
+        } else if reviewSaveError == nil {
+            request.commit(baseline)
+        }
+        if added + removed + changed + unplaced + artFailures + kept > 0 {
+            var parts: [String] = []
+            if added > 0 { parts.append("\(added) added") }
+            if removed > 0 { parts.append("\(removed) deleted") }
+            if kept > 0 { parts.append("missing chapters kept (\(kept))") }
+            if changed > 0 { parts.append("\(changed) updated") }
+            if unplaced > 0 { parts.append("\(unplaced) could not be placed on the timeline") }
+            if artFailures > 0 { parts.append("\(artFailures) pictures could not be kept") }
+            lastAction = "Chapter changes from metadata: " + parts.joined(separator: ", ")
+        }
+    }
+
     /// ⌘↩: accept the selected suggestion (it will be exported), then go to the next pending one.
     func acceptChapter(_ id: UUID) {
         guard !isBusy else { return }
@@ -1978,13 +2236,22 @@ final class MultitrackEditorModel {
         return (offset > 0 ? eligible.first { p.outputFrame(of: $0) > here } : eligible.last { p.outputFrame(of: $0) < here })?.id
     }
 
-    /// ⌥⌘] / ⌥⌘[: select the next / previous chapter and play around it.
+    /// ⌥⌘] / ⌥⌘[: select the next / previous chapter and play around it. Sidebar decisions advance silently.
     func stepChapter(_ offset: Int, pendingOnly: Bool = false) {
         guard let next = chapterNeighbour(of: selectedChapterID, offset: offset, pendingOnly: pendingOnly) else {
             if pendingOnly, !chapters.contains(where: { $0.status == .pending }) { note("All chapter suggestions reviewed.") }
             return
         }
-        selectChapter(next, audition: true)
+        if pendingOnly, chapterReviewStyle == .sidebar, isPlaying {
+            // Keep the playhead and viewport following the current playback.
+            selectedChapterID = next
+        } else {
+            selectChapter(next, audition: !pendingOnly || chapterReviewStyle == .card)
+            if pendingOnly, chapterReviewStyle == .sidebar, let p = plan, let mark = selectedChapter {
+                // A source position alone cannot say where inside inserted room the chapter is.
+                playheadOutput = (p.outputFrame(of: mark), playhead)
+            }
+        }
     }
 
     func selectChapter(_ id: UUID?, audition: Bool) {
@@ -3630,6 +3897,11 @@ final class MultitrackEditorModel {
             }
             reviewLogURL = url
             reviewSaveError = nil
+            restoredChapterArtKnown = true
+            if let pendingMetadataReturn {
+                pendingMetadataReturn.request.commit(pendingMetadataReturn.baseline)
+                self.pendingMetadataReturn = nil
+            }
             #if os(iOS)
             let outputFrame = playheadOutput.flatMap { position -> Int64? in
                 guard position.source == playhead, let room = plan.gapSegment(atOutput: position.frame),
@@ -3759,6 +4031,53 @@ final class MultitrackEditorModel {
 
     // MARK: Export
 
+    @ObservationIgnored private var pendingMixConfirmation: UUID?
+
+    /// Review chapter-less edits before mixing. The answer belongs to the session that asked.
+    func confirmMixAndFinish(ask: (@MainActor (DialogRequest) -> Void)? = nil,
+                             showInspector: @escaping () -> Void, mix: @escaping () -> Void) {
+        guard !isClosed, !isBusy, notesProgress == nil, let session, plan != nil,
+              autoEditRun == nil, chapterFindRun == nil, !showsShortcuts,
+              pendingMixConfirmation == nil else { return }
+        if chapters.contains(where: { $0.status == .accepted }) {
+            mix()
+            return
+        }
+
+        let pending = pendingChapterCount
+        let message = pending == 0
+            ? "Find chapters before mixing, or continue without chapters."
+            : "\(pending) chapter suggestion\(pending == 1 ? " is" : "s are") waiting for review."
+        let confirmation = UUID()
+        pendingMixConfirmation = confirmation
+        let request = DialogRequest(
+            title: "This edit has no chapters",
+            message: message + (notes == nil ? "" : " The attached notes’ titles, links and art need chapters."),
+            choices: [.init(title: pending == 0 ? "Find Chapters" : "Review Chapters", role: nil),
+                      .init(title: "Mix Without Chapters", role: nil),
+                      .init(title: "Cancel", role: .cancel)],
+            answer: { [weak self] choice in
+                guard let self, self.pendingMixConfirmation == confirmation else { return }
+                self.pendingMixConfirmation = nil
+                guard !self.isClosed, !self.isBusy, self.notesProgress == nil, self.session === session,
+                      self.plan != nil, self.autoEditRun == nil, self.chapterFindRun == nil,
+                      !self.showsShortcuts else { return }
+                switch choice {
+                case 0:
+                    self.inspectorTab = .chapters
+                    showInspector()
+                    if pending == 0 { self.detectChapters() }
+                case 1:
+                    mix()
+                default:
+                    break
+                }
+            }
+        )
+        if let ask { ask(request) }
+        else { PlatformDialog.ask(request.title, message: request.message, choices: request.choices, done: request.answer) }
+    }
+
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
         guard notesProgress == nil else { return }
         endTouchDrag?()
@@ -3802,7 +4121,13 @@ final class MultitrackEditorModel {
                         // WAV markers carry only titles: links go in a sidecar the main editor reads on open
                         // with the notes and each chapter's topic, and the transcript on the mix's timeline,
                         // so the main window offers the same title options without notes or transcribing again
-                        try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes).write(to: ChapterSidecar.url(forMix: url))
+                        var sidecar = ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes)
+                        sidecar.editorChapters = editorPlan.chapters
+                        if (try? sidecar.write(to: ChapterSidecar.url(forMix: url))) != nil,
+                           let review = self.reviewFileName {
+                            MixOrigin.recordRenderedMix(file: url, review: review, sidecar: sidecar,
+                                                       defaults: self.settings.defaults)
+                        }
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
                         if let source = sourceTranscript {

@@ -443,12 +443,16 @@ final class EditorSession {
             if let host { host.endSheet(alert.window) }
         }
 
+        let includeTags = ID3TaggingStore.shared.includeTags
+        let preparedTag = includeTags ? ID3Writer.tagData(for: audioFile.podcast) : nil
+        let sourceReview = MixOrigin.review(for: source)
+        let chapterOrigin = includeTags ? MetadataChapterBaseline.forEncoding(audioFile, source: source) : nil
         do {
             let written = try await PodcastEncoder.encode(
                 from: source,
                 to: dest,
-                tagging: audioFile.podcast,
-                includeTags: ID3TaggingStore.shared.includeTags,
+                includeTags: includeTags,
+                preparedTag: preparedTag,
                 bitrateKbps: rate.rawValue,
                 channels: format.channels,
                 sampleRate: format.sampleRate,
@@ -456,8 +460,9 @@ final class EditorSession {
                     DispatchQueue.main.async { bar.doubleValue = value }
                 }
             )
+            MixOrigin.carry(from: source, to: written, chapters: chapterOrigin, includesChapters: chapterOrigin != nil,
+                            sourceReview: sourceReview)
             try await workspace.chapterTitles.carryOver(from: source, to: written)
-            MixOrigin.carry(from: source, to: written)
             workspace.summary.fileSaved(summary: audioFile.podcast.summary)
             fileURL = written
             await audioFile.loadPodcast(from: written)
@@ -573,7 +578,7 @@ struct MacEpisodeWindow: View {
     #endif
 
     var body: some View {
-        ContentView()
+        ContentView(documentURL: session.fileURL)
             .environment(session.audioFile)
             .environment(session.workspace)
             .environment(session.chapterArt)
@@ -718,8 +723,8 @@ struct MacDocumentCommands: Commands {
             Button("New Multitrack Edit…") { session?.workspace.chooseHostTracks() }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
             Button("Back to Multitrack Edit") {
-                if let url = session?.audioFile.podcast.url, let saved = session?.workspace.savedEdit(forFile: url) {
-                    session?.workspace.continueEdit(saved)
+                if let session, let url = session.audioFile.podcast.url, let saved = session.workspace.savedEdit(forFile: url) {
+                    session.workspace.backToEdit(saved, audioFile: session.audioFile, file: session.fileURL)
                 }
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])

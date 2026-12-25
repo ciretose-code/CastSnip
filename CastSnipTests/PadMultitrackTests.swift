@@ -15,6 +15,9 @@ import AutoEditKit
 #else
 import UIKit
 import os
+import AutoEditChapterArt
+import AutoEditChapters
+import AutoEditTitles
 @_spi(Testing) import AutoEditKit
 #endif
 @testable import CastSnip
@@ -215,6 +218,485 @@ struct PadMultitrackTests {
             #expect(chapter.titleSource == "typed")
         }
     }
+
+    #if DEBUG
+    /// Resolve the actual section bounds, including sections below the scroll viewport.
+    private func measureChapterDetails<V: View>(_ view: V, report: @escaping ([String: CGRect]) -> Void) -> some View {
+        view.overlayPreferenceValue(ChapterDetailFrameKey.self) { anchors in
+            GeometryReader { geometry in
+                let origin = geometry.frame(in: .global).origin
+                let frames = anchors.mapValues { geometry[$0].offsetBy(dx: origin.x, dy: origin.y) }
+                Color.clear.onChange(of: frames, initial: true) { report(frames) }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func chapterCollections(in view: UIView) -> [UICollectionView] {
+        if let collection = view as? UICollectionView { return [collection] }
+        return view.subviews.flatMap { chapterCollections(in: $0) }
+    }
+
+    private func chapterCollection(in root: UIView, count: Int) -> UICollectionView? {
+        chapterCollections(in: root).first { collection in
+            (0..<collection.numberOfSections).reduce(0) { $0 + collection.numberOfItems(inSection: $1) } == count
+        }
+    }
+
+    private func checkChapterRows(in root: UIView, count: Int, list: CGRect, panel: CGRect, minimumFullRows: Int = 2) throws {
+        let collection = try #require(chapterCollection(in: root, count: count))
+        let hostingView = try #require((root as? UIWindow)?.rootViewController?.view)
+        let viewport = collection.convert(collection.bounds, to: hostingView)
+        let rows = collection.visibleCells.map { $0.convert($0.bounds, to: hostingView) }
+        try #require(!rows.isEmpty)
+        var fullRows = 0
+        let tolerance = list.insetBy(dx: -1, dy: -1)
+        for row in rows {
+            let visible = row.intersection(viewport)
+            if visible.isEmpty { continue }
+            #expect(tolerance.contains(visible))
+            #expect(!visible.intersects(panel))
+            if viewport.insetBy(dx: -1, dy: -1).contains(row) && tolerance.contains(row) {
+                fullRows += 1
+            }
+        }
+        #expect(fullRows >= minimumFullRows)
+    }
+
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: [300.0, 380.0, 520.0],
+          [DynamicTypeSize.large, .accessibility3, .accessibility5])
+    func chapterDetailsKeepControlsPinnedAndSectionsSeparate(width: Double, typeSize: DynamicTypeSize) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        model.fetchesArticleTitlesOnAttach = false
+        model.matchesTopicsAutomatically = false
+        let heading = "A long discussion about research stations and the discoveries made during expeditions across the northern coastline"
+        let link = "https://chapter.example.org/" + String(repeating: "long-address-", count: 12)
+        let notesURL = folder.appendingPathComponent("notes.md")
+        try "## \(heading)\n- Chapter link: https://topic.example.org/report\n- Also: https://topic.example.org/other".write(to: notesURL, atomically: true, encoding: .utf8)
+        try #require(model.attachNotes(from: notesURL))
+        let topic = try #require(model.notes?.topics.first)
+        var first = ChapterMark(anchorFrame: model.frame(2), status: .pending, score: 0.8)
+        first.topicID = topic.id
+        first.matchedTopicID = topic.id
+        first.topicSource = "match"
+        first.matchConfidence = 0.92
+        first.url = link
+        first.urlEdited = true
+        model.addChapterSuggestions([first, ChapterMark(anchorFrame: model.frame(10), title: "Second", status: .pending, score: 0.7),
+                                     ChapterMark(anchorFrame: model.frame(20), title: "Third", status: .pending, score: 0.6)])
+        model.inspectorTab = .chapters
+        model.selectedChapterID = first.id
+        model.articleTitleFetcher = { url in
+            AutoEditTitles.ArticlePage(title: url.host == "chapter.example.org" ? "Research teams discover new coastal habitats" : "Local wildlife returns to northern forests", description: nil)
+        }
+        model.articleTitleShortener = { title, _ in
+            title.hasPrefix("Research") ? "Coastal Habitats" : "Forest Wildlife"
+        }
+        model.fetchArticleTitles()
+        for _ in 0..<100 where model.fetchingArticleTitles { try await Task.sleep(for: .milliseconds(20)) }
+        let mark = try #require(model.selectedChapter)
+        let options = model.titleOptions(for: mark)
+        try #require(mark.status == .pending && mark.url == link && model.chapters.count == 3)
+        try #require(model.topic(for: mark)?.heading == heading && mark.matchConfidence == 0.92)
+        try #require(options.count > 4)
+        let fallback = try #require(model.fallbackTitle(for: mark))
+        try #require(mark.title.isEmpty && !fallback.isEmpty)
+        let plan = try #require(model.plan)
+        try #require(model.exportPlan(plan).chapterCues().isEmpty)
+        #expect(ChapterPanel(mark: mark, model: model).touchUntitledNote == "No title yet · If accepted: \(fallback)")
+        var accepted = mark
+        accepted.status = .accepted
+        #expect(ChapterPanel(mark: accepted, model: model).touchUntitledNote == "No title yet · Exports as \(fallback)")
+        var rejected = mark
+        rejected.status = .rejected
+        #expect(ChapterPanel(mark: rejected, model: model).touchUntitledNote == "No title yet · Excluded from export")
+
+        let defaults = try #require(UserDefaults(suiteName: "chapter-detail-\(UUID().uuidString)"))
+        let art = ChapterArtModel(directory: folder, defaults: defaults)
+        art.fetcher = FakeArtWeb()
+        art.playgroundAvailable = { true }
+        var frames: [String: CGRect] = [:]
+        let size = CGSize(width: width, height: 900)
+        let root = measureChapterDetails(EditListView(model: model)) { frames = $0 }
+            .environment(art)
+            .dynamicTypeSize(typeSize)
+            .frame(width: size.width, height: size.height)
+        let shown = try showInWindow(root, size: size)
+        defer { shown.done() }
+        for _ in 0..<40 where frames["timing"] == nil || frames["accept"] == nil || frames["topic"] == nil ||
+            (frames["header"]?.maxY ?? .infinity) > (frames["scroll"]?.minY ?? 0) ||
+            (chapterCollection(in: shown.root, count: model.chapters.count)?.visibleCells.count ?? 0) < 2 {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let panel = try #require(frames["panel"])
+        let list = try #require(frames["list"])
+        let scroll = try #require(frames["scroll"])
+        let header = try #require(frames["header"])
+        let accept = try #require(frames["accept"])
+        let reject = try #require(frames["reject"])
+        let play = try #require(frames["play"])
+        #expect(abs(panel.width - size.width) <= 1)
+        #expect(panel.contains(header))
+        for control in [accept, reject, play] {
+            #expect(control.width >= 44 && control.height >= 44)
+            #expect(header.contains(control))
+            #expect(panel.contains(control))
+            #expect(control.maxY <= scroll.minY)
+        }
+        #expect(reject.maxX <= accept.minX)
+        #expect(abs(reject.minY - accept.minY) <= 1)
+        #expect(list.maxY <= panel.minY)
+        // At the largest text size a narrow panel can't hold two rows, the pinned decisions and a field.
+        // The list gives up its height first.
+        let hasRoomForRows = typeSize != .accessibility5 || width >= 520
+        #expect(panel.height > 320 || typeSize.isAccessibilitySize)
+        if hasRoomForRows {
+            #expect(list.height >= 2 * 44)
+            #expect(panel.height <= (list.height + panel.height) * 0.6 + 1)
+        }
+        try checkChapterRows(in: shown.root, count: model.chapters.count, list: list, panel: panel,
+                             minimumFullRows: hasRoomForRows ? 2 : 0)
+        let ordered = try ["title", "options", "topic", "link", "art", "timing"].map { try #require(frames[$0]) }
+        for section in ordered {
+            #expect(section.minX >= panel.minX && section.maxX <= panel.maxX)
+            #expect(section.height > 0)
+        }
+        for (above, below) in zip(ordered, ordered.dropFirst()) {
+            #expect(above.maxY <= below.minY)
+        }
+        // Compare against a single line at this Dynamic Type size, including the minimum touch height.
+        let line = UIHostingController(rootView: Text("Topic").font(.body).dynamicTypeSize(typeSize))
+        let lineHeight = line.sizeThatFits(in: CGSize(width: size.width, height: 200)).height
+        try #require(lineHeight > 0)
+        let topicFrame = try #require(frames["topic"])
+        #expect(topicFrame.height >= 44 && topicFrame.height <= max(44, lineHeight) + 12)
+        let topicText = try #require(frames["topicText"])
+        #expect(topicText.height <= lineHeight + 2)
+        if hasRoomForRows { #expect(list.height >= 2 * max(44, lineHeight + 16)) }
+        for option in options.prefix(4) {
+            let frame = try #require(frames["option-" + option.id])
+            #expect(frame.height >= 44)
+            #expect(frame.width >= panel.width - 18)
+        }
+        for option in options.dropFirst(4) { #expect(frames["option-" + option.id] == nil) }
+        #expect(frames["more"] != nil)
+    }
+
+    @Test func chapterRowMeasurementsBelongToTheirWidthAndContent() throws {
+        let first = UUID(), second = UUID()
+        typealias Layout = EditListView.ChapterRowLayout
+        let tall = Layout.Content(time: "1:23:45.6", score: 0.98, title: "First", topic: "Topic", confidence: 0.9)
+        let short = Layout.Content(time: "0:10.0", score: 0.7, title: "Second", topic: nil, confidence: nil)
+        let narrow = Layout(width: 300, typeSize: .accessibility5, rows: [first: tall, second: short])
+        var measured = [first: Layout.Measurement(width: narrow.width, typeSize: narrow.typeSize, content: tall, height: 240),
+                        second: Layout.Measurement(width: narrow.width, typeSize: narrow.typeSize, content: short, height: 90)]
+        try #require(narrow.validHeights(measured).values.max() == 240)
+
+        let edited = Layout(width: narrow.width, typeSize: narrow.typeSize, rows: [first: short, second: short])
+        #expect(edited.validHeights(measured) == [second: 90])
+        let wide = Layout(width: 520, typeSize: narrow.typeSize, rows: narrow.rows)
+        #expect(wide.validHeights(measured).isEmpty)
+        // The visible row keeps the same height at the new width. The offscreen row is still stale.
+        measured[second] = Layout.Measurement(width: wide.width, typeSize: wide.typeSize, content: short, height: 90)
+        #expect(wide.validHeights(measured) == [second: 90])
+        let differentType = Layout(width: wide.width, typeSize: .large, rows: wide.rows)
+        #expect(differentType.validHeights(measured).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func firstChapterSelectionKeepsTheListAndRangeSelectionTakesPriority() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        model.addChapterSuggestions((1...24).map {
+            ChapterMark(anchorFrame: model.frame(Double($0)), title: "Chapter \($0)", status: .pending, score: 0.8)
+        })
+        model.inspectorTab = .chapters
+        let last = try #require(model.chapters.last)
+        try #require(model.chapters.count == 24 && model.selectedChapterID == nil && !model.isPlaying)
+
+        var frames: [String: CGRect] = [:]
+        let size = CGSize(width: 380, height: 820)
+        let root = measureChapterDetails(EditListView(model: model)) { frames = $0 }
+            .environment(ChapterArtModel.shared)
+            .dynamicTypeSize(.large)
+            .frame(width: size.width, height: size.height)
+        let shown = try showInWindow(root, size: size)
+        defer { shown.done() }
+        for _ in 0..<40 where (chapterCollection(in: shown.root, count: 24)?.visibleCells.count ?? 0) == 0 {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let collection = try #require(chapterCollection(in: shown.root, count: 24))
+        let lastSection = try #require((0..<collection.numberOfSections).last { collection.numberOfItems(inSection: $0) > 0 })
+        let lastRow = IndexPath(item: collection.numberOfItems(inSection: lastSection) - 1, section: lastSection)
+        try #require(!collection.visibleCells.isEmpty && !collection.indexPathsForVisibleItems.contains(lastRow))
+
+        model.selectChapter(last.id, audition: false)
+        for _ in 0..<40 where frames["header"] == nil ||
+            chapterCollection(in: shown.root, count: 24)?.indexPathsForVisibleItems.contains(lastRow) != true {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let selectedList = try #require(chapterCollection(in: shown.root, count: 24))
+        #expect(selectedList === collection)
+        #expect(selectedList.indexPathsForVisibleItems.contains(lastRow))
+        try #require(frames["accept"] != nil && model.selectedChapterID == last.id && !model.isPlaying)
+
+        model.rangeSelection = .init(track: 0, start: 1, end: 2)
+        try #require(model.rangeSelection != nil && model.selectedChapterID == last.id)
+        for _ in 0..<40 where frames["range"] == nil || frames["header"] != nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(frames["range"] != nil)
+        #expect(frames["header"] == nil)
+        let panel = try #require(frames["panel"])
+        #expect(panel.height <= EditListView.detailPanelMaxHeight)
+
+        model.addManual(cut: false)
+        model.inspectorTab = .chapters
+        try #require(model.selectedEdit != nil && model.selectedChapterID == nil && model.rangeSelection == nil)
+        model.tapChapterRow(last.id)
+        for _ in 0..<40 where frames["header"] == nil || frames["accept"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(model.selectedEdit == nil && model.selectedChapterID == last.id)
+        #expect(frames["header"] != nil && frames["accept"] != nil)
+    }
+
+    @Test(.serialized, .timeLimit(.minutes(1)), arguments: [false, true])
+    func chapterDetailsKeepTheFocusedFieldVisibleInAShortViewport(editLink: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let title = "Original title"
+        let first = ChapterMark(anchorFrame: model.frame(2), title: title, status: .pending, score: 0.8)
+        model.addChapterSuggestions([first, ChapterMark(anchorFrame: model.frame(10), title: "Second", status: .pending, score: 0.7),
+                                     ChapterMark(anchorFrame: model.frame(20), title: "Third", status: .pending, score: 0.6)])
+        model.selectedChapterID = first.id
+        try #require(model.selectedChapter?.title == title && model.chapters.count == 3)
+        let link = "https://example.org/report"
+        if editLink {
+            model.fetchesArticleTitlesOnAttach = false
+            model.matchesTopicsAutomatically = false
+            let notes = folder.appendingPathComponent("notes.md")
+            try "## Topic\n- Chapter link: \(link)".write(to: notes, atomically: true, encoding: .utf8)
+            try #require(model.attachNotes(from: notes))
+            model.setTopic(first.id, to: try #require(model.notes?.topics.first?.id))
+            try #require(model.selectedChapter?.url == link)
+        }
+        model.inspectorTab = .chapters
+        let fieldName = editLink ? "link" : "titleField"
+        let fieldText = editLink ? link : title
+
+        let defaults = try #require(UserDefaults(suiteName: "chapter-focus-\(UUID().uuidString)"))
+        let art = ChapterArtModel(directory: folder, defaults: defaults)
+        art.fetcher = FakeArtWeb()
+        art.snapshotter = nil
+        art.playgroundAvailable = { true }
+        var frames: [String: CGRect] = [:]
+        let viewport = ChapterDetailViewport()
+        let shown = try showInWindow(ChapterDetailViewportView(viewport: viewport, content:
+            measureChapterDetails(EditListView(model: model)) { frames = $0 }
+        )
+        .environment(art)
+        .dynamicTypeSize(.large)
+        .ignoresSafeArea(.keyboard), size: CGSize(width: 380, height: viewport.height), makeKey: true)
+        defer { shown.done() }
+        for _ in 0..<40 where frames[fieldName] == nil ||
+            (frames["header"]?.maxY ?? .infinity) > (frames["scroll"]?.minY ?? 0) ||
+            chapterField(in: shown.root, text: fieldText) == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let initialList = try #require(frames["list"])
+        let initialPanel = try #require(frames["panel"])
+        let initialHeader = try #require(frames["header"])
+        let initialField = try #require(frames[fieldName])
+        let initialScroll = try #require(frames["scroll"])
+        try #require(initialHeader.maxY <= initialScroll.minY)
+        let initialAccept = try #require(frames["accept"])
+        let initialPlay = try #require(frames["play"])
+        try #require(initialAccept.minY > initialPlay.minY && initialHeader.contains(initialAccept))
+        let field = try #require(chapterField(in: shown.root, text: fieldText))
+        try #require(field.becomeFirstResponder())
+        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<40 where frames["scroll"]?.contains(frames[fieldName] ?? .null) != true {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(field.isFirstResponder)
+        let focusedScroll = try #require(frames["scroll"])
+        let focusedField = try #require(frames[fieldName])
+        try #require(focusedScroll.contains(focusedField))
+
+        // Model the geometry left after the software keyboard takes height from the inspector.
+        let reducedHeight: CGFloat = 225
+        try #require(initialHeader.height + initialField.height + 2 * 44 > reducedHeight)
+        viewport.height -= initialList.height + initialPanel.height - reducedHeight
+        for _ in 0..<40 where (frames["list"]?.height ?? .infinity) + (frames["panel"]?.height ?? .infinity) > 260 ||
+            frames["scroll"]?.contains(frames[fieldName] ?? .null) != true ||
+            (frames["header"]?.maxY ?? .infinity) > (frames["scroll"]?.minY ?? 0) {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let list = try #require(frames["list"])
+        let panel = try #require(frames["panel"])
+        let scroll = try #require(frames["scroll"])
+        let editedField = try #require(frames[fieldName])
+        let header = try #require(frames["header"])
+        let accept = try #require(frames["accept"])
+        let reject = try #require(frames["reject"])
+        let play = try #require(frames["play"])
+        try #require(list.height + panel.height <= 260)
+        #expect(list.maxY <= panel.minY)
+        #expect(list.height < initialList.height)
+        #expect(header.height < initialHeader.height)
+        #expect(abs(play.midY - reject.midY) <= 1 && abs(reject.midY - accept.midY) <= 1)
+        #expect(panel.contains(header) && header.maxY <= scroll.minY)
+        for control in [play, reject, accept] {
+            #expect(control.width >= 44 && control.height >= 44)
+            #expect(header.contains(control) && panel.contains(control))
+            #expect(control.maxY <= scroll.minY)
+        }
+        #expect(reject.maxX <= accept.minX)
+        #expect(panel.contains(editedField))
+        #expect(scroll.contains(editedField))
+        #expect(field.isFirstResponder)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func chapterDecisionsStayVisibleWhenTheInspectorChromeCannotFit() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let first = ChapterMark(anchorFrame: model.frame(2), title: "First", status: .pending, score: 0.8)
+        model.addChapterSuggestions([first, ChapterMark(anchorFrame: model.frame(10), title: "Second", status: .pending, score: 0.7)])
+        model.inspectorTab = .chapters
+        model.selectedChapterID = first.id
+        try #require(model.selectedChapter?.status == .pending && model.chapters.count == 2)
+
+        let defaults = try #require(UserDefaults(suiteName: "chapter-short-\(UUID().uuidString)"))
+        let art = ChapterArtModel(directory: folder, defaults: defaults)
+        art.fetcher = FakeArtWeb()
+        art.snapshotter = nil
+        let viewport = ChapterDetailViewport()
+        var frames: [String: CGRect] = [:]
+        let root = measureChapterDetails(EditListView(model: model).chapterDetailFrame("inspector")) { frames = $0 }
+        let shown = try showInWindow(ChapterDetailViewportView(viewport: viewport, content: root)
+            .environment(art).dynamicTypeSize(.accessibility5), size: CGSize(width: viewport.width, height: viewport.height))
+        defer { shown.done() }
+        for _ in 0..<40 where frames["panel"]?.contains(frames["accept"] ?? .null) != true || frames["list"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let initialInspector = try #require(frames["inspector"])
+        let initialList = try #require(frames["list"])
+        let initialPanel = try #require(frames["panel"])
+        let initialAccept = try #require(frames["accept"])
+        try #require(initialPanel.contains(initialAccept) && initialAccept.height >= 44)
+        let chromeHeight = initialList.minY - initialInspector.minY
+        let shortHeight = chromeHeight + 41
+        // With the original chrome still present, the list and panel would have only 40 points between them.
+        try #require(shortHeight - chromeHeight < ChapterPanel.compactHeaderReserve)
+        try #require(shortHeight > ChapterPanel.compactHeaderReserve + 1 && shortHeight < initialInspector.height)
+
+        for height in [shortHeight, ChapterPanel.compactHeaderReserve + 1] {
+            viewport.height = height
+            for _ in 0..<40 where abs((frames["inspector"]?.height ?? 0) - height) > 1 ||
+                frames["panel"]?.contains(frames["accept"] ?? .null) != true ||
+                frames["panel"]?.contains(frames["reject"] ?? .null) != true {
+                shown.layout()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let inspector = try #require(frames["inspector"])
+            let list = try #require(frames["list"])
+            let panel = try #require(frames["panel"])
+            let header = try #require(frames["header"])
+            let accept = try #require(frames["accept"])
+            let reject = try #require(frames["reject"])
+            let play = try #require(frames["play"])
+            try #require(abs(inspector.height - height) <= 1)
+            #expect(list.minY - inspector.minY < chromeHeight)
+            #expect(list.height < initialList.height)
+            #expect(inspector.contains(panel) && panel.contains(header))
+            #expect(abs(play.midY - reject.midY) <= 1 && abs(reject.midY - accept.midY) <= 1)
+            for control in [play, reject, accept] {
+                #expect(control.width >= 44 && control.height >= 44)
+                #expect(header.contains(control) && panel.contains(control) && inspector.contains(control))
+            }
+        }
+    }
+
+    @Observable final class ChapterDetailViewport {
+        var width: CGFloat = 380
+        var height: CGFloat = 900
+    }
+
+    private struct ChapterDetailViewportView<Content: View>: View {
+        let viewport: ChapterDetailViewport
+        let content: Content
+
+        var body: some View {
+            content.frame(width: viewport.width, height: viewport.height)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func chapterTitleOptionsRevealRemainingRows() async throws {
+        let options = (1...7).map { ChapterTitleOption(source: .spoken, text: "Title option number \($0)", detail: "said in this chapter") }
+        try #require(options.count > 4)
+        var frames: [String: CGRect] = [:]
+        let size = CGSize(width: 300, height: 800)
+        let expanded = TitleOptionsExpansion()
+        let root = measureChapterDetails(ChapterTitleOptionRows(options: options, selectedTitle: options[0].text,
+            showsAll: Binding(get: { expanded.value }, set: { expanded.value = $0 }), apply: { _ in })) { frames = $0 }
+            .frame(width: size.width)
+        let shown = try showInWindow(root, size: size)
+        defer { shown.done() }
+        for _ in 0..<40 where frames["more"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let more = try #require(frames["more"])
+        #expect(more.height >= 44)
+        try #require(options.prefix(4).allSatisfy { frames["option-" + $0.id] != nil })
+        try #require(options.dropFirst(4).allSatisfy { frames["option-" + $0.id] == nil })
+        try #require(!expanded.value)
+        // The simulator doesn't expose SwiftUI's buttons to a hosted test, so use the binding More toggles.
+        expanded.value = true
+        for _ in 0..<40 where frames["option-" + options[6].id] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        for option in options {
+            let frame = try #require(frames["option-" + option.id])
+            #expect(frame.height >= 44 && frame.width >= 299)
+        }
+        let last = try #require(frames["option-" + options[6].id])
+        let less = try #require(frames["more"])
+        #expect(expanded.value)
+        #expect(last.maxY <= less.minY)
+    }
+
+    @Observable final class TitleOptionsExpansion {
+        var value = false
+    }
+    #endif
 
     @Test(.timeLimit(.minutes(1))) func openRecentSaveWaitsForTheDirtyEpisodeBehindTheReview() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

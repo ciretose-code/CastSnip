@@ -6,6 +6,7 @@
 //  time is shown; each chapter ends where the next one begins.
 //
 
+import AutoEditKit
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -15,6 +16,7 @@ import UIKit
 
 struct ChapterListView: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
     @State private var pendingDelete: Chapter?
 
     var playheadMillis: UInt32
@@ -22,6 +24,15 @@ struct ChapterListView: View {
     var onSeek: (Chapter) -> Void
 
     private var showHours: Bool { audioFile.podcast.shouldShowHours }
+
+    static let iPadEmptyChapterHint = "Double-tap the waveform, or tap + to add a chapter. The first chapter starts at the beginning."
+
+    @MainActor static func emptyMixNotes(for url: URL, titles: ChapterTitlesModel,
+                                         savedNotes: EpisodeNotes?) -> EpisodeNotes? {
+        guard titles.audioURL?.standardizedFileURL == url.standardizedFileURL,
+              titles.audioSHA256 != nil else { return savedNotes }
+        return titles.notes
+    }
 
     var body: some View {
         let chapters = audioFile.podcast.chapters.sorted()
@@ -112,11 +123,7 @@ struct ChapterListView: View {
             }
             .overlay {
                 if chapters.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Chapters", systemImage: "list.bullet.rectangle")
-                    } description: {
-                        Text("Double-click the waveform, or press ⌘N to add a chapter at the playhead.")
-                    }
+                    emptyChapters
                 }
             }
 
@@ -144,6 +151,46 @@ struct ChapterListView: View {
             }
         } message: {
             Text("The previous chapter will extend to cover its time.")
+        }
+    }
+
+    @ViewBuilder private var emptyChapters: some View {
+        if let url = audioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
+            let titles = workspace.chapterTitles
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("This mix has no chapters", systemImage: "list.bullet.rectangle")
+                        .font(.headline)
+                    Text("You can return to the multitrack edit to find and accept chapters.")
+                        .foregroundStyle(.secondary)
+                    Button("Back to Multitrack Edit") { workspace.continueEdit(saved) }
+                        .buttonStyle(.borderedProminent)
+                    if let notes = Self.emptyMixNotes(for: url, titles: titles, savedNotes: saved.log.notes),
+                       !notes.topics.isEmpty {
+                        Text("Topics in the attached notes").font(.headline)
+                        ForEach(notes.topics) { topic in
+                            Text(topic.heading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .onChange(of: titles.phase == .idle && titles.audioURL?.standardizedFileURL == url.standardizedFileURL,
+                      initial: true) { _, needsPreparation in
+                if needsPreparation { titles.prepare() }
+            }
+        } else {
+            ContentUnavailableView {
+                Label("No Chapters", systemImage: "list.bullet.rectangle")
+            } description: {
+                #if os(iOS)
+                Text(Self.iPadEmptyChapterHint)
+                #else
+                Text("Double-click the waveform, or press ⌘N to add a chapter at the playhead.")
+                #endif
+            }
         }
     }
 

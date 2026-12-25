@@ -43,6 +43,52 @@ struct MixOriginTests {
         #expect(MixOrigin.review(for: URL(fileURLWithPath: "/other.mp3"), defaults: d) == nil)
     }
 
+    @Test func unrelatedReplacementDoesNotFallBackToTheOldEpisodeNumber() throws {
+        let defaults = isolatedDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let destination = dir.appendingPathComponent("episode468.mp3")
+        let unrelated = dir.appendingPathComponent("unrelated.wav")
+        let edit = savedEdit("left_episode_468", "right_468", sha: "1111")
+        // An unassociated legacy file with this number would navigate to the saved edit.
+        try #require(MixOrigin.savedEdit(for: destination, in: [edit], defaults: defaults)?.url == edit.url)
+        try Data([1, 2, 3]).write(to: destination)
+        MixOrigin.record(file: destination, review: edit.url.lastPathComponent, defaults: defaults)
+        try #require(MixOrigin.review(for: destination, defaults: defaults) == edit.url.lastPathComponent)
+        try Data([4, 5, 6, 7]).write(to: destination, options: .atomic)
+        MixOrigin.carry(from: unrelated, to: destination, defaults: defaults)
+        #expect(MixOrigin.review(for: destination, defaults: defaults) == nil)
+        #expect(MixOrigin.savedEdit(for: destination, in: [edit], defaults: defaults) == nil)
+    }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func olderEncodedMP3FindsItsOnlyMatchingCachedMix() async throws {
+        let defaults = isolatedDefaults()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = dir.appendingPathComponent("Mixes")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mix = root.appendingPathComponent("episode.wav")
+        let mp3 = dir.appendingPathComponent("episode.mp3")
+        let review = "review-a-b.json"
+        let cue = ChapterCue(frame: 0, title: "Opening", markID: UUID())
+        let sidecar = ChapterSidecar(cues: [cue], sampleRate: 8000)
+        try AutoEditSession.writeWAV([Float](repeating: 0, count: 8000), rate: 8000, to: mix, cues: [cue])
+        try sidecar.write(to: ChapterSidecar.url(forMix: mix))
+        MixOrigin.record(file: mix, review: review, defaults: defaults)
+        _ = try await PodcastEncoder.encode(from: mix, to: mp3, using: .lameInProcess,
+                                            bitrateKbps: 64, channels: .mono, sampleRate: .hz44100)
+        // Old encodes recorded only the review, with no sidecar or marker associations.
+        MixOrigin.record(file: mp3, review: review, defaults: defaults)
+        try #require(!FileManager.default.fileExists(atPath: ChapterSidecar.url(forMix: mp3).path))
+        let recovered = try #require(MixOrigin.chapterSidecar(for: mp3, defaults: defaults, mixRoot: root))
+        #expect(recovered.chapters == sidecar.chapters)
+        #expect(recovered.mixDuration == 1)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: mix.path)
+        #expect(MixOrigin.chapterSidecar(for: mp3, defaults: defaults, mixRoot: root) == nil)
+    }
+
     @Test func savedEditByOriginElseByEpisodeNumber() {
         let d = isolatedDefaults()
         let e468 = savedEdit("jon_episode_468", "mostly_eric_468", sha: "1111")

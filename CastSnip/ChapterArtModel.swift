@@ -424,6 +424,17 @@ final class ChapterArtModel {
 
     // MARK: Decisions
 
+    /// Keep metadata artwork beside other chosen JPEGs, with a distinct path for each picture
+    /// so an undo or another chapter cannot lose its earlier art.
+    static func keepMetadataImage(_ image: PlatformImage, in directory: URL) throws -> URL {
+        guard let jpeg = ID3Writer.jpegData(from: image) else { throw CocoaError(.fileWriteUnknown) }
+        let digest = SHA256.hash(data: jpeg).map { String(format: "%02x", $0) }.joined()
+        let url = directory.appendingPathComponent("metadata-\(digest).jpg")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) { try jpeg.write(to: url, options: .atomic) }
+        return url
+    }
+
     /// The JPEG a candidate becomes when picked (the same path in both windows; `fit` = the whole image on a blurred square).
     func chosenURL(_ r: ChapterArtRequest, _ c: ArtCandidate, fit: Bool = false) -> URL {
         chosenDirectory.appendingPathComponent("\(r.key)-\(String(format: "%02d", c.rank))\(fit ? "-fit" : "").jpg")

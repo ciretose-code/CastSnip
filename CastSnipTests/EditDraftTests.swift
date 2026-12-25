@@ -354,6 +354,7 @@ struct EditDraftTests {
 
         let deleted = try #require(file.podcast.chapters.first)
         let moved = try #require(file.podcast.chapters.last)
+        let originalIdentity = try #require(moved.sourceIdentity)
         ChapterTimeline.removeChapter(deleted, from: &file.podcast.chapters)
         moved.startTime = 750
         moved.image = purple
@@ -376,6 +377,7 @@ struct EditDraftTests {
         let chapters = reopened.podcast.chapters.sorted()
         try #require(chapters.map(\.title) == ["New first", "Inserted", "Moved"])
         #expect(chapters.map(\.id) == chapterIDs)
+        #expect(chapters[2].sourceIdentity == originalIdentity)
         let yellowPixels = try #require(bitmap(yellow))
         let purplePixels = try #require(bitmap(purple))
         let redPixels = try #require(bitmap(red))

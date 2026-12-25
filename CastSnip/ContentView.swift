@@ -19,6 +19,11 @@ struct ContentView: View {
     @Environment(AudioFile.self) var podcastAudioFile
     @Environment(\.openPodcast) private var openPodcast
     @Environment(Workspace.self) private var workspace
+    var documentURL: URL?
+
+    init(documentURL: URL? = nil) {
+        self.documentURL = documentURL
+    }
 
     @State private var isDraggingAudio = false
     @State private var showInspector = true
@@ -427,7 +432,7 @@ struct ContentView: View {
     private var toolbarContent: some ToolbarContent {
         if let url = podcastAudioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
             ToolbarItem(placement: .navigation) {
-                Button { workspace.continueEdit(saved) } label: {
+                Button { workspace.backToEdit(saved, audioFile: podcastAudioFile, file: documentURL) } label: {
                     Label("Back to Multitrack Edit", systemImage: "slider.horizontal.below.rectangle")
                 }
                 .help("Back to the multitrack edit that made this file (\(saved.title)). This file stays open: "
@@ -458,7 +463,15 @@ struct ContentView: View {
         #endif
         if let open = podcastAudioFile.podcast.url, review != nil,
            open.standardizedFileURL == url.standardizedFileURL || MixOrigin.review(for: open) == review {
-            RemixCarryOver.put(MixMetadataSnapshot(podcast: podcastAudioFile.podcast, previousSidecar: previousSidecar), for: url)
+            let loaded = podcastAudioFile.loadedChapterBaseline
+            let sourceSidecar = loaded?.sidecar
+                ?? (AudioFile.isMP3(open) ? MixOrigin.chapterSidecar(for: open, defaults: workspace.defaults) : nil)
+                ?? previousSidecar
+            let returned = loaded ?? sourceSidecar.flatMap {
+                MixOrigin.baseline(for: open, sidecar: $0, defaults: workspace.defaults)
+            }
+            RemixCarryOver.put(MixMetadataSnapshot(podcast: podcastAudioFile.podcast, previousSidecar: sourceSidecar,
+                                                   returnedBaseline: returned), for: url)
             // carried over: opening the new mix doesn't discard anything
             podcastAudioFile.hasUnsavedChanges = false
         }
