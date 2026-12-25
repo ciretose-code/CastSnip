@@ -150,10 +150,12 @@ public enum ChapterTitleOptionsBuilder {
 
     /// Each chapter's topic by what is said in it (`NotesMatcher`: in order, monotonic).
     /// `starts`: chapter starts (seconds, ascending); a chapter runs to the next start.
+    /// `score`: how well the chapter fits its topic, to compare chapters on the same topic
+    /// (`confidence` compares topics within one chapter).
     public static func matchTopics(notes: EpisodeNotes, transcript: ChapterTranscript,
-                                   starts: [Double]) -> [(topicID: UUID?, confidence: Double)] {
+                                   starts: [Double]) -> [(topicID: UUID?, confidence: Double, score: Double)] {
         NotesMatcher.match(topics: notes.topics.map(\.text), transcript: transcript, starts: starts).map { m in
-            (m.topic.map { notes.topics[$0].id }, m.topic == nil ? 0 : m.confidence)
+            (m.topic.map { notes.topics[$0].id }, m.topic == nil ? 0 : m.confidence, m.topic.map { m.scores[$0] } ?? 0)
         }
     }
 

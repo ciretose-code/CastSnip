@@ -211,6 +211,48 @@ struct MultitrackNotesTests {
         #expect(model.chapters.last?.status == .rejected)
     }
 
+    @Test(.timeLimit(.minutes(1))) func aTopicsLinkGoesToItsBestMatchOnly() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await loadedModel(dir, undo: true)
+        func words(_ text: String, from start: Double) -> [TranscriptWord] {
+            text.split(separator: " ").enumerated().map { i, w in
+                TranscriptWord(text: " " + w, start: start + Double(i) * 0.3, end: start + Double(i) * 0.3 + 0.25)
+            }
+        }
+        model.useTranscriptForTesting(Transcript(engine: "test", locale: "en-US", tracks: [
+            words("the lighthouse keepers put solar panels on the lamps", from: 1.5)
+                + words("the lighthouse keepers put solar panels on the coastal lamps", from: 6.5)
+                + words("now the bakery ovens have cloud accounts ovens bakery cloud accounts ovens online bakery", from: 11), []]))
+        step(undo) { model.addChapterSuggestions([suggestion(model, at: 1), suggestion(model, at: 6), suggestion(model, at: 10.5)]) }
+        try #require(model.attachNotes(from: try writeNotes(dir)))
+        model.matchTopicsNow()
+        let topics = try #require(model.notes?.topics)
+        try #require(topics.count == 2)
+        try #require(model.chapters.map { $0.topicID } == [topics[0].id, topics[0].id, topics[1].id], "two chapters match one topic")
+        try #require(model.chapters.map { $0.url } == [nil, "https://news.example.org/lamps", "https://ovens.example.net/a"])
+
+        let winner = model.chapters[1].id
+        step(undo) { model.setTopic(winner, to: nil) }
+        try #require(model.chapters[1].topicSource == "user" && model.chapters[1].topicID == nil)
+        model.matchTopicsNow()
+        #expect(model.chapters.map { $0.url } == ["https://news.example.org/lamps", nil, "https://ovens.example.net/a"])
+
+        undo.undo()
+        model.matchTopicsNow()
+        #expect(model.chapters.map { $0.url } == [nil, "https://news.example.org/lamps", "https://ovens.example.net/a"])
+        undo.redo()
+        model.matchTopicsNow()
+        #expect(model.chapters.map { $0.url } == ["https://news.example.org/lamps", nil, "https://ovens.example.net/a"])
+        undo.undo()
+        model.matchTopicsNow()
+
+        // a topic the user chose keeps its link beside the best match
+        step(undo) { model.setTopic(model.chapters[0].id, to: topics[0].id) }
+        model.matchTopicsNow()
+        #expect(model.chapters.map { $0.url } == ["https://news.example.org/lamps", "https://news.example.org/lamps", "https://ovens.example.net/a"])
+    }
+
     @Test(.timeLimit(.minutes(1))) func titleOptionsApplyInOneClickAndAreLabels() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
