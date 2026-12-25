@@ -98,6 +98,37 @@ struct MultitrackNotesTests {
         return m
     }
 
+    @Test func localNotesAreNewestFirstAcrossBothFoldersAndLimitedToFive() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let imported = dir.appendingPathComponent("Imported", isDirectory: true)
+        try FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
+        let nested = dir.appendingPathComponent("folder.md", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        for (folder, name) in [(dir, "audio.mp3"), (imported, "audio.wav"), (nested, "nested.md")] {
+            let url = try writeNotes(folder, name: name)
+            let date = start.addingTimeInterval(600)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            try #require(FileManager.default.fileExists(atPath: url.path))
+            try #require(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == date)
+        }
+        #expect(LocalNotesFiles.recent(in: dir).isEmpty)
+
+        let names = ["old.md", "older.txt", "notes.docx", "notes.pdf", "notes.gdoc", "notes.RTF", "latest.html"]
+        for (index, name) in names.enumerated() {
+            let folder = index.isMultiple(of: 2) ? dir : imported
+            let url = try writeNotes(folder, name: name)
+            let date = start.addingTimeInterval(Double(index) * 60)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            try #require(try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == date)
+        }
+        let recent = LocalNotesFiles.recent(in: dir)
+        #expect(recent.map { $0.lastPathComponent } == Array(names.reversed().prefix(5)))
+        #expect(recent.contains { $0.deletingLastPathComponent().lastPathComponent == "Imported" })
+    }
+
     @Test(.timeLimit(.minutes(1))) func googleDocExportUsesTheSameTopicsAsMarkdown() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

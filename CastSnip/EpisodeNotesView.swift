@@ -16,6 +16,22 @@ import AutoEditChapters
 import AutoEditKit
 import SwiftUI
 
+#if os(iOS)
+struct LocalNotesMenuSection: View {
+    let attach: (URL) -> Void
+
+    var body: some View {
+        if !LocalNotesFiles.shared.files.isEmpty {
+            Section("In CastSnip") {
+                ForEach(LocalNotesFiles.shared.files, id: \.self) { url in
+                    Button(url.lastPathComponent) { attach(url) }
+                }
+            }
+        }
+    }
+}
+#endif
+
 /// Sidebar "Notes" tab: the notes' topics in order, each with its links (click to open in
 /// the browser) and the chapters it was matched to (click to select).
 struct NotesPanel: View {
@@ -34,6 +50,9 @@ struct NotesPanel: View {
                 Spacer()
                 Menu {
                     Button("Replace Notes…") { model.chooseNotesFile() }
+                    #if os(iOS)
+                    LocalNotesMenuSection { model.attachPickedNotes(from: $0) }
+                    #endif
                     Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }
                     Button("Fetch Article Titles") { model.fetchArticleTitles(refetch: true) }
                     Divider()

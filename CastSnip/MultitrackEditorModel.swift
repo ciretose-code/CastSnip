@@ -2124,7 +2124,7 @@ final class MultitrackEditorModel {
     func chooseNotesFile() {
         guard !isBusy else { return }
         #if os(iOS)
-        PlatformFilePicker.open(types: [.item]) { [weak self] urls in
+        PlatformFilePicker.openNotes { [weak self] urls in
             if let url = urls.first { self?.attachPickedNotes(from: url) }
         }
         #else

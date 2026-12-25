@@ -15,8 +15,13 @@ struct FilePickerRequest: Identifiable {
     let id = UUID()
     var types: [UTType]
     var allowsMultiple = false
+    var defaultDirectory: URL? = nil
     /// Called with the picked URLs (never called when the user cancels).
     var done: ([URL]) -> Void
+
+    static func notes(done: @escaping ([URL]) -> Void) -> Self {
+        Self(types: [.item], defaultDirectory: .documentsDirectory, done: done)
+    }
 }
 
 @MainActor
@@ -24,6 +29,10 @@ enum PlatformFilePicker {
     /// Shows the Files picker on iPad. (The Mac uses NSOpenPanel at the call site.)
     static func open(types: [UTType], allowsMultiple: Bool = false, done: @escaping ([URL]) -> Void) {
         FilePickerCenter.shared.present(FilePickerRequest(types: types, allowsMultiple: allowsMultiple, done: done))
+    }
+
+    static func openNotes(done: @escaping ([URL]) -> Void) {
+        FilePickerCenter.shared.present(.notes(done: done))
     }
 }
 
@@ -83,6 +92,7 @@ struct FilePickerHost: ViewModifier {
         ) { result in
             center.finish(result)
         }
+        .fileDialogDefaultDirectory(center.current?.defaultDirectory)
         #endif
     }
 }

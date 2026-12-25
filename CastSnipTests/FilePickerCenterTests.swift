@@ -59,6 +59,25 @@ struct FilePickerCenterTests {
         #expect(second == [[picked[1]]])
     }
 
+    @Test func notesPickerStartsInDocumentsWithoutChangingLaterPickers() throws {
+        let center = center()
+        center.present(.notes { _ in })
+        let notes = try #require(center.current)
+        #expect(notes.types == [.item])
+        #expect(notes.defaultDirectory == URL.documentsDirectory)
+        center.dismissed()
+        center.present(FilePickerRequest(types: [.mp3], allowsMultiple: true) { _ in })
+        let audio = try #require(center.current)
+        #expect(audio.types == [.mp3])
+        #expect(audio.allowsMultiple)
+        #expect(audio.defaultDirectory == nil)
+        center.dismissed()
+        center.present(FilePickerRequest(types: [.image]) { _ in })
+        let image = try #require(center.current)
+        #expect(image.types == [.image])
+        #expect(image.defaultDirectory == nil)
+    }
+
     @Test func failureOrNothingPickedCallsNobodyAndClearsTheRequest() {
         let center = center()
         var calls = 0

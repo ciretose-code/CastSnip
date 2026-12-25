@@ -550,6 +550,9 @@ struct MultitrackEditorView: View {
     @ViewBuilder private var notesItems: some View {
         Button(model.notes == nil ? "Attach Notes…" : "Replace Notes…") { model.chooseNotesFile() }
             .help("Attach the show's notes document (a Google Doc downloaded as Markdown, .docx, .html, .rtf or .txt), or drop it on the editor. Its topics are matched to chapters by what is said in them, and offered as chapter titles and links. The file itself is never changed.")
+        #if os(iOS)
+        LocalNotesMenuSection { model.attachPickedNotes(from: $0) }
+        #endif
         if let notes = model.notes {
             Button(model.showsNotesPanel ? "Show Edit List" : "Show Notes (\(notes.topics.count))") { model.showsNotesPanel.toggle() }
             Button("Match Topics to Chapters Again") { model.matchTopicsNow(force: true) }

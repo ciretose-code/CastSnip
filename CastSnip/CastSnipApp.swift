@@ -160,6 +160,9 @@ struct CastSnipApp: App {
                 .navigationTitle(windowTitle)
                 .dialogHost()
                 .filePickerHost()
+                .task(id: scenePhase) {
+                    if scenePhase == .active { await LocalNotesFiles.shared.reload() }
+                }
                 .task {
                     let launchLoad = launchOpenURL.map { padRoute.open($0) }
                     #if DEBUG

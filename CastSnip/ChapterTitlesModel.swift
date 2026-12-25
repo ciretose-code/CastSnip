@@ -491,7 +491,7 @@ final class ChapterTitlesModel {
 
     func chooseNotesFile(chapterURLs: [String] = []) {
         #if os(iOS)
-        PlatformFilePicker.open(types: [.item]) { [weak self] urls in
+        PlatformFilePicker.openNotes { [weak self] urls in
             guard let self, let url = urls.first else { return }
             Task { await self.attachNotes(from: url, chapterURLs: chapterURLs) }
         }

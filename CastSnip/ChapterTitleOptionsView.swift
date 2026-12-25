@@ -142,6 +142,11 @@ struct ChapterTitleOptionsSection: View {
             Button(model.notes == nil ? "Attach Episode Notes…" : "Replace Episode Notes…") {
                 model.chooseNotesFile(chapterURLs: chapterURLs)
             }
+            #if os(iOS)
+            LocalNotesMenuSection { url in
+                Task { await model.attachNotes(from: url, chapterURLs: chapterURLs) }
+            }
+            #endif
             if model.notes != nil {
                 Button("Fetch Article Titles Again") { model.fetchArticleTitles(chapterURLs: chapterURLs, refetch: true) }
                 Divider()

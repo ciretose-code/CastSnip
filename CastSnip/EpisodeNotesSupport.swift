@@ -12,6 +12,42 @@ import AutoEditKit
 import AutoEditTitles
 import FileProvider
 import Foundation
+import Observation
+
+/// Notes already in CastSnip's own Documents folder, available without the Files picker.
+@MainActor
+@Observable
+final class LocalNotesFiles {
+    static let shared = LocalNotesFiles()
+    private(set) var files: [URL] = []
+
+    func reload() async {
+        let found = await Task.detached(priority: .utility) {
+            Self.recent(in: .documentsDirectory)
+        }.value
+        if !Task.isCancelled { files = found }
+    }
+
+    nonisolated static func recent(in documents: URL) -> [URL] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
+        let folders = [documents, documents.appendingPathComponent("Imported", isDirectory: true)]
+        let files = folders.flatMap { folder in
+            (try? FileManager.default.contentsOfDirectory(at: folder.resolvingSymlinksInPath(),
+                                                          includingPropertiesForKeys: Array(keys),
+                                                          options: [.skipsHiddenFiles])) ?? []
+        }
+        let notes = files.compactMap { url -> (url: URL, modified: Date)? in
+            let ext = url.pathExtension.lowercased()
+            guard EpisodeNotes.fileExtensions.contains(ext) || ext == "pdf",
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast)
+        }
+        return Array(notes.sorted {
+            $0.modified != $1.modified ? $0.modified > $1.modified : $0.url.path < $1.url.path
+        }.prefix(5).map { $0.url })
+    }
+}
 
 enum GoogleDocNotes {
     typealias Transport = @Sendable (URL) async throws -> (Data, HTTPURLResponse)
