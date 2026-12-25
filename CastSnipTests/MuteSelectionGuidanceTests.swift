@@ -693,6 +693,207 @@ struct ClickPassEditorTests {
         #expect(model.findCount == 0)
     }
 
+    @Test(.timeLimit(.minutes(1))) func clicksInASelectionLeaveTheRestAlone() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        for i in [8_000, 24_000, 40_000] { samples[i] = 1 }
+        let (model, undo) = try await editor(dir, samples: samples)
+        let before = try #require(model.plan)
+        let session = try #require(model.session)
+        try #require(session.clickProposals().count == 3)
+
+        model.rangeSelection = .init(track: 0, start: 1, end: 2)
+        try #require(model.pointerCaption?.hasPrefix("selecting") == true)
+        try await runClicks(model, undo)
+        let clicks = try #require(model.plan).edits
+        try #require(clicks.count == 1)
+        let click = clicks[0]
+        #expect(click.scope == .track(0) && click.isDetectedClick)
+        #expect(click.startFrame >= model.frame(1) && click.endFrame <= model.frame(2))
+        #expect(model.lastAction == "1 click found in selection, 1 newly muted")
+        model.note("Another message")
+        #expect(model.pointerCaption == "1 click found in selection, 1 newly muted")
+        #expect(undo.undoActionName == "Find Clicks in Selection")
+        #expect(model.passTitle("Find Clicks", whole: "Run") == "Find Clicks in Selection")
+        undo.undo()
+        #expect(model.plan?.edits == before.edits)
+        #expect(model.pointerCaption?.hasPrefix("selecting") == true)
+
+        model.rangeSelection = .init(track: 1, start: 1, end: 2)
+        try await runClicks(model, undo)
+        #expect(model.plan?.edits == before.edits)
+        #expect(model.lastAction == "No clicks found in selection")
+        #expect(model.pointerCaption == "No clicks found in selection")
+        model.rangeSelection = .init(track: 1, start: 1, end: 2.5)
+        #expect(model.pointerCaption?.hasPrefix("selecting") == true)
+
+        model.rangeSelection = nil
+        try await runClicks(model, undo)
+        #expect(model.plan?.edits.count == 3)
+        #expect(model.lastAction == "3 clicks found, 3 newly muted")
+        #expect(model.pointerCaption != model.lastAction)
+        #expect(undo.undoActionName == "Find Clicks")
+        #expect(model.passTitle("Find Clicks", whole: "Run") == "Run")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func shortSelectionStillScopesClicks() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        for i in [8_000, 24_000, 40_000] { samples[i] = 1 }
+        let (model, undo) = try await editor(dir, samples: samples)
+        let proposals = try #require(model.session).clickProposals()
+        let start = 1.493, end = 1.508
+        let scope = PassScope(frames: model.frame(start)..<model.frame(end), track: 0)
+        try #require(end - start < 0.02)
+        try #require(proposals.count == 3)
+        try #require(proposals.filter { scope.contains($0) }.count == 1)
+        model.rangeSelection = .init(track: 0, start: 1.5, end: 1.5 + 0.1 / model.rate)
+        try #require(model.frame(1.5) == model.frame(1.5 + 0.1 / model.rate))
+        try await runClicks(model, undo)
+        #expect(model.clickCount == 0)
+        #expect(model.lastAction == "No clicks found in selection")
+        #expect(model.pointerCaption == "No clicks found in selection")
+        undo.undo()
+
+        model.rangeSelection = .init(track: 0, start: start, end: end)
+        #expect(model.passTitle("Find Clicks") == "Find Clicks in Selection")
+        try await runClicks(model, undo)
+        let edits = try #require(model.plan).edits
+        try #require(edits.count == 1)
+        #expect(scope.contains(edits[0]))
+        #expect(model.lastAction == "1 click found in selection, 1 newly muted")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func importingAnotherEpisodeClearsTheDetectionScope() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo) = try await editor(dir, samples: [Float](repeating: 0, count: 48_000))
+        model.rangeSelection = .init(track: 0, start: 2, end: 3)
+        try #require(model.passScope != nil)
+        var samples = [Float](repeating: 0, count: 16_000)
+        samples[8_000] = 1
+        let a = dir.appendingPathComponent("next-a.wav"), b = dir.appendingPathComponent("next-b.wav")
+        try AutoEditSession.writeWAV(samples, rate: 16_000, to: a)
+        try AutoEditSession.writeWAV(samples.map { _ in 0 }, rate: 16_000, to: b)
+        model.importTracks([a, b], restore: false)
+        try await waitReady(model)
+        try #require(model.duration < 2)
+        try #require(model.session?.clickProposals().count == 1)
+        #expect(model.rangeSelection == nil)
+        try await runClicks(model, undo)
+        #expect(model.clickCount == 1)
+        #expect(model.lastAction == "1 click found, 1 newly muted")
+    }
+
+    @Test(.timeLimit(.minutes(1))) func clicksOnADelayedTrackLandOnTheTimelineInASelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        samples[16_000] = 1
+        let (model, undo) = try await editor(dir, samples: samples)
+        step(undo) { model.setTrackShift(0, seconds: 0.5) }
+        try #require(model.plan?.shiftFrames(0) == 8000)
+        try await runClicks(model, undo)
+        let first = try #require(model.plan?.edits.first)
+        try #require(first.isDetectedClick && first.startFrame == 15_936)
+
+        model.rangeSelection = .init(track: 0, start: 1.2, end: 1.8)
+        try await runClicks(model, undo)
+        let clicks = try #require(model.plan).edits
+        try #require(clicks.count == 2)
+        #expect(clicks[0] == first)
+        #expect(clicks[1].startFrame == 23_936)
+        #expect(clicks[1].proposal?.startFrame == 23_936)
+
+        try await runClicks(model, undo)
+        #expect(model.plan?.edits.map { $0.id } == clicks.map { $0.id })
+        #expect(model.lastAction == "1 click found in selection, 0 newly muted")
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func delayedScopedClickKeepsItsSpikeWhenReviewedOrResized(review: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        samples[review ? 40_032 : 42_000] = 1
+        let (model, undo) = try await editor(dir, samples: samples)
+        step(undo) { model.setTrackShift(0, seconds: 0.5) }
+        model.rangeSelection = .init(track: 0, start: 2.9, end: 3.2)
+        try await runClicks(model, undo)
+        let click = try #require(model.plan?.edits.first)
+        let core = try #require(click.proposal?.coreStartFrame)
+        let fileEnd = Int64(samples.count)
+        try #require(core > fileEnd)
+        try #require(review ? click.startFrame < fileEnd : click.startFrame > fileEnd)
+        try #require(click.endFrame > core)
+
+        if review {
+            step(undo) { model.judge(click.id, isFiller: true) }
+        } else {
+            step(undo) { model.setBounds(click.id, end: 3.15, commit: true) }
+        }
+        let updated = try #require(model.plan?.edits.first)
+        #expect(updated.startFrame == click.startFrame)
+        #expect(updated.endFrame == (review ? click.endFrame : model.frame(3.15)))
+        #expect(updated.startFrame <= core && core < updated.endFrame && updated.isEnabled)
+
+        if !review {
+            undo.undo()
+            undo.undo()
+            try #require(model.plan?.edits.isEmpty == true)
+            model.rangeSelection = nil
+            try await runClicks(model, undo)
+            let raw = try #require(model.plan?.edits.first)
+            try #require(raw.startFrame < fileEnd)
+            try #require(model.frame(3.15) > fileEnd && model.frame(3.15) < (model.plan?.totalFrames ?? 0))
+            step(undo) { model.setBounds(raw.id, end: 3.15, commit: true) }
+            #expect(model.plan?.edits.first?.startFrame == raw.startFrame)
+            #expect(model.plan?.edits.first?.endFrame == fileEnd)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func delayedScopedClickCannotMuteBeforeTheTrackStarts(review: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        samples[16_000] = 1
+        let (model, undo) = try await editor(dir, samples: samples)
+        step(undo) { model.setTrackShift(0, seconds: 0.5) }
+        let trackStart = try #require(model.plan?.shiftFrames(0))
+        try #require(trackStart == model.frame(0.5) && model.frame(0.3) < trackStart)
+        model.rangeSelection = .init(track: 0, start: 1.4, end: 1.6)
+        try await runClicks(model, undo)
+        let click = try #require(model.plan?.edits.first)
+        try #require(click.scope == .track(0) && click.isDetectedClick)
+        try #require(click.proposal?.coreStartFrame == 16_000 + trackStart)
+        try #require(click.startFrame > trackStart && click.endFrame < Int64(samples.count))
+        model.rangeSelection = nil
+
+        if review {
+            step(undo) { model.setKind(click.id, .contentTrim) }
+            step(undo) { model.setContentCut(click.id, cut: true) }
+        }
+        step(undo) { model.setBounds(click.id, start: 0.1, commit: true) }
+        step(undo) { model.setBounds(click.id, end: 0.3, commit: true) }
+        let resized = try #require(model.plan?.edits.first { $0.id == click.id })
+
+        if review {
+            try #require(resized.scope == .both && resized.endFrame < trackStart)
+            step(undo) { model.setKind(click.id, .pop) }
+            step(undo) { model.judge(click.id, isFiller: true) }
+            let muted = try #require(model.plan?.edits.first { $0.id == click.id })
+            #expect(muted.scope == .track(0) && muted.isEnabled && muted.decision == .accepted)
+            #expect(muted.startFrame == click.startFrame && muted.endFrame == click.endFrame)
+        } else {
+            #expect(resized.scope == .track(0))
+            #expect(resized.startFrame == trackStart)
+            #expect(resized.endFrame == trackStart + 1)
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func detectedClicksAreJudgedAsMuteClickOrKeepAudio() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

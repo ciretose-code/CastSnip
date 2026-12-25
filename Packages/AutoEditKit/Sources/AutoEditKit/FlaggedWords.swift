@@ -321,7 +321,8 @@ extension EditPlan {
     /// Replaces earlier detector-made flagged edits; one whose range comes back again is
     /// kept as it was (your decision, adjustment or deletion stays). Edits you added stay.
     /// `swearWords`: also flag the built-in common swear words.
-    public func applyingFlaggedWords(transcript: Transcript, terms: [FlaggedTerm], swearWords: Bool = false) -> EditPlan {
+    public func applyingFlaggedWords(transcript: Transcript, terms: [FlaggedTerm], swearWords: Bool = false,
+                                    reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
         let rate = sampleRate
         var fresh: [ReviewEdit] = []
         let aligned = transcript.aligned(to: self)
@@ -345,6 +346,7 @@ extension EditPlan {
             }
             fresh.append(ReviewEdit(flagged: m, start: s, end: e))
         }
+        reporting(fresh)
         // Keyed by the speaker the detector found (kept in the proposal), not the edit's scope: an
         // edit turned into a both-track cut is still the same flag, and must not be replaced by
         // a fresh, disabled suggestion that would bring the audio back.

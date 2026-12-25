@@ -202,6 +202,77 @@ final class FlaggedWordTests: XCTestCase {
         XCTAssertEqual(p.edits.first { $0.id == restart.id }!.note, "restarted after 3 words")
     }
 
+    func testARangeRunDoesNotLinkToASuggestionItLeftOut() throws {
+        let w = words("I saw Zorblax I saw the dog", from: 1)
+        let t = Transcript(engine: "test", locale: "en-US", tracks: [w, []])
+        var restart = ReviewEdit(kind: .falseStart, scope: .both, startFrame: Int64(0.9 * rate), endFrame: Int64(2.15 * rate),
+                                 fadeFrames: 10, isEnabled: false, note: "restarted after 3 words")
+        restart.proposal = .init(modelID: RestartDetector.modelID, startFrame: restart.startFrame, endFrame: restart.endFrame,
+                                 enabled: false, context: "restart", role: nil, flags: ["track0"], kind: "falseStart")
+        let whole = plan([restart]).applyingFlaggedWords(transcript: t, terms: [zorblax])
+        let flag = try XCTUnwrap(whole.edits.first { $0.kind == .flaggedWord })
+        XCTAssertEqual(flag.note, "Flagged word, inside a suggested false start")
+        let scope = PassScope(frames: flag.startFrame..<flag.endFrame)
+        XCTAssertFalse(scope.contains(restart))
+
+        let merged = plan().merging(whole, in: scope)
+        var expected = flag
+        expected.note = "Flagged word"
+        XCTAssertEqual(merged.edits, [expected])
+    }
+
+    func testARangeRunWritesNotesOnlyOnWhatItAdded() throws {
+        let scope = PassScope(frames: 0..<160000)
+        // A pass that finds nothing leaves edits with missing links as they are.
+        let content = ReviewEdit(content: ContentProposal(kind: .contentTrim, track: 0, start: 0.5, end: 4,
+                                                          score: 1, reason: "section"), rate: rate)
+        let nested = Transcript(engine: "test", locale: "en-US", tracks: [words("hi Zorblax there"), []])
+        let p = plan([content]).applyingFlaggedWords(transcript: nested, terms: [zorblax])
+        XCTAssertEqual(p.edits.count, 2)
+        var linked = p
+        linked.linkContentEdits()
+        XCTAssertNotEqual(linked.edits, p.edits)
+        XCTAssertEqual(p.merging(p.applyingClicks([]), in: scope).edits, p.edits)
+
+        // A new flag names the false start around it. The false start keeps its own note.
+        let t = Transcript(engine: "test", locale: "en-US", tracks: [words("I saw Zorblax I saw the dog"), []])
+        var restart = ReviewEdit(kind: .falseStart, scope: .both, startFrame: Int64(0.9 * rate), endFrame: Int64(2.15 * rate),
+                                 fadeFrames: 10, isEnabled: false, note: "restarted after 3 words")
+        restart.proposal = .init(modelID: RestartDetector.modelID, startFrame: restart.startFrame, endFrame: restart.endFrame,
+                                 enabled: false, context: "restart", role: nil, flags: ["track0"], kind: "falseStart")
+        let current = plan([restart])
+        let whole = current.applyingFlaggedWords(transcript: t, terms: [zorblax])
+        XCTAssertNotEqual(whole.edits.first { $0.id == restart.id }, restart)
+        let merged = current.merging(whole, in: scope)
+        XCTAssertEqual(merged.edits.count, 2)
+        XCTAssertEqual(merged.edits.first { $0.id == restart.id }, restart)
+        XCTAssertEqual(merged.edits.first { $0.kind == .flaggedWord }?.note, "Flagged word, inside a suggested false start")
+    }
+
+    func testScopedMatchesCountARetainedDecisionOnlyWhenItComesBack() throws {
+        let t = Transcript(engine: "test", locale: "en-US", tracks: [words("hi Zorblax there"), []])
+        var current = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])
+        XCTAssertEqual(current.edits.count, 1)
+        current.edits[0].decision = .rejected
+        let rejected = try XCTUnwrap(current.edits.first)
+        let scope = PassScope(frames: rejected.startFrame..<rejected.endFrame, track: 0)
+        var fresh: [ReviewEdit] = []
+        let recurring = current.applyingFlaggedWords(transcript: t, terms: [zorblax]) { fresh = $0 }
+        XCTAssertEqual(fresh.count, 1)
+        XCTAssertEqual(current.merging(recurring, in: scope).matchingDetections(fresh, in: scope), [rejected])
+        var moved = current
+        moved.edits[0].endFrame += 1
+        XCTAssertFalse(scope.contains(moved.edits[0]))
+        XCTAssertEqual(moved.matchingDetections(fresh, in: scope), moved.edits)
+
+        let obsolete = current.applyingFlaggedWords(transcript: t, terms: [FlaggedTerm(term: "quasarific")]) { fresh = $0 }
+        XCTAssertTrue(obsolete.edits.isEmpty)
+        XCTAssertTrue(fresh.isEmpty)
+        let merged = current.merging(obsolete, in: scope)
+        XCTAssertEqual(merged.edits, [rejected])
+        XCTAssertTrue(merged.matchingDetections(fresh, in: scope).isEmpty)
+    }
+
     func testRestartPassLinksExistingFlags() {
         let restart = words("We were, we decided", from: 0.5)
         // flag "were" as a made-up name on track A, then run the restart layer

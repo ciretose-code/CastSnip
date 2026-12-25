@@ -512,11 +512,12 @@ public struct EditPlan: Codable, Sendable {
     /// that Auto Edit finds on A over B's silence is a cut like one you filter yourself, and
     /// Remove Silence or an adjusted silence promotes mutes it now covers. One way: a cut stays
     /// a cut. Returns whether anything changed.
+    /// With `only`, no other edit changes.
     @discardableResult
-    public mutating func promotingMutesOverMutedTracks() -> Bool {
+    public mutating func promotingMutesOverMutedTracks(only ids: Set<UUID>? = nil) -> Bool {
         let all = mutes
         var changed = false
-        for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick {
+        for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick && (ids?.contains(edits[i].id) ?? true) {
             guard case .track = edits[i].scope,
                   otherTrackMuted(for: edits[i], among: all, ignoringSameSpanMutes: true) else { continue }
             edits[i].scope = .both
@@ -527,11 +528,12 @@ public struct EditPlan: Codable, Sendable {
 
     /// The plan with its filler edits replaced by `fresh` (a new detection). A filler already cut
     /// from both tracks stays, and a fresh one over it is dropped, so a rerun can't bring it back.
-    public func replacingFillers(with fresh: [ReviewEdit]) -> EditPlan {
+    /// For a scoped merge, retain overlapping suggestions so the merge can check their cores.
+    public func replacingFillers(with fresh: [ReviewEdit], forScopedMerge: Bool = false) -> EditPlan {
         var p = self
         let kept = edits.filter { $0.kind == .filler && $0.scope == .both && $0.isEnabled }
         p.edits = edits.filter { $0.kind != .filler || kept.contains($0) }
-            + fresh.filter { f in !kept.contains { $0.startFrame < f.endFrame && f.startFrame < $0.endFrame } }
+            + fresh.filter { f in forScopedMerge || !kept.contains { $0.startFrame < f.endFrame && f.startFrame < $0.endFrame } }
         p.deletedEdits.removeAll { $0.kind == .filler }
         p.edits.sort { $0.startFrame < $1.startFrame }
         return p
@@ -753,7 +755,7 @@ public final class AutoEditSession: @unchecked Sendable {
     /// Detect fillers with `model`; replaces filler edits (keeps other kinds).
     /// Confident fillers start enabled, the rest start disabled for review.
     /// Stops with `CancellationError` when the calling task is cancelled; `progress` gets 0...1.
-    public func detectFillers(_ plan: EditPlan, model: FillerModel, cancel: () throws -> Void = {},
+    public func detectFillers(_ plan: EditPlan, model: FillerModel, forScopedMerge: Bool = false, cancel: () throws -> Void = {},
                               progress: (Double) -> Void = { _ in }) throws -> EditPlan {
         var t0 = Date()
         let decoded = audio
@@ -812,7 +814,7 @@ public final class AutoEditSession: @unchecked Sendable {
         progress(1)
         var p = plan.replacingFillers(with: fillers.map { f in
             var e = ReviewEdit(f); e.proposal?.modelID = m.modelID; return e
-        })
+        }, forScopedMerge: forScopedMerge)
         p.modelID = m.modelID
         p.updateSegments()
         return p

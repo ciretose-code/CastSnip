@@ -171,6 +171,116 @@ struct FlaggedWordsEditorTests {
         #expect(model.summary.contains("1 flagged word (1 to review)"))
     }
 
+    @Test func aPassInASelectionIsNotFollowedByTheAutomaticRun() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [])
+        let t = transcript()
+        model.useTranscriptForTesting(t)
+        let terms = [FlaggedTerm(term: "Zorblax")]
+        model.flaggedWords.terms = terms
+        let before = try #require(model.plan)
+        try #require(before.edits.isEmpty)
+        try #require(before.applyingFlaggedWords(transcript: t, terms: terms).edits.count == 2)
+
+        model.rangeSelection = .init(track: nil, start: 8, end: 9)
+        model.detectClicks()
+        try await waitReady(model)
+        #expect(flags(model).isEmpty)
+
+        model.rangeSelection = nil
+        model.detectClicks()
+        try await waitReady(model)
+        #expect(flags(model).count == 2)
+    }
+
+    @Test func transcriptArrivingAfterAScopedPassDefersAutomaticFlagging() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let terms = [FlaggedTerm(term: "Zorblax")]
+        let model = try await loadedModel(dir, terms: terms)
+        let before = try #require(model.plan)
+        let t = transcript()
+        try #require(model.transcript == nil && before.edits.isEmpty)
+        try #require(before.applyingFlaggedWords(transcript: t, terms: terms).edits.count == 2)
+
+        model.rangeSelection = .init(track: nil, start: 8, end: 9)
+        model.detectClicks()
+        try await waitReady(model)
+        let message = model.lastAction
+        // The background transcript's completion also calls autoFlagIfNeeded.
+        model.useTranscriptForTesting(t)
+        #expect(model.plan?.edits == before.edits)
+        #expect(model.lastAction == message)
+
+        model.rangeSelection = nil
+        model.detectClicks()
+        try await waitReady(model)
+        #expect(flags(model).count == 2)
+    }
+
+    @Test func scopedFlagStatusesCountOnlyCurrentMatches() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [])
+        model.contentPassStore = ContentPassStore(url: dir.appendingPathComponent("EditCues.json"), defaults: freshDefaults())
+        let t = transcript()
+        model.useTranscriptForTesting(t)
+        model.flaggedWords.terms = [FlaggedTerm(term: "Zorblax")]
+        model.rangeSelection = .init(track: 0, start: 1.5, end: 2.5)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        let flag = try #require(flags(model).first)
+        model.judge(flag.id, isFiller: false)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        let rejected = try #require(flags(model).first)
+        try #require(rejected.id == flag.id && rejected.decision == .rejected)
+        #expect(model.lastAction == "1 flagged word found in selection (0 to review)")
+
+        let absent = [FlaggedTerm(term: "quasarific")]
+        model.flaggedWords.terms = absent
+        let before = try #require(model.plan)
+        try #require(before.applyingFlaggedWords(transcript: t, terms: absent).edits.isEmpty)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        #expect(flags(model) == [rejected])
+        #expect(model.lastAction == "No flagged words found in selection")
+
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        #expect(flags(model) == [rejected])
+        #expect(model.lastAction == "Nothing found in selection")
+    }
+
+    @Test func flaggedWordsInASelectionKeepToItsTrackAndRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [])
+        let t = transcript()
+        model.useTranscriptForTesting(t)
+        let terms = [FlaggedTerm(term: "Zorblax")]
+        model.flaggedWords.terms = terms
+        let before = try #require(model.plan)
+        let whole = before.applyingFlaggedWords(transcript: t, terms: terms)
+        try #require(whole.edits.count == 2)
+        try #require(whole.edits.contains { $0.scope == .track(1) })
+
+        model.rangeSelection = .init(track: 0, start: 0, end: 10)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        let found = flags(model)
+        try #require(found.count == 1)
+        #expect(found[0].scope == .track(0))
+        #expect(model.lastAction == "1 flagged word found in selection")
+
+        model.rangeSelection = .init(track: 0, start: 3, end: 9)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        #expect(model.lastAction == "No flagged words found in selection")
+        #expect(model.plan?.edits == found)
+    }
+
     @Test func swearWordsOnlyWhenTurnedOn() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

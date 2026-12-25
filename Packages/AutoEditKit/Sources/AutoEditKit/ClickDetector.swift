@@ -5,6 +5,7 @@ import Foundation
 public enum ClickDetector {
     public static let modelID = "clicks-v1"
     public static let note = "digital click"
+    static let timelineFlag = "timeline_positioned"
 
     /// The peak must reach this (full scale = 1).
     public static let minimumPeak: Float = 0.1
@@ -142,6 +143,15 @@ extension ReviewEdit {
 }
 
 extension EditPlan {
+    /// The bounds of a click's original coordinate space on its track.
+    public func clickTrackBounds(for edit: ReviewEdit, track: Int) -> (start: Int64, end: Int64) {
+        let length = sources[track].frames
+        // An older proposal extending beyond the file end must also be on the timeline.
+        let onTimeline = edit.proposal.map { $0.flags.contains(ClickDetector.timelineFlag) || $0.endFrame > length } ?? false
+        let start = onTimeline ? shiftFrames(track) : 0
+        return (start, min(totalFrames, start + length))
+    }
+
     /// Refresh undecided Pop edits from the click pass. Keep prior edits for clicks that
     /// recur, including the user's decisions, adjustments, retypes and deletions.
     public func applyingClicks(_ fresh: [ReviewEdit]) -> EditPlan {
@@ -205,12 +215,20 @@ extension AutoEditSession {
         }
     }
 
+    /// The click proposals at their timeline positions (a delayed track's clicks move with it).
+    public func clickProposals(on plan: EditPlan) -> [ReviewEdit] {
+        clickProposals().map { edit -> ReviewEdit in
+            guard case .track(let t) = edit.scope else { return edit }
+            let shift = plan.shiftFrames(t)
+            guard shift != 0 else { return edit }
+            var shifted = edit.delayed(by: shift)
+            shifted.proposal?.flags.append(ClickDetector.timelineFlag)
+            return shifted
+        }
+    }
+
     /// Find clicks on both tracks and mute each on its own track.
     public func detectClicks(_ plan: EditPlan) -> EditPlan {
-        let fresh = clickProposals().map { edit -> ReviewEdit in
-            guard case .track(let t) = edit.scope else { return edit }
-            return edit.delayed(by: plan.shiftFrames(t))
-        }
-        return plan.applyingClicks(fresh)
+        plan.applyingClicks(clickProposals(on: plan))
     }
 }

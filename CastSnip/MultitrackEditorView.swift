@@ -215,10 +215,11 @@ struct MultitrackEditorView: View {
 
     /// One pass inside Clean Up or Find: a submenu with Run (Run Again once done) and Clear.
     private func passItems(_ title: String, _ icon: String, count: Int?, run: @escaping () -> Void, clear: @escaping () -> Void,
-                           about: String, doneWord: String = "applied", canClear: Bool? = nil) -> some View {
+                           about: String, doneWord: String = "applied", canClear: Bool? = nil, passName: String? = nil) -> some View {
         let done = (count ?? 0) > 0
+        let verb = done ? "Run Again" : "Run"
         return Menu {
-            Button(done ? "Run Again" : "Run") { run() }
+            Button(passName.map { model.passTitle($0, whole: verb) } ?? verb) { run() }
             Button("Clear") { clear() }.disabled(!(canClear ?? done))
         } label: {
             Label(done ? "\(title) (\(count!))" : title, systemImage: icon)
@@ -245,7 +246,7 @@ struct MultitrackEditorView: View {
                       about: "mutes each track where it stays quiet (threshold, minimum length and fade in Settings → Auto Edit). Shown grey; no time removed.")
             passItems("Remove Fillers", "waveform.badge.minus", count: model.plan?.edits.filter { $0.kind == .filler }.count,
                       run: model.detectFillers, clear: { model.clearEdits(of: .filler) },
-                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.")
+                      about: "finds um/uh with the installed model. Confident ones are applied, the rest listed for review. Shown orange; mutes one track.", passName: "Remove Fillers")
             tightenItems
             Divider()
             Button("Run All Passes") { model.autoEditAll() }
@@ -289,19 +290,19 @@ struct MultitrackEditorView: View {
         return Menu {
             passItems("False Starts", "arrow.uturn.backward", count: model.plan?.edits.filter { $0.kind == .falseStart && $0.proposal != nil }.count,
                       run: { model.detectRestarts(.falseStart) }, clear: { model.clearDetected(.falseStart) },
-                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.")
+                      about: "finds abandoned starts that are restarted (\"we were, we decided\") in an on-device transcript (made once, about a minute). All are listed for review, none applied. Shown purple; cuts both tracks, or mutes one if the other host is talking.", passName: "Find False Starts")
             passItems("Repeats", "repeat", count: model.plan?.edits.filter { $0.kind == .repeatPhrase && $0.proposal != nil }.count,
                       run: { model.detectRestarts(.repeatPhrase) }, clear: { model.clearDetected(.repeatPhrase) },
-                      about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.")
+                      about: "finds words said twice (\"the the\", \"I think, I think\") in an on-device transcript. Clear stumbles with pauses around them are applied, the rest listed for review. Shown pink; cuts both tracks, or mutes one if the other host is talking.", passName: "Find Repeats")
             passItems("Clicks", "waveform.path.ecg", count: model.clickCount, run: model.detectClicks, clear: model.clearClicks,
-                      about: Self.clicksPass.about, doneWord: Self.clicksPass.doneWord)
+                      about: Self.clicksPass.about, doneWord: Self.clicksPass.doneWord, passName: "Find Clicks")
             passItems("Flagged Words", "flag", count: model.plan?.edits.filter { $0.kind == .flaggedWord && $0.proposal != nil }.count,
                       run: model.detectFlaggedWords, clear: model.clearFlaggedWords,
                       about: "flags words from your private list (Settings → Auto Edit → Flagged Words), and common swear words if turned on there, in the on-device transcript so you check each spot. Runs by itself once the transcript is ready. Nothing is muted unless you apply it. Shown crimson with a flag; a flag inside a false start or repeat says so.",
-                      doneWord: "found")
+                      doneWord: "found", passName: "Find Flagged Words")
             passItems("Content", "text.badge.minus", count: model.contentCount, run: model.detectContent, clear: model.clearContent,
                       about: "finds long restarts (a sentence or so, a stumble, then the thought again), spoken edit cues from your list (Settings → Auto Edit → Edit Cues) and meta talk, in the on-device transcript. All are listed for review, none applied. Applying one mutes both tracks over it and the time stays; Tighten closes the gap. ▶ Across the cut plays it as if applied. Edits with join warnings show a warning triangle in the list.",
-                      doneWord: "found")
+                      doneWord: "found", passName: "Find Content Edits")
             Divider()
             Toggle("Long Restarts", isOn: Binding(get: { store.longRestarts }, set: { store.longRestarts = $0 }))
             Toggle("Edit Cues" + (store.options.cuePhrases.isEmpty ? " (list empty)" : ""),
@@ -309,7 +310,7 @@ struct MultitrackEditorView: View {
             Toggle("Content Sections (meta talk)", isOn: Binding(get: { store.sections }, set: { store.sections = $0 }))
             Toggle("Crosstalk", isOn: Binding(get: { store.crosstalk }, set: { store.crosstalk = $0 }))
             Divider()
-            Button("Run All") { model.detectAllFindPasses() }
+            Button(model.passTitle("Find All", whole: "Run All")) { model.detectAllFindPasses() }
             #if os(macOS)
             SettingsLink { Text("Settings…") }
             #endif

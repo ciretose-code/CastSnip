@@ -120,4 +120,149 @@ final class PromoteMutesPlanTests: XCTestCase {
         XCTAssertEqual(again.edits.map(\.scope), [.both, .track(1), .track(1)])
         XCTAssertEqual(again.edits.map(\.kind), [.filler, .noise, .filler])
     }
+
+    /// A filler as the model proposes it.
+    func suggested(_ track: Int, _ s: Int64, _ e: Int64, enabled: Bool = true) -> ReviewEdit {
+        var f = edit(.track(track), s, e, enabled: enabled)
+        f.proposal = .init(modelID: "m", startFrame: s, endFrame: e, enabled: enabled, context: nil, role: nil, flags: [])
+        return f
+    }
+
+    func testARangeRerunLeavesTheRestAlone() {
+        let scope = PassScope(frames: 40000..<80000)
+        var p = plan()
+        p.silenceMutes = [Mute(track: 1, startFrame: 0, endFrame: p.totalFrames, fadeFrames: 0, kind: "silence")]
+        p.tightenCuts = [Cut(startFrame: 140000, endFrame: 145000)]
+        p.gaps = [Gap(atFrame: 130000, lengthFrames: 500)]
+        p.moves = [Move(track: 0, startFrame: 150000, endFrame: 151000, anchorFrame: 130000, offsetFrames: 0, fadeFrames: 0)]
+        var deleted = suggested(0, 70000, 71000, enabled: false)
+        deleted.decision = .rejected
+        p.deletedEdits = [deleted]
+        p.edits = [suggested(0, 10000, 11000), suggested(0, 39000, 40500),
+                   suggested(0, 50000, 51000), suggested(0, 100000, 101000)]
+        p.updateSegments()
+
+        let fresh = [suggested(0, 20000, 21000), suggested(0, 39900, 40100),
+                     suggested(0, 60000, 61000), suggested(0, 70000, 71000),
+                     suggested(0, 79000, 80000), suggested(0, 79500, 80500), suggested(0, 120000, 121000)]
+        let result = p.replacingFillers(with: fresh)
+        XCTAssertFalse(result.edits.contains { $0.startFrame == 10000 })
+        var whole = result
+        XCTAssertTrue(whole.promotingMutesOverMutedTracks())
+
+        let merged = p.merging(result, in: scope)
+        let outside = merged.edits.filter { !scope.contains($0) }
+        XCTAssertEqual(outside, [p.edits[0], p.edits[1], p.edits[3]])
+        XCTAssertTrue(outside.allSatisfy { $0.scope == .track(0) })
+        let inside = merged.edits(in: scope)
+        XCTAssertEqual(inside.map(\.startFrame), [60000, 79000])
+        XCTAssertTrue(inside.allSatisfy { $0.scope == .both })
+        XCTAssertEqual(inside, whole.edits(in: scope).filter { $0.startFrame != 70000 })
+        XCTAssertEqual(merged.silenceMutes, p.silenceMutes)
+        XCTAssertEqual(merged.tightenCuts, p.tightenCuts)
+        XCTAssertEqual(merged.gaps, p.gaps)
+        XCTAssertEqual(merged.moves, p.moves)
+        XCTAssertEqual(merged.settings, p.settings)
+        XCTAssertEqual(merged.deletedEdits, p.deletedEdits)
+        XCTAssertEqual(merged.outputFrames, p.outputFrames - 2000)
+    }
+
+    func testAOneTrackRangeKeepsToThatTrack() {
+        var p = plan()
+        let oldB = suggested(1, 45000, 46000)
+        p.edits = [oldB]
+        let a = suggested(0, 50000, 51000)
+        let b = suggested(1, 60000, 61000)
+        var restart = edit(.both, 65000, 66000, enabled: false, kind: .falseStart)
+        restart.proposal = .init(modelID: "restarts", startFrame: 65000, endFrame: 66000,
+                                 enabled: false, context: nil, role: nil, flags: ["track1"], kind: "falseStart")
+        var result = p.replacingFillers(with: [a, b])
+        result.edits.append(restart)
+        XCTAssertFalse(result.edits.contains(oldB))
+        XCTAssertEqual(result.edits, [a, b, restart])
+
+        let oneTrack = p.merging(result, in: PassScope(frames: 40000..<80000, track: 0))
+        XCTAssertEqual(oneTrack.edits, [oldB, a, restart])
+        let bothTracks = p.merging(result, in: PassScope(frames: 40000..<80000))
+        XCTAssertEqual(bothTracks.edits, [a, b, restart])
+    }
+
+    func testARangeRerunKeepsWhatTheUserDecided() {
+        var p = plan()
+        var rejected = suggested(0, 42000, 43000, enabled: false)
+        rejected.decision = .rejected
+        var retyped = suggested(0, 44000, 45000)
+        retyped.kind = .noise
+        var moved = suggested(0, 48000, 49000)
+        moved.startFrame += 100
+        var crossing = suggested(0, 75000, 76000)
+        crossing.endFrame = 81000
+        let manual = edit(.track(0), 55000, 56000)
+        let untouched = suggested(0, 62000, 63000)
+        p.edits = [rejected, retyped, moved, manual, untouched, crossing]
+
+        let newUntouched = suggested(0, 62000, 63000)
+        let otherTrack = suggested(1, 55100, 55900, enabled: false)
+        let result = p.replacingFillers(with: [
+            suggested(0, 42000, 43000), suggested(0, 44000, 45000),
+            suggested(0, 48000, 49000), suggested(0, 75000, 76000),
+            suggested(0, 55100, 55900), otherTrack, newUntouched
+        ])
+        XCTAssertFalse(result.edits.contains(rejected))
+        XCTAssertTrue(result.edits.contains(newUntouched))
+        let merged = p.merging(result, in: PassScope(frames: 40000..<80000))
+        XCTAssertEqual(merged.edits, [rejected, retyped, moved, manual, otherTrack, newUntouched, crossing])
+        XCTAssertFalse(merged.edits.contains(untouched))
+    }
+
+    func testAManualFillerOverOnlyThePaddingDoesNotAnswerASuggestion() {
+        let scope = PassScope(frames: 16000..<24000)
+        var fresh = suggested(0, 16000, 22720)
+        fresh.proposal?.coreStartFrame = 17760
+        fresh.proposal?.coreEndFrame = 20960
+        XCTAssertTrue(scope.contains(fresh))
+        var p = plan()
+        let manual = edit(.track(0), 12800, 16800)
+        XCTAssertTrue(manual.endFrame > fresh.startFrame && manual.endFrame < 17760)
+        p.edits = [manual]
+        XCTAssertEqual(p.merging(p.replacingFillers(with: [fresh]), in: scope).edits, [manual, fresh])
+
+        let covering = edit(.track(0), 12800, 20960)
+        p.edits = [covering]
+        XCTAssertEqual(p.merging(p.replacingFillers(with: [fresh]), in: scope).edits, [covering])
+    }
+
+    func testAScopedFillerRerunKeepsSuggestionsWithUncutCores() {
+        let scope = PassScope(frames: 16000..<24000)
+        var fresh = suggested(0, 16000, 22720)
+        fresh.proposal?.coreStartFrame = 17760
+        fresh.proposal?.coreEndFrame = 20960
+        XCTAssertTrue(scope.contains(fresh))
+        var p = plan()
+        let paddingCut = edit(.both, 12800, 16800)
+        XCTAssertTrue(paddingCut.endFrame > fresh.startFrame && paddingCut.endFrame < 17760)
+        p.edits = [paddingCut]
+        XCTAssertEqual(p.replacingFillers(with: [fresh]).edits, [paddingCut])
+        let result = p.replacingFillers(with: [fresh], forScopedMerge: true)
+        XCTAssertEqual(p.merging(result, in: scope).edits, [paddingCut, fresh])
+
+        let coveringCut = edit(.both, 12800, 20960)
+        p.edits = [coveringCut]
+        let covered = p.replacingFillers(with: [fresh], forScopedMerge: true)
+        XCTAssertTrue(covered.edits.contains(fresh))
+        XCTAssertEqual(p.merging(covered, in: scope).edits, [coveringCut])
+    }
+
+    func testARangeRerunKeepsTheOrderOfTheOtherEdits() {
+        var p = plan()
+        let a = suggested(0, 16000, 48000)
+        var b = suggested(0, 32000, 64000)
+        b.startFrame = 8000
+        let later = suggested(0, 144000, 145000)
+        p.edits = [a, b, later]
+        XCTAssertNotEqual(p.edits.map(\.startFrame), p.edits.map(\.startFrame).sorted())
+        let fresh = suggested(0, 129000, 130000)
+        let merged = p.merging(p.replacingFillers(with: [fresh]), in: PassScope(frames: 128000..<136000))
+        XCTAssertEqual(merged.edits, [a, b, fresh, later])
+    }
 }
