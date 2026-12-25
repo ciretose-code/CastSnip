@@ -193,6 +193,14 @@ struct AutoEditOverlayCard: View {
                 .symbolEffect(.pulse, options: .repeating, isActive: state == .active && !reduceMotion)
         }
         .frame(width: 56, height: 56)
+        #if os(iOS)
+        .overlay {
+            if let ring = run.ring(around: stage) {
+                progressRing(ring, tint: tint)
+                    .frame(width: Self.ringDiameter, height: Self.ringDiameter)
+            }
+        }
+        #endif
         .overlay(alignment: .bottomTrailing) {
             if state == .done {
                 Image(systemName: "checkmark.circle.fill")
@@ -204,6 +212,34 @@ struct AutoEditOverlayCard: View {
         }
         .opacity(state == .waiting || state == .skipped ? 0.42 : 1)
     }
+
+    #if os(iOS)
+    /// Through the middle of the 3 pt line, which leaves 2 pt clear around the 56 pt icon.
+    private static let ringDiameter: CGFloat = 63
+
+    /// An arc filled to the reported portion, or turning dashes when there is none.
+    /// With Reduce Motion the dashes stand still.
+    @ViewBuilder private func progressRing(_ ring: AutoEditRun.Ring, tint: Color) -> some View {
+        switch ring {
+        case .portion(let fraction):
+            ZStack {
+                Circle().stroke(tint.opacity(0.2), lineWidth: 3)
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+        case .activity:
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+                // One turn every 6 seconds. 12 dashes and 12 gaps close the circle evenly.
+                let turn = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 6) / 6
+                Circle()
+                    .stroke(tint.opacity(0.6), style: StrokeStyle(lineWidth: 3, dash: [.pi * Self.ringDiameter / 24]))
+                    .rotationEffect(.degrees(reduceMotion ? 0 : turn * 360))
+            }
+        }
+    }
+    #endif
 
     private func labels(_ stage: AutoEditRun.Stage) -> some View {
         VStack(spacing: 2) {
