@@ -8,6 +8,7 @@
 //  encode waits for.
 //
 
+import AutoEditKit
 import Foundation
 import Observation
 
@@ -106,6 +107,47 @@ enum PadNavigation {
 
     /// Edit Host Tracks needs exactly two checked files (track A and track B).
     static func canEditHostTracks(selectedCount: Int) -> Bool { selectedCount == 2 }
+
+    /// Where a saved edit's Continue row goes.
+    struct ContinueTarget: Equatable {
+        /// The latest complete mix, unless its kept draft cannot be read.
+        var mix: URL?
+        /// The draft is newer than the last change to the multitrack edit.
+        var opensMetadata = false
+        /// The mix has a readable kept draft, even if the multitrack edit is newer.
+        var hasKeptDraft = false
+
+        /// The row's second line.
+        func detail(_ summary: String) -> String {
+            "\(opensMetadata ? "Metadata" : "Multitrack edit") · \(summary)"
+        }
+    }
+
+    @MainActor
+    static func continueTarget(for saved: MultitrackEditorModel.SavedEdit, drafts: EditDrafts,
+                               mixes root: URL = MixCache.directory) -> ContinueTarget {
+        let review = saved.url.lastPathComponent
+        guard let mix = HiddenMix.latest(forReview: review, in: root),
+              HiddenMix.isComplete(mix, review: review, in: root) else { return ContinueTarget() }
+        switch drafts.keptStatus(for: mix) {
+        case .none:
+            return ContinueTarget(mix: mix)
+        case .readable(let kept):
+            return ContinueTarget(mix: mix, opensMetadata: kept > (saved.log.changed ?? saved.log.updated),
+                                  hasKeptDraft: true)
+        case .unreadable:
+            return ContinueTarget()
+        }
+    }
+
+    /// The mix a tap opens now, or nil for the multitrack editor. The draft can be resolved, or the mix
+    /// removed, after the row was drawn. The menu can also open a mix whose draft is not newer.
+    @MainActor
+    static func continueMix(for saved: MultitrackEditorModel.SavedEdit, shown: ContinueTarget, fromMenu: Bool = false,
+                            drafts: EditDrafts, mixes root: URL = MixCache.directory) -> URL? {
+        let now = continueTarget(for: saved, drafts: drafts, mixes: root)
+        return now.opensMetadata || (fromMenu && now == shown) ? now.mix : nil
+    }
 }
 
 /// Launch: the last edit or episode comes back only when the app wasn't opened with a file.

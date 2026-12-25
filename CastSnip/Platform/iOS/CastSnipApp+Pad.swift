@@ -38,9 +38,30 @@ final class PadAppState {
     var showSettings = false
     /// The Encode options sheet (format and tags), before encoding.
     var encodeOptions: EncodeOptions?
-    /// A running job's title and progress (encode, export).
-    var progressTitle: String?
-    var progress: Double = 0
+    @MainActor
+    @Observable
+    final class ExportJob {
+        let title: String
+        var progress: Double = 0
+
+        init(title: String) { self.title = title }
+    }
+
+    /// Show the most recently started job until it finishes, then return to any earlier job.
+    private var exportJobs: [ExportJob] = []
+    var progressTitle: String? { exportJobs.last?.title }
+    var progress: Double { exportJobs.last?.progress ?? 0 }
+
+    func beginExport(_ title: String) -> ExportJob {
+        let job = ExportJob(title: title)
+        exportJobs.append(job)
+        return job
+    }
+
+    func endExport(_ job: ExportJob) {
+        exportJobs.removeAll { $0 === job }
+    }
+
     var aircheckExport: AircheckExporter.FolderExport?
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
@@ -72,6 +93,17 @@ final class PadAppState {
         var format: EncodeFormat
         var includeTags: Bool
         var isShowFile: Bool
+        /// The source episode's metadata can change while the sheet is open.
+        var sourcePodcast: Podcast? = nil
+
+        var tagsFooter: String {
+            let help = requiresTags ? "ID3 tags keep your chapter and metadata edits in the MP3"
+                : ID3TaggingStore.checkboxHelp
+            let hasTagContent = sourcePodcast.map { !$0.chapters.isEmpty || $0.logo != nil || !$0.summary.isEmpty } ?? false
+            let warning = hasTagContent && !includeTags
+                ? " With ID3 tags off, the MP3 will have no chapters, art or summary." : ""
+            return help + "." + warning + " The MP3 is saved in Files › On My iPad › CastSnip › Exports."
+        }
     }
 
     func show(_ note: String) {
@@ -434,12 +466,21 @@ extension CastSnipApp {
                 if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: self.pad.dialogs) }
                 self.workspace.summary.fileSaved(summary: self.podcastAudioFile.podcast.summary)
                 self.recentFiles.remember(dest)
-                PlatformWorkspace.revealOrShare([dest])
+                self.pad.shareEncodedOutput([dest])
             } catch {
                 self.logger.error("Save failed: \(error.localizedDescription)")
                 self.podcastAudioFile.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// The Share button: Save As… for an MP3, Encode to MP3… for anything else. Nil without a
+    /// loaded file and while a load, encode or export is running.
+    var padShare: (() -> Void)? {
+        guard let url = autosaveURL, podcastAudioFile.podcast.file != nil,
+              !podcastAudioFile.isLoading, pad.progressTitle == nil else { return nil }
+        if AudioFile.isMP3(url) { return { padSaveAs() } }
+        return { padEncodeOptions() }
     }
 
     /// The long-silence warning (the Mac's alert, as a SwiftUI alert).
@@ -460,12 +501,15 @@ extension CastSnipApp {
     }
 
     private func showEncodeOptions(for source: URL, isSaveAs: Bool = false, onSave: ((Bool) -> Void)? = nil) {
+        // The window names a new file before its metadata replaces the previous episode's.
+        guard !podcastAudioFile.isLoading, autosaveURL != nil else { onSave?(false); return }
         let show = ShowDefaultsStore.shared
         let isShow = show.isShowFile(source.lastPathComponent)
         let sourceChannels = (try? AVAudioFile(forReading: source)).map { Int($0.fileFormat.channelCount) } ?? 2
         let start = encodeBitrate.initialFormat(sourceChannels: sourceChannels, showFormat: isShow ? show.encodeFormat : nil)
         let options = PadAppState.EncodeOptions(source: source, requiresTags: onSave != nil, isSaveAs: isSaveAs, format: start,
-                                                includeTags: onSave != nil || tagging.includeTags, isShowFile: isShow)
+                                                includeTags: onSave != nil || tagging.includeTags, isShowFile: isShow,
+                                                sourcePodcast: podcastAudioFile.podcast)
         if let onSave { pad.saveByEncoding.begin(options.id, done: onSave) }
         pad.encodeOptions = options
     }
@@ -531,14 +575,13 @@ extension CastSnipApp {
             pad.saveByEncoding.finish(saveID, saved: false)
             return
         }
-        pad.progressTitle = "Encoding \(name)…"
-        pad.progress = 0
+        let exportJob = pad.beginExport("Encoding \(name)…")
         var job: BackgroundWork.Job?
         var outputWritten = false
         let work = Task { @MainActor in
             var success = false
             defer {
-                pad.progressTitle = nil
+                pad.endExport(exportJob)
                 if let job { BackgroundWork.shared.end(job, success: success) }
             }
             do {
@@ -549,7 +592,7 @@ extension CastSnipApp {
                                                     sampleRate: format.sampleRate,
                                                     progress: { value in
                                                         Task { @MainActor in
-                                                            self.pad.progress = value
+                                                            exportJob.progress = value
                                                             if let job { BackgroundWork.shared.report(job, fraction: value) }
                                                         }
                                                     })
@@ -565,6 +608,7 @@ extension CastSnipApp {
                     && (snapshot.map { drafts.isCurrent($0, in: podcastAudioFile) } ?? true)
                     && !showDiscardAlert && pad.saveByEncoding.canOpenOutput(for: saveID)
                 let resolutionError = drafts.encodeFinished(snapshot, written: written, openingOutput: openingOutput)
+                pad.imports.encodesFinished += 1
                 if let resolutionError { drafts.offerResolutionRetry(resolutionError, in: pad.dialogs) }
                 guard openingOutput else {
                     recentFiles.remember(written)
@@ -644,10 +688,10 @@ extension CastSnipApp {
             let folder = try ExportsFolder.destination(for: source.deletingPathExtension().lastPathComponent + " Clips")
             let export = try AircheckExporter.FolderExport(from: source, chapters: chapters)
             pad.aircheckExport = export
-            pad.progressTitle = "Exporting chapter clips…"
+            let exportJob = pad.beginExport("Exporting chapter clips…")
             export.start(using: .shared, to: folder) { result in
                 self.pad.aircheckExport = nil
-                self.pad.progressTitle = nil
+                self.pad.endExport(exportJob)
                 switch result {
                 case .success(let clips):
                     PlatformWorkspace.revealOrShare(clips)
@@ -657,7 +701,6 @@ extension CastSnipApp {
                 }
             }
         } catch {
-            pad.progressTitle = nil
             logger.error("Aircheck export could not start: \(error.localizedDescription)")
             podcastAudioFile.errorMessage = error.localizedDescription
         }
@@ -765,6 +808,22 @@ struct UndoRedoButtons: View {
     }
 }
 
+/// The metadata editor's Share button, disabled while it has no action.
+struct PadShareButton: View {
+    let action: (() -> Void)?
+
+    var body: some View {
+        Button { action?() } label: {
+            Label("Share", systemImage: "square.and.arrow.up")
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(action == nil)
+        .accessibilityLabel("Share")
+    }
+}
+
 /// Settings as a sheet: the Mac's Settings tabs (no update checks on iPad).
 struct PadSettingsView: View {
     let silenceSettings: SilenceSettingsStore
@@ -818,9 +877,7 @@ struct EncodeOptionsSheet: View {
                     Toggle(ID3TaggingStore.checkboxTitle, isOn: $options.includeTags)
                         .disabled(options.requiresTags)
                 } footer: {
-                    let tagsHelp = options.requiresTags ? "ID3 tags keep your chapter and metadata edits in the MP3"
-                        : ID3TaggingStore.checkboxHelp
-                    Text(tagsHelp + ". The MP3 is saved in Files › On My iPad › CastSnip › Exports.")
+                    Text(options.tagsFooter)
                 }
             }
             .navigationTitle("Encode \(options.source.lastPathComponent)")

@@ -260,6 +260,25 @@ final class MultitrackEditorModel {
     /// Set once the user exports; untouched confident edits then count as weak accepts.
     private(set) var exported = false
     private(set) var reviewLogURL: URL?
+    /// The parts of a saved edit that count as a change to it.
+    private struct SavedContent: Equatable {
+        let plan: EditPlan
+        let notesSHA256: String?
+        let tightenActive: Bool
+
+        /// Playing an edit or a chapter is saved with the review but does not change the edit.
+        init(plan: EditPlan, notesSHA256: String?, tightenActive: Bool) {
+            var plan = plan
+            for i in plan.edits.indices { plan.edits[i].auditioned = false }
+            for i in plan.chapters.indices { plan.chapters[i].auditioned = false }
+            self.plan = plan
+            self.notesSHA256 = notesSHA256
+            self.tightenActive = tightenActive
+        }
+    }
+    /// What the last save or restore held, and when that content last changed.
+    @ObservationIgnored private var savedContent: SavedContent?
+    @ObservationIgnored private var savedContentChanged: Date?
     /// The saved edit's review log file name (MixOrigin links mixes and their MP3s to it).
     var reviewFileName: String? { plan.map { ReviewLog.fileName(for: $0.sources) } }
     private var saveTask: Task<Void, Never>?
@@ -963,6 +982,8 @@ final class MultitrackEditorModel {
         lastTighten = nil
         exported = false
         reviewLogURL = nil
+        savedContent = nil
+        savedContentChanged = nil
         deferredMetadataUndo = nil
         pendingMetadataReturn = nil
         restoredChapterArtKnown = true
@@ -1024,6 +1045,9 @@ final class MultitrackEditorModel {
                         self.reviewLogURL = saved?.url
                         self.restoredChapterArtKnown = saved?.log.chapterArtSaved == true
                         self.notes = saved?.log.notes
+                        self.savedContent = SavedContent(plan: loadedPlan, notesSHA256: saved?.log.notes?.sha256,
+                                                         tightenActive: tightened)
+                        self.savedContentChanged = saved.map { $0.log.changed ?? $0.log.updated }
                         self.makeShortTitles()
                         self.lastAction = "Continued your saved edit"
                         if let v = saved?.log.view {
@@ -4034,6 +4058,8 @@ final class MultitrackEditorModel {
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
+            let content = SavedContent(plan: plan, notesSHA256: notes?.sha256, tightenActive: tightenActive)
+            log.changed = content == savedContent ? savedContentChanged : log.updated
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
@@ -4051,6 +4077,8 @@ final class MultitrackEditorModel {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             reviewLogURL = url
+            savedContent = content
+            savedContentChanged = log.changed
             reviewSaveError = nil
             restoredChapterArtKnown = true
             if let pendingMetadataReturn {

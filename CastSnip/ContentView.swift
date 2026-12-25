@@ -510,6 +510,11 @@ struct ContentView: View {
                       + "close the edit to come back, or Mix & Finish again — what you typed here carries over to the new mix.")
             }
         }
+        #if os(iOS)
+        ToolbarItem(placement: .primaryAction) {
+            PadShareButton(action: documentActions.share)
+        }
+        #endif
         ToolbarItem(placement: .primaryAction) {
             Button { showInspector.toggle() } label: {
                 Label("Inspector", systemImage: "sidebar.trailing")
@@ -525,15 +530,55 @@ struct ContentView: View {
                      podcastAudioFile: podcastAudioFile, openPodcast: openPodcast)
     }
 
+    /// On iPad, when no episode of the edit is open, the draft last kept for another of its mixes is used.
+    @discardableResult
     static func openMix(_ url: URL, previousSidecar: ChapterSidecar?, workspace: Workspace,
-                        podcastAudioFile: AudioFile, openPodcast: (URL) -> Void) {
+                        podcastAudioFile: AudioFile, drafts: EditDrafts? = nil, openPodcast: @escaping (URL) -> Void,
+                        notice: @escaping @MainActor (String, String) -> Void = { PlatformDialog.inform($0, message: $1) }) -> Task<Void, Never>? {
         let review = workspace.multitrack?.reviewFileName
+        let open: URL? = podcastAudioFile.podcast.url.flatMap { file in
+            guard review != nil,
+                  file.standardizedFileURL == url.standardizedFileURL || MixOrigin.review(for: file) == review else { return nil }
+            return file
+        }
         #if os(iOS)
+        if open == nil, let model = workspace.multitrack, let review {
+            guard !model.isBusy else { return nil }
+            let status = model.status
+            // Keep the edit visible while reading the earlier draft. A close or a different edit
+            // can supersede this open before the read finishes.
+            let reading = MultitrackEditorModel.Status.busy("Reading earlier metadata…")
+            model.status = reading
+            return Task { @MainActor in
+                guard workspace.multitrack === model, !model.isClosed else { return }
+                let result: Result<MixMetadataSnapshot?, Error>
+                do {
+                    result = .success(try await RemixCarryOver.keptDraftSnapshot(for: url, review: review,
+                                                                              drafts: drafts ?? .shared, defaults: workspace.defaults))
+                } catch {
+                    result = .failure(error)
+                }
+                guard workspace.multitrack === model, !model.isClosed, model.status == reading else { return }
+                model.status = status
+                guard !Task.isCancelled else { return }
+                workspace.closeMultitrack(confirm: false)
+                guard workspace.multitrack == nil else { return }
+                switch result {
+                case .success(let snapshot):
+                    if let snapshot { RemixCarryOver.put(snapshot, for: url) }
+                case .failure(let error):
+                    notice("Earlier metadata couldn’t be carried over",
+                           "Metadata kept with an earlier mix of this edit couldn’t be read "
+                               + "(\(error.localizedDescription)). The new mix opens without it. "
+                               + "The earlier mix and its metadata were left as they are.")
+                }
+                openPodcast(url)
+            }
+        }
         workspace.closeMultitrack(confirm: false)
-        guard workspace.multitrack == nil else { return }
+        guard workspace.multitrack == nil else { return nil }
         #endif
-        if let open = podcastAudioFile.podcast.url, review != nil,
-           open.standardizedFileURL == url.standardizedFileURL || MixOrigin.review(for: open) == review {
+        if let open {
             let loaded = podcastAudioFile.loadedChapterBaseline
             let sourceSidecar = loaded?.sidecar
                 ?? (AudioFile.isMP3(open) ? MixOrigin.chapterSidecar(for: open, defaults: workspace.defaults) : nil)
@@ -553,6 +598,7 @@ struct ContentView: View {
         workspace.closeMultitrack(confirm: false)
         #endif
         openPodcast(url)
+        return nil
     }
 
     // MARK: - Actions

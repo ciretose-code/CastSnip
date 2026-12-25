@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 import Synchronization
 import Testing
@@ -140,6 +141,43 @@ struct EditDraftTests {
                                                                     elementID: $0.elementID, sourceIdentity: $0.sourceIdentity) })
         try FileManager.default.createDirectory(at: drafts.folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(draft).write(to: drafts.draftURL(for: url))
+    }
+
+    @Test(arguments: [false, true])
+    func unchangedCheckpointsKeepTheDraftChangeDate(textOnly: Bool) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let url = try wav("episode.wav", in: s.imported)
+        let (file, outcome) = await open(url, s.drafts)
+        try #require(outcome == .none && !file.hasUnsavedChanges)
+        file.getTitle().wrappedValue = "Changed title"
+        let json = s.drafts.draftFolder(for: url).appendingPathComponent(EditDrafts.draftFileName)
+        let oldDate = Date(timeIntervalSince1970: 2000.1234567)
+        let timestamp: Date
+        if textOnly {
+            try writeTextOnlyDraft(for: file, at: url, s.drafts)
+            let text = s.drafts.draftURL(for: url)
+            try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: text.path)
+            timestamp = try #require(FileManager.default.attributesOfItem(atPath: text.path)[.modificationDate] as? Date)
+        } else {
+            try #require(s.drafts.keep(file, window: url) == .written)
+            try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: json.path)
+            timestamp = try #require(FileManager.default.attributesOfItem(atPath: json.path)[.modificationDate] as? Date)
+            try #require(s.drafts.keptDate(for: url) == timestamp)
+            try #require(s.drafts.keep(file, window: url) == .written)
+            #expect(s.drafts.keptDate(for: url) == timestamp)
+        }
+        try #require(timestamp > Date(timeIntervalSince1970: 2000) && timestamp < Date(timeIntervalSince1970: 2001))
+        let relaunched = EditDrafts(folder: s.drafts.folder, importedDirectory: s.imported)
+        let (restored, result) = await open(url, relaunched)
+        try #require(result == .applied && restored.hasUnsavedChanges && restored.podcast.title == "Changed title")
+        try #require(relaunched.keep(restored, window: url) == .written)
+        #expect(relaunched.keptDate(for: url) == timestamp)
+        restored.getTitle().wrappedValue = "New title"
+        try #require(relaunched.keep(restored, window: url) == .written)
+        let changed = try #require(relaunched.keptDate(for: url))
+        #expect(changed > timestamp)
+        #expect(draftTitle(relaunched, url) == "New title")
     }
 
     @Test func twoEditedEpisodesKeepTheirOwnDrafts() async throws {
@@ -598,6 +636,377 @@ struct EditDraftTests {
         app.workspace.reviewsFolder = s.root.appendingPathComponent("Reviews")
         app.workspace.transcribesInBackground = false
         return app
+    }
+
+    @Test func continuingInMetadataKeepsTheOpenEpisodeAndRestoresTheMixDraft() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "continue-metadata-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = "review-\(UUID().uuidString).json"
+        let mix = try HiddenMix.newURL(named: "episode", review: review)
+        defer { try? FileManager.default.removeItem(at: HiddenMix.folder(forReview: review)) }
+        _ = try wav(mix.lastPathComponent, in: mix.deletingLastPathComponent())
+        try ChapterSidecar(cues: [], sampleRate: 44_100).write(to: ChapterSidecar.url(forMix: mix))
+        try #require(CastSnipApp.isOwnFile(mix))
+        try #require(HiddenMix.isComplete(mix, review: review, in: MixCache.directory))
+        let (mixedFile, _) = await open(mix, s.drafts)
+        try #require(mixedFile.podcast.file != nil && !mixedFile.hasUnsavedChanges)
+        mixedFile.getTitle().wrappedValue = "Kept mix title"
+        try #require(s.drafts.keep(mixedFile, window: mix) == .written)
+
+        let app = padApp(s, defaults: defaults)
+        let other = try wav("other.wav", in: s.imported)
+        let file = app.podcastAudioFile
+        await app.padRoute.open(other).value
+        try #require(file.podcast.url == other && file.podcast.file != nil && !file.hasUnsavedChanges)
+        file.checkpointEdits = nil
+        file.getTitle().wrappedValue = "Kept other title"
+        try #require(file.hasUnsavedChanges && s.drafts.stored(for: other) == .none)
+
+        let sources = try ["a", "b"].map { track in
+            try JSONDecoder().decode(SourceInfo.self, from: Data(
+                #"{"path":"/x/\#(track).wav","sha256":"\#(track)","sampleRate":48000,"frames":48000}"#.utf8))
+        }
+        let plan = EditPlan(sources: sources, settings: AutoEditSettings(), totalFrames: 48000)
+        var log = ReviewLog(plan: plan, app: "CastSnip", exported: false, now: Date(timeIntervalSince1970: 1000))
+        log.changed = log.updated
+        let saved = MultitrackEditorModel.SavedEdit(url: app.workspace.reviewsFolder.appendingPathComponent(review), log: log)
+        let target = PadNavigation.continueTarget(for: saved, drafts: s.drafts)
+        try #require(target.opensMetadata)
+        let destination = try #require(target.mix)
+        try #require(destination == mix)
+        app.requestOpen(url: destination)
+        for _ in 0..<200 where app.fileURL != mix || file.podcast.url != mix || file.isLoading {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(app.fileURL == mix && file.podcast.url == mix && !file.isLoading)
+        #expect(file.podcast.file != nil && file.podcast.title == "Kept mix title")
+        #expect(draftTitle(s.drafts, other) == "Kept other title")
+        #expect(!app.showDiscardAlert && app.pad.dialogs.current == nil)
+    }
+
+    @Test func aFinishedEncodeOfAClosedMixUpdatesContinue() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "continue-encode-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = "review-\(UUID().uuidString).json"
+        let mix = try HiddenMix.newURL(named: suite, review: review)
+        defer { try? FileManager.default.removeItem(at: HiddenMix.folder(forReview: review)) }
+        _ = try wav(mix.lastPathComponent, in: mix.deletingLastPathComponent())
+        try ChapterSidecar(cues: [], sampleRate: 44_100).write(to: ChapterSidecar.url(forMix: mix))
+        try #require(HiddenMix.isComplete(mix, review: review, in: MixCache.directory))
+        let output = try ExportsFolder.destination(for: "\(suite).mp3")
+        defer {
+            try? FileManager.default.removeItem(at: output)
+            try? FileManager.default.removeItem(at: output.deletingPathExtension().appendingPathExtension("m4a"))
+        }
+        try #require(!FileManager.default.fileExists(atPath: output.path))
+        let app = padApp(s, defaults: defaults)
+        let previousTags = app.tagging.includeTags
+        let previousBitrate = app.encodeBitrate.bitrate
+        let previousChannels = app.encodeBitrate.channels
+        let previousSampleRate = app.encodeBitrate.sampleRate
+        defer {
+            app.tagging.includeTags = previousTags
+            app.encodeBitrate.bitrate = previousBitrate
+            app.encodeBitrate.channels = previousChannels
+            app.encodeBitrate.sampleRate = previousSampleRate
+        }
+        let sources = try ["a", "b"].map { track in
+            try JSONDecoder().decode(SourceInfo.self, from: Data(
+                #"{"path":"/x/\#(track).wav","sha256":"\#(track)","sampleRate":48000,"frames":48000}"#.utf8))
+        }
+        let plan = EditPlan(sources: sources, settings: AutoEditSettings(), totalFrames: 48000)
+        var log = ReviewLog(plan: plan, app: "CastSnip", exported: false, now: Date(timeIntervalSince1970: 1000))
+        log.changed = log.updated
+        let saved = MultitrackEditorModel.SavedEdit(url: app.workspace.reviewsFolder.appendingPathComponent(review), log: log)
+        let file = app.podcastAudioFile
+        await app.padRoute.open(mix).value
+        try #require(file.podcast.url == mix && file.podcast.file != nil && !file.isLoading)
+        file.checkpointEdits = nil
+        file.getTitle().wrappedValue = "Edited title"
+        try #require(file.hasUnsavedChanges)
+        try #require(SilenceDetector.warningMessage(for: file, settings: app.silenceSettings) == nil)
+
+        app.padEncodeOptions()
+        var options = try #require(app.pad.encodeOptions)
+        options.format = .showDefault
+        options.includeTags = true
+        app.padEncode(options)
+        try #require(app.pad.progressTitle != nil)
+        app.padShowEpisodes()
+        try #require(app.fileURL == nil && file.podcast.url == nil)
+        let target = PadNavigation.continueTarget(for: saved, drafts: s.drafts)
+        try #require(target == .init(mix: mix, opensMetadata: true, hasKeptDraft: true))
+        try #require(app.pad.imports.encodesFinished == 0)
+
+        for _ in 0..<200 where app.pad.progressTitle != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(app.pad.progressTitle == nil)
+        #expect(app.pad.imports.encodesFinished == 1)
+        #expect(s.drafts.stored(for: mix) == .none)
+        #expect(PadNavigation.continueMix(for: saved, shown: target, drafts: s.drafts) == nil)
+        #expect(PadNavigation.continueMix(for: saved, shown: target, fromMenu: true, drafts: s.drafts) == nil)
+    }
+
+    @Test(arguments: ["Encode", "Save As", "Save"])
+    func theFormatSheetWaitsForTheEpisodeToLoad(_ command: String) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "sheet-loading-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let previous = try wav("previous.wav", in: s.imported), source = try wav("episode.wav", in: s.imported)
+        let app = padApp(s, defaults: defaults)
+        let file = app.podcastAudioFile
+        await app.padRoute.open(previous).value
+        try #require(file.podcast.url == previous && !file.isLoading)
+        var results: [Bool] = []
+        func ask() {
+            switch command {
+            case "Encode": app.padEncodeOptions()
+            case "Save As": app.padSaveAs()
+            default: app.padSave { results.append($0) }
+            }
+        }
+        let refused = command == "Save" ? [false] : []
+
+        // The window names the next file while the previous episode is still loaded.
+        let load = app.padRoute.open(source)
+        try #require(app.fileURL == source && file.podcast.url == previous && file.isLoading)
+        ask()
+        #expect(app.pad.encodeOptions == nil && results == refused)
+        await load.value
+        try #require(file.podcast.url == source && !file.isLoading)
+
+        results = []
+        file.isLoading = true
+        ask()
+        #expect(app.pad.encodeOptions == nil && results == refused)
+        file.isLoading = false
+
+        results = []
+        ask()
+        let options = try #require(app.pad.encodeOptions)
+        #expect(options.source == source && options.sourcePodcast === file.podcast && results.isEmpty)
+    }
+
+    @Test(arguments: ["Encode", "Save As", "Save"])
+    func theFormatSheetWaitsForADiscardedEpisodeToReload(_ command: String) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "sheet-reloading-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = s.imported.appendingPathComponent("episode.wav")
+        try AutoEditSession.writeWAV([Float](repeating: 0.25, count: 8000), rate: 8000, to: source,
+                                     cues: [ChapterCue(frame: 0, title: "Topic")])
+        let app = padApp(s, defaults: defaults)
+        let file = app.podcastAudioFile
+        await app.padRoute.open(source).value
+        let outgoing = file.podcast
+        try #require(outgoing.file != nil && outgoing.chapters.map { $0.title } == ["Topic"])
+        outgoing.chapters = []
+        outgoing.logo = nil
+        outgoing.summary = ""
+        file.markAsModified()
+        try #require(file.hasUnsavedChanges && !file.isLoading)
+        try #require(s.drafts.keep(file, window: source) == .written)
+
+        var results: [Bool] = []
+        func ask() {
+            switch command {
+            case "Encode": app.padEncodeOptions()
+            case "Save As": app.padSaveAs()
+            default: app.padSave { results.append($0) }
+            }
+        }
+
+        let load = try #require(app.padRoute.discardAndReload())
+        try #require(app.fileURL == source && app.autosaveURL == source && file.podcast === outgoing)
+        try #require(outgoing.chapters.isEmpty && outgoing.logo == nil && outgoing.summary.isEmpty)
+        try #require(app.pad.encodeOptions == nil)
+        ask()
+        #expect(app.pad.encodeOptions == nil && results == (command == "Save" ? [false] : []))
+        await load.value
+        try #require(!file.isLoading && file.podcast !== outgoing && file.podcast.url == source)
+        try #require(file.podcast.chapters.map { $0.title } == ["Topic"])
+
+        results = []
+        ask()
+        var options = try #require(app.pad.encodeOptions)
+        #expect(options.source == source && options.sourcePodcast === file.podcast && results.isEmpty)
+        options.includeTags = false
+        #expect(options.tagsFooter.contains("With ID3 tags off, the MP3 will have no chapters, art or summary."))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func keptMetadataSurvivesContinueAnUnchangedReopenAndANewMix() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "continue-sequence-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = padApp(s, defaults: defaults)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        let file = app.podcastAudioFile
+        let first = try wav("a.wav", in: s.imported, seconds: 8), second = s.imported.appendingPathComponent("b.wav")
+        // Unique audio gives this test its own review name and mix folder.
+        let frequency = Double.random(in: 300...600)
+        try ProductionAudioFixtures.writeWAV(to: second, duration: 8) { frame, rate in
+            Float(0.2 * sin(2 * Double.pi * frequency * Double(frame) / rate))
+        }
+        var notices: [String] = []
+
+        func wait(until done: () -> Bool) async throws {
+            for _ in 0..<200 where !done() { try await Task.sleep(for: .milliseconds(50)) }
+            try #require(done())
+        }
+        func readyModel() async throws -> MultitrackEditorModel {
+            try await wait { app.workspace.multitrack?.status == .ready && app.workspace.multitrack?.savesReviews == true }
+            let model = try #require(app.workspace.multitrack)
+            model.playsAudio = false
+            return model
+        }
+        func mixAndFinish(_ model: MultitrackEditorModel) async throws -> URL {
+            model.settings = AutoEditSettingsStore(defaults: defaults)
+            model.settings.tightenOnExport = false
+            var opened: URL?
+            let view = MultitrackEditorView(model: model, windowWidth: 1180, openInEditor: { url, previous in
+                ContentView.openMix(url, previousSidecar: previous, workspace: app.workspace, podcastAudioFile: file,
+                                    drafts: s.drafts, openPodcast: { opened = $0; app.requestOpen(url: $0) },
+                                    notice: { title, _ in notices.append(title) })
+            }, close: {})
+            view.padPerform(.mixAndOpen, defaults: defaults)
+            try await wait { opened != nil && file.podcast.url == opened && file.podcast.file != nil && !file.isLoading }
+            return try #require(opened)
+        }
+        func closeEpisode() throws {
+            app.padShowEpisodes()
+            try #require(app.fileURL == nil && file.podcast.url == nil && app.workspace.multitrack == nil)
+        }
+
+        // Metadata is edited on a mix and kept, and the episode is closed.
+        app.workspace.openHostTracks([first, second], restore: false)
+        let model = try await readyModel()
+        model.playhead = 2
+        model.addChapterAtPlayhead()
+        let review = try #require(model.reviewFileName)
+        defer { try? FileManager.default.removeItem(at: HiddenMix.folder(forReview: review)) }
+        let mix = try await mixAndFinish(model)
+        try #require(file.podcast.title != "Edited title")
+        file.getTitle().wrappedValue = "Edited title"
+        file.podcast.summary = "Edited summary"
+        file.markAsModified()
+        try closeEpisode()
+        try #require(draftTitle(s.drafts, mix) == "Edited title")
+
+        // The row's target is Metadata, and it opens that mix with the edits.
+        let saved = try #require(MultitrackEditorModel.savedEdits(in: app.workspace.reviewsFolder).first)
+        let changed = try #require(saved.log.changed)
+        let target = PadNavigation.continueTarget(for: saved, drafts: s.drafts)
+        #expect(target.opensMetadata && target.mix?.path == mix.path)
+        app.requestOpen(url: try #require(PadNavigation.continueMix(for: saved, shown: target, drafts: s.drafts)))
+        try await wait { file.podcast.url?.path == mix.path && file.podcast.file != nil && !file.isLoading }
+        #expect(file.podcast.title == "Edited title" && file.podcast.summary == "Edited summary")
+        try closeEpisode()
+
+        // Opening the multitrack editor and closing it unchanged keeps the target.
+        func reviewDate() throws -> Date {
+            try #require(FileManager.default.attributesOfItem(atPath: saved.url.path)[.modificationDate] as? Date)
+        }
+        let written = try reviewDate()
+        app.workspace.continueEdit(saved)
+        _ = try await readyModel()
+        app.workspace.closeMultitrack(confirm: false)
+        try #require(app.workspace.multitrack == nil)
+        try #require(try reviewDate() > written, "closing rewrites the review file")
+        let reopened = MultitrackEditorModel.SavedEdit(url: saved.url, log: try ReviewLog.read(saved.url))
+        #expect(reopened.log.changed == changed)
+        #expect(PadNavigation.continueTarget(for: reopened, drafts: s.drafts) == target)
+
+        // Mix & Finish with no episode open gives the new mix the edits.
+        let json = s.drafts.draftFolder(for: mix).appendingPathComponent(EditDrafts.draftFileName)
+        let draftBytes = try Data(contentsOf: json), mixBytes = try Data(contentsOf: mix)
+        app.workspace.continueEdit(reopened)
+        let again = try await readyModel()
+        try #require(file.podcast.url == nil)
+        let remix = try await mixAndFinish(again)
+        #expect(remix != mix && notices.isEmpty)
+        #expect(file.podcast.title == "Edited title" && file.podcast.summary == "Edited summary")
+        #expect(try Data(contentsOf: json) == draftBytes)
+        #expect(try Data(contentsOf: mix) == mixBytes)
+    }
+
+    @Test func returningToMultitrackAndMakingACutKeepsContinueInMultitrack() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "continue-after-cut-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = padApp(s, defaults: defaults)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        let first = try wav("a.wav", in: s.imported, seconds: 3.17)
+        let second = s.imported.appendingPathComponent("b.wav")
+        let frequency = Double.random(in: 300...600)
+        try ProductionAudioFixtures.writeWAV(to: second, duration: 3.29) { frame, rate in
+            Float(sin(2 * Double.pi * frequency * Double(frame) / rate))
+        }
+        let tracks = [first, second]
+        let plan = try AutoEditSession(tracks: tracks).load(settings: AutoEditSettings())
+        var log = ReviewLog(plan: plan, app: "CastSnip", exported: true, now: Date(timeIntervalSince1970: 1000))
+        log.changed = log.updated
+        let review = app.workspace.reviewsFolder.appendingPathComponent(ReviewLog.fileName(for: plan.sources))
+        try FileManager.default.createDirectory(at: app.workspace.reviewsFolder, withIntermediateDirectories: true)
+        try log.write(to: review)
+        let saved = MultitrackEditorModel.SavedEdit(url: review, log: log)
+        try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: s.imported) == tracks)
+        let mix = try HiddenMix.newURL(named: "episode", review: review.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: HiddenMix.folder(forReview: review.lastPathComponent)) }
+        _ = try wav(mix.lastPathComponent, in: mix.deletingLastPathComponent(), seconds: 3)
+        let sidecar = ChapterSidecar(cues: [], sampleRate: 44_100)
+        try sidecar.write(to: ChapterSidecar.url(forMix: mix))
+        MixOrigin.recordRenderedMix(file: mix, review: review.lastPathComponent, sidecar: sidecar, defaults: defaults)
+        try #require(HiddenMix.isComplete(mix, review: review.lastPathComponent, in: MixCache.directory))
+        await app.padRoute.open(mix).value
+        let file = app.podcastAudioFile
+        try #require(file.podcast.file != nil && !file.hasUnsavedChanges)
+        file.checkpointEdits = nil
+        file.getTitle().wrappedValue = "Edited mix title"
+        try #require(s.drafts.keep(file, window: mix) == .written)
+        let json = s.drafts.draftFolder(for: mix).appendingPathComponent(EditDrafts.draftFileName)
+        let metadataDate = Date(timeIntervalSince1970: 2000)
+        try FileManager.default.setAttributes([.modificationDate: metadataDate], ofItemAtPath: json.path)
+        try #require(PadNavigation.continueTarget(for: saved, drafts: s.drafts) == .init(mix: mix, opensMetadata: true, hasKeptDraft: true))
+        app.documentActions.backToMultitrack(saved)
+        for _ in 0..<200 where app.workspace.multitrack?.status != .ready || app.workspace.multitrack?.savesReviews != true {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let model = try #require(app.workspace.multitrack)
+        try #require(model.status == .ready && model.savesReviews && model.reviewLogURL == review)
+        try #require(file.podcast.url == mix && file.hasUnsavedChanges)
+        #expect(s.drafts.keptDate(for: mix) == metadataDate)
+        var changed = try #require(model.plan)
+        let initialSegments = changed.segments
+        let cut = ReviewEdit(kind: .manual, scope: .both, startFrame: model.frame(1), endFrame: model.frame(2),
+                             fadeFrames: 0, isEnabled: true)
+        changed.edits.append(cut)
+        model.editsChanged(changed, actionName: "Add Time Cut")
+        try #require(model.plan?.segments != initialSegments)
+        app.padShowEpisodes()
+        try #require(app.workspace.multitrack == nil && file.podcast.url == nil && app.fileURL == nil)
+        let refreshed = try #require(MultitrackEditorModel.savedEdit(for: plan.sources, in: app.workspace.reviewsFolder))
+        try #require(refreshed.log.records.contains { $0.id == cut.id })
+        let changeDate = try #require(refreshed.log.changed)
+        try #require(changeDate > metadataDate)
+        #expect(s.drafts.keptDate(for: mix) == metadataDate)
+        #expect(draftTitle(s.drafts, mix) == "Edited mix title")
+        #expect(PadNavigation.continueTarget(for: refreshed, drafts: s.drafts) == .init(mix: mix, hasKeptDraft: true))
+        #expect(!app.showDiscardAlert && app.pad.dialogs.current == nil)
     }
 
     @Test(arguments: ["Episodes", "Close", "Open", "Open Recent", "incoming WAV", "incoming MP3", "Back to Multitrack"])
@@ -1210,6 +1619,208 @@ struct EditDraftTests {
             await reopened.loadPodcast(from: url)
             #expect(reopened.podcast.title == "Edited title")
         }
+    }
+
+    @Test func shareOpensTheEncodeSheetForAMix() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "share-mix-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = try wav("episode.wav", in: s.imported)
+        var shared: [URL] = []
+        let app = padApp(s, defaults: defaults, shareEncodedOutput: { shared.append(contentsOf: $0) })
+        await app.padRoute.open(source).value
+        try #require(app.podcastAudioFile.podcast.file != nil && app.pad.encodeOptions == nil)
+        try #require(app.autosaveURL == source && !AudioFile.isMP3(source) && shared.isEmpty)
+
+        let share = try #require(app.documentActions.share)
+        share()
+        let options = try #require(app.pad.encodeOptions)
+        #expect(options.source == source && !options.isSaveAs && !options.requiresTags)
+        #expect(shared.isEmpty && app.fileURL == source)
+    }
+
+    @Test func shareSavesATaggedCopyOfAnMP3() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "share-mp3-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let tone = try wav("tone.wav", in: s.root)
+        let source = s.imported.appendingPathComponent("\(suite).mp3")
+        try LameEncoder.encode(from: tone, to: source, channels: .mono)
+        let output = ExportsFolder.url.appendingPathComponent(source.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: output) }
+        try #require(!FileManager.default.fileExists(atPath: output.path))
+        var shared: [URL] = []
+        let app = padApp(s, defaults: defaults, shareEncodedOutput: { shared.append(contentsOf: $0) })
+        let file = app.podcastAudioFile
+        await app.padRoute.open(source).value
+        try #require(file.podcast.file != nil && app.autosaveURL == source && AudioFile.isMP3(source))
+        try #require(file.podcast.title != "Shared title" && app.pad.encodeOptions == nil && shared.isEmpty)
+        file.checkpointEdits = nil
+        file.podcast.logo = nil
+        file.getTitle().wrappedValue = "Shared title"
+        try #require(file.hasUnsavedChanges)
+        try #require(SilenceDetector.warningMessage(for: file, settings: app.silenceSettings) == nil)
+
+        let share = try #require(app.documentActions.share)
+        share()
+        #expect(app.pad.encodeOptions == nil)
+        #expect(shared.map { $0.path } == [output.path])
+        #expect(app.fileURL?.path == output.path && !file.hasUnsavedChanges)
+        let reopened = AudioFile()
+        await reopened.loadPodcast(from: output, diskOnly: true)
+        #expect(reopened.podcast.title == "Shared title")
+    }
+
+    @Test(arguments: ["wav", "mp3"])
+    func shareIsUnavailableAfterAFailedLoad(_ fileExtension: String) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "share-failed-load-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = s.imported.appendingPathComponent("corrupt.\(fileExtension)")
+        try Data("not audio".utf8).write(to: source)
+        let app = padApp(s, defaults: defaults)
+        await app.padRoute.open(source).value
+        let file = app.podcastAudioFile
+        try #require(file.podcast.file == nil && !file.isLoading)
+        try #require(app.autosaveURL == source && app.pad.progressTitle == nil)
+        file.errorMessage = nil
+        #expect(app.documentActions.share == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func shareIsUnavailableWithoutALoadedFileAndUntilAllJobsFinish(finishNewestFirst: Bool) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "share-disabled-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let source = try wav("episode.wav", in: s.imported)
+        let next = try wav("next.wav", in: s.imported)
+        let app = padApp(s, defaults: defaults)
+        let file = app.podcastAudioFile
+        try #require(app.fileURL == nil && file.podcast.url == nil)
+        #expect(app.documentActions.share == nil)
+
+        let load = app.padRoute.open(source)
+        #expect(app.documentActions.share == nil)
+        await load.value
+        try #require(file.podcast.file != nil && app.autosaveURL == source && !file.isLoading)
+        try #require(app.pad.progressTitle == nil && app.documentActions.share != nil)
+
+        file.isLoading = true
+        #expect(app.documentActions.share == nil)
+        file.isLoading = false
+        let encode = app.pad.beginExport("Encoding episode.mp3…")
+        try #require(app.pad.progressTitle == encode.title)
+        #expect(app.documentActions.share == nil)
+        encode.progress = 0.5
+        let clips = app.pad.beginExport("Exporting chapter clips…")
+        try #require(app.pad.progressTitle == clips.title)
+        #expect(app.documentActions.share == nil)
+
+        let finished = finishNewestFirst ? clips : encode
+        let remaining = finishNewestFirst ? encode : clips
+        app.pad.endExport(finished)
+        #expect(app.documentActions.share == nil)
+        #expect(app.pad.progressTitle == remaining.title && app.pad.progress == remaining.progress)
+        app.pad.endExport(remaining)
+        #expect(app.pad.progressTitle == nil)
+        #expect(app.documentActions.share != nil)
+
+        // The window names the next file before its load starts.
+        app.pad.document.open(next)
+        try #require(app.fileURL == next && file.podcast.url == source && !file.isLoading)
+        #expect(app.documentActions.share == nil)
+    }
+
+    @Test(arguments: ["nothing", "chapters", "art", "summary"])
+    func encodeFooterSaysWhatAnUntaggedMP3Loses(_ content: String) async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "encode-footer-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = padApp(s, defaults: defaults)
+        await app.padRoute.open(try wav("episode.wav", in: s.imported)).value
+        let podcast = app.podcastAudioFile.podcast
+        try #require(podcast.file != nil && app.pad.encodeOptions == nil)
+        podcast.chapters = content == "chapters" ? [Chapter(title: "Topic", startTime: 0, endTime: 1000)] : []
+        podcast.logo = content == "art" ? TestImage.solid(.blue, side: 2) : nil
+        podcast.summary = content == "summary" ? "About this episode" : ""
+        try #require(!podcast.chapters.isEmpty == (content == "chapters"))
+        try #require((podcast.logo != nil) == (content == "art"))
+        try #require(!podcast.summary.isEmpty == (content == "summary"))
+
+        app.padEncodeOptions()
+        var options = try #require(app.pad.encodeOptions)
+        let warning = "With ID3 tags off, the MP3 will have no chapters, art or summary."
+        options.includeTags = false
+        #expect(options.tagsFooter.contains(warning) == (content != "nothing"))
+        options.includeTags = true
+        #expect(options.tagsFooter
+                == "Write show info, chapters, and artwork. The MP3 is saved in Files › On My iPad › CastSnip › Exports.")
+    }
+
+    @Test func encodeFooterUpdatesWhenArtworkArrivesAfterOpeningTheSheet() async throws {
+        let s = try sandbox()
+        defer { try? FileManager.default.removeItem(at: s.root) }
+        let suite = "encode-footer-live-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let app = padApp(s, defaults: defaults)
+        let source = try wav("episode.wav", in: s.imported)
+        await app.padRoute.open(source).value
+        let file = app.podcastAudioFile
+        let podcast = file.podcast
+        try #require(podcast.file != nil && app.autosaveURL == source)
+        podcast.chapters = []
+        podcast.logo = nil
+        podcast.summary = ""
+        file.checkpointEdits = nil
+        try #require(podcast.chapters.isEmpty && podcast.logo == nil && podcast.summary.isEmpty)
+        try #require(app.pad.encodeOptions == nil)
+        app.padEncodeOptions()
+        var options = try #require(app.pad.encodeOptions)
+        try #require(options.source == source)
+        options.includeTags = false
+        let warning = "With ID3 tags off, the MP3 will have no chapters, art or summary."
+        try #require(!options.tagsFooter.contains(warning))
+
+        let footerChanged = Mutex(false)
+        withObservationTracking {
+            _ = options.tagsFooter
+        } onChange: {
+            footerChanged.withLock { $0 = true }
+        }
+        file.setCoverArt(TestImage.solid(.blue, side: 2))
+        try #require(podcast.logo != nil && app.pad.encodeOptions?.id == options.id)
+        let didUpdateFooter = footerChanged.withLock { $0 }
+        #expect(didUpdateFooter)
+        #expect(options.tagsFooter.contains(warning))
+        options.includeTags = true
+        #expect(!options.tagsFooter.contains(warning))
+        options.includeTags = false
+        #expect(options.tagsFooter.contains(warning))
+    }
+
+    @Test func shareButtonIsAtLeast44PointsEachWay() throws {
+        let proposal = CGSize(width: 200, height: 200)
+        let unframed = UIHostingController(rootView: Button {} label: {
+            Label("Share", systemImage: "square.and.arrow.up")
+                .labelStyle(.iconOnly)
+        }.buttonStyle(.plain))
+        let iconSize = unframed.sizeThatFits(in: proposal)
+        try #require(iconSize.width < 44 || iconSize.height < 44)
+
+        let host = UIHostingController(rootView: PadShareButton(action: {}).buttonStyle(.plain))
+        let size = host.sizeThatFits(in: proposal)
+        #expect(size.width >= 44 && size.height >= 44)
     }
     #endif
 

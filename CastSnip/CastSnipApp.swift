@@ -72,6 +72,8 @@ enum DocumentLoad {
             state.open(url)
             setDocument(state)
             let request = state
+            // Even a reload of the same URL must block actions on the outgoing metadata.
+            audioFile.isLoading = true
             return Task { @MainActor in
                 // A newer open or a close can replace this request while it is queued or loading.
                 await audioFile.loadPodcast(from: url, defaults: defaults ?? self.defaults, diskOnly: diskOnly,
@@ -549,7 +551,8 @@ struct CastSnipApp: App {
             encode: padEncodeOptions,
             exportAirchecks: padExportAirchecks,
             continueMultitrack: padContinueMultitrack,
-            backToMultitrack: padBackToMultitrack
+            backToMultitrack: padBackToMultitrack,
+            share: padShare
         )
     }
     #endif

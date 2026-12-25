@@ -47,6 +47,9 @@ public struct ReviewLog: Codable, Sendable {
     public var formatVersion = 1
     public var app: String
     public var updated: Date
+    /// When the edit itself last changed. `updated` also moves when an unchanged edit is saved again.
+    /// Nil in older files. Written as seconds since the Foundation reference date to retain full precision.
+    public var changed: Date?
     public var exported: Bool
     public var sources: [SourceInfo]
     public var sampleRate: Double
@@ -222,7 +225,17 @@ public struct ReviewLog: Codable, Sendable {
 
     public static func read(_ url: URL) throws -> ReviewLog {
         let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
+        dec.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer()
+            if decoder.codingPath.last?.stringValue == "changed", let seconds = try? value.decode(Double.self) {
+                return Date(timeIntervalSinceReferenceDate: seconds)
+            }
+            let string = try value.decode(String.self)
+            guard let date = ISO8601DateFormatter().date(from: string) else {
+                throw DecodingError.dataCorruptedError(in: value, debugDescription: "Expected an ISO 8601 date")
+            }
+            return date
+        }
         return try dec.decode(ReviewLog.self, from: Data(contentsOf: url))
     }
 
@@ -272,7 +285,16 @@ public struct ReviewLog: Codable, Sendable {
     public func write(to url: URL) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
+        enc.dateEncodingStrategy = .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            // Preserve the full change date for comparison against filesystem timestamps.
+            // Other dates retain their existing ISO 8601 representation.
+            if encoder.codingPath.last?.stringValue == "changed" {
+                try value.encode(date.timeIntervalSinceReferenceDate)
+            } else {
+                try value.encode(ISO8601DateFormatter().string(from: date))
+            }
+        }
         try enc.encode(self).write(to: url, options: .atomic)
     }
 

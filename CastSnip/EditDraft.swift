@@ -79,6 +79,13 @@ struct EditDraft: Codable, Equatable, Sendable {
         }
     }
 
+    /// Whether this draft was kept at or after the return to the multitrack edit that `baseline` records.
+    func includesReturn(of baseline: MetadataChapterBaseline) -> Bool {
+        guard let documentID = chapterDocumentID, documentID == baseline.documentID,
+              let revision = chapterDocumentRevision, let returned = baseline.documentRevision else { return false }
+        return revision >= returned
+    }
+
     /// Records marker identities before the editor can change any of their start times.
     static func identifyLoadedChapters(_ chapters: [Chapter]) {
         var occurrences: [UInt32: Int] = [:]
@@ -262,6 +269,8 @@ final class EditDrafts {
         var identity: EditDraft.FileIdentity
         var awaitingAnswer: EditDraft?
         var unreadDraft = false
+        /// The editor revision already represented by the kept draft.
+        var keptRevision: UInt64?
         var reportedCheckpointFailure = false
         /// The Apply/Discard question while it is shown or queued.
         var question: UUID?
@@ -286,6 +295,10 @@ final class EditDrafts {
 
     /// Resolves symlinks in the parent so the key stays the same if the audio file is removed.
     func key(for url: URL) -> String {
+        Self.key(for: url, importedDirectory: importedDirectory, paths: paths)
+    }
+
+    nonisolated private static func key(for url: URL, importedDirectory: URL, paths: ContainerPaths) -> String {
         let file = url.standardizedFileURL
         let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
         let imported = importedDirectory.standardizedFileURL.resolvingSymlinksInPath()
@@ -313,7 +326,7 @@ final class EditDrafts {
         folder.appendingPathComponent(Self.scratchPrefix + UUID().uuidString, isDirectory: true)
     }
 
-    private static func isNoSuchFile(_ error: Error) -> Bool {
+    nonisolated private static func isNoSuchFile(_ error: Error) -> Bool {
         let underlying = error as NSError
         return underlying.domain == NSCocoaErrorDomain
             && [CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue].contains(underlying.code)
@@ -410,24 +423,76 @@ final class EditDrafts {
             return .unreadable(error.localizedDescription)
         }
         let result = readStored(for: url)
-        if case .draft(var draft) = result {
-            let stable = paths.stored(draft.file.path, requiringExistingFile: false)
-            guard stable == key else { return .unreadable(UnmatchedDraft().localizedDescription) }
-            if stable != draft.file.path {
-                draft.file.path = stable
-                // Filename migration may have finished before the identity was rewritten.
-                let target = draftFolder(for: url)
-                let json = FileManager.default.fileExists(atPath: target.path)
-                    ? target.appendingPathComponent(Self.draftFileName) : draftURL(for: url)
-                do {
-                    try JSONEncoder().encode(draft).write(to: json, options: .atomic)
-                } catch {
-                    return .unreadable(error.localizedDescription)
+        if case .draft(let original) = result {
+            do {
+                let draft = try Self.normalized(original, key: key, paths: paths)
+                if draft.file.path != original.file.path {
+                    // Filename migration may have finished before the identity was rewritten.
+                    let target = draftFolder(for: url)
+                    let json = FileManager.default.fileExists(atPath: target.path)
+                        ? target.appendingPathComponent(Self.draftFileName) : draftURL(for: url)
+                    // Preserve the edit date when normalizing the path.
+                    let staging = scratchURL()
+                    defer { try? FileManager.default.removeItem(at: staging) }
+                    try JSONEncoder().encode(draft).write(to: staging, options: .atomic)
+                    try Self.copyTimestamps(from: json, to: staging)
+                    guard rename(staging.path, json.path) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
                 }
+                return .draft(draft)
+            } catch {
+                return .unreadable(error.localizedDescription)
             }
-            return .draft(draft)
         }
         return result
+    }
+
+    enum KeptStatus {
+        case none, readable(Date), unreadable
+    }
+
+    /// Selects the same draft as opening the episode, without migrating or rewriting it.
+    func keptStatus(for url: URL) -> KeptStatus {
+        let key = key(for: url)
+        let reader = draftReader
+        do {
+            guard let item = try reader.selected(for: key) else { return .none }
+            _ = try Self.normalized(Self.readDraft(at: item), key: key, paths: paths)
+            return .readable(try reader.written(item))
+        } catch {
+            return .unreadable
+        }
+    }
+
+    /// Copies the filesystem timestamps without losing subsecond precision on repeated checkpoints.
+    nonisolated private static func copyTimestamps(from source: URL, to destination: URL) throws {
+        var info = stat()
+        guard stat(source.path, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let times = [info.st_atimespec, info.st_mtimespec]
+        guard utimensat(AT_FDCWD, destination.path, times, 0) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    struct UnreadableDraft: LocalizedError {
+        let why: String
+        var errorDescription: String? { why }
+    }
+
+    /// The most recently written eligible draft for another mix, without migrating its files.
+    /// The scan and picture validation can be slow on a large drafts folder.
+    func latestDraft(among files: [URL]) async throws -> (file: URL, draft: EditDraft)? {
+        let reader = draftReader
+        return try await Task.detached(priority: .userInitiated) {
+            try reader.latestDraft(among: files)
+        }.value
+    }
+
+    private var draftReader: DraftReader {
+        DraftReader(folder: folder, importedDirectory: importedDirectory, paths: paths, exists: draftExists)
     }
 
     private struct DraftHeader: Decodable {
@@ -442,114 +507,192 @@ final class EditDrafts {
 
     /// Old absolute keys were hashed into filenames, so read their paths to locate them.
     private func legacyDrafts(for key: String, requiringExistingFile: Bool = true) throws -> [URL] {
-        let names: [String]
-        do {
-            names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-        } catch let error where Self.isNoSuchFile(error) {
-            return []
+        try draftReader.legacyDrafts(for: [key], requiringExistingFile: requiringExistingFile)[key] ?? []
+    }
+
+    private struct DraftCandidate {
+        let url: URL
+        let date: Date
+        let error: Error?
+        let identity: EditDraft.FileIdentity?
+        let orderKnown: Bool
+        let textDigest: String?
+        let supersededTextDigest: String?
+    }
+
+    /// Filesystem-only draft selection, shared by recovery and read-only carry-over.
+    private struct DraftReader: Sendable {
+        let folder: URL
+        let importedDirectory: URL
+        let paths: ContainerPaths
+        let exists: @Sendable (URL) throws -> Bool
+
+        func legacyDrafts(for keys: Set<String>, requiringExistingFile: Bool = true) throws -> [String: [URL]] {
+            guard !keys.isEmpty else { return [:] }
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            } catch let error where EditDrafts.isNoSuchFile(error) {
+                return [:]
+            }
+            let stableDigests = Dictionary(uniqueKeysWithValues: keys.map { ($0, EditDrafts.digest(of: Data($0.utf8))) })
+            var candidates: [String: Set<String>] = [:]
+            // A matching absolute identity locates both legacy formats, even after one filename
+            // has already been moved to the stable key.
+            for name in names where !name.hasPrefix(".") {
+                let item = folder.appendingPathComponent(name)
+                guard item.pathExtension == "draft" || item.pathExtension == "json" else { continue }
+                let json = jsonURL(for: item)
+                guard let data = try? Data(contentsOf: json),
+                      let draft = try? JSONDecoder().decode(DraftHeader.self, from: data) else { continue }
+                let key = paths.stored(draft.file.path, requiringExistingFile: requiringExistingFile)
+                guard draft.file.path != key, let stableDigest = stableDigests[key] else { continue }
+                let legacyDigest = EditDrafts.digest(of: Data(draft.file.path.utf8))
+                let basename = item.deletingPathExtension().lastPathComponent
+                guard basename == legacyDigest || basename == stableDigest else { continue }
+                for ext in ["json", "draft"] {
+                    let legacy = folder.appendingPathComponent(legacyDigest + "." + ext)
+                    if try exists(legacy) { candidates[key, default: []].insert(legacy.path) }
+                }
+            }
+            return candidates.mapValues { $0.map { URL(fileURLWithPath: $0) } }
         }
-        let stableDigest = Self.digest(of: Data(key.utf8))
-        var candidates = Set<String>()
-        // A matching absolute identity locates both legacy formats, even after one filename
-        // has already been moved to the stable key.
-        for name in names where !name.hasPrefix(".") {
-            let item = folder.appendingPathComponent(name)
-            guard item.pathExtension == "draft" || item.pathExtension == "json" else { continue }
-            let json = item.pathExtension == "draft" ? item.appendingPathComponent(Self.draftFileName) : item
-            guard let data = try? Data(contentsOf: json),
-                  let draft = try? JSONDecoder().decode(DraftHeader.self, from: data),
-                  draft.file.path != key,
-                  paths.stored(draft.file.path, requiringExistingFile: requiringExistingFile) == key else { continue }
-            let legacyDigest = Self.digest(of: Data(draft.file.path.utf8))
-            let basename = item.deletingPathExtension().lastPathComponent
-            guard basename == legacyDigest || basename == stableDigest else { continue }
-            for ext in ["json", "draft"] {
-                let legacy = folder.appendingPathComponent(legacyDigest + "." + ext)
-                if try draftExists(legacy) { candidates.insert(legacy.path) }
+
+        func items(for key: String, legacy: [URL]) throws -> [URL] {
+            let digest = EditDrafts.digest(of: Data(key.utf8))
+            var items = legacy
+            let text = folder.appendingPathComponent(digest + ".json")
+            let checkpoint = text.deletingPathExtension().appendingPathExtension("draft")
+            for item in [checkpoint, text] where try exists(item) { items.append(item) }
+            return items
+        }
+
+        private func jsonURL(for item: URL) -> URL {
+            item.pathExtension == "draft" ? item.appendingPathComponent(EditDrafts.draftFileName) : item
+        }
+
+        /// The timestamp of the JSON, or of a damaged folder whose JSON is missing.
+        func written(_ item: URL) throws -> Date {
+            let json = jsonURL(for: item)
+            let source = item.pathExtension == "draft" && !FileManager.default.fileExists(atPath: json.path) ? item : json
+            return try FileManager.default.attributesOfItem(atPath: source.path)[.modificationDate] as? Date ?? .distantPast
+        }
+
+        func candidates(_ items: [URL], key: String, legacy: [URL], validatePictures: Bool) throws -> [DraftCandidate] {
+            try items.map { item in
+                let isFolder = item.pathExtension == "draft"
+                let json = jsonURL(for: item)
+                // Without a JSON timestamp we cannot establish which version is newer.
+                guard let date = try FileManager.default.attributesOfItem(atPath: json.path)[.modificationDate] as? Date else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                var failure: Error?
+                var identity: EditDraft.FileIdentity?
+                var orderKnown = !isFolder
+                var textDigest: String?
+                var supersededTextDigest: String?
+                do {
+                    let data = try Data(contentsOf: json)
+                    if isFolder {
+                        if let order = try? JSONDecoder().decode(DraftOrder.self, from: data) {
+                            supersededTextDigest = order.supersededTextDigest?.lowercased()
+                            orderKnown = supersededTextDigest.map { digest in
+                                digest.count == 64 && digest.allSatisfy { $0.isASCII && $0.isHexDigit }
+                            } ?? true
+                        }
+                    } else {
+                        textDigest = EditDrafts.digest(of: data)
+                    }
+                    let draft = try JSONDecoder().decode(EditDraft.self, from: data)
+                    guard paths.stored(draft.file.path) == key,
+                          !legacy.contains(item) || item.deletingPathExtension().lastPathComponent == EditDrafts.digest(of: Data(draft.file.path.utf8)) else {
+                        throw UnmatchedDraft()
+                    }
+                    identity = EditDraft.FileIdentity(path: key, size: draft.file.size, modified: draft.file.modified)
+                    if isFolder, validatePictures { _ = try EditDrafts.readDraft(in: item) }
+                } catch let error as UnmatchedDraft {
+                    throw error
+                } catch {
+                    failure = error
+                }
+                return DraftCandidate(url: item, date: date, error: failure, identity: identity,
+                                      orderKnown: orderKnown, textDigest: textDigest, supersededTextDigest: supersededTextDigest)
             }
         }
-        return candidates.map { URL(fileURLWithPath: $0) }
+
+        func eligible(_ candidates: [DraftCandidate]) throws -> [DraftCandidate] {
+            // A damaged checkpoint header or digest can hide a supersession recorded before a
+            // clock correction. Timestamps alone cannot order it against a competing text draft.
+            if candidates.contains(where: { !$0.orderKnown }),
+               candidates.contains(where: { $0.url.pathExtension == "json" }) {
+                throw AmbiguousDrafts()
+            }
+            // The checkpoint records the exact text bytes it replaced. A clock correction cannot
+            // make those bytes newer, but an independently written text draft still competes by date.
+            return candidates.filter { candidate in
+                guard let digest = candidate.textDigest else { return true }
+                return !candidates.contains { other in
+                    other.url.pathExtension == "draft" && other.supersededTextDigest == digest
+                }
+            }.sorted { $0.date > $1.date }
+        }
+
+        func winner(_ eligible: [DraftCandidate]) throws -> DraftCandidate {
+            if let error = eligible[0].error { throw error }
+            if eligible.count > 1, eligible[1].date == eligible[0].date { throw AmbiguousDrafts() }
+            return eligible[0]
+        }
+
+        /// The version that opening the file would restore, chosen without moving anything.
+        func selected(for key: String) throws -> URL? {
+            let legacy = key != paths.resolve(key) ? try self.legacyDrafts(for: [key])[key] ?? [] : []
+            let items = try self.items(for: key, legacy: legacy)
+            guard !legacy.isEmpty || items.count > 1 else { return items.first }
+            return try winner(eligible(candidates(items, key: key, legacy: legacy, validatePictures: true))).url
+        }
+
+        func latestDraft(among files: [URL]) throws -> (file: URL, draft: EditDraft)? {
+            let keyed = files.map { (file: $0, key: EditDrafts.key(for: $0, importedDirectory: importedDirectory, paths: paths)) }
+            let legacy = try legacyDrafts(for: Set(keyed.map { $0.key }.filter { $0 != paths.resolve($0) }))
+            var latest: (file: URL, key: String, date: Date, item: Result<URL, Error>)?
+            for (file, key) in keyed {
+                let old = legacy[key] ?? []
+                let items = try self.items(for: key, legacy: old)
+                guard !items.isEmpty else { continue }
+                // If the competing versions cannot be ordered, rank the unreadable set by
+                // its latest observed write date.
+                var date = try items.map { try written($0) }.max() ?? .distantPast
+                let selected = Result<URL, Error> {
+                    guard !old.isEmpty || items.count > 1 else { return items[0] }
+                    let eligible = try self.eligible(candidates(items, key: key, legacy: old, validatePictures: false))
+                    // Even an unreadable winner ranks by its eligible timestamp.
+                    date = eligible[0].date
+                    return try winner(eligible).url
+                }
+                if latest.map({ date > $0.date }) ?? true { latest = (file, key, date, selected) }
+            }
+            guard let latest else { return nil }
+            do {
+                let draft = try EditDrafts.readDraft(at: latest.item.get())
+                return (latest.file, try EditDrafts.normalized(draft, key: latest.key, paths: paths))
+            } catch {
+                throw UnreadableDraft(why: error.localizedDescription)
+            }
+        }
     }
 
     /// Preserve superseded versions under backup names outside the active key space.
     private func migrateDrafts(for url: URL, key: String, onPreserved: () -> Void) throws {
         let targetFolder = draftFolder(for: url)
         let targetJSON = draftURL(for: url)
-        let manager = FileManager.default
+        let reader = draftReader
         let legacy = key != paths.resolve(key) ? try legacyDrafts(for: key) : []
-        struct Candidate {
-            let url: URL
-            let date: Date
-            let error: Error?
-            let identity: EditDraft.FileIdentity?
-            let orderKnown: Bool
-            let textDigest: String?
-            let supersededTextDigest: String?
-        }
-        var items = legacy
-        for current in [targetFolder, targetJSON] where try draftExists(current) {
-            items.append(current)
-        }
+        let items = try reader.items(for: key, legacy: legacy)
         guard !legacy.isEmpty || items.count > 1 else { return }
-        var candidates: [Candidate] = []
-        for item in items {
-            let isFolder = item.pathExtension == "draft"
-            let json = isFolder ? item.appendingPathComponent(Self.draftFileName) : item
-            // Without a JSON timestamp we cannot establish which version is newer.
-            guard let date = try manager.attributesOfItem(atPath: json.path)[.modificationDate] as? Date else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            var failure: Error?
-            var identity: EditDraft.FileIdentity?
-            var orderKnown = !isFolder
-            var textDigest: String?
-            var supersededTextDigest: String?
-            do {
-                let data = try Data(contentsOf: json)
-                if isFolder {
-                    if let order = try? JSONDecoder().decode(DraftOrder.self, from: data) {
-                        supersededTextDigest = order.supersededTextDigest?.lowercased()
-                        orderKnown = supersededTextDigest.map { digest in
-                            digest.count == 64 && digest.allSatisfy { $0.isASCII && $0.isHexDigit }
-                        } ?? true
-                    }
-                } else {
-                    textDigest = Self.digest(of: data)
-                }
-                let draft = try JSONDecoder().decode(EditDraft.self, from: data)
-                guard paths.stored(draft.file.path) == key,
-                      !legacy.contains(item) || item.deletingPathExtension().lastPathComponent == Self.digest(of: Data(draft.file.path.utf8)) else {
-                    throw UnmatchedDraft()
-                }
-                identity = EditDraft.FileIdentity(path: key, size: draft.file.size, modified: draft.file.modified)
-                if isFolder { _ = try Self.readDraft(in: item) }
-            } catch let error as UnmatchedDraft {
-                throw error
-            } catch {
-                failure = error
-            }
-            candidates.append(Candidate(url: item, date: date, error: failure,
-                                        identity: identity, orderKnown: orderKnown, textDigest: textDigest, supersededTextDigest: supersededTextDigest))
-        }
-        // A damaged checkpoint header or digest can hide a supersession recorded before a
-        // clock correction. Timestamps alone cannot order it against a competing text draft.
-        if candidates.contains(where: { !$0.orderKnown }),
-           candidates.contains(where: { $0.url.pathExtension == "json" }) {
-            throw AmbiguousDrafts()
-        }
-        // The checkpoint records the exact text bytes it replaced. A clock correction cannot
-        // make those bytes newer, but an independently written text draft still competes by date.
-        let eligible = candidates.filter { candidate in
-            guard let digest = candidate.textDigest else { return true }
-            return !candidates.contains { other in
-                other.url.pathExtension == "draft" && other.supersededTextDigest == digest
-            }
-        }.sorted { $0.date > $1.date }
-        if let error = eligible[0].error { throw error }
-        // Equal timestamps cannot establish which version is newer.
-        if eligible.count > 1, eligible[1].date == eligible[0].date { throw AmbiguousDrafts() }
-        let winner = eligible[0].url
-        let accepted = eligible[0].identity
+        let candidates = try reader.candidates(items, key: key, legacy: legacy, validatePictures: true)
+        let selected = try reader.winner(reader.eligible(candidates))
+        let winner = selected.url
+        let accepted = selected.identity
         if legacy.isEmpty, winner == targetFolder,
            candidates.allSatisfy({ $0.error == nil && $0.identity == accepted }) {
             // The older text-only draft can be resolved together with the current folder.
@@ -563,7 +706,7 @@ final class EditDrafts {
         }
         if winner.path != targetFolder.path && winner.path != targetJSON.path {
             let target = winner.pathExtension == "draft" ? targetFolder : targetJSON
-            try manager.moveItem(at: winner, to: target)
+            try FileManager.default.moveItem(at: winner, to: target)
         }
     }
 
@@ -579,15 +722,14 @@ final class EditDrafts {
     private func readStored(for url: URL) -> Stored {
         let draftFolder = draftFolder(for: url)
         do {
-            return .draft(try Self.readDraft(in: draftFolder))
+            return .draft(try Self.readDraft(at: draftFolder))
         } catch let error where !Self.isNoSuchFile(error) || FileManager.default.fileExists(atPath: draftFolder.path) {
             return .unreadable(error.localizedDescription)
         } catch {
             // No draft folder: a text-only draft from an earlier version, or none.
         }
         do {
-            let data = try Data(contentsOf: draftURL(for: url))
-            return .draft(try JSONDecoder().decode(EditDraft.self, from: data))
+            return .draft(try Self.readDraft(at: draftURL(for: url)))
         } catch {
             let underlying = error as NSError
             if underlying.domain == NSCocoaErrorDomain, underlying.code == CocoaError.fileReadNoSuchFile.rawValue {
@@ -595,6 +737,19 @@ final class EditDrafts {
             }
             return .unreadable(error.localizedDescription)
         }
+    }
+
+    /// Checks the draft’s file key and normalizes its path in memory.
+    nonisolated private static func normalized(_ draft: EditDraft, key: String, paths: ContainerPaths) throws -> EditDraft {
+        var draft = draft
+        draft.file.path = paths.stored(draft.file.path, requiringExistingFile: false)
+        guard draft.file.path == key else { throw UnmatchedDraft() }
+        return draft
+    }
+
+    nonisolated private static func readDraft(at item: URL) throws -> EditDraft {
+        if item.pathExtension == "draft" { return try readDraft(in: item) }
+        return try JSONDecoder().decode(EditDraft.self, from: Data(contentsOf: item))
     }
 
     /// Reads a draft folder. Every picture must match its SHA-256 before the draft is returned.
@@ -975,6 +1130,7 @@ final class EditDrafts {
         let url: URL
         let staging: URL
         let draft: EditDraft
+        let preservesChangeDate: Bool
         let pictures: [Picture?]
         let writeData: @Sendable (Data, URL) throws -> Void
         let encodePicture: @Sendable (PlatformImage) -> Data?
@@ -1006,6 +1162,7 @@ final class EditDrafts {
         }
         return CheckpointSnapshot(revision: Revision(session: session.id, edit: audioFile.editRevision),
                                   files: draftFiles(for: session.url), url: session.url, staging: scratchURL(), draft: draft,
+                                  preservesChangeDate: session.keptRevision == audioFile.editRevision,
                                   pictures: pictures, writeData: writeData, encodePicture: encodePicture)
     }
 
@@ -1052,7 +1209,17 @@ final class EditDrafts {
     }
 
     nonisolated private static func stageJSON(_ staged: StagedDraft, snapshot: CheckpointSnapshot) throws {
-        try snapshot.writeData(JSONEncoder().encode(staged.draft), snapshot.staging.appendingPathComponent(Self.draftFileName))
+        let json = snapshot.staging.appendingPathComponent(Self.draftFileName)
+        try snapshot.writeData(JSONEncoder().encode(staged.draft), json)
+        guard snapshot.preservesChangeDate else { return }
+        // Without a new edit, the draft keeps the date of the version it replaces.
+        let previous: URL?
+        if staged.previous.folderIdentity != nil {
+            previous = snapshot.files.target.appendingPathComponent(Self.draftFileName)
+        } else {
+            previous = staged.previous.text != nil ? snapshot.files.text : nil
+        }
+        if let previous { try Self.copyTimestamps(from: previous, to: json) }
     }
 
     private func publish(_ staged: StagedDraft, snapshot: CheckpointSnapshot, in audioFile: AudioFile) throws {
@@ -1074,6 +1241,7 @@ final class EditDrafts {
             try swap(snapshot.staging, into: snapshot.files.target)
         }
         draftRevisions[snapshot.files.key] = snapshot.revision
+        session?.keptRevision = snapshot.revision.edit
         pictureDigests.removeAllObjects()
         for entry in staged.pictures.values {
             if let digest = entry.digest { pictureDigests.setObject(digest as NSString, forKey: entry.image) }
@@ -1295,9 +1463,7 @@ final class EditDrafts {
             audioFile.invalidateChapterMetadataRead()
         } else if let file = audioFile.podcast.url, let sidecar = audioFile.loadedChapterBaseline?.sidecar,
                   let baseline = MixOrigin.baseline(for: file, sidecar: sidecar, defaults: defaults), baseline.returned {
-            if let documentID = draft.chapterDocumentID, documentID == baseline.documentID,
-               let revision = draft.chapterDocumentRevision, let returnedRevision = baseline.documentRevision,
-               revision >= returnedRevision {
+            if draft.includesReturn(of: baseline) {
                 audioFile.loadedChapterBaseline = baseline
             } else if draft.chapterBaselineDocumentID == nil || draft.chapterBaselineDocumentID != baseline.documentID
                        || draft.chapterBaselineRevision != baseline.documentRevision {
@@ -1315,5 +1481,6 @@ final class EditDrafts {
         for (digest, picture) in draft.pictures ?? [:] { pictureDigests.setObject(digest as NSString, forKey: picture) }
         audioFile.selectedChapters = []
         audioFile.markAsModified()
+        session?.keptRevision = audioFile.editRevision
     }
 }

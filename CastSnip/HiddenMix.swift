@@ -97,6 +97,16 @@ enum HiddenMix {
         }.max { ($0.date, $0.name) < ($1.date, $1.name) }?.mix
     }
 
+    /// Every other mix file of the saved edit `review`, with or without its chapter sidecar, from the
+    /// folder that holds `mix`. Throws when a run cannot be listed.
+    static func others(than mix: URL, review: String) throws -> [URL] {
+        let run = mix.deletingLastPathComponent(), owner = run.deletingLastPathComponent()
+        guard owner.lastPathComponent == folder(forReview: review).lastPathComponent else { return [] }
+        return try runs(in: owner).filter { $0.lastPathComponent != run.lastPathComponent }
+            .flatMap { try regularFiles(in: $0) }
+            .filter { $0.pathExtension.lowercased() == "wav" }
+    }
+
     /// Deletes a saved edit's mix folder and its drafts, returning filesystem and draft cleanup errors.
     @MainActor @discardableResult
     static func remove(forReview review: String, in root: URL = MixCache.directory,

@@ -718,5 +718,28 @@ enum RemixCarryOver {
     static func put(_ snapshot: MixMetadataSnapshot, for mix: URL) { pending[mix.standardizedFileURL.path] = snapshot }
 
     static func take(for url: URL) -> MixMetadataSnapshot? { pending.removeValue(forKey: url.standardizedFileURL.path) }
+
+    /// Rebuilds the metadata most recently kept for another mix of `review`, as if that mix were open.
+    /// Throws when the draft or its editor chapter values cannot be read.
+    static func keptDraftSnapshot(for mix: URL, review: String, drafts: EditDrafts, defaults: UserDefaults) async throws -> MixMetadataSnapshot? {
+        let files = try await Task.detached(priority: .userInitiated) {
+            try HiddenMix.others(than: mix, review: review)
+        }.value
+        guard let kept = try await drafts.latestDraft(among: files) else { return nil }
+        let sidecar = try await Task.detached(priority: .userInitiated) {
+            try ChapterSidecar.read(ChapterSidecar.url(forMix: kept.file))
+        }.value
+        let podcast = Podcast()
+        podcast.url = kept.file
+        kept.draft.apply(to: podcast)
+        let returned: MetadataChapterBaseline?
+        if let baseline = MixOrigin.baseline(for: kept.file, sidecar: sidecar, defaults: defaults),
+           kept.draft.includesReturn(of: baseline) {
+            returned = baseline
+        } else {
+            returned = MixOrigin.persistedBaseline(for: kept.file, sidecar: sidecar, defaults: defaults)
+        }
+        return MixMetadataSnapshot(podcast: podcast, previousSidecar: sidecar, returnedBaseline: returned)
+    }
 }
 

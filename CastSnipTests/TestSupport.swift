@@ -78,3 +78,12 @@ enum TestHost {
         return tags.contains(.noun)
     }()
 }
+
+@MainActor
+extension EditDrafts {
+    /// When the readable kept draft last changed.
+    func keptDate(for url: URL) -> Date? {
+        if case .readable(let date) = keptStatus(for: url) { return date }
+        return nil
+    }
+}

@@ -7,7 +7,7 @@
 //  mode, check two files as a multitrack edit's host tracks (in the order the names suggest,
 //  track A first). Long-press for Edit Metadata and Delete. A funnel above the list draws the
 //  Edit → Finish workflow; its lanes show the checked files.
-//  Saved multitrack edits are listed above the files. A tap reopens one.
+//  Saved multitrack edits are listed above the files. A tap reopens one in the editor where it was last changed.
 //
 
 import SwiftUI
@@ -24,6 +24,8 @@ struct ImportedListView: View {
     @State private var isTargeted = false
     /// Read when the screen appears because each read decodes every saved log.
     @State private var savedEdits: [MultitrackEditorModel.SavedEdit] = []
+    /// Where each listed edit continues, by review file. Read with `savedEdits`.
+    @State private var continueTargets: [URL: PadNavigation.ContinueTarget] = [:]
 
     private var selected: [ImportedFile] { store.files.filter { selection.contains($0.url) } }
     private var nothingImported: Bool { store.files.isEmpty && store.importing.isEmpty }
@@ -97,8 +99,9 @@ struct ImportedListView: View {
         }
         .onAppear {
             store.reload()
-            savedEdits = MultitrackEditorModel.savedEdits()
+            reloadContinue()
         }
+        .onChange(of: store.encodesFinished) { reloadContinue() }
         .onChange(of: store.files.isEmpty) { _, empty in
             if empty {
                 selecting = false
@@ -120,14 +123,32 @@ struct ImportedListView: View {
         }
     }
 
+    private func reloadContinue() {
+        savedEdits = MultitrackEditorModel.savedEdits()
+        continueTargets = Dictionary(uniqueKeysWithValues: Self.continueRows(savedEdits, selecting: false).map {
+            ($0.url, PadNavigation.continueTarget(for: $0, drafts: store.drafts))
+        })
+    }
+
+    /// Opens the mix if the edit still continues there, otherwise the multitrack editor.
+    private func continueInMetadata(_ saved: MultitrackEditorModel.SavedEdit, shown: PadNavigation.ContinueTarget,
+                                    fromMenu: Bool = false) {
+        if let mix = PadNavigation.continueMix(for: saved, shown: shown, fromMenu: fromMenu, drafts: store.drafts) {
+            openPodcast(mix)
+        } else {
+            workspace.continueEdit(saved)
+        }
+    }
+
     /// The padding is inside the button label so the whole row takes the tap.
     private func continueRow(_ saved: MultitrackEditorModel.SavedEdit) -> some View {
-        Button { workspace.continueEdit(saved) } label: {
+        let target = continueTargets[saved.url] ?? .init()
+        return Button { continueInMetadata(saved, shown: target) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "slider.horizontal.below.rectangle").foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(saved.title).lineLimit(1).truncationMode(.middle)
-                    Text(saved.summary).font(.caption).foregroundStyle(.secondary)
+                    Text(target.detail(saved.summary)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
@@ -139,6 +160,12 @@ struct ImportedListView: View {
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets())
         .accessibilityIdentifier("continue-\(saved.title)")
+        .contextMenu {
+            if target.mix != nil {
+                Button("Metadata") { continueInMetadata(saved, shown: target, fromMenu: true) }
+                Button("Multitrack Edit") { workspace.continueEdit(saved) }
+            }
+        }
     }
 
     private func row(_ f: ImportedFile) -> some View {

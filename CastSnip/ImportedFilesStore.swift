@@ -70,6 +70,8 @@ final class ImportedFilesStore {
     var lastError: String?
     /// A file just received from another app, shown highlighted in the Imported list.
     var highlighted: URL?
+    /// Counts finished encodes. One can resolve a kept draft while the Imported list is showing.
+    var encodesFinished = 0
 
     /// Free bytes on the volume (injectable for tests).
     @ObservationIgnored var freeSpace: () -> Int64? = {

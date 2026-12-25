@@ -275,7 +275,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
 /// - `silenceMutes`: Remove Silence (bulk, per track)
 /// - `tightenCuts`: Tighten (bulk, shared)
 /// - `edits`: individual reviewable edits (fillers, false starts, repeats, manual)
-public struct EditPlan: Codable, Sendable {
+public struct EditPlan: Codable, Sendable, Equatable {
     public var sources: [SourceInfo]
     public var settings: AutoEditSettings
     public var modelID: String?

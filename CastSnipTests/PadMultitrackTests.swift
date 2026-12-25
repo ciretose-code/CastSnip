@@ -9,6 +9,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Testing
+import AutoEditTitles
 #if os(macOS)
 import AppKit
 import AutoEditKit
@@ -17,7 +18,6 @@ import UIKit
 import os
 import AutoEditChapterArt
 import AutoEditChapters
-import AutoEditTitles
 @_spi(Testing) import AutoEditKit
 #endif
 @testable import CastSnip
@@ -1316,6 +1316,84 @@ struct PadMultitrackTests {
         audio.checkpointEditsNow = nil
     }
 
+    enum EarlierMetadata: CaseIterable, Sendable { case openEpisode, keptDraft, unreadableDraft, damagedSidecar, missingSidecar, closedDuringRead }
+
+    @Test(.timeLimit(.minutes(1)), arguments: EarlierMetadata.allCases)
+    func openMixPrefersTheOpenEpisodeThenTheKeptDraft(_ earlier: EarlierMetadata) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let drafts = EditDrafts(folder: folder.appendingPathComponent("Drafts"),
+                                importedDirectory: folder.appendingPathComponent("Imported"))
+        try FileManager.default.createDirectory(at: drafts.folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let review = try #require(model.reviewFileName)
+        let root = folder.appendingPathComponent("Mixes")
+        let kept = try HiddenMix.newURL(named: "episode", review: review, in: root)
+        let mix = try HiddenMix.newURL(named: "episode", review: review, in: root)
+        try AutoEditSession.writeWAV([Float](repeating: 0.25, count: 800), rate: 8000, to: kept)
+        try ChapterSidecar(cues: [], sampleRate: 8000).write(to: ChapterSidecar.url(forMix: kept))
+        let podcast = Podcast()
+        podcast.title = "Kept draft"
+        let bytes = earlier == .unreadableDraft ? Data("{}".utf8)
+            : try JSONEncoder().encode(EditDraft(podcast: podcast, file: try drafts.identity(of: kept)))
+        try bytes.write(to: drafts.draftURL(for: kept))
+        let audio = AudioFile()
+        if earlier == .openEpisode {
+            audio.podcast.url = HiddenMix.folder(forReview: review).appendingPathComponent("\(UUID().uuidString)/previous.wav")
+            audio.podcast.title = "Open episode"
+            let open = try #require(audio.podcast.url)
+            try #require(MixOrigin.review(for: open) == review)
+        } else {
+            try #require(audio.podcast.url == nil)
+        }
+        try #require(HiddenMix.isComplete(kept, review: review, in: root))
+        try #require(drafts.stored(for: mix) == .none)
+        switch drafts.stored(for: kept) {
+        case .draft(let draft):
+            try #require(earlier != .unreadableDraft && draft.title == "Kept draft")
+        case .unreadable:
+            try #require(earlier == .unreadableDraft)
+        case .none:
+            Issue.record("Expected an earlier draft")
+            return
+        }
+        if earlier == .damagedSidecar {
+            let sidecar = ChapterSidecar.url(forMix: kept)
+            try Data("{".utf8).write(to: sidecar)
+            try #require(try HiddenMix.others(than: mix, review: review).contains(kept))
+            #expect(throws: (any Error).self) { _ = try ChapterSidecar.read(sidecar) }
+        }
+        if earlier == .missingSidecar {
+            let sidecar = ChapterSidecar.url(forMix: kept)
+            try FileManager.default.removeItem(at: sidecar)
+            try #require(!FileManager.default.fileExists(atPath: sidecar.path))
+        }
+        var opened: [URL] = [], notices: [String] = []
+        let opening = ContentView.openMix(mix, previousSidecar: nil, workspace: workspace, podcastAudioFile: audio, drafts: drafts,
+                                          openPodcast: { opened.append($0) }, notice: { title, _ in notices.append(title) })
+        if earlier != .openEpisode {
+            try #require(opening != nil && opened.isEmpty && workspace.multitrack === model)
+        }
+        if earlier == .closedDuringRead {
+            workspace.closeMultitrack(confirm: false)
+            try #require(workspace.multitrack == nil)
+        }
+        await opening?.value
+        #expect(opened == (earlier == .closedDuringRead ? [] : [mix]))
+        #expect(workspace.multitrack == nil)
+        let expected: String? = switch earlier {
+        case .openEpisode: "Open episode"
+        case .keptDraft: "Kept draft"
+        case .unreadableDraft, .damagedSidecar, .missingSidecar, .closedDuringRead: nil
+        }
+        #expect(RemixCarryOver.take(for: mix)?.title == expected)
+        let shouldWarn = earlier == .unreadableDraft || earlier == .damagedSidecar || earlier == .missingSidecar
+        #expect(notices == (shouldWarn ? ["Earlier metadata couldn’t be carried over"] : []))
+        #expect(try Data(contentsOf: drafts.draftURL(for: kept)) == bytes)
+    }
+
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func leaveEpisodeStopsWhenTheEditCannotClose(rendering: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -2027,6 +2105,176 @@ struct ContinueEditTests {
                          app: "CastSnip", exported: false, now: Date(timeIntervalSince1970: seconds))
     }
 
+    private func datedSavedEdit(_ dir: URL, hasDate: Bool = true) async throws -> MultitrackEditorModel.SavedEdit {
+        var (saved, _) = try await savedEdit(dir)
+        saved.log.updated = Date(timeIntervalSince1970: 1000)
+        saved.log.changed = hasDate ? Date(timeIntervalSince1970: 500) : nil
+        try saved.log.write(to: saved.url)
+        let log = try ReviewLog.read(saved.url)
+        try #require(log.updated == saved.log.updated && log.changed == saved.log.changed)
+        return MultitrackEditorModel.SavedEdit(url: saved.url, log: log)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func reopeningAloneIsNotAChange(hasDate: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let saved = try await datedSavedEdit(dir, hasDate: hasDate)
+        let expected = Date(timeIntervalSince1970: hasDate ? 500 : 1000)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let model = editor(dir)
+        defer { model.savesReviews = false }
+        model.importTracks(urls, restore: true)
+        try await waitReady(model)
+        try #require(model.reviewLogURL == saved.url && model.viewStart == 2 && model.playhead == 3)
+        model.savesReviews = true
+        model.viewStart = 4
+        model.playhead = 5
+        model.saveReviewNow()
+        let resaved = try ReviewLog.read(saved.url)
+        #expect(resaved.updated > saved.log.updated)
+        #expect(resaved.changed == expected)
+        #expect(resaved.view?.start == 4 && resaved.view?.playhead == 5)
+        try #require(model.close())
+        #expect(try ReviewLog.read(saved.url).changed == expected)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aRealChangeMovesTheChangeDate(attachNotes: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let saved = try await datedSavedEdit(dir)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let model = editor(dir)
+        defer { model.savesReviews = false }
+        model.importTracks(urls, restore: true)
+        try await waitReady(model)
+        try #require(model.reviewLogURL == saved.url)
+        model.savesReviews = true
+        if attachNotes {
+            try #require(model.notes == nil)
+            let before = try #require(model.plan)
+            model.fetchesArticleTitlesOnAttach = false
+            model.articleTitleShortener = { title, _ in ArticleTitleShortener.shortenByRules(title) }
+            let notes = dir.appendingPathComponent("notes.md")
+            try "# Show notes\n\n## Topic\nA new story.\n- Chapter link: https://example.org/story"
+                .write(to: notes, atomically: true, encoding: .utf8)
+            try #require(model.attachNotes(from: notes))
+            try #require(model.notes != nil && model.plan == before)
+        } else {
+            var plan = try #require(model.plan)
+            let cut = ReviewEdit(kind: .manual, scope: .both, startFrame: model.frame(12), endFrame: model.frame(13),
+                                 fadeFrames: 0, isEnabled: true)
+            let before = plan.segments
+            plan.edits.append(cut)
+            model.editsChanged(plan, actionName: "Add Time Cut")
+            let after = try #require(model.plan)
+            try #require(after.segments != before)
+        }
+        model.saveReviewNow()
+        let resaved = try ReviewLog.read(saved.url)
+        #expect(resaved.updated > saved.log.updated)
+        let changed = try #require(resaved.changed)
+        #expect(changed >= resaved.updated && changed.timeIntervalSince(resaved.updated) < 1)
+        #expect(changed > saved.log.updated)
+        // The listing date is stored with whole-second precision.
+        try await Task.sleep(for: .seconds(1))
+        model.viewStart = 4
+        model.saveReviewNow()
+        let movedView = try ReviewLog.read(saved.url)
+        try #require(movedView.updated > resaved.updated)
+        #expect(movedView.changed == changed)
+        try #require(model.close())
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func changingTightenStateWithoutCutsMovesTheChangeDate(initiallyActive: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var saved = try await datedSavedEdit(dir)
+        saved.log.tightenApplied = initiallyActive
+        saved.log.tightenCuts = []
+        try saved.log.write(to: saved.url)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let model = editor(dir)
+        defer { model.savesReviews = false }
+        model.importTracks(urls, restore: true)
+        try await waitReady(model)
+        let before = try #require(model.plan)
+        try #require(model.tightenActive == initiallyActive && before.tightenCuts.isEmpty)
+        model.savesReviews = true
+        model.saveReviewNow()
+        try #require(try ReviewLog.read(saved.url).changed == saved.log.changed)
+        if initiallyActive {
+            model.clearTighten()
+        } else {
+            model.tighten()
+            try await waitReady(model)
+        }
+        try #require(model.tightenActive != initiallyActive && model.plan == before)
+        model.saveReviewNow()
+        let changed = try ReviewLog.read(saved.url)
+        #expect(changed.tightenApplied == !initiallyActive)
+        let changeDate = try #require(changed.changed)
+        #expect(changeDate > saved.log.updated)
+        model.saveReviewNow()
+        #expect(try ReviewLog.read(saved.url).changed == changeDate)
+        try #require(model.close())
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aChangeMadeWhileRestoringCounts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let saved = try await datedSavedEdit(dir)
+        try #require((saved.log.chapters ?? []).isEmpty)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let model = editor(dir)
+        defer { model.savesReviews = false }
+        model.importTracks(urls, restore: true) { restored in
+            restored.addChapterAtPlayhead()
+        }
+        try await waitReady(model)
+        try #require(model.reviewLogURL == saved.url && model.chapters.count == 1)
+        model.savesReviews = true
+        model.saveReviewNow()
+        let resaved = try ReviewLog.read(saved.url)
+        let changed = try #require(resaved.changed)
+        #expect(changed > saved.log.updated)
+        #expect(changed >= resaved.updated && changed.timeIntervalSince(resaved.updated) < 1)
+        #expect(resaved.chapters?.count == 1)
+        try #require(model.close())
+    }
+
+    @Test(.timeLimit(.minutes(1))) func playingAnEditOrChapterIsNotAChange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let saved = try await datedSavedEdit(dir)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let model = editor(dir)
+        defer { model.savesReviews = false }
+        model.importTracks(urls, restore: true)
+        try await waitReady(model)
+        model.savesReviews = true
+        model.addChapterAtPlayhead()
+        model.saveReviewNow()
+        let before = try #require(try ReviewLog.read(saved.url).changed)
+        let edit = try #require(model.plan?.edits.first), chapter = try #require(model.chapters.first)
+        try #require(!edit.auditioned && !chapter.auditioned)
+
+        model.markAuditioned(edit.id)
+        model.playFromChapter(chapter.id)
+        model.saveReviewNow()
+        let played = try ReviewLog.read(saved.url)
+        #expect(played.records.first { $0.id == edit.id }?.auditioned == true)
+        #expect(played.chapters?.first { $0.id == chapter.id }?.auditioned == true)
+        #expect(played.changed == before)
+
+        model.toggle(edit.id)
+        model.saveReviewNow()
+        #expect(try #require(try ReviewLog.read(saved.url).changed) > before)
+        try #require(model.close())
+    }
+
     @Test func savedEditsAreNewestFirstAndTheStartScreenShowsThree() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -2469,6 +2717,99 @@ struct MultitrackRelaunchTests {
         ContentView.loadPlayer(restoredPlayer, url: movedMix, audioFile: reopened)
         #expect(restoredPlayer.currentTime == 3)
         #expect(box.recorded == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func mixAndFinishKeepsTheMetadataOfAClosedEpisode(damagedSidecar: Bool) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        let drafts = EditDrafts(folder: box.root.appendingPathComponent("Drafts"),
+                                importedDirectory: box.root.appendingPathComponent("Imported"), defaults: box.defaults)
+        let audio = app.podcastAudioFile
+        var document = DocumentOpenState()
+        let route = DocumentLoad.Route(document: { document }, setDocument: { document = $0 }, audioFile: audio,
+                                       drafts: drafts, dialogs: DialogCenter(), defaults: box.defaults)
+        var notices: [String] = []
+        func mixAndFinish(_ model: MultitrackEditorModel) async throws -> URL {
+            model.settings = AutoEditSettingsStore(defaults: box.defaults)
+            model.settings.tightenOnExport = false
+            var load: Task<Void, Never>?
+            let view = MultitrackEditorView(model: model, windowWidth: 1180, openInEditor: { url, previous in
+                ContentView.openMix(url, previousSidecar: previous, workspace: app.workspace, podcastAudioFile: audio,
+                                    drafts: drafts, openPodcast: { load = route.open($0) },
+                                    notice: { title, _ in notices.append(title) })
+            }, close: {})
+            view.padPerform(.mixAndOpen, root: box.root.appendingPathComponent("Mixes"), defaults: box.defaults)
+            try await wait { load != nil }
+            await load?.value
+            return try #require(document.fileURL)
+        }
+
+        let model = try await open(tracks("one", in: box), in: app, box)
+        for (time, title) in [(2.0, "Opening"), (6.0, "Second")] {
+            model.playhead = time
+            model.addChapterAtPlayhead()
+            model.renameChapter(try #require(model.selectedChapterID), to: title)
+        }
+        let first = try await mixAndFinish(model)
+        try #require(audio.podcast.chapters.map { $0.title } == ["Intro", "Opening", "Second"])
+        try #require(audio.podcast.title != "Edited title")
+        audio.podcast.title = "Edited title"
+        audio.podcast.summary = "Edited summary"
+        audio.podcast.logo = TestImage.solid(.blue, side: 4)
+        audio.podcast.chapters[1].title = "Typed opening"
+        audio.podcast.chapters[1].url = "https://example.com/opening"
+        audio.podcast.chapters[1].image = TestImage.solid(.green, side: 3)
+        audio.podcast.chapters[2].title = "Typed second"
+        audio.markAsModified()
+        route.requestLeave(then: .close, canAutosave: false, autosave: { false }) { Issue.record("Not kept: \($0)") }
+        try #require(audio.podcast.url == nil && app.workspace.multitrack == nil)
+        let json = drafts.draftFolder(for: first).appendingPathComponent(EditDrafts.draftFileName)
+        let bytes = try Data(contentsOf: json)
+        let kept = try JSONDecoder().decode(EditDraft.self, from: bytes)
+        try #require(kept.title == "Edited title")
+        if damagedSidecar {
+            let sidecar = ChapterSidecar.url(forMix: first)
+            let original = try ChapterSidecar.read(sidecar)
+            try #require(original.chapters.contains { $0.title == "Second" })
+            try Data("{".utf8).write(to: sidecar)
+            #expect(throws: (any Error).self) { _ = try ChapterSidecar.read(sidecar) }
+        }
+
+        let saved = try #require(MultitrackEditorModel.savedEdits(in: box.reviews).first)
+        app.workspace.continueEdit(saved)
+        let reopened = try await reopenedModel(app)
+        try await waitRecorded(reopened, box)
+        let second = try #require(reopened.chapters.first { $0.title == "Second" })
+        let review = try #require(reopened.reviewFileName)
+        reopened.renameChapter(second.id, to: "Renamed in the edit")
+        try #require(audio.podcast.url == nil)
+        let remix = try await mixAndFinish(reopened)
+
+        #expect(remix != first)
+        #expect(audio.podcast.url == remix)
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(try Data(contentsOf: json) == bytes)
+        if damagedSidecar {
+            try #require(try HiddenMix.others(than: remix, review: review).contains(first))
+            #expect(audio.podcast.title != "Edited title")
+            #expect(audio.podcast.chapters.map { $0.title } == ["Intro", "Opening", "Renamed in the edit"])
+            #expect(notices == ["Earlier metadata couldn’t be carried over"])
+            return
+        }
+        #expect(audio.podcast.title == "Edited title")
+        #expect(audio.podcast.summary == "Edited summary")
+        #expect(audio.podcast.logo?.size == CGSize(width: 4, height: 4))
+        try #require(audio.podcast.chapters.map { $0.title } == ["Intro", "Typed opening", "Renamed in the edit"])
+        #expect(audio.podcast.chapters[1].url == "https://example.com/opening")
+        #expect(audio.podcast.chapters[1].image?.size == CGSize(width: 3, height: 3))
+        #expect(audio.carryOverNote == nil)
+        #expect(notices.isEmpty)
+        // The carried metadata is kept for the new mix too.
+        guard case .draft(let draft) = drafts.stored(for: remix) else { Issue.record("No draft for the new mix"); return }
+        #expect(draft.title == "Edited title")
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
