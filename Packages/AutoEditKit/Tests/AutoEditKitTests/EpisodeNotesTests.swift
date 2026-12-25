@@ -96,12 +96,32 @@ final class EpisodeNotesTests: XCTestCase {
                                                  "Chat app blocks screen-reading agents", "Rover radios go quiet", "Teeth tell a rainforest story"])
         XCTAssertEqual(n.topics.map(\.segment), ["Intro", "Eric", "Jon", "Jon", "Eric Fun", "Jfun"])
         XCTAssertEqual(n.topics[1].links.first?.url, "https://vendor.example/incident-update")
-        // the labelled chapter link leads; a link typed above the brief leads over that
+        // the labelled chapter link leads, also over a link typed above the brief
         XCTAssertEqual(n.topics[2].links.first?.url, "https://news.example.org/brakes")
         XCTAssertEqual(n.topics[2].links.first?.label, "Chapter link")
-        XCTAssertEqual(n.topics[4].links.first?.url, "https://space.example/rover")
+        XCTAssertEqual(n.topics[4].links.prefix(2).map(\.url), ["https://news.example.org/rover", "https://space.example/rover"])
+        XCTAssertEqual(n.topics[4].links.first?.label, "Chapter link")
         XCTAssertFalse(n.topics[5].links.contains { $0.url.contains("elsewhere") }, "pasted HTML is not part of the notes")
         XCTAssertTrue(n.topics[2].text.contains("Fact Spine") || n.topics[2].text.contains("something about"))
+    }
+
+    func testChapterLinkVisibleTextTakesPriorityIncludingDuplicates() {
+        for earlierLink in ["", "[Earlier article](https://a.example/chapter)\n"] {
+            let md = """
+                ## Solar lamps
+                [Source](https://a.example/source)
+                \(earlierLink)[Chapter link](https://a.example/chapter)
+                ## Bakery ovens
+                https://b.example/ovens
+                """
+            let blocks = NotesMarkdown.blocks(from: md)
+            let designated = blocks.flatMap(\.links).last { $0.text == "Chapter link" }
+            XCTAssertEqual(designated?.url, "https://a.example/chapter")
+            XCTAssertNil(designated?.label)
+            let topics = EpisodeNotes.parse(markdown: md).topics
+            XCTAssertEqual(topics.map(\.heading), ["Solar lamps", "Bakery ovens"])
+            XCTAssertEqual(topics.first?.links.map(\.url), ["https://a.example/chapter", "https://a.example/source"])
+        }
     }
 
     func testBoldLinesNumberedItemsAndPlainText() {
@@ -156,6 +176,133 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(n.topics[0].links.first?.url, "https://news.example.org/lamps")
         XCTAssertEqual(n.topics[1].links.first?.url, "https://ovens.example.net/x")
         XCTAssertNil(NotesLinks.normalized("mailto:x@example.com"))
+    }
+
+    func testAWrappedHeadingIsOneTopic() {
+        let md = """
+            ## Lighthouse keepers adopt solar lamps along
+            ## the northern coast
+            https://a.example/lamps
+
+            ## Penguins learn to type
+            ## Bakery ovens reach the cloud
+            https://b.example/ovens
+
+            ## Tall ship sails again
+            ## iPhone cases float
+            https://c.example/cases
+            """
+        let blocks = NotesMarkdown.blocks(from: md)
+        XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)], "the heading arrives as two blocks")
+        XCTAssertEqual(EpisodeNotes.parse(markdown: md).topics.map(\.heading),
+                       ["Lighthouse keepers adopt solar lamps along the northern coast", "Penguins learn to type",
+                        "Bakery ovens reach the cloud", "Tall ship sails again", "iPhone cases float"])
+
+        let bold = """
+            **Storms close the pier and**
+            **Ferry Crews Rest**
+            https://d.example/pier
+
+            **Bakery ovens reach the cloud**
+            https://b.example/ovens
+            """
+        XCTAssertEqual(EpisodeNotes.parse(markdown: bold).topics.map(\.heading),
+                       ["Storms close the pier and Ferry Crews Rest", "Bakery ovens reach the cloud"])
+
+        // Word: two heading paragraphs
+        func p(_ t: String) -> String { "<w:p><w:pPr><w:pStyle w:val=\"Heading2\"/></w:pPr><w:r><w:t>\(t)</w:t></w:r></w:p>" }
+        let xml = "<w:document xmlns:w=\"w\"><w:body>"
+            + p("Lighthouse keepers adopt solar lamps along") + p("the northern coast https://a.example/lamps")
+            + p("Penguins learn to type") + p("Bakery ovens reach the cloud https://b.example/ovens") + "</w:body></w:document>"
+        let parser = NotesDocx.DocumentParser(rels: [:], styles: [:])
+        let x = XMLParser(data: Data(xml.utf8))
+        x.delegate = parser
+        XCTAssertTrue(x.parse())
+        XCTAssertEqual(parser.blocks.count, 4)
+        let topics = NotesOutline.topics(from: parser.blocks)
+        XCTAssertEqual(topics.map(\.heading), ["Lighthouse keepers adopt solar lamps along the northern coast", "Penguins learn to type",
+                                               "Bakery ovens reach the cloud"])
+        XCTAssertEqual(topics.map { $0.links.map(\.url) }, [["https://a.example/lamps"], [], ["https://b.example/ovens"]])
+    }
+
+    func testLowercaseHeadingAfterBlankOrDividerStartsAnotherTopic() {
+        for separator in ["\n\n", "\n---\n", "\n\n---\n\n"] {
+            let md = "## Ferry timetable" + separator + "## e-bikes return\nhttps://a.example/bikes"
+            let blocks = NotesMarkdown.blocks(from: md)
+            XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)])
+            XCTAssertTrue(blocks[1].afterBlank)
+            let topics = EpisodeNotes.parse(markdown: md).topics
+            XCTAssertEqual(topics.map(\.heading), ["Ferry timetable", "e-bikes return"])
+            XCTAssertEqual(topics.map { $0.links.map(\.url) }, [[], ["https://a.example/bikes"]])
+        }
+    }
+
+    func testWrappedHeadingJoinsAfterCapitalizedConjunctions() {
+        for conjunction in ["And", "AND"] {
+            let md = """
+                ## Storms Close the Pier \(conjunction)
+                ## Ferry Crews Rest
+                https://a.example/pier
+                ## Bakery Ovens
+                https://b.example/ovens
+                """
+            let blocks = NotesMarkdown.blocks(from: md)
+            XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)])
+            XCTAssertFalse(blocks[1].afterBlank)
+            let topics = EpisodeNotes.parse(markdown: md).topics
+            XCTAssertEqual(topics.map(\.heading), ["Storms Close the Pier \(conjunction) Ferry Crews Rest", "Bakery Ovens"])
+            XCTAssertEqual(topics.map { $0.links.map(\.url) }, [["https://a.example/pier"], ["https://b.example/ovens"]])
+        }
+    }
+
+    func testWrappedHeadingJoinsBeforeQuotedContinuation() {
+        let md = """
+            ## Volunteers restore the
+            ## “Blue Star” ferry
+            https://a.example/ferry
+            ## Bakery ovens
+            https://b.example/ovens
+            """
+        let blocks = NotesMarkdown.blocks(from: md)
+        XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)])
+        XCTAssertFalse(blocks[1].afterBlank)
+        XCTAssertEqual(blocks[1].text.first, "“")
+        let topics = EpisodeNotes.parse(markdown: md).topics
+        XCTAssertEqual(topics.map(\.heading), ["Volunteers restore the “Blue Star” ferry", "Bakery ovens"])
+        XCTAssertEqual(topics.map { $0.links.map(\.url) }, [["https://a.example/ferry"], ["https://b.example/ovens"]])
+    }
+
+    func testAWordStartingWithADigitContinuesAHeading() {
+        let md = "## The rollout of the\n## 5G network\nhttps://a.example/network\n## Ferry timetable\nhttps://b.example/ferry"
+        let blocks = NotesMarkdown.blocks(from: md)
+        XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)])
+        let topics = EpisodeNotes.parse(markdown: md).topics
+        XCTAssertEqual(topics.map(\.heading), ["The rollout of the 5G network", "Ferry timetable"])
+        XCTAssertEqual(topics.map { $0.links.map(\.url) }, [["https://a.example/network"], ["https://b.example/ferry"]])
+    }
+
+    func testNumberedAndLetteredHeadingsAreNotJoined() {
+        for (first, second, headings) in [("1. Plan A", "2. Plan B", ["Plan A", "Plan B"]),
+                                          ("Plan A", "Plan B", ["Plan A", "Plan B"]),
+                                          ("Storms close the pier and", "2. Ferry crews rest", ["Storms close the pier and", "Ferry crews rest"]),
+                                          ("Storms close the pier and", "Topic 2: Ferry crews rest", ["Storms close the pier and", "Ferry crews rest"]),
+                                          // a number without punctuation; it stays in the heading
+                                          ("#1 Portland, OR", "#2 Seattle, WA", ["#1 Portland, OR", "#2 Seattle, WA"]),
+                                          ("1 Portland, OR", "2 Seattle", ["1 Portland, OR", "2 Seattle"]),
+                                          ("No. 1 Portland, OR", "No. 2 Seattle", ["No. 1 Portland, OR", "No. 2 Seattle"]),
+                                          ("Topic 1 Portland, OR", "Topic 2 Seattle", ["Topic 1 Portland, OR", "Topic 2 Seattle"]),
+                                          ("(1) Portland, OR", "(2) Seattle", ["(1) Portland, OR", "(2) Seattle"]),
+                                          ("[1] Portland, OR", "[2] Seattle, WA", ["[1] Portland, OR", "[2] Seattle, WA"]),
+                                          ("Topic #1 Portland, OR", "Topic #2 Seattle", ["Topic #1 Portland, OR", "Topic #2 Seattle"]),
+                                          ("The council passes the", "2026 budget", ["The council passes the", "2026 budget"])] {
+            let md = "## \(first)\n## \(second)\nhttps://a.example/second\n## 3. Ferry timetable\nhttps://b.example/ferry"
+            let blocks = NotesMarkdown.blocks(from: md)
+            XCTAssertEqual(blocks.prefix(2).map(\.kind), [.heading(2), .heading(2)])
+            XCTAssertFalse(blocks[1].afterBlank)
+            let topics = EpisodeNotes.parse(markdown: md).topics
+            XCTAssertEqual(topics.map(\.heading), headings + ["Ferry timetable"])
+            XCTAssertEqual(topics.map { $0.links.map(\.url) }, [[], ["https://a.example/second"], ["https://b.example/ferry"]])
+        }
     }
 
     // MARK: Rich text (docx / html / rtf through NSAttributedString)

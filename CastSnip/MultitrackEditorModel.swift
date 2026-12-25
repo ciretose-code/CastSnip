@@ -2051,14 +2051,21 @@ final class MultitrackEditorModel {
 
     /// Match the notes' topics to the chapters (accepted and pending), in order, by what
     /// is said in each chapter. Fills each chapter's suggested topic and confidence; a
-    /// topic the user chose stays. Links follow the topic unless typed. Not an undo step.
+    /// topic the user chose stays. Links follow the topic unless typed; when several chapters
+    /// match one topic, only the best match gets its link. Not an undo step.
     func matchTopicsNow(force: Bool = false) {
         guard !isBusy, let notes, var p = plan, let edited = editedTranscript() else { return }
         let ranges = liveChapterRanges
-        let key = editKey + "|" + notes.sha256 + "|" + ranges.map { "\($0.mark.id)@\(Int($0.start * 10))" }.joined(separator: ",")
+        let key = editKey + "|" + notes.sha256 + "|" + ranges.map {
+            "\($0.mark.id)@\(Int($0.start * 10))@\($0.mark.topicSource == "user")"
+        }.joined(separator: ",")
         guard force || key != lastMatchKey else { return }
         lastMatchKey = key
         let matches = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: edited, starts: ranges.map(\.start))
+        var best: [UUID: (chapter: UUID, score: Double)] = [:]   // each topic's best match
+        for (r, m) in zip(ranges, matches) where r.mark.topicSource != "user" {
+            if let t = m.topicID, m.score > (best[t]?.score ?? 0) { best[t] = (r.mark.id, m.score) }
+        }
         for (r, m) in zip(ranges, matches) {
             guard let i = p.chapters.firstIndex(where: { $0.id == r.mark.id }) else { continue }
             var c = p.chapters[i]
@@ -2068,7 +2075,10 @@ final class MultitrackEditorModel {
                 c.topicID = c.matchedTopicID
                 c.topicSource = c.topicID == nil ? nil : "match"
             }
-            if c.urlEdited != true { c.url = notes.topic(c.topicID)?.links.first?.url }
+            if c.urlEdited != true {
+                let takesLink = c.topicSource == "user" || c.topicID.flatMap { best[$0]?.chapter } == c.id
+                c.url = takesLink ? notes.topic(c.topicID)?.links.first?.url : nil
+            }
             p.chapters[i] = c
         }
         if p.chapters != plan?.chapters {

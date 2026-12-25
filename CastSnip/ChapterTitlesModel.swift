@@ -359,7 +359,7 @@ final class ChapterTitlesModel {
         guard key != matchKey else { return }
         matchKey = key
         let m = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: transcript, starts: ranges.map(\.start))
-        matched = Dictionary(uniqueKeysWithValues: zip(ranges.map(\.id), m))
+        matched = Dictionary(uniqueKeysWithValues: zip(ranges.map(\.id), m.map { (topicID: $0.topicID, confidence: $0.confidence) }))
     }
 
     /// The chapter's topic and where it came from: "user" (the popup), "editor" (the

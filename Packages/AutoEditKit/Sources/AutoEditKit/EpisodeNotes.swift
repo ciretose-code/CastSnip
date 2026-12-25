@@ -19,7 +19,7 @@ public struct EpisodeNotes: Codable, Sendable, Equatable {
         public var heading: String
         /// The section's text without the heading (links' text included), shortened.
         public var body: String
-        /// In document order, except that a link labelled as the chapter link comes first.
+        /// In document order, except that a link designated as the chapter link comes first.
         public var links: [Link]
         /// The part of the show it's in, from a marker line ("Intro", "Jon", "Eric Fun"), if any.
         public var segment: String?
@@ -121,8 +121,9 @@ public struct NotesBlock: Sendable, Equatable {
 ///    above links) with the most sections that have links. A level whose headings mostly
 ///    repeat ("Fact Spine", "Producer Notes" under every story) is a template, not topics.
 /// 3. In a segment with topic headings, each heading is a topic; links between the marker
-///    and the first heading are that topic's first links (the host put them there). A
-///    segment without topic headings is one topic (its first bold or short line names it).
+///    and the first heading are that topic's first links (the host put them there), after a
+///    designated chapter link. A segment without topic headings is one topic (its first bold
+///    or short line names it).
 public enum NotesOutline {
     /// Candidate "levels" a topic can start at: heading levels 1–6, then 7 = bold line,
     /// 8 = numbered item, 9 = a short line directly above a linked paragraph.
@@ -202,10 +203,10 @@ public enum NotesOutline {
 
     public static func topics(from input: [NotesBlock]) -> [EpisodeNotes.Topic] {
         // pasted HTML source ("<li>…</li>") and empty lines are not notes
-        let blocks = input.filter {
+        let blocks = joiningWrappedHeadings(input.filter {
             (!$0.text.trimmingCharacters(in: .whitespaces).isEmpty || !$0.links.isEmpty)
                 && $0.text.range(of: #"^</?[a-zA-Z][^>]*>"#, options: .regularExpression) == nil
-        }
+        })
         guard !blocks.isEmpty else { return [] }
         let markerIdx = blocks.indices.filter { isMarker(blocks[$0]) }
         let markers: Set<Int> = markerIdx.count >= 2 ? Set(markerIdx) : []
@@ -250,6 +251,45 @@ public enum NotesOutline {
         return out
     }
 
+    /// A heading typed over two lines is two heading blocks in a row: they become one.
+    static func joiningWrappedHeadings(_ blocks: [NotesBlock]) -> [NotesBlock] {
+        var out: [NotesBlock] = []
+        for b in blocks {
+            if let a = out.last, continuesHeading(b, after: a) {
+                out[out.count - 1].text = a.text + " " + b.text
+                out[out.count - 1].links = b.links
+            } else {
+                out.append(b)
+            }
+        }
+        return out
+    }
+
+    /// Words a heading's first line can stop at but a whole heading doesn't end with.
+    static let joiningWords: Set<String> = ["a", "an", "the", "and", "or", "&"]
+
+    /// Whether `b` is the second line of heading `a`: the same kind of heading, going on in
+    /// lower case or after a comma or joining word. Other neighbouring headings are two topics.
+    static func continuesHeading(_ b: NotesBlock, after a: NotesBlock) -> Bool {
+        guard a.kind == b.kind, a.links.isEmpty, !b.afterBlank, !isMarker(a), !isMarker(b), let end = a.text.last,
+              !".:?!".contains(end), a.text.count + b.text.count < 160 else { return false }
+        // a line with a number of its own ("#2 Title", "[2] Title", "Topic 2: Title") is a new heading; "5G" is a word
+        guard b.text.range(of: #"^(?:(?:No\.?|Topic|Story|Segment|Item)\s*)?[#(\[]?\s*\d+(?![\p{L}\d])"#,
+                           options: [.regularExpression, .caseInsensitive]) == nil else { return false }
+        switch a.kind {
+        case .heading: break
+        case .paragraph: guard a.bold, b.bold, b.links.isEmpty else { return false }
+        case .listItem: return false
+        }
+        func startsLower(_ s: String) -> Bool {
+            let word = s.prefix { $0 != " " }
+            return word.first?.isLowercase == true && word == word.lowercased()
+        }
+        if startsLower(b.text), !startsLower(cleanHeading(a.text)) { return true }
+        let last = String(a.text.split(separator: " ").last ?? "")
+        return end == "," || (last != "A" && joiningWords.contains(last.lowercased()))     // "Plan A" is a name
+    }
+
     static func topic(_ s: Section, level: Int) -> EpisodeNotes.Topic? {
         var heading = cleanHeading(withoutURLs(s.head.text))
         if heading.isEmpty { heading = s.head.links.first?.text ?? "" }
@@ -265,22 +305,29 @@ public enum NotesOutline {
         return t
     }
 
-    /// Links deduplicated: `first` (put above the topic by the host) first, then the one
-    /// labelled "chapter link" (or similar), then the rest in document order.
+    static func isChapterLink(_ link: EpisodeNotes.Link) -> Bool {
+        (link.label ?? "").lowercased().contains("chapter")
+            || link.text.range(of: #"^chapter(?:[\s-]+(?:link|url))?[:\s]*$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Links deduplicated: the one designated as the chapter link first, then `first`
+    /// (put above the topic by the host), then the rest in document order.
     static func ordered(_ links: [EpisodeNotes.Link], blocks: [NotesBlock], first: [EpisodeNotes.Link] = []) -> [EpisodeNotes.Link] {
         var out: [EpisodeNotes.Link] = []
         for l in links {
             if let i = out.firstIndex(where: { $0.url == l.url }) {
                 if out[i].label == nil || (l.label ?? "").lowercased().contains("chapter") { out[i].label = l.label ?? out[i].label }
+                if !isChapterLink(out[i]), isChapterLink(l) { out[i].text = l.text }
             } else {
                 out.append(l)
             }
         }
-        if let i = out.firstIndex(where: { ($0.label ?? "").lowercased().contains("chapter") }), i > 0 {
+        let pre = Set(first.map(\.url))
+        out = out.filter { pre.contains($0.url) } + out.filter { !pre.contains($0.url) }
+        if let i = out.firstIndex(where: { isChapterLink($0) }), i > 0 {
             out.insert(out.remove(at: i), at: 0)
         }
-        let pre = Set(first.map(\.url))
-        return out.filter { pre.contains($0.url) } + out.filter { !pre.contains($0.url) }
+        return out
     }
 
     /// "1. Topic", "#2 – Topic", "Topic 3: Title" -> the title; markup and trailing colons dropped.

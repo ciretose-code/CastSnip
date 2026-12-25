@@ -110,6 +110,18 @@ final class ChapterTitleOptionsTests: XCTestCase {
         XCTAssertGreaterThan(m[0].confidence, 0.3)
     }
 
+    func testScoreTellsWhichChapterFitsASharedTopicBetter() {
+        let t = ChapterTranscript(audioSHA256: "x", duration: 20, recognizer: "test", locale: "en-US", phrases: [
+            phrase("the lighthouse keepers put solar panels on the lamps", from: 1.5),
+            phrase("the lighthouse keepers put solar panels on the coastal lamps", from: 6.5),
+            phrase("now the bakery ovens have cloud accounts ovens bakery cloud accounts ovens online bakery", from: 11),
+        ])
+        let m = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: t, starts: [1, 6, 10.5])
+        XCTAssertEqual(m.map(\.topicID), [notes.topics[0].id, notes.topics[0].id, notes.topics[1].id])
+        XCTAssertEqual(m[0].confidence, m[1].confidence, accuracy: 1e-9, "the confidence can't tell them apart")
+        XCTAssertGreaterThan(m[1].score, m[0].score)
+    }
+
     func testTitleTranscriptBecomesPhrases() {
         let tt = TitleTranscript(engine: "speech", duration: 5, words: [
             .init(text: "Hello", start: 0, end: 0.4, segment: 0), .init(text: "there", start: 0.5, end: 0.9, segment: 0),
