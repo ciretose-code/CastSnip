@@ -697,6 +697,34 @@ struct EditorCloseTests {
         #expect(saved.exported)
     }
 
+    @Test(.timeLimit(.minutes(1))) func anExportedReviewKeepsItsLabelsWhenReopened() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (original, url) = try await loadedModel(dir, detaches: true)
+        original.savesReviews = false
+        let plan = try #require(original.plan)
+        try FileManager.default.createDirectory(at: original.reviewsFolder, withIntermediateDirectories: true)
+        try ReviewLog(plan: plan, app: "CastSnip", exported: true).write(to: url)
+        let saved = try ReviewLog.read(url)
+        try #require(saved.exported && saved.counts["implicit_positive"] == 1)
+        try #require(ReviewLog(plan: plan, app: "CastSnip", exported: false).counts["unreviewed"] == 1)
+
+        let reopened = MultitrackEditorModel()
+        reopened.reviewsFolder = original.reviewsFolder
+        reopened.detachesOnClose = true
+        reopened.transcribesInBackground = false
+        reopened.playsAudio = false
+        defer { reopened.savesReviews = false }
+        reopened.importTracks(original.trackURLs, restore: true)
+        try await waitReady(reopened)
+        try #require(reopened.reviewLogURL == url)
+        #expect(reopened.exported)
+        reopened.saveReviewNow()
+        let rewritten = try ReviewLog.read(url)
+        #expect(rewritten.exported)
+        #expect(rewritten.counts["implicit_positive"] == 1)
+    }
+
     @Test(.timeLimit(.minutes(1))) func aPassThatFinishesAfterADetachingCloseWritesNothing() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -997,12 +1025,9 @@ struct ContinueEditTests {
         try #require(saved.map { $0.title } == ["four-a + four-b", "three-a + three-b", "two-a + two-b", "one-a + one-b"])
         #if os(iOS)
         let firstThree = Array(saved.prefix(3)).map { $0.id }
-        #expect(ImportedListView.continueRows(saved, selecting: false, fileCount: 2).map { $0.id } == firstThree)
-        #expect(ImportedListView.continueRows(saved, selecting: false, fileCount: 0).map { $0.id } == firstThree)
-        #expect(ImportedListView.continueRows(saved, selecting: true, fileCount: 2).isEmpty)
-        // Every file was deleted in Select mode, so Done is gone too.
-        #expect(ImportedListView.continueRows(saved, selecting: true, fileCount: 0).map { $0.id } == firstThree)
-        #expect(ImportedListView.continueRows([], selecting: false, fileCount: 2).isEmpty)
+        #expect(ImportedListView.continueRows(saved, selecting: false).map { $0.id } == firstThree)
+        #expect(ImportedListView.continueRows(saved, selecting: true).isEmpty)
+        #expect(ImportedListView.continueRows([], selecting: false).isEmpty)
         #endif
     }
 
@@ -1039,19 +1064,55 @@ struct ContinueEditTests {
         #expect(model.playhead == 3)
     }
 
+    @Test(.timeLimit(.minutes(1))) func aBookmarkToReplacedAudioFallsBackToTheImportedRecording() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var (saved, _) = try await savedEdit(dir)
+        let local = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let bookmarked = local.map { dir.appendingPathComponent($0.lastPathComponent) }
+        for (copy, original) in zip(bookmarked, local) {
+            try FileManager.default.copyItem(at: original, to: copy)
+        }
+        saved.log.trackBookmarks = try bookmarked.map {
+            try $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil)
+        }
+        let replacement = dir.appendingPathComponent("replacement.wav")
+        try writeTone(440, to: replacement)
+        let differentAudio = try Data(contentsOf: replacement)
+        try differentAudio.write(to: bookmarked[0])
+        try #require(EpisodeNotes.sha256(differentAudio) != saved.log.sources[0].sha256)
+        let bookmarksOnly = try #require(MultitrackEditorModel.reopenURLs(saved))
+        try #require(bookmarksOnly.map { $0.resolvingSymlinksInPath() } == bookmarked.map { $0.resolvingSymlinksInPath() })
+
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        #expect(urls.map { $0.resolvingSymlinksInPath() } == [local[0], bookmarked[1]].map { $0.resolvingSymlinksInPath() })
+        try FileManager.default.removeItem(at: local[0])
+        #expect(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)) == nil)
+    }
+
     @Test(.timeLimit(.minutes(1))) func continueEditOpensBothTracksInOrder() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (saved, _) = try await savedEdit(dir)
         let workspace = Workspace()
         workspace.importedFolder = imported(dir)
-        #if os(macOS)
+        #if os(iOS)
+        workspace.transcribesInBackground = false
+        let suite = dir.lastPathComponent
+        workspace.defaults = try #require(UserDefaults(suiteName: suite))
+        defer { workspace.defaults.removePersistentDomain(forName: suite) }
+        workspace.reviewsFolder = saved.url.deletingLastPathComponent()
+        #else
         // A failed lookup presents a modal alert on macOS.
         try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: workspace.importedFolder) != nil)
         #endif
         workspace.continueEdit(saved)
+        #if os(iOS)
+        let pending = try #require(workspace.trackReopenTask)
+        #expect(workspace.multitrack == nil)
+        await pending.value
+        #endif
         let model = try #require(workspace.multitrack)
-        // Set before the import's completion can run on the main actor.
         model.savesReviews = false
         model.transcribesInBackground = false
         model.playsAudio = false
@@ -1083,6 +1144,8 @@ struct ContinueEditTests {
         let workspace = Workspace()
         workspace.importedFolder = imported(dir)
         workspace.continueEdit(saved)
+        let pending = try #require(workspace.trackReopenTask)
+        await pending.value
         #expect(workspace.multitrack == nil)
         let notice = try #require(DialogCenter.shared.current)
         defer { DialogCenter.shared.dismiss(notice.id) }
@@ -1111,7 +1174,8 @@ struct MultitrackRelaunchTests {
         let suite: String
         let defaults: UserDefaults
         var reviews: URL { root.appendingPathComponent("Reviews", isDirectory: true) }
-        var recorded: String? { SessionRestore.multitrack(defaults: defaults) }
+        var recorded: String? { SessionRestore.multitrack(defaults: defaults)?.name }
+        var recordedFrame: Int64? { SessionRestore.multitrack(defaults: defaults)?.outputFrame }
 
         func remove() {
             defaults.removePersistentDomain(forName: suite)
@@ -1121,6 +1185,10 @@ struct MultitrackRelaunchTests {
 
     enum UnavailableEdit: CaseIterable, Sendable {
         case missingTrack, changedTracks, changedTracksWithSavedReview, missingLog
+    }
+
+    enum SavedRoomPosition: CaseIterable, Sendable {
+        case inside, outside, differentAnchor
     }
 
     private func sandbox() throws -> Sandbox {
@@ -1135,6 +1203,8 @@ struct MultitrackRelaunchTests {
         let app = CastSnipApp()
         app.workspace.defaults = box.defaults
         app.workspace.reviewsFolder = box.reviews
+        app.workspace.importedFolder = box.root.appendingPathComponent("Imported", isDirectory: true)
+        app.workspace.transcribesInBackground = false
         return app
     }
 
@@ -1157,12 +1227,17 @@ struct MultitrackRelaunchTests {
         try #require(done())
     }
 
-    /// The model being loaded, with transcription and audio off. Call before the load can finish.
+    /// The workspace's current model, with audio playback disabled.
     private func quiet(_ app: CastSnipApp) throws -> MultitrackEditorModel {
         let model = try #require(app.workspace.multitrack)
-        model.transcribesInBackground = false
         model.playsAudio = false
         return model
+    }
+
+    private func reopenedModel(_ app: CastSnipApp) async throws -> MultitrackEditorModel {
+        let pending = try #require(app.workspace.trackReopenTask)
+        await pending.value
+        return try quiet(app)
     }
 
     private func waitRecorded(_ model: MultitrackEditorModel, _ box: Sandbox) async throws {
@@ -1319,6 +1394,33 @@ struct MultitrackRelaunchTests {
         #expect(box.recorded == secondName)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func openingAnotherEditDiscardsPendingTrackLookup(automatic: Bool) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let ended = try sandbox()
+        defer { ended.remove() }
+        let saved = try await leaveAnEditOpen(box, ended: ended)
+        let replacement = try tracks("two", pitch: 330, in: box)
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+
+        if automatic {
+            app.restoreAfterLaunch()
+        } else {
+            app.workspace.continueEdit(.init(url: saved.log, log: try ReviewLog.read(saved.log)))
+        }
+        let pending = try #require(app.workspace.trackReopenTask)
+        try #require(app.workspace.multitrack == nil)
+        let model = try await open(replacement, in: app, box)
+        await pending.value
+
+        try #require(model.reviewFileName != saved.name)
+        #expect(pending.isCancelled)
+        #expect(app.workspace.multitrack === model)
+        #expect(box.recorded == model.reviewFileName)
+    }
+
     @Test(.timeLimit(.minutes(1))) func aLaunchReopensTheEditWhereItWasLeft() async throws {
         let box = try sandbox()
         defer { box.remove() }
@@ -1329,7 +1431,7 @@ struct MultitrackRelaunchTests {
         defer { app.workspace.closeMultitrack(confirm: false) }
 
         app.restoreAfterLaunch()
-        let model = try quiet(app)
+        let model = try await reopenedModel(app)
         try await waitRecorded(model, box)
 
         let cut = try #require(model.plan?.edits.first { $0.id == saved.cut.id })
@@ -1344,6 +1446,55 @@ struct MultitrackRelaunchTests {
         #expect(model.reviewLogURL?.lastPathComponent == saved.name)
         #expect(model.savesReviews)
         #expect(!episodeWasRequested(app, saved.episode))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: SavedRoomPosition.allCases)
+    func aLaunchRestoresOnlyAnOutputFrameAtTheSavedPlayhead(_ position: SavedRoomPosition) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let ended = try sandbox()
+        defer { ended.remove() }
+        let first = launch(box)
+        defer { first.workspace.closeMultitrack(confirm: false) }
+        let model = try await open(tracks("one", in: box), in: first, box)
+        var plan = try #require(model.plan)
+        plan.gaps = [Gap(atFrame: model.frame(3), lengthFrames: model.frame(2))]
+        model.editsChanged(plan, actionName: "Insert Room")
+        let installed = try #require(model.plan)
+        let output = model.frame(4)
+        let room = try #require(installed.gapSegment(atOutput: output))
+        try #require(room.sourceStart == model.frame(3) && room.outputEnd > output)
+        try #require(installed.outputFrame(ofSource: room.sourceStart) != output)
+        model.playhead = 3
+        model.playheadOutput = (output, model.playhead)
+        model.saveReviewNow()
+        let url = try #require(model.reviewLogURL)
+        var log = try ReviewLog.read(url)
+        try #require(log.view?.playhead == 3 && log.gaps == installed.gaps)
+        #expect(box.recordedFrame == output)
+        if position == .differentAnchor {
+            log.view?.playhead = 2
+            try log.write(to: url)
+        } else if position == .outside {
+            try #require(installed.gapSegment(atOutput: room.outputEnd) == nil)
+            SessionRestore.saveMultitrack(url.lastPathComponent, outputFrame: room.outputEnd, defaults: box.defaults)
+        }
+        end(first, defaults: ended.defaults)
+
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        app.restoreAfterLaunch()
+        #expect(box.recordedFrame == nil)
+        let reopened = try await reopenedModel(app)
+        try await waitRecorded(reopened, box)
+
+        #expect(reopened.playhead == (position == .differentAnchor ? 2 : 3))
+        #expect(reopened.playheadOutput?.frame == (position == .inside ? output : nil))
+        #expect(box.recordedFrame == (position == .inside ? output : nil))
+        if position == .inside && reopened.collapsed { #expect(reopened.displayPlayhead == 4) }
+        app.workspace.closeMultitrack(confirm: false)
+        try #require(app.workspace.multitrack == nil)
+        #expect(box.recorded == nil && box.recordedFrame == nil)
     }
 
     @Test(.timeLimit(.minutes(1))) func anIncomingFileWinsOverTheRecordedEdit() async throws {
@@ -1410,22 +1561,10 @@ struct MultitrackRelaunchTests {
         let app = launch(box)
         defer { app.workspace.closeMultitrack(confirm: false) }
         app.restoreAfterLaunch()
-        let loading: MultitrackEditorModel?
-        switch unavailable {
-        case .missingTrack, .missingLog:
-            #expect(app.workspace.multitrack == nil)
-            loading = nil
-        case .changedTracks, .changedTracksWithSavedReview:
-            let model = try quiet(app)
-            try #require(model.isBusy)
-            loading = model
-        }
-        try await wait { app.workspace.multitrack == nil }
+        let pending = try #require(app.workspace.trackReopenTask)
+        await pending.value
 
-        if let loading {
-            try #require(loading.status == .ready && loading.isClosed)
-            try #require(loading.reviewLogURL == otherReview?.url)
-        }
+        #expect(app.workspace.multitrack == nil)
         #expect(box.recorded == nil)
         #expect(!episodeWasRequested(app, saved.episode))
         #expect(DialogCenter.shared.current?.title != "Choose the tracks again")
@@ -1435,6 +1574,40 @@ struct MultitrackRelaunchTests {
         }
         if let otherReview {
             #expect(try Data(contentsOf: otherReview.url) == otherReview.bytes)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func anAutomaticOpenStartsTranscriptionOnlyAfterReviewVerification(matches: Bool) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        let urls = try tracks("one", pitch: .random(in: 500...700), in: box)
+        let original = try await open(urls, in: app, box)
+        _ = try editAndBackground(original)
+        let reviewURL = try #require(original.reviewLogURL)
+        let log = try ReviewLog.read(reviewURL)
+        try #require(!log.records.isEmpty)
+        app.workspace.closeMultitrack(confirm: false)
+
+        let cached = Transcript(engine: "test", locale: "en-US", tracks: [[], []])
+        let cacheURL = MultitrackEditorModel.transcriptURL(for: log.sources)
+        defer { try? FileManager.default.removeItem(at: cacheURL) }
+        MultitrackEditorModel.saveTranscript(cached, for: log.sources)
+        try #require(MultitrackEditorModel.savedTranscript(for: log.sources) == cached)
+        let expected = matches ? reviewURL.lastPathComponent : "review-other.json"
+        app.workspace.transcribesInBackground = true
+        app.workspace.openHostTracks(urls, restore: true, reopening: expected)
+        let model = try quiet(app)
+        try #require(model.isBusy && model.transcript == nil)
+        try await wait { matches ? box.recorded == expected : model.isClosed }
+        try #require(model.reviewLogURL == reviewURL)
+        #expect(model.transcript == (matches ? cached : nil))
+        if matches {
+            #expect(app.workspace.multitrack === model)
+        } else {
+            #expect(app.workspace.multitrack == nil && box.recorded == nil)
         }
     }
 
@@ -1470,11 +1643,13 @@ struct MultitrackRelaunchTests {
         defer { second.workspace.closeMultitrack(confirm: false) }
 
         second.restoreAfterLaunch()
-        let loading = try quiet(second)
-        try #require(loading.isBusy && loading.plan == nil)
+        let pending = try #require(second.workspace.trackReopenTask)
+        try #require(second.workspace.multitrack == nil)
         #expect(box.recorded == nil)
         end(second, defaults: ended.defaults)
-        try #require(loading.isClosed)
+        await pending.value
+        #expect(pending.isCancelled)
+        #expect(second.workspace.multitrack == nil)
 
         let third = launch(box)
         defer { third.workspace.closeMultitrack(confirm: false) }
@@ -1483,7 +1658,7 @@ struct MultitrackRelaunchTests {
         #expect(!episodeWasRequested(third, saved.episode))
 
         third.workspace.continueEdit(.init(url: saved.log, log: try ReviewLog.read(saved.log)))
-        let manual = try quiet(third)
+        let manual = try await reopenedModel(third)
         try await waitRecorded(manual, box)
         end(third, defaults: ended.defaults)
         try #require(box.recorded == saved.name)
@@ -1491,7 +1666,7 @@ struct MultitrackRelaunchTests {
         let fourth = launch(box)
         defer { fourth.workspace.closeMultitrack(confirm: false) }
         fourth.restoreAfterLaunch()
-        let restored = try quiet(fourth)
+        let restored = try await reopenedModel(fourth)
         try await waitRecorded(restored, box)
         #expect(restored.reviewLogURL?.lastPathComponent == saved.name)
     }

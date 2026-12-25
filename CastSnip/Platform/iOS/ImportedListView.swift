@@ -28,14 +28,12 @@ struct ImportedListView: View {
     private var selected: [ImportedFile] { store.files.filter { selection.contains($0.url) } }
     private var nothingImported: Bool { store.files.isEmpty && store.importing.isEmpty }
     private var continuing: [MultitrackEditorModel.SavedEdit] {
-        Self.continueRows(savedEdits, selecting: selecting, fileCount: store.files.count)
+        Self.continueRows(savedEdits, selecting: selecting)
     }
 
     /// The saved edits offered above the files are the first three, hidden while choosing tracks.
-    /// Without files there is nothing to choose, so Select mode doesn't apply.
-    static func continueRows(_ saved: [MultitrackEditorModel.SavedEdit], selecting: Bool,
-                             fileCount: Int) -> [MultitrackEditorModel.SavedEdit] {
-        selecting && fileCount > 0 ? [] : Array(saved.prefix(3))
+    static func continueRows(_ saved: [MultitrackEditorModel.SavedEdit], selecting: Bool) -> [MultitrackEditorModel.SavedEdit] {
+        selecting ? [] : Array(saved.prefix(3))
     }
 
     var body: some View {
@@ -47,6 +45,7 @@ struct ImportedListView: View {
                     Button(selecting ? "Done" : "Select") {
                         selecting.toggle()
                         selection = []
+                        if selecting { workspace.cancelTrackReopen() }
                     }
                     .accessibilityIdentifier("importedSelect")
                 }
@@ -99,6 +98,12 @@ struct ImportedListView: View {
         .onAppear {
             store.reload()
             savedEdits = MultitrackEditorModel.savedEdits()
+        }
+        .onChange(of: store.files.isEmpty) { _, empty in
+            if empty {
+                selecting = false
+                selection = []
+            }
         }
         .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
             PadDrop.receiveAudioBatch(providers) { await store.importBatch($0) }

@@ -343,6 +343,8 @@ final class MultitrackEditorModel {
     private(set) var timelineSeekJumpsList = false
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
+    /// The time-bar landing awaiting gesture recognition in the current playback session.
+    @ObservationIgnored private var pendingTimelineSeekID: UUID?
     @ObservationIgnored private var playbackKeepsView = false
     @ObservationIgnored private var userHoldsView = false
     /// A lane pan or scroll is still in progress, even if it hasn't moved since the last tick.
@@ -380,10 +382,26 @@ final class MultitrackEditorModel {
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? {
-        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet {
+            guard selectedMoveID != nil else { return }
+            selectedGapID = nil
+            selectedSilence = nil
+            selectedAudible = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
     }
     var selectedGapID: UUID? {
-        didSet { if selectedGapID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet {
+            guard selectedGapID != nil else { return }
+            selectedMoveID = nil
+            selectedSilence = nil
+            selectedAudible = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
     }
     /// A tightened pause (source range) selected on the lanes while Tightened is on.
     var selectedTightenCut: Cut? {
@@ -871,7 +889,7 @@ final class MultitrackEditorModel {
     // MARK: Import
 
     /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
-    func importTracks(_ urls: [URL], restore: Bool? = nil) {
+    func importTracks(_ urls: [URL], restore: Bool? = nil, holdsBackgroundTranscript: Bool = false) {
         guard !isBusy, urls.count == 2 else { return }
         cancelNotesAttachment()
         stop()
@@ -911,14 +929,16 @@ final class MultitrackEditorModel {
                 let player = try EditPlayer(session: session)
                 let saved = Self.savedEdit(for: plan.sources, in: reviewsFolder)
                 let resume = await MainActor.run { () -> Bool in
-                    guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
+                    guard let saved else { return false }
+                    if let restore { return restore }
+                    guard saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
                             || !(saved.log.moves ?? []).isEmpty || !(saved.log.gaps ?? []).isEmpty
                             || saved.log.silenceApplied == true || saved.log.tightenApplied == true
                             || !(saved.log.tightenOverrides ?? []).isEmpty
                             || saved.log.notes != nil
                             || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 })
                             || (saved.log.trackShiftFrames ?? []).contains(where: { $0 != 0 }) else { return false }
-                    return restore ?? Self.askToContinue(saved.log)
+                    return Self.askToContinue(saved.log)
                 }
                 let reviewToBackUp = !resume && restore == nil ? saved?.url : nil
                 if let saved, resume {
@@ -926,7 +946,8 @@ final class MultitrackEditorModel {
                 } else if !detachesOnClose, let reviewToBackUp {
                     Self.setAside(reviewToBackUp)
                 }
-                let tightened = resume && (saved?.log.tightenApplied ?? true)
+                // Legacy reviews without either Tighten field used an implicit Tighten pass.
+                let tightened = resume && (saved?.log.tightenApplied ?? (saved?.log.tightenCuts?.isEmpty != true))
                 let loadedPlan = plan
                 await MainActor.run {
                     if self.isClosed { return }   // closed while the tracks loaded
@@ -936,6 +957,7 @@ final class MultitrackEditorModel {
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
+                    if resume && detachesOnClose, let saved { self.exported = saved.log.exported }
                     self.setPlan(loadedPlan, undoable: false)
                     if tightened { self.markTightened() }
                     if resume {
@@ -960,7 +982,7 @@ final class MultitrackEditorModel {
                     }
                     self.status = .ready
                     self.undoManager?.removeAllActions()
-                    self.startBackgroundTranscript()
+                    if !holdsBackgroundTranscript { self.startBackgroundTranscript() }
                 }
             } catch {
                 await MainActor.run { self.status = .failed("\(error)") }
@@ -986,17 +1008,27 @@ final class MultitrackEditorModel {
     }
 
     private func updatePlaybackPlan(_ new: EditPlan) {
+        let old = plan
+        var stoppedPreview = false
         if previewingPlan || acrossCutTask != nil {
-            let preservesPreview = plan.map {
-                $0.hasSamePlayback(as: new) && previewEditIsUnchanged(from: $0, to: new)
+            let preservesPreview = old.map {
+                $0.gaps == new.gaps && $0.hasSamePlayback(as: new) && previewEditIsUnchanged(from: $0, to: new)
             } ?? false
             if !preservesPreview {
                 stop()
-                playheadOutput = nil
+                stoppedPreview = true
             }
         }
-        if playheadOutput != nil, plan?.segments != new.segments {
-            playheadOutput = nil
+        if let position = playheadOutput {
+            let gapChanged = old?.gaps != new.gaps && old?.gapSegment(atOutput: position.frame) != nil
+            if stoppedPreview || old?.segments != new.segments || gapChanged {
+                if position.source == playhead, let old,
+                   let output = new.outputFrame(inUnmovedGapAt: position.frame, in: old) {
+                    playheadOutput = (output, position.source)
+                } else {
+                    playheadOutput = nil
+                }
+            }
         }
         plan = new
         if !previewingPlan { player?.update(new) }
@@ -2937,7 +2969,7 @@ final class MultitrackEditorModel {
     }
 
     /// Audition bounds in source seconds.
-    private func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
+    func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
         let context = auditionContext
         let start = min(duration, max(0, seconds(edit.startFrame) - context))
         let end = min(duration, max(start, seconds(edit.endFrame) + context))
@@ -3057,6 +3089,7 @@ final class MultitrackEditorModel {
             try player.play(from: frame(start), until: end.map { frame($0) }, original: original)
         } catch {
             playbackError = "Playback failed: \(error.localizedDescription)"
+            stop()
             return
         }
         playbackDidStart(audition: audition, keepsView: keepsView)
@@ -3069,6 +3102,7 @@ final class MultitrackEditorModel {
         #endif
         playbackError = nil
         playbackAudition = audition
+        pendingTimelineSeekID = nil
         playbackKeepsView = keepsView
         userHoldsView = false
         listAuditionViewSpan = nil
@@ -3199,8 +3233,8 @@ final class MultitrackEditorModel {
         syncPlaybackPosition(player)
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
-        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound - 1.0 / rate
-            || displayedPlayhead > span.upperBound || !viewContains(span) {
+        if pendingTimelineSeekID == nil, let span = listAuditionViewSpan,
+           displayedPlayhead < span.lowerBound - 1.0 / rate || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }
         if !isViewportGestureActive {
@@ -3213,12 +3247,12 @@ final class MultitrackEditorModel {
         }
         // Check which edit to keep in view about four times per second.
         // The flash updates every tick, so it starts as the playhead enters the row.
-        if playheadEditCountdown > 0 {
-            playheadEditCountdown -= 1
-            refreshPassingEdit()
-        } else {
+        if playheadEditCountdown == 0, pendingTimelineSeekID == nil {
             playheadEditCountdown = 7
             updatePlayheadEdit()
+        } else {
+            if playheadEditCountdown > 0 { playheadEditCountdown -= 1 }
+            refreshPassingEdit()
         }
     }
 
@@ -3232,8 +3266,10 @@ final class MultitrackEditorModel {
         playhead = min(max(0, t), duration)
     }
 
-    func seek(to t: Double) {
+    /// A finger can move the playing position before it commits to a timeline tap.
+    func seek(to t: Double, deferringEffectsFor landingID: UUID? = nil) {
         isScrubbing = false
+        pendingTimelineSeekID = nil
         placePlayhead(at: t)
         let replacesPreview = previewingPlan
         if replacesPreview {
@@ -3247,17 +3283,31 @@ final class MultitrackEditorModel {
             cancelPendingPreview()
         }
         if isPlaying {
-            // A timeline click returns viewport paging to ordinary playback.
-            playbackKeepsView = false
-            userHoldsView = false
-            listAuditionViewSpan = nil
             if !replacesPreview { player?.seek(to: frame(playhead)) }
-            let before = playheadEditID
-            updatePlayheadEdit()
-            timelineSeekJumpsList = playheadEditID != before
+            if !replacesPreview, let landingID {
+                pendingTimelineSeekID = landingID
+            } else {
+                finishTimelineSeekDuringPlayback()
+            }
             return
         }
         revealPausedPlayheadEdit()
+    }
+
+    func resolveTimelineSeek(_ landingID: UUID, tapped: Bool) {
+        guard pendingTimelineSeekID == landingID else { return }
+        pendingTimelineSeekID = nil
+        if tapped, isPlaying { finishTimelineSeekDuringPlayback() }
+    }
+
+    private func finishTimelineSeekDuringPlayback() {
+        // A timeline click returns viewport paging to ordinary playback.
+        playbackKeepsView = false
+        userHoldsView = false
+        listAuditionViewSpan = nil
+        let before = playheadEditID
+        updatePlayheadEdit()
+        timelineSeekJumpsList = playheadEditID != before
     }
 
     func revealPausedPlayheadEdit() {
@@ -3457,6 +3507,10 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    #if os(iOS)
+    @ObservationIgnored var didSaveReview: ((String, Int64?) -> Void)?
+    #endif
+
     /// Keeps a backup of an existing review log this session did not restore, including an unreadable log.
     @ObservationIgnored var keepsUnrestoredReviewLog: Bool = {
         #if os(iOS)
@@ -3522,6 +3576,14 @@ final class MultitrackEditorModel {
             }
             reviewLogURL = url
             reviewSaveError = nil
+            #if os(iOS)
+            let outputFrame = playheadOutput.flatMap { position -> Int64? in
+                guard position.source == playhead, let room = plan.gapSegment(atOutput: position.frame),
+                      seconds(room.sourceStart) == playhead else { return nil }
+                return position.frame
+            }
+            didSaveReview?(url.lastPathComponent, outputFrame)
+            #endif
         } catch {
             try? FileManager.default.removeItem(at: staged)
             reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
@@ -3538,7 +3600,7 @@ final class MultitrackEditorModel {
 
     // MARK: Saved edits
 
-    struct SavedEdit: Identifiable {
+    struct SavedEdit: Identifiable, Sendable {
         var url: URL
         var log: ReviewLog
         var id: URL { url }
@@ -3567,36 +3629,59 @@ final class MultitrackEditorModel {
     }
 
     /// Both tracks of a saved edit in track order, or nil when either can't be found.
-    /// Bookmarks give sandbox access for this run. A track without a working bookmark is
-    /// looked for in `importedFolder`, when there is one.
     nonisolated static func reopenURLs(_ saved: SavedEdit, importedFolder: URL? = nil) -> [URL]? {
+        resolveReopenTracks(saved, importedFolder: importedFolder)?.urls
+    }
+
+    struct ReopenedTracks: Sendable {
+        let urls: [URL]
+        let scopedURLs: [URL]
+
+        nonisolated func stopAccessing() {
+            for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    /// When there is an Imported folder, both a bookmark and a local copy must match the saved audio.
+    nonisolated static func resolveReopenTracks(_ saved: SavedEdit, importedFolder: URL?) -> ReopenedTracks? {
         let marks = saved.log.trackBookmarks.flatMap { $0.count == 2 ? $0 : nil }
         var urls: [URL] = []
+        var scopedURLs: [URL] = []
+        defer {
+            if urls.count != 2 {
+                for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
+            }
+        }
         for track in 0..<2 {
+            if importedFolder != nil && Task.isCancelled { return nil }
             var stale = false
             if let mark = marks?[track],
                let u = try? URL(resolvingBookmarkData: mark, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
                                 bookmarkDataIsStale: &stale) {
-                _ = u.startAccessingSecurityScopedResource()
-                urls.append(u)
-            } else if let importedFolder, let u = importedTrack(track, of: saved.log, in: importedFolder) {
-                urls.append(u)
-            } else {
-                return nil
+                let scoped = u.startAccessingSecurityScopedResource()
+                if importedFolder == nil || matchesSavedTrack(u, track, of: saved.log) {
+                    if scoped { scopedURLs.append(u) }
+                    urls.append(u)
+                    continue
+                }
+                if scoped { u.stopAccessingSecurityScopedResource() }
             }
+            guard let importedFolder, let u = importedTrack(track, of: saved.log, in: importedFolder) else { return nil }
+            urls.append(u)
         }
-        return urls
+        return ReopenedTracks(urls: urls, scopedURLs: scopedURLs)
     }
 
     /// The file in `folder` with the saved track's name and contents. A saved edit restores only
     /// onto the audio it was made from, so another recording with the same name doesn't count.
     nonisolated private static func importedTrack(_ track: Int, of log: ReviewLog, in folder: URL) -> URL? {
         guard log.sources.indices.contains(track) else { return nil }
-        let source = log.sources[track]
-        let url = folder.appendingPathComponent(URL(fileURLWithPath: source.path).lastPathComponent)
-        guard let data = try? Data(contentsOf: url, options: .alwaysMapped),
-              EpisodeNotes.sha256(data) == source.sha256 else { return nil }
-        return url
+        let url = folder.appendingPathComponent(URL(fileURLWithPath: log.sources[track].path).lastPathComponent)
+        return matchesSavedTrack(url, track, of: log) ? url : nil
+    }
+
+    nonisolated private static func matchesSavedTrack(_ url: URL, _ track: Int, of log: ReviewLog) -> Bool {
+        log.sources.indices.contains(track) && (try? AudioDigest.sha256(url)) == log.sources[track].sha256
     }
 
     private static func askToContinue(_ log: ReviewLog) -> Bool {

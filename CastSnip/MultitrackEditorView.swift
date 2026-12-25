@@ -1275,11 +1275,22 @@ struct EditListView: View {
     /// Long edits: previews of the export and removed audio, how the edit is applied,
     /// the uncertain start edge, join warnings and the short edits it covers.
     @ViewBuilder private func contentControls(_ e: ReviewEdit) -> some View {
+        let gapNote = model.gapStaysNote(e)
         HStack {
             Button("▶ Across the Cut (P)") { model.auditionAcrossCut(e.id) }
                 .help("Play 3 s before, skip the edit, then 3 s after, as the editor plays it once applied (even before you apply it). Muted time stays unless a Tighten cut already shortens it.")
             Button("▶ What's Removed (O)") { model.auditionRemoved(e.id) }
                 .help("Play the audio this edit removes")
+        }
+        if let gapNote, gapNote.offersTimeCut {
+            HStack(alignment: .top) {
+                Label(gapNote.text, systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Use Time Cut") { model.setContentCut(e.id, cut: true) }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(model.isBusy)
+            }
         }
         Picker("Apply as", selection: Binding(get: { e.scope == .both }, set: { model.setContentCut(e.id, cut: $0) })) {
             Text("Mute both").tag(false)
@@ -1288,8 +1299,10 @@ struct EditListView: View {
         .pickerStyle(.segmented)
         .help("Mute both (default): both tracks are silenced over the edit and the time stays. Tighten (in the Clean Up menu) is what closes the gap. Time cut: removes the span from both tracks exactly.")
         .disabled(model.isBusy)
-        if let note = model.gapStaysNote(e) {
-            Label(note, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        if let gapNote, !gapNote.offersTimeCut {
+            Label(gapNote.text, systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         Button("Snap Start to Previous Sentence") { model.snapStartToPreviousSentence(e.id) }
             .disabled(model.isBusy || model.previousSentenceStart(e) == nil)

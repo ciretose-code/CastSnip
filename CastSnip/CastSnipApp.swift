@@ -425,6 +425,7 @@ struct CastSnipApp: App {
 
     func requestOpenFromPanel() {
         #if os(iOS)
+        workspace.cancelTrackReopen()
         PlatformFilePicker.open(types: ImportedFilesStore.audioTypes) { urls in
             if let url = urls.first { importAndOpen(url) }
         }
@@ -467,6 +468,9 @@ struct CastSnipApp: App {
     }
 
     func request(_ action: PendingDocumentAction) {
+        #if os(iOS)
+        workspace.cancelTrackReopen()
+        #endif
         if podcastAudioFile.hasUnsavedChanges {
             pendingAction = action
             showDiscardAlert = true

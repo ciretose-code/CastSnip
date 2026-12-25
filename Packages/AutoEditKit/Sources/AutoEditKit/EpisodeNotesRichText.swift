@@ -29,7 +29,7 @@ extension EpisodeNotes {
                       let path = parts.percentEncodedPath.range(of: #"^/document/(?:u/[0-9]+/)?d/[A-Za-z0-9_-]+(?=/|$)"#,
                                                                 options: .regularExpression) else { throw invalid }
                 urlID = parts.percentEncodedPath[path].split(separator: "/").last.map(String.init)
-                let keys = (parts.queryItems ?? []).filter { $0.name == "resourcekey" && $0.value != "" }
+                let keys = (parts.queryItems ?? []).filter { $0.name == "resourcekey" && $0.value?.isEmpty == false }
                 if let key = keys.first {
                     guard keys.count == 1, let value = key.value, validToken(value) else { throw invalid }
                     urlKey = value
@@ -213,7 +213,13 @@ extension EpisodeNotes {
                 blocks = try NotesRichText.blocks(from: data, format: format, file: file)
             }
         }
-        return try makeNotes(blocks, data: data, format: format, file: file, now: now)
+        do {
+            return try makeNotes(blocks, data: data, format: format, file: file, now: now)
+        } catch LoadError.empty where !allowsHTMLFragments && format == extensionFormat && startsWithHTML(data) {
+            file.kind = .html
+            let htmlBlocks = try NotesRichText.blocks(from: data, format: .html, file: file)
+            return try makeNotes(htmlBlocks, data: data, format: .html, file: file, now: now)
+        }
     }
 
     fileprivate static func signature(of data: Data, allowsHTMLFragments: Bool = true) -> ContentKind? {
@@ -240,7 +246,9 @@ extension EpisodeNotes {
     private static func makeNotes(_ blocks: [NotesBlock], data: Data, format: Format, file: FileDetails, now: Date) throws -> EpisodeNotes {
         let topics = NotesOutline.topics(from: blocks)
         guard !topics.isEmpty else {
-            throw LoadError.empty(file.fileExtension == "gdoc" ? file.description : file.name)
+            let ext = file.fileExtension
+            let includesDetails = ext == "gdoc" || !fileExtensions.contains(ext)
+            throw LoadError.empty(includesDetails ? file.description : file.name)
         }
         return EpisodeNotes(fileName: file.name, sha256: sha256(data), sourceFormat: format, attached: now, topics: topics)
     }
