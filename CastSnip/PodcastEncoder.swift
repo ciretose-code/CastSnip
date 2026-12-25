@@ -12,6 +12,7 @@
 //    Audio cannot emit MP3 on current macOS.
 //
 
+import AutoEditKit
 import AVFoundation
 import Foundation
 import OSLog
@@ -45,6 +46,7 @@ enum PodcastEncoder {
     /// app still produces a file. The AAC file carries no ID3 tags, so with `includeTags` true
     /// the LAME error is thrown instead of writing an untagged file.
     /// After a successful MP3 encode, `tagging` is written as ID3v2.3 (show, chapters, art).
+    /// With `loudness`, a normalized temporary copy is encoded; `input` itself is only read.
     @discardableResult
     static func encode(
         from input: URL,
@@ -56,23 +58,44 @@ enum PodcastEncoder {
         bitrateKbps: Int = 192,
         channels: EncodeChannels = .stereo,
         sampleRate: EncodeSampleRate = .source,
+        loudness: EncodeLoudness? = nil,
         encoder: ((URL, URL, ((Double) -> Void)?) throws -> Void)? = nil,
         progress: ((Double) -> Void)? = nil
     ) async throws -> URL {
         let resolved = tool ?? preferredTool()
+        let aacDestination = output.deletingPathExtension().appendingPathExtension("m4a")
+        try checkDestination(resolved == .aacM4A ? aacDestination : output, against: input)
+
+        var source = input
+        var normalized: URL?
+        defer {
+            if let normalized { try? FileManager.default.removeItem(at: normalized) }
+        }
+        let encodeProgress: ((Double) -> Void)?
+        if let loudness {
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).caf")
+            normalized = temporary
+            if try Loudness.normalize(input, to: temporary, channels: channels.count,
+                                      target: Double(loudness.rawValue), progress: { progress?($0 / 2) }) {
+                source = temporary
+            }
+            encodeProgress = { progress?(0.5 + $0 / 2) }
+        } else {
+            encodeProgress = progress
+        }
         switch resolved {
         case .lameInProcess:
             do {
                 if let encoder {
-                    try encoder(input, output, progress)
+                    try encoder(source, output, encodeProgress)
                 } else {
                     try LameEncoder.encode(
-                        from: input,
+                        from: source,
                         to: output,
                         bitrateKbps: bitrateKbps,
                         channels: channels,
                         outputSampleRate: sampleRate.hertz,
-                        progress: progress
+                        progress: encodeProgress
                     )
                 }
                 if includeTags {
@@ -91,19 +114,31 @@ enum PodcastEncoder {
                     throw error
                 }
                 logger.error("LAME encode failed (\(error.localizedDescription)); falling back to AAC .m4a")
-                return try await encodeAAC(from: input, replacing: output, progress: progress)
+                try checkDestination(aacDestination, against: input)
+                return try await encodeAAC(from: source, to: aacDestination, progress: encodeProgress)
             }
         case .aacM4A:
-            return try await encodeAAC(from: input, replacing: output, progress: progress)
+            return try await encodeAAC(from: source, to: aacDestination, progress: encodeProgress)
+        }
+    }
+
+    /// Checks both the path and the identity of existing files, including links and case aliases.
+    private static func checkDestination(_ destination: URL, against input: URL) throws {
+        let source = input.standardizedFileURL.resolvingSymlinksInPath()
+        let dest = destination.standardizedFileURL.resolvingSymlinksInPath()
+        let sourceID = try? source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let destID = try? dest.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let sameFile = if let sourceID, let destID { sourceID.isEqual(destID) } else { false }
+        if source.path == dest.path || sameFile {
+            throw EncodeError.failed("The encode destination is the original recording. Choose a different file.")
         }
     }
 
     private static func encodeAAC(
         from input: URL,
-        replacing output: URL,
+        to dest: URL,
         progress: ((Double) -> Void)?
     ) async throws -> URL {
-        let dest = output.deletingPathExtension().appendingPathExtension("m4a")
         if FileManager.default.fileExists(atPath: dest.path) {
             try FileManager.default.removeItem(at: dest)
         }

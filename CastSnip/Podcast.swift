@@ -7,6 +7,7 @@
 
 import SwiftUI
 import AVFoundation
+import AutoEditKit
 #if os(macOS)
 import AppKit
 #else
@@ -24,6 +25,8 @@ class Podcast {
     var chapters:[Chapter] = []
     var asset:AVURLAsset?
     var file:AVAudioFile?
+    /// Measured by the Episode inspector after the file loads.
+    var loudness:Loudness?
     var title:String = ""
     var episode:String = ""
     var summary:String = ""

@@ -287,6 +287,7 @@ extension CastSnipApp {
         let source = source ?? loaded
         let isShow = ShowDefaultsStore.shared.isShowFile(source.lastPathComponent)
         if !isShow { encodeBitrate.apply(format) }
+        encodeBitrate.normalizesLoudness = format.loudness != nil
         if saveID == nil { tagging.includeTags = includeTags }
         let includeTags = includeTags || saveID != nil
         confirmSilence { go in
@@ -335,7 +336,7 @@ extension CastSnipApp {
                 let written = try await ExportsFolder.writeAtomically(to: dest, avoidingDrafts: isSaveAs ? drafts : nil) { temp in
                     try await PodcastEncoder.encode(from: source, to: temp, includeTags: snapshot != nil, preparedTag: snapshot?.tag,
                                                     bitrateKbps: format.bitrate.rawValue, channels: format.channels,
-                                                    sampleRate: format.sampleRate,
+                                                    sampleRate: format.sampleRate, loudness: format.loudness,
                                                     progress: { value in
                                                         Task { @MainActor in
                                                             self.pad.progress = value
@@ -580,6 +581,13 @@ struct EncodeOptionsSheet: View {
                     }
                 } footer: {
                     Text(options.isShowFile ? "This show's format (Settings › Show)." : "Constant bitrate MP3 via in-process LAME.")
+                }
+                Section {
+                    let target = EncodeBitrateStore.shared.loudnessTarget
+                    Toggle(target.checkboxTitle, isOn: Binding(get: { options.format.loudness != nil },
+                                                               set: { options.format.loudness = $0 ? target : nil }))
+                } footer: {
+                    Text(EncodeLoudness.checkboxHelp + ".")
                 }
                 Section {
                     Toggle(ID3TaggingStore.checkboxTitle, isOn: $options.includeTags)

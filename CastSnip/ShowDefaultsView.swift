@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 
 struct ShowDefaultsView: View {
     @Bindable var store: ShowDefaultsStore
+    @Bindable private var encode = EncodeBitrateStore.shared
     @State private var isDropTarget = false
     @State private var feedURLDraft = FeedURLDraft()
     @FocusState private var feedURLFocused: Bool
@@ -68,6 +69,15 @@ struct ShowDefaultsView: View {
                 Text("MP3 format")
             } footer: {
                 Text("Encode to MP3 starts with this format for this show's episodes. The published episodes are 96 kbps, mono, 44.1 kHz (about 22 MB for 30 minutes).")
+            }
+            Section {
+                Picker("Target", selection: $encode.loudnessTarget) {
+                    ForEach(EncodeLoudness.allCases) { Text($0.menuTitle).tag($0) }
+                }
+            } header: {
+                Text("Loudness")
+            } footer: {
+                Text("Used for any episode when Normalize loudness is on in Encode to MP3. Peaks are held at -1 dBTP.")
             }
             Section {
                 TextField("File prefix", text: $store.filePrefix)

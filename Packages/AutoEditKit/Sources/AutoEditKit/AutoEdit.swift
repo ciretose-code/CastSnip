@@ -1190,12 +1190,23 @@ public final class AutoEditSession: @unchecked Sendable {
         let renderers = (0..<2).map { TrackRenderer(audio[$0].samples, track: $0, plan: plan) }
         let total = plan.outputFrames
         let chunk = Int64(max(1, Int(plan.sampleRate.rounded())))   // ~1 s
-        var a = [Float](repeating: 0, count: Int(min(chunk, total)))
-        var b = a
-        /// Renders both tracks for `range` into `a` and `b` (first `range.count` frames).
-        func renderBoth(_ range: Range<Int64>) {
+        var limiterA = PeakLimiter(sampleRate: plan.sampleRate)
+        var limiterB = PeakLimiter(sampleRate: plan.sampleRate)
+        let ahead = Int64(limiterA.lookahead)
+        var a = [Float](repeating: 0, count: Int(min(chunk + ahead, total)))
+        var b = a, scratch = a
+        /// Renders both tracks for `r` and the limiter's look-ahead into `a` and `b`; returns the frames rendered.
+        func renderBoth(_ r: Range<Int64>) -> Int {
+            let range = r.lowerBound..<min(total, r.upperBound + ahead)
             a.withUnsafeMutableBufferPointer { renderers[0].render(range, into: UnsafeMutableBufferPointer(rebasing: $0[0..<Int(range.count)])) }
             b.withUnsafeMutableBufferPointer { renderers[1].render(range, into: UnsafeMutableBufferPointer(rebasing: $0[0..<Int(range.count)])) }
+            return Int(range.count)
+        }
+        /// Limits the first `count` of the `frames` rendered into `x` using that file's limiter.
+        func limit(_ x: inout [Float], frames: Int, count: Int, limiter: inout PeakLimiter) {
+            x.withUnsafeMutableBufferPointer { x in scratch.withUnsafeMutableBufferPointer { scratch in
+                limiter.limit(UnsafeMutableBufferPointer(rebasing: x[0..<frames]), count: count, scratch: scratch)
+            } }
         }
         /// Calls `body` for each ~1 s output range, checking for cancellation first.
         func eachChunk(progress share: (Double) -> Void, _ body: (Range<Int64>) throws -> Void) throws {
@@ -1218,36 +1229,27 @@ public final class AutoEditSession: @unchecked Sendable {
             }
             try Self.writeStreamed(files, rate: plan.sampleRate, cues: cues, commit: { try cancel(); try Task.checkCancellation() }) { write in
                 try eachChunk(progress: { progress(0.1 + 0.9 * $0) }) { r in
-                    renderBoth(r)
+                    let n = renderBoth(r)
+                    limit(&a, frames: n, count: Int(r.count), limiter: &limiterA)
+                    limit(&b, frames: n, count: Int(r.count), limiter: &limiterB)
                     try write(0, a, Int(r.count))
                     try write(1, b, Int(r.count))
                 }
             }
         case .mix(let url):
-            // The same arithmetic as summing whole arrays: `a + b` per sample, then either
-            // `* 0.5` (unleveled: the native renderer's 0.5 + 0.5 mix) or, leveled, `* k` only
-            // when the sum would clip. The clip guard needs the peak of the whole mix, so a
-            // leveled mix renders twice: once for the peak, once to write.
-            var k: Float? = nil
-            if plan.settings.levelTracks {
-                var peak: Float = 0
-                try eachChunk(progress: { progress(0.1 + 0.3 * $0) }) { r in
-                    renderBoth(r)
-                    for i in 0..<Int(r.count) { peak = max(peak, abs(a[i] + b[i])) }
-                }
-                let ceiling = Float(pow(10, plan.settings.levelPeakCeilingDB / 20))
-                if peak > ceiling { k = ceiling / peak }
-            }
-            let level = plan.settings.levelTracks, start = level ? 0.4 : 0.1
+            // `a + b` per sample, `* 0.5` when unleveled (the native renderer's 0.5 + 0.5 mix),
+            // then the same limiter as the player.
+            let level = plan.settings.levelTracks
             files = [url]
             try Self.writeStreamed(files, rate: plan.sampleRate, cues: cues, commit: { try cancel(); try Task.checkCancellation() }) { write in
-                try eachChunk(progress: { progress(start + (1 - start) * $0) }) { r in
-                    renderBoth(r)
-                    for i in 0..<Int(r.count) {
+                try eachChunk(progress: { progress(0.1 + 0.9 * $0) }) { r in
+                    let n = renderBoth(r)
+                    for i in 0..<n {
                         var v = a[i] + b[i]
-                        if !level { v *= 0.5 } else if let k { v *= k }
+                        if !level { v *= 0.5 }
                         a[i] = v
                     }
+                    limit(&a, frames: n, count: Int(r.count), limiter: &limiterA)
                     try write(0, a, Int(r.count))
                 }
             }

@@ -1,3 +1,4 @@
+import AutoEditKit
 import Testing
 import Foundation
 import AVFoundation
@@ -119,6 +120,151 @@ struct PodcastEncoderTests {
         #expect(progressValues.contains { $0 == 0 || $0 > 0 })
         #expect(progressValues.contains { $0 >= 1 })
         #expect(progressValues.allSatisfy { $0 >= 0 && $0 <= 1 })
+    }
+
+    @Test func normalizingEncodesACopyAtTheTargetAndLeavesTheSourceAlone() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-encode-loudness-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let input = directory.appendingPathComponent("tone.wav")
+        try ProductionAudioFixtures.writeWAV(to: input, duration: 3) { index, rate in
+            Float(0.05 * sin(2 * Double.pi * 1000 * Double(index) / rate))
+        }
+        let original = try Data(contentsOf: input)
+        let before = try #require(try Loudness.measure(input, channels: 2).integrated)
+        #expect(abs(before - -26) < 0.1)
+
+        // What the encoder is given, without and with a target.
+        var given: [(url: URL, loudness: Double?)] = []
+        for loudness in [nil, EncodeLoudness.lufs16] {
+            _ = try await PodcastEncoder.encode(
+                from: input,
+                to: directory.appendingPathComponent("unused.mp3"),
+                includeTags: false,
+                loudness: loudness,
+                encoder: { source, _, _ in given.append((source, try Loudness.measure(source).integrated)) }
+            )
+        }
+        try #require(given.count == 2)
+        #expect(given[0].url == input)
+        #expect(given[1].url != input)
+        let normalized = try #require(given[1].loudness)
+        #expect(abs(normalized - -16) < 0.1)
+        #expect(!FileManager.default.fileExists(atPath: given[1].url.path))
+
+        for (channels, loudness) in [(EncodeChannels.stereo, EncodeLoudness.lufs16), (.mono, .lufs19)] {
+            let written = try await PodcastEncoder.encode(
+                from: input,
+                to: directory.appendingPathComponent("\(channels.rawValue).mp3"),
+                includeTags: false,
+                channels: channels,
+                loudness: loudness
+            )
+            let after = try #require(try Loudness.measure(written).integrated)
+            #expect(abs(after - Double(loudness.rawValue)) < 0.5)
+        }
+        #expect(try Data(contentsOf: input) == original)
+    }
+
+    @Test func loudnessTextShowsBothValuesOrADash() {
+        #expect(EncodeCopy.loudness(Loudness(integrated: -16.04, truePeak: -1.23)) == "-16.0 LUFS, peak -1.2 dBTP")
+        #expect(EncodeCopy.loudness(Loudness(integrated: nil, truePeak: -.infinity)) == "—")
+        #expect(EncodeCopy.loudness(nil) == "—")
+    }
+
+    @Test func loudnessTextKeepsThePeakOfAudioTooShortToGate() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-short-tone-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try ProductionAudioFixtures.writeSineWAV(to: url, duration: 0.3)
+
+        let measured = try Loudness.measure(url)
+        try #require(measured.integrated == nil)
+        try #require(abs(measured.truePeak) < 0.1)
+        #expect(EncodeCopy.loudness(measured) == String(format: "— LUFS, peak %.1f dBTP", measured.truePeak))
+        #expect(EncodeCopy.loudness(Loudness(integrated: nil, truePeak: -0.3)) == "— LUFS, peak -0.3 dBTP")
+    }
+
+    @Test func normalizedMP3EncodeRejectsTheOriginalRecordingAndItsLinks() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-encode-source-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let wav = directory.appendingPathComponent("tone.wav")
+        try ProductionAudioFixtures.writeWAV(to: wav, duration: 1) { index, rate in
+            Float(0.05 * sin(2 * Double.pi * 1000 * Double(index) / rate))
+        }
+        let input = directory.appendingPathComponent("tone.mp3")
+        try await PodcastEncoder.encode(from: wav, to: input, includeTags: false)
+        let original = try Data(contentsOf: input)
+        let loudness = try #require(try Loudness.measure(input).integrated)
+        try #require(loudness < -20)
+        let symlink = directory.appendingPathComponent("symlink.mp3")
+        let hardLink = directory.appendingPathComponent("hard-link.mp3")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: input)
+        try FileManager.default.linkItem(at: input, to: hardLink)
+
+        for destination in [input, symlink, hardLink] {
+            try #require(try Data(contentsOf: destination) == original)
+            var encoderCalled = false
+            let error = await #expect(throws: PodcastEncoder.EncodeError.self) {
+                try await PodcastEncoder.encode(
+                    from: input, to: destination, includeTags: false, loudness: .lufs16,
+                    encoder: { _, _, _ in encoderCalled = true }
+                )
+            }
+            #expect(error?.errorDescription?.contains("original recording") == true)
+            #expect(!encoderCalled)
+            #expect(try Data(contentsOf: input) == original)
+            #expect(try Data(contentsOf: destination) == original)
+        }
+    }
+
+    @Test func normalizedAACFallbackRejectsTheOriginalRecording() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("castsnip-encode-fallback-source-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let wav = directory.appendingPathComponent("tone.wav")
+        try ProductionAudioFixtures.writeWAV(to: wav, duration: 1) { index, rate in
+            Float(0.05 * sin(2 * Double.pi * 1000 * Double(index) / rate))
+        }
+        let requested = directory.appendingPathComponent("tone.mp3")
+        let input = try await PodcastEncoder.encode(from: wav, to: requested, using: .aacM4A, includeTags: false)
+        try #require(input == requested.deletingPathExtension().appendingPathExtension("m4a"))
+        let original = try Data(contentsOf: input)
+        let loudness = try #require(try Loudness.measure(input, channels: 2).integrated)
+        try #require(loudness < -20)
+
+        // An MP3 with the same base name is safe if LAME succeeds.
+        let mp3 = try await PodcastEncoder.encode(from: input, to: requested, includeTags: false, loudness: .lufs16)
+        #expect(mp3 == requested)
+        #expect(try Data(contentsOf: input) == original)
+
+        var lameAttempted = false
+        let fallbackError = await #expect(throws: PodcastEncoder.EncodeError.self) {
+            try await PodcastEncoder.encode(
+                from: input, to: requested, includeTags: false, loudness: .lufs16,
+                encoder: { _, _, _ in
+                    lameAttempted = true
+                    throw PodcastEncoder.EncodeError.failed("injected LAME failure")
+                }
+            )
+        }
+        #expect(lameAttempted)
+        #expect(fallbackError?.errorDescription?.contains("original recording") == true)
+        #expect(try Data(contentsOf: input) == original)
+
+        let explicitError = await #expect(throws: PodcastEncoder.EncodeError.self) {
+            try await PodcastEncoder.encode(from: input, to: requested, using: .aacM4A,
+                                            includeTags: false, loudness: .lufs16)
+        }
+        #expect(explicitError?.errorDescription?.contains("original recording") == true)
+        #expect(try Data(contentsOf: input) == original)
     }
 
     @Test func defaultEncodeWarnsAboutOmittedTagsAfterAACFallback() async throws {

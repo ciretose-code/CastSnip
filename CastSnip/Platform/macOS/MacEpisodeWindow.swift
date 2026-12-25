@@ -403,6 +403,7 @@ final class EditorSession {
         let accessory = EncodeBitrateStore.shared.attachAccessory(to: panel, tagging: tagging, format: start)
         guard panel.runModal() == .OK, let dest = panel.url else { return }
         let chosen = accessory.format
+        EncodeBitrateStore.shared.normalizesLoudness = chosen.loudness != nil
         if !isShow { EncodeBitrateStore.shared.apply(chosen) }
         tagging.apply(from: accessory.tagsCheckbox)
         beginEncode(from: source, to: dest, format: chosen)
@@ -452,6 +453,7 @@ final class EditorSession {
                 bitrateKbps: rate.rawValue,
                 channels: format.channels,
                 sampleRate: format.sampleRate,
+                loudness: format.loudness,
                 progress: { value in
                     DispatchQueue.main.async { bar.doubleValue = value }
                 }

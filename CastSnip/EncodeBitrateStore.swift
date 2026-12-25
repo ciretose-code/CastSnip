@@ -59,11 +59,28 @@ enum EncodeSampleRate: Int, CaseIterable, Equatable, Identifiable, Sendable {
     static func resolved(_ raw: Int) -> EncodeSampleRate { EncodeSampleRate(rawValue: raw) ?? .source }
 }
 
+/// Integrated loudness that Encode to MP3 can normalize to, in LUFS.
+enum EncodeLoudness: Int, CaseIterable, Equatable, Identifiable, Sendable {
+    case lufs16 = -16
+    case lufs19 = -19
+
+    static let podcastDefault = lufs16
+
+    var id: Int { rawValue }
+    var menuTitle: String { "\(rawValue) LUFS (\(self == .lufs16 ? "stereo" : "mono"))" }
+    var checkboxTitle: String { "Normalize loudness to \(rawValue) LUFS" }
+    static let checkboxHelp = "Encodes at this loudness with peaks held at -1 dBTP. The original file is not changed"
+
+    static func resolved(_ raw: Int) -> EncodeLoudness { EncodeLoudness(rawValue: raw) ?? .podcastDefault }
+}
+
 /// Everything Encode to MP3 needs to know about the output format.
 struct EncodeFormat: Equatable, Sendable {
     var bitrate: EncodeBitrate
     var channels: EncodeChannels
     var sampleRate: EncodeSampleRate
+    /// Nil leaves the loudness as it is.
+    var loudness: EncodeLoudness? = nil
 
     /// The published Mostly Security format (453–466 finals): 96 kbps CBR, mono, 44.1 kHz.
     static let showDefault = EncodeFormat(bitrate: .kbps96, channels: .mono, sampleRate: .hz44100)
@@ -75,6 +92,8 @@ final class EncodeBitrateStore {
     static let defaultsKey = "encodeBitrateKbps"
     static let channelsKey = "encodeChannels"
     static let sampleRateKey = "encodeSampleRate"
+    static let normalizesLoudnessKey = "encodeNormalizesLoudness"
+    static let loudnessTargetKey = "encodeLoudnessTarget"
 
     private let defaults: UserDefaults
     var bitrate: EncodeBitrate {
@@ -88,6 +107,14 @@ final class EncodeBitrateStore {
         didSet { defaults.set(sampleRate.rawValue, forKey: Self.sampleRateKey) }
     }
 
+    /// Off until chosen in the Encode panel. Applies to every encode, like the ID3 tags choice.
+    var normalizesLoudness: Bool {
+        didSet { defaults.set(normalizesLoudness, forKey: Self.normalizesLoudnessKey) }
+    }
+    var loudnessTarget: EncodeLoudness {
+        didSet { defaults.set(loudnessTarget.rawValue, forKey: Self.loudnessTargetKey) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         if defaults.object(forKey: Self.defaultsKey) == nil {
@@ -97,14 +124,20 @@ final class EncodeBitrateStore {
         }
         channels = EncodeChannels.resolved(defaults.string(forKey: Self.channelsKey))
         sampleRate = EncodeSampleRate.resolved(defaults.integer(forKey: Self.sampleRateKey))
+        normalizesLoudness = defaults.bool(forKey: Self.normalizesLoudnessKey)
+        loudnessTarget = EncodeLoudness.resolved(defaults.integer(forKey: Self.loudnessTargetKey))
     }
 
     /// The format the Encode panel starts with: the show's format for a show file, else the
     /// last choices (a mono source encodes mono unless stereo was chosen before).
     func initialFormat(sourceChannels: Int, showFormat: EncodeFormat?) -> EncodeFormat {
-        if let showFormat { return showFormat }
+        let loudness = normalizesLoudness ? loudnessTarget : nil
+        if var showFormat {
+            showFormat.loudness = loudness
+            return showFormat
+        }
         let ch = channels ?? (sourceChannels == 1 ? .mono : .stereo)
-        return EncodeFormat(bitrate: bitrate, channels: ch, sampleRate: sampleRate)
+        return EncodeFormat(bitrate: bitrate, channels: ch, sampleRate: sampleRate, loudness: loudness)
     }
 
     /// Remember the panel's choices as the next non-show encode's starting point.
