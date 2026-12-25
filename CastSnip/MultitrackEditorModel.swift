@@ -2870,9 +2870,10 @@ final class MultitrackEditorModel {
         editsChanged(p, actionName: cut ? "Cut Edit" : p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
-    /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
+    /// An explicit verdict (Y / N) saves the decision, applies or skips the edit, and moves the selection.
     /// A rejection clears the selection if it cannot move to another edit.
-    /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
+    /// For a suggested mute Y = "mute it" and the kind is only its label; for false starts and repeats
+    /// Y = "remove it".
     func judge(_ id: UUID, isFiller: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled = isFiller
@@ -2897,7 +2898,9 @@ final class MultitrackEditorModel {
         }
         // Y on a mute whose other track is already muted cuts both tracks.
         if isFiller { p.cutIfOtherTrackMuted(at: i) }
-        let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
+        let name = Self.isSuggestedMute(p.edits[i])
+            ? (!isFiller ? "Keep Audio" : p.edits[i].scope == .both ? "Cut Edit" : "Mute Audio")
+            : kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
             : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
             : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
@@ -3026,7 +3029,10 @@ final class MultitrackEditorModel {
     func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
         p.edits[i].kind = kind
-        editsChanged(p, actionName: "Change Edit Type")
+        // Retagging changes the review and its link notes, while preserving the audio plan.
+        p.linkFlaggedWords()
+        p.linkContentEdits()
+        setPlan(p, actionName: "Change Edit Type")
     }
 
     func delete(_ id: UUID) {
@@ -3218,8 +3224,18 @@ final class MultitrackEditorModel {
         ![.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim].contains($0)
     }
 
+    /// A detector's suggestion reviewed as a mute, with its kind as the label. Includes one that became
+    /// a cut because the other track is muted there. A detected click has its own wording.
+    static func isSuggestedMute(_ e: ReviewEdit) -> Bool {
+        e.proposal != nil && muteAsKinds.contains(e.kind) && !(e.kind == .pop && e.isDetectedClick)
+    }
+
+    func acceptingSuggestedMuteWouldCut(_ e: ReviewEdit) -> Bool {
+        e.scope == .both || plan?.wouldPromoteMuteToCut(e) == true
+    }
+
     /// Letters that, with Option, choose a "Mute as…" kind (⌥F, ⌥N, ⌥C, ⌥P, ⌥M). Option keeps
-    /// them clear of the plain single-key shortcuts (P plays, N is "not a filler", …).
+    /// them clear of the plain single-key shortcuts (P plays, N keeps the audio, …).
     static let muteAsKeys: [ReviewEdit.Kind: String] = [.filler: "f", .noise: "n", .cough: "c", .pop: "p", .manual: "m"]
 
     /// The "Mute as…" kind for a key (case-insensitive), or nil.

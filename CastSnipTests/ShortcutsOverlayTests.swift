@@ -44,6 +44,14 @@ struct ShortcutsOverlayTests {
         }
     }
 
+    @Test func reviewKeysSayWhatHappensToTheAudio() throws {
+        let rows = try #require(ShortcutCatalog.groups.first { $0.title == "Review edits" }).rows
+        let yes = try #require(rows.first { $0.keys == ["Y"] }), no = try #require(rows.first { $0.keys == ["N"] })
+        #expect(yes.label == "Mute or remove")
+        #expect(no.label == "Keep the audio")
+        #expect(yes.detail.contains("the audio stays the same"), "a new type alone does not change the audio")
+    }
+
     @Test func commandKTogglesAndEscapeCloses() {
         #expect(EditorKeyMap.action(for: stroke(nil, "k", cmd: true), overlayShowing: false, overlayWorking: false) == .toggleShortcuts)
         // Plain K still steps to the previous edit; ⌥⌘K and ⇧⌘K are not the card.
