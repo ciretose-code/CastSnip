@@ -21,6 +21,7 @@ struct LaneTouchLayer: UIViewRepresentable {
     func updateUIView(_ view: LaneTouchSurface, context: Context) {
         view.configure(model: model, geometry: .init(width: width, rulerHeight: rulerHeight, laneHeight: laneHeight))
     }
+    static func dismantleUIView(_ view: LaneTouchSurface, coordinator: ()) { view.endViewportGestures() }
 }
 
 final class LaneTouchSurface: UIView {
@@ -28,7 +29,7 @@ final class LaneTouchSurface: UIView {
     struct Press {
         fileprivate enum Target {
             case chapter(UUID), clip(UUID), edit(UUID), silence(MultitrackEditorModel.SilenceSelection)
-            case gap(UUID), tightenCut(Cut), tightenOverride(UUID), audible(MultitrackEditorModel.AudibleSelection), empty
+            case gap(UUID), tightenCut(Cut), tightenOverride(UUID), audible(MultitrackEditorModel.AudibleSelection), timeBar, empty
         }
         fileprivate let lanes: LaneInteractionController
         fileprivate let sourceTime: Double
@@ -116,13 +117,25 @@ final class LaneTouchSurface: UIView {
     private var lanes: LaneInteractionController?
     private var touch = Touch.idle
     private let drag = UIPanGestureRecognizer()
+    private enum PanBounds {
+        case fullWindow, partialWindow
+
+        @MainActor init(model: MultitrackEditorModel) {
+            let lastFullStart = max(0, model.displayDuration - model.viewDuration)
+            self = model.isPlaying && model.viewStart > lastFullStart ? .partialWindow : .fullWindow
+        }
+    }
+    private var fingerPan: PanBounds? { didSet { updateViewportGesture() } }
+    private var scrollPan: PanBounds? { didSet { updateViewportGesture() } }
     /// The target under the tip at touchdown determines the stroke's role.
-    private enum PencilRole { case idle, range(CGFloat, previous: MultitrackEditorModel.RangeSelection?), drag }
-    /// Points the tip must travel across from touchdown before a Pencil stroke on the lanes draws or deletes a range.
+    private enum PencilRole { case idle, range(CGFloat, previous: MultitrackEditorModel.RangeSelection?), drag, scrub }
+    /// Points the tip must travel across from touchdown to draw or delete a range or scrub the time bar.
     /// Tip jitter on a tap stays below it.
     static let pencilRangeTravel: CGFloat = 6
     private var pencil = PencilRole.idle
     private var pencilCanDelete = false
+    /// Source time and seek state from the last time bar landing, until a tap report uses them.
+    private var landedSeek: (time: Double, pencil: Bool, didSeek: Bool)?
     private let pencilStroke = PencilStroke()
     private let pinch = UIPinchGestureRecognizer(), twoFingerPan = TwoFingerPan()
     private var twoFinger = TwoFingerIntent.undecided
@@ -164,10 +177,13 @@ final class LaneTouchSurface: UIView {
     /// Keep one controller per model, so a drag under way survives a redraw, and refresh its geometry.
     func configure(model: MultitrackEditorModel, geometry: LaneInteractionController.Geometry) {
         if let lanes, lanes.model === model { lanes.geometry = geometry; return }
+        endViewportGestures()
         if case .range = pencil { lanes?.model.endTouchDrag = nil }
+        if case .scrub = pencil { pencilCancelled(at: .zero) }
         lanes = LaneInteractionController(model: model, geometry: geometry, reach: .touch)
         touch = .idle
         pencil = .idle
+        landedSeek = nil
     }
 
     /// Record where a finger or Pencil lands before its recognizer reports movement, while the lanes are idle.
@@ -196,7 +212,7 @@ final class LaneTouchSurface: UIView {
         }
     }
     @objc private func handleScroll(_ g: UIPanGestureRecognizer) {
-        scrolled(by: g.translation(in: self))
+        scrolled(by: g.translation(in: self), state: g.state)
         g.setTranslation(.zero, in: self)
     }
     @objc private func handleTwoFingerTap() { twoFingerTapped() }
@@ -234,7 +250,44 @@ final class LaneTouchSurface: UIView {
         case .clip(let id, _): return id == lanes.model.selectedMoveID ? grab : nil
         }
     }
+
+    /// Whether `p` is in the time bar and off every chapter's flag.
+    private func isOpenTimeBar(_ p: CGPoint) -> Bool {
+        guard let lanes, lanes.model.plan != nil else { return false }
+        return p.y < lanes.geometry.rulerHeight && lanes.chapterHit(p) == nil
+    }
+
+    /// Moves the playhead as the touch lands, without waiting for a recognizer.
+    private func placePlayheadOnLanding(at p: CGPoint, pencil: Bool) {
+        guard let lanes else { return }
+        let model = lanes.model, t = model.sourceTime(lanes.time(p.x))
+        let didSeek = pencil || model.isPlaying
+        landedSeek = (t, pencil, didSeek)
+        if didSeek {
+            model.seek(to: t)
+        } else {
+            model.placePlayhead(at: t)
+        }
+        if pencil { model.pencilHoldsTimeBar = true }
+    }
+
+    /// Clears what a tap on an empty stretch clears. A selected chapter stays selected.
+    private func clearSelection() {
+        guard let model = lanes?.model else { return }
+        model.rangeSelection = nil
+        model.selectedEditID = nil
+        model.selectedMoveID = nil
+        model.selectedGapID = nil
+        model.selectedSilence = nil
+        model.selectedAudible = nil
+        model.selectedTightenCut = nil
+        model.selectedTightenOverrideID = nil
+    }
+
     func touchBegan(at p: CGPoint) {
+        // The selection stays until this proves to be a tap: it may become a pan or a two-finger gesture.
+        endFingerPan()
+        if isOpenTimeBar(p) { placePlayheadOnLanding(at: p, pencil: false) }
         touch = dragTarget(at: p).map { Touch.pending(p, $0, lanes?.model.selectedSilence, lanes?.model.selectedAudible) } ?? .panning(p.x)
     }
     /// The finger moved to `p`. A drag begins only past the slop, and only on what the finger landed on.
@@ -254,7 +307,9 @@ final class LaneTouchSurface: UIView {
         case .dragging(let last):
             guard t != last else { return }   // the display time the last move used: nothing new to apply
         case .panning(let x):
-            pan(byPoints: p.x - x)
+            let bounds = fingerPan ?? PanBounds(model: lanes.model)
+            if fingerPan == nil { fingerPan = bounds }
+            pan(byPoints: p.x - x, bounds: bounds)
             touch = .panning(p.x)
             return
         case .idle: return
@@ -272,21 +327,30 @@ final class LaneTouchSurface: UIView {
     func touchEnded(at p: CGPoint) {
         touchMoved(to: p)
         if case .dragging = touch { lanes?.end(at: p, count: 1) }
+        endFingerPan()
         touch = .idle
         lanes?.model.endTouchDrag = nil
     }
     func touchCancelled(at p: CGPoint) {
         if case .dragging = touch { lanes?.cancel(at: p) }
+        endFingerPan()
         touch = .idle
         lanes?.model.endTouchDrag = nil
     }
 
-    /// A Pencil landing either picks up a draggable target or anchors a range on that lane.
+    /// A Pencil landing either picks up a draggable target or anchors a range on that lane. In the time bar it scrubs.
     func pencilBegan(at p: CGPoint) {
         guard let lanes else { return }
+        endFingerPan()
         if let grab = pencilReach({ dragTarget(at: p) }) {
             pencil = .drag
             touch = .pending(p, grab, lanes.model.selectedSilence, lanes.model.selectedAudible)
+        } else if p.y < lanes.geometry.rulerHeight {
+            // A flag cannot be dragged while editing is locked, but a tap still selects its chapter.
+            guard isOpenTimeBar(p) else { return }
+            clearSelection()
+            placePlayheadOnLanding(at: p, pencil: true)
+            pencil = .scrub
         } else {
             pencil = .range(p.x, previous: lanes.model.rangeSelection)
             pencilCanDelete = !lanes.model.isBusy && lanes.model.plan != nil
@@ -297,14 +361,14 @@ final class LaneTouchSurface: UIView {
             lanes.beginSelection(at: p, bothTracks: false)
         }
     }
-    /// A range is recognized once the tip has travelled `pencilRangeTravel` across, a drag once it passes the Pencil
-    /// slop. Less movement leaves the touch to the tap recognizers.
+    /// A range or scrub is recognized once the tip has travelled `pencilRangeTravel` across, a drag once it passes
+    /// the Pencil slop. Less movement leaves the touch to the tap recognizers.
     func pencilStrokeState(travel: CGFloat, active: Bool, ending: Bool) -> UIGestureRecognizer.State {
         if active { return ending ? .ended : .changed }
         let recognized: Bool
         switch pencil {
         case .drag: recognized = abs(travel) > LaneInteractionController.Reach.pencil.slop
-        case .range: recognized = abs(travel) >= Self.pencilRangeTravel
+        case .range, .scrub: recognized = abs(travel) >= Self.pencilRangeTravel
         case .idle: return .failed
         }
         if recognized { return ending ? .ended : .began }
@@ -316,11 +380,13 @@ final class LaneTouchSurface: UIView {
         case .range:
             if lanes?.model.isBusy == true { pencilCanDelete = false }
             lanes?.extendSelection(to: p)
+        case .scrub:
+            if let lanes { lanes.model.scrub(to: lanes.model.sourceTime(lanes.time(p.x))) }
         case .idle: break
         }
     }
-    /// A stroke ending `pencilRangeTravel` or more left of where it landed cuts both tracks. One ending nearer its
-    /// landing point, or a refused delete, restores the selection from before the stroke.
+    /// A range stroke ending `pencilRangeTravel` or more left of where it landed cuts both tracks. One ending nearer
+    /// its landing point, or a refused delete, restores the selection from before the stroke.
     func pencilEnded(at p: CGPoint) {
         switch pencil {
         case .drag: pencilReach { touchEnded(at: p) }
@@ -335,17 +401,28 @@ final class LaneTouchSurface: UIView {
                    lanes.deleteRange(from: swiped.start, to: swiped.end) { break }
                 lanes.model.rangeSelection = previous
             }
+        case .scrub:
+            if let lanes {
+                lanes.model.pencilHoldsTimeBar = false
+                lanes.model.seek(to: lanes.model.sourceTime(lanes.time(p.x)))
+            }
         case .idle: break
         }
         pencil = .idle
     }
-    /// Cancels an active Pencil drag as a finger drag, or leaves a range as drawn.
+    /// Cancels a Pencil drag as a finger drag, or keeps a range or scrub at its last movement.
     func pencilCancelled(at p: CGPoint) {
         switch pencil {
         case .drag: pencilReach { touchCancelled(at: p) }
         case .range:
             lanes?.model.endTouchDrag = nil
             lanes?.cancel(at: p)
+        case .scrub:
+            // Keep the playhead at the last movement and bring a playing player to it.
+            if let model = lanes?.model {
+                model.pencilHoldsTimeBar = false
+                if model.isScrubbing { model.seek(to: model.playhead) }
+            }
         case .idle: return
         }
         pencil = .idle
@@ -359,15 +436,45 @@ final class LaneTouchSurface: UIView {
         return body()
     }
 
+    private func updateViewportGesture() {
+        lanes?.model.isViewportGestureActive = fingerPan != nil || scrollPan != nil
+    }
+
+    private func endFingerPan() {
+        if case .panning = touch { touch = .idle }
+        fingerPan = nil
+    }
+
+    func endViewportGestures() {
+        endFingerPan()
+        scrollPan = nil
+    }
+
     /// A trackpad or mouse-wheel scroll of `d` points pans along its larger axis, as on the Mac.
-    func scrolled(by d: CGPoint) { pan(byPoints: abs(d.x) > abs(d.y) ? d.x : d.y) }
-    private func pan(byPoints dx: CGFloat) {
+    func scrolled(by d: CGPoint, state: UIGestureRecognizer.State) {
+        if state == .began, let model = lanes?.model { scrollPan = PanBounds(model: model) }
+        if state == .began || state == .changed || state == .ended, let bounds = scrollPan {
+            pan(byPoints: abs(d.x) > abs(d.y) ? d.x : d.y, bounds: bounds)
+        }
+        if state == .ended || state == .cancelled || state == .failed { scrollPan = nil }
+    }
+
+    private func pan(byPoints dx: CGFloat, bounds: PanBounds) {
         guard let lanes, dx != 0 else { return }
-        lanes.model.pan(by: -Double(dx / max(1, lanes.geometry.width)) * lanes.model.viewDuration)
+        let model = lanes.model
+        let seconds = -Double(dx / max(1, lanes.geometry.width)) * model.viewDuration
+        // Playback can page into a partial window at the end of the audio.
+        if bounds == .partialWindow && model.isPlaying {
+            model.viewStart = max(0, min(model.viewStart + seconds, model.displayDuration))
+        } else {
+            model.pan(by: seconds)
+        }
+        model.holdViewAfterPan()
     }
 
     /// A two-finger tap plays or pauses when the Play button is enabled.
     func twoFingerTapped() {
+        endFingerPan()
         guard let model = lanes?.model, model.plan != nil, model.autoEditRun == nil, model.chapterFindRun == nil else { return }
         model.togglePlay()
     }
@@ -375,6 +482,7 @@ final class LaneTouchSurface: UIView {
     /// The pinch (`pinch`) or the two-finger pan began. The gesture's shared state is reset only once each one that
     /// began has reported its end.
     func twoFingerBegan(pinch: Bool) {
+        endFingerPan()
         if pinch { pinchOpen = true } else { panOpen = true }
     }
 
@@ -433,6 +541,8 @@ final class LaneTouchSurface: UIView {
         let target: Press.Target
         if let chapter = lanes.chapterHit(p) {
             target = .chapter(chapter.id)
+        } else if p.y < lanes.geometry.rulerHeight {
+            target = .timeBar
         } else if let clip = plan.moves.last(where: { move in
             let start = plan.destination(move)
             return move.track == lane && o >= start && o < start + move.lengthFrames
@@ -512,15 +622,23 @@ final class LaneTouchSurface: UIView {
             model.selectedAudible = sel
             model.seek(to: press.sourceTime)
             if count >= 2 { model.play(from: press.sourceTime) }
+        case .timeBar:
+            let landed = landedSeek
+            landedSeek = nil
+            if landed?.pencil != true { clearSelection() }
+            if let landed {
+                if landed.pencil {
+                    if case .scrub = pencil { pencilLifted() }
+                } else if !landed.didSeek {
+                    if model.isPlaying { model.seek(to: landed.time) }
+                    else { model.revealPausedPlayheadEdit() }
+                }
+            } else {
+                model.seek(to: press.sourceTime)
+            }
+            if count >= 2 { model.play(from: landed?.time ?? press.sourceTime) }
         case .empty:
-            model.rangeSelection = nil
-            model.selectedEditID = nil
-            model.selectedMoveID = nil
-            model.selectedGapID = nil
-            model.selectedSilence = nil
-            model.selectedAudible = nil
-            model.selectedTightenCut = nil
-            model.selectedTightenOverrideID = nil
+            clearSelection()
             model.seek(to: press.sourceTime)
             if count >= 2 { model.play(from: press.sourceTime) }
         }

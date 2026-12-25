@@ -48,7 +48,7 @@ public struct AutoEditSettings: Codable, Sendable, Equatable {
 
 /// A per-track gain region: 0 inside, linear fades of `fadeFrames` inside both ends
 /// (same law as AutoEditorCore.MuteRegion.gain).
-public struct Mute: Codable, Sendable, Equatable {
+public struct Mute: Codable, Sendable, Hashable {
     public var track: Int
     public var startFrame: Int64
     public var endFrame: Int64
@@ -412,6 +412,26 @@ public struct EditPlan: Codable, Sendable {
         } + moves.map { Mute(track: $0.track, startFrame: $0.startFrame, endFrame: $0.endFrame, fadeFrames: $0.fadeFrames, kind: "moved") }
     }
 
+    /// Compare the audio and timeline inputs while ignoring review and chapter metadata.
+    public func hasSamePlayback(as other: EditPlan) -> Bool {
+        guard sources == other.sources, totalFrames == other.totalFrames, segments == other.segments,
+              moves == other.moves, trackGains == other.trackGains,
+              shiftFrames(0) == other.shiftFrames(0), shiftFrames(1) == other.shiftFrames(1),
+              settings.levelTracks == other.settings.levelTracks,
+              settings.seamFadeSeconds == other.settings.seamFadeSeconds else { return false }
+        let currentMutes = mutes, otherMutes = other.mutes
+        if currentMutes == otherMutes { return true }
+        func muteRegions(_ mutes: [Mute]) -> Set<Mute> {
+            Set(mutes.map { region in
+                var region = region
+                // Silence and moved audio are treated specially when a preview promotes mutes to cuts.
+                if region.kind != "silence" && region.kind != "moved" { region.kind = "" }
+                return region
+            })
+        }
+        return muteRegions(currentMutes) == muteRegions(otherMutes)
+    }
+
     /// Output frame where a move's clip starts.
     public func destination(_ m: Move) -> Int64 { outputFrame(ofSource: m.anchorFrame) + m.offsetFrames }
 
@@ -570,18 +590,22 @@ public struct EditPlan: Codable, Sendable {
         return merged
     }
 
+    /// A gap inside a cut is played where the cut ends. Keep the gap ID for timeline mapping.
+    private func orderedGaps(around cuts: [Cut]) -> [Gap] {
+        gaps.map { g -> Gap in
+            var g = g
+            if let c = cuts.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }
+            g.atFrame = min(max(0, g.atFrame), totalFrames)
+            return g
+        }.sorted { $0.atFrame < $1.atFrame }
+    }
+
     /// Recompute the source-to-output time map after any change to cuts.
     public mutating func updateSegments() {
         var segs: [Segment] = []
         var out: Int64 = 0
-        // a gap inside a cut is inserted where the cut ends
         let cutList = cuts
-        let gapList = gaps.map { g -> Gap in
-            var g = g
-            if let c = cutList.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }
-            g.atFrame = min(max(0, g.atFrame), totalFrames)
-            return g
-        }.sorted { $0.atFrame < $1.atFrame }
+        let gapList = orderedGaps(around: cutList)
         var gi = 0
         func emit(_ a: Int64, _ b: Int64) {   // source span [a, b) with any gaps that fall in it
             var a = a
@@ -622,6 +646,19 @@ public struct EditPlan: Codable, Sendable {
     /// The inserted gap covering output frame `o`, if any.
     public func gapSegment(atOutput o: Int64) -> Segment? {
         segments.first { $0.isGap && o >= $0.outputStart && o < $0.outputEnd }
+    }
+
+    /// Map the player's position onto this timeline, keeping its offset within a shared gap.
+    func outputFrame(matching output: Int64, source: Int64, in preview: EditPlan) -> Int64 {
+        if segments == preview.segments { return output }
+        if !gaps.isEmpty, let segment = preview.gapSegment(atOutput: output),
+           let (gap, _) = zip(preview.orderedGaps(around: preview.cuts), preview.segments.lazy.filter { $0.isGap })
+               .first(where: { $0.1 == segment }),
+           let (_, target) = zip(orderedGaps(around: cuts), segments.lazy.filter { $0.isGap })
+               .first(where: { $0.0.id == gap.id }) {
+            return target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
+        }
+        return outputFrame(ofSource: source)
     }
 }
 

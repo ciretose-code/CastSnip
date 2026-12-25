@@ -16,6 +16,7 @@ import UIKit
 #endif
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 import AutoEditKit
 import AutoEditTitles
 import AutoEditChapters
@@ -95,6 +96,158 @@ struct MultitrackNotesTests {
                                     atOutput: model.frame(seconds))
         m.markProposed()
         return m
+    }
+
+    @Test(.timeLimit(.minutes(1))) func googleDocExportUsesTheSameTopicsAsMarkdown() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        let markdown = try writeNotes(dir)
+        try #require(model.attachNotes(from: markdown))
+        let original = try #require(model.notes)
+        let link = try GoogleDocNotesFixture.writeLink(in: dir)
+        let linkType = try #require(UTType(filenameExtension: "gdoc", conformingTo: .data))
+        #expect(MultitrackEditorModel.isNotesFile(link))
+        #expect(MultitrackEditorModel.notesContentTypes.contains(linkType))
+        model.googleDocTransport = { url in
+            #expect(url.absoluteString == "https://docs.google.com/document/d/Notes_01/export?format=md&resourcekey=key-01")
+            return try GoogleDocNotesFixture.reply(to: url, body: Data(Self.notesText.utf8))
+        }
+        #expect(!model.attachNotes(from: link))
+        let task = try #require(model.notesAttachmentTask)
+        #expect(model.notesProgress == "Fetching Google Doc…")
+        await task.value
+        let fetched = try #require(model.notes)
+        #expect(fetched.fileName == link.lastPathComponent)
+        #expect(fetched.sourceFormat == .markdown)
+        #expect(fetched.sha256 == original.sha256)
+        #expect(GoogleDocNotesFixture.topics(fetched) == GoogleDocNotesFixture.topics(original))
+        #expect(model.notesError == nil && model.notesProgress == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func googleDocErrorsPreserveTheAttachedNotes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        try #require(model.attachNotes(from: try writeNotes(dir)))
+        let original = try #require(model.notes)
+        let link = try GoogleDocNotesFixture.writeLink(in: dir)
+        for failure in GoogleDocNotesFixture.Failure.allCases {
+            model.googleDocTransport = { try failure.reply(to: $0) }
+            #expect(!model.attachNotes(from: link))
+            let task = try #require(model.notesAttachmentTask)
+            await task.value
+            #expect(model.notesError == failure.message, "\(failure)")
+            #expect(model.notes == original)
+            #expect(model.notesProgress == nil)
+        }
+    }
+
+    @Test func offlineFileProviderReadUsesTheConnectionMessage() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = try GoogleDocNotesFixture.writeLink(in: dir)
+        let contents = try PickedEpisodeNotes.read(url)
+        try #require(!contents.isEmpty)
+        let offline = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
+                              userInfo: [NSUnderlyingErrorKey: URLError(.notConnectedToInternet)])
+        var attemptedRead = false
+        do {
+            _ = try PickedEpisodeNotes.read(url) { _, name in
+                attemptedRead = true
+                throw EpisodeNotes.LoadError.unreadable(.init(name: name), underlying: offline)
+            }
+            Issue.record("The file provider read should fail")
+        } catch {
+            #expect(error.localizedDescription == GoogleDocNotesFixture.Failure.offline.message)
+        }
+        #expect(attemptedRead)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func exportIsBlockedUntilPickedNotesAreReadAndFetched() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        try #require(model.attachNotes(from: try writeNotes(dir)))
+        let original = try #require(model.notes)
+        let pending = GoogleDocNotesFixture.Pending()
+        defer { Task { await pending.finish() } }
+        model.googleDocTransport = { try await pending.reply(to: $0) }
+        let link = try GoogleDocNotesFixture.writeLink(in: dir)
+        let mix = dir.appendingPathComponent("mix.wav")
+
+        func checkExportsAreBlocked() throws {
+            try #require(model.status == .ready)
+            try #require(model.notes == original)
+            model.export(.mix(url: mix)) { _ in Issue.record("Mix started before notes were installed") }
+            try #require(!model.isBusy)
+            model.export(.twoTracks(directory: dir)) { _ in Issue.record("Export started before notes were installed") }
+            try #require(!model.isBusy)
+        }
+
+        model.attachPickedNotes(from: link)
+        let task = try #require(model.notesAttachmentTask)
+        try #require(model.notesProgress == "Reading notes…")
+        try checkExportsAreBlocked()
+        let request = try await pending.waitForRequest()
+        try #require(request.path == "/document/d/Notes_01/export")
+        try #require(model.notesProgress == "Fetching Google Doc…")
+        try checkExportsAreBlocked()
+
+        await pending.finish()
+        await task.value
+        try #require(model.notesProgress == nil)
+        try #require(model.notes?.topics.first?.heading == "Fetched notes")
+        var done = false
+        model.export(.mix(url: mix)) { _ in done = true }
+        for _ in 0..<250 where !done {
+            if case .failed = model.status { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(done)
+        let sidecar = try ChapterSidecar.read(ChapterSidecar.url(forMix: mix))
+        #expect(sidecar.notes == model.notes)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["close", "replace", "remove"])
+    func lateGoogleDocReplyIsDiscarded(_ action: String) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir)
+        try #require(model.attachNotes(from: try writeNotes(dir)))
+        let original = try #require(model.notes)
+        let replacement = try writeNotes(dir, "## Replacement notes", name: "replacement.md")
+        let pending = GoogleDocNotesFixture.Pending()
+        defer { Task { await pending.finish() } }
+        model.googleDocTransport = { try await pending.reply(to: $0) }
+        #expect(!model.attachNotes(from: try GoogleDocNotesFixture.writeLink(in: dir)))
+        let task = try #require(model.notesAttachmentTask)
+        let request = try await pending.waitForRequest()
+        try #require(request.path == "/document/d/Notes_01/export")
+        try #require(model.notes == original)
+
+        switch action {
+        case "close": try #require(model.close())
+        case "replace": try #require(model.attachNotes(from: replacement))
+        default: model.removeNotes()
+        }
+        let expected = model.notes
+        if action != "close" { try #require(expected != original) }
+        await pending.finish()
+        await task.value
+        #expect(model.notes == expected)
+        #expect(model.notesError == nil && model.notesProgress == nil)
+    }
+
+    @Test func googleDocRedirectsRequireHTTPSAndGoogleHosts() {
+        for address in ["https://google.com/export", "https://docs.google.com/export", "https://doc-1.googleusercontent.com/export"] {
+            #expect(GoogleDocNotes.allowsRedirect(to: URL(string: address)))
+        }
+        for address in ["http://docs.google.com/export", "https://docs.google.com.example.org/export",
+                        "https://evilgoogleusercontent.com/export", "https://user@docs.google.com/export",
+                        "https://accounts.google.com/ServiceLogin"] {
+            #expect(!GoogleDocNotes.allowsRedirect(to: URL(string: address)))
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func notesCantBeAttachedOrRemovedWhileAPassRuns() async throws {
@@ -334,5 +487,96 @@ struct MultitrackNotesTests {
                                       host: "1password.com")
         #expect(page?.title == "1Password Backend Security Incident" && page?.description == "What happened.")
         #expect(ArticleTitleShortener.shortenByRules(page?.title ?? "") == "1Password Security Incident")
+    }
+}
+
+enum GoogleDocNotesFixture {
+    static func writeLink(in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent("linked-notes.gdoc")
+        try Data(#"{"doc_id":"Notes_01","resource_key":"key-01"}"#.utf8).write(to: url)
+        return url
+    }
+
+    static func reply(to url: URL, status: Int = 200, type: String = "text/markdown; charset=utf-8",
+                      body: Data = Data(), extraHeaders: [String: String] = [:]) throws -> (Data, HTTPURLResponse) {
+        var headers = extraHeaders
+        headers["Content-Type"] = type
+        let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers))
+        return (body, response)
+    }
+
+    static func topics(_ notes: EpisodeNotes) -> [EpisodeNotes.Topic] {
+        let id = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+        return notes.topics.map { topic in
+            var topic = topic
+            topic.id = id
+            return topic
+        }
+    }
+
+    enum Failure: String, CaseIterable, Sendable {
+        case unauthorized, privateDoc, missing, signInHTML, disguisedHTML, signInRedirect, signInHost
+        case offline, oversized, advertisedOversize, wrongContentType, wrongStatus
+
+        var message: String {
+            switch self {
+            case .unauthorized, .privateDoc, .missing, .signInHTML, .disguisedHTML, .signInRedirect, .signInHost:
+                "This Google Doc is private or missing. Share it with anyone who has the link, or download a copy."
+            case .offline: "Couldn't connect to Google Docs. Check your internet connection and try again."
+            case .oversized, .advertisedOversize: "The Google Doc is larger than 10 MB."
+            case .wrongContentType, .wrongStatus: "Google Docs didn't return a Markdown or plain-text document."
+            }
+        }
+
+        func reply(to url: URL) throws -> (Data, HTTPURLResponse) {
+            switch self {
+            case .unauthorized: try GoogleDocNotesFixture.reply(to: url, status: 401)
+            case .privateDoc: try GoogleDocNotesFixture.reply(to: url, status: 403)
+            case .missing: try GoogleDocNotesFixture.reply(to: url, status: 404)
+            case .signInHTML:
+                try GoogleDocNotesFixture.reply(to: url, type: "text/html", body: Data("<html>Sign in</html>".utf8))
+            case .disguisedHTML:
+                try GoogleDocNotesFixture.reply(to: url, type: "text/plain", body: Data("\u{FEFF} <!doctype html><html>Sign in</html>".utf8))
+            case .signInRedirect:
+                try GoogleDocNotesFixture.reply(to: url, status: 302, extraHeaders: ["Location": "https://accounts.google.com/ServiceLogin"])
+            case .signInHost:
+                try GoogleDocNotesFixture.reply(to: URL(string: "https://accounts.google.com/ServiceLogin")!)
+            case .offline:
+                throw URLError(.notConnectedToInternet)
+            case .oversized:
+                try GoogleDocNotesFixture.reply(to: url, body: Data(repeating: 0x41, count: 10_000_001))
+            case .advertisedOversize:
+                try GoogleDocNotesFixture.reply(to: url, extraHeaders: ["Content-Length": "10000001"])
+            case .wrongContentType:
+                try GoogleDocNotesFixture.reply(to: url, type: "application/octet-stream", body: Data("## Notes".utf8))
+            case .wrongStatus:
+                try GoogleDocNotesFixture.reply(to: url, status: 206, body: Data("## Notes".utf8))
+            }
+        }
+    }
+
+    actor Pending {
+        private var requested: URL?
+        private var release: CheckedContinuation<Void, Never>?
+        private var finished = false
+
+        func reply(to url: URL) async throws -> (Data, HTTPURLResponse) {
+            requested = url
+            if !finished {
+                await withCheckedContinuation { release = $0 }
+            }
+            return try GoogleDocNotesFixture.reply(to: url, body: Data("## Fetched notes".utf8))
+        }
+
+        func waitForRequest() async throws -> URL {
+            for _ in 0..<250 where requested == nil { try await Task.sleep(for: .milliseconds(20)) }
+            return try #require(requested)
+        }
+
+        func finish() {
+            finished = true
+            release?.resume()
+            release = nil
+        }
     }
 }

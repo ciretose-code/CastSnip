@@ -156,12 +156,9 @@ struct CastSnipApp: App {
                     }
                     #endif
                     await launchLoad?.value
-                    // the last episode comes back unless the launch brought a file (Open in…)
+                    // the open edit or last episode comes back unless the launch brought a file (Open in…)
                     try? await Task.sleep(for: LaunchRestoreGate.grace)
-                    if pad.restoreGate.shouldRestore(somethingOpen: fileURL != nil || podcastAudioFile.podcast.url != nil
-                                                     || workspace.multitrack != nil) {
-                        restoreSession()
-                    }
+                    restoreAfterLaunch()
                     #if DEBUG
                     // Developer hook: -UITestOpen <mp3> -UITestEncode x encodes into Exports right away
                     if UITestLaunchArguments().encodeURL != nil, fileURL != nil {

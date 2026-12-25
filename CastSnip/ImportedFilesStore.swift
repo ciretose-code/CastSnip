@@ -338,11 +338,12 @@ enum ExportsFolder {
     }
 }
 
-/// iPad: the document that was open, and where, so a relaunch after the system ended the app
-/// reopens it at the same position.
+/// iPad: what was open, so a relaunch after the app ended goes back to it: the episode and its
+/// position, or the multitrack edit (whose review log holds its own view and playhead).
 enum SessionRestore {
     private static let pathKey = "sessionRestore.path"
     private static let playheadKey = "sessionRestore.playhead"
+    private static let multitrackKey = "sessionRestore.multitrack"
 
     /// The current or pending position belongs to one file in the window.
     struct Playhead {
@@ -405,6 +406,16 @@ enum SessionRestore {
         case .open(let url): save(url: url, playhead: 0, defaults: defaults)
         case .close: save(url: nil, playhead: 0, defaults: defaults)
         }
+    }
+
+    /// Records the open multitrack edit by its review log's file name, or nil when none is open.
+    /// A name, not a path: the app container can move when the app is updated.
+    static func saveMultitrack(_ reviewFileName: String?, defaults: UserDefaults = .standard) {
+        defaults.set(reviewFileName, forKey: multitrackKey)
+    }
+
+    static func multitrack(defaults: UserDefaults = .standard) -> String? {
+        defaults.string(forKey: multitrackKey)
     }
 
     /// The last document, if it still exists.

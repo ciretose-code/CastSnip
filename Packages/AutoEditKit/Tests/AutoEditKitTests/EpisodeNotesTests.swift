@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import XCTest
 @testable import AutoEditKit
 
@@ -188,6 +189,16 @@ final class EpisodeNotesTests: XCTestCase {
         FileManager.default.temporaryDirectory.appendingPathComponent("notes-\(UUID().uuidString).\(ext)")
     }
 
+    private func loadAsGoogleDoc(_ data: Data) throws -> EpisodeNotes {
+        let url = tempFile("gdoc")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try data.write(to: url)
+        let notes = try EpisodeNotes.load(url)
+        XCTAssertEqual(notes.fileName, url.lastPathComponent)
+        XCTAssertEqual(notes.sha256, EpisodeNotes.sha256(data))
+        return notes
+    }
+
     func testRTFRoundTrip() throws {
         let doc = richDocument()
         let data = try doc.data(from: NSRange(location: 0, length: doc.length), documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf])
@@ -199,6 +210,9 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(n.sourceFormat, .rtf)
         XCTAssertEqual(n.sha256, EpisodeNotes.sha256(data))
         XCTAssertEqual(try Data(contentsOf: url), data, "the notes file is never changed")
+        let disguised = try loadAsGoogleDoc(data)
+        XCTAssertEqual(disguised.sourceFormat, .rtf)
+        check(disguised)
     }
 
     /// `w:numId 0` means "no numbering" in Word; such a paragraph is plain text, not a list item.
@@ -286,6 +300,10 @@ final class EpisodeNotesTests: XCTestCase {
         XCTAssertEqual(n.topics[1].links[1].text, "second oven piece")
         XCTAssertEqual(n.topics[2].links.first?.text, "the penguin post")
         XCTAssertEqual(try Data(contentsOf: url), before, "the notes file is never changed")
+        let disguised = try loadAsGoogleDoc(before)
+        XCTAssertEqual(disguised.sourceFormat, .docx)
+        XCTAssertEqual(disguised.topics.map { $0.heading }, n.topics.map { $0.heading })
+        XCTAssertEqual(disguised.topics.map { $0.links }, n.topics.map { $0.links })
     }
 
     func testHTMLWithHeadingsAndClassBold() throws {
@@ -303,6 +321,213 @@ final class EpisodeNotesTests: XCTestCase {
         try html.write(to: url, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: url) }
         check(try EpisodeNotes.load(url))
+        let disguised = try loadAsGoogleDoc(Data("\u{FEFF} \n<!-- exported --> <!DOCTYPE html>\n\(html)".utf8))
+        XCTAssertEqual(disguised.sourceFormat, .html)
+        check(disguised)
+
+        for name in ["notes.md", "notes.txt"] {
+            for document in [html, "<!DOCTYPE html>\n\(html)"] {
+                let exported = try EpisodeNotes.load(Data(document.utf8), fileName: name)
+                XCTAssertEqual(exported.sourceFormat, .html)
+                check(exported)
+            }
+        }
+    }
+
+    func testDetectsHTMLWithLeadingWhitespaceAndComments() {
+        XCTAssertTrue(EpisodeNotes.startsWithHTML(Data("\u{FEFF} \n<!--\n Exported\n --> <!DOCTYPE HTML><html>".utf8)))
+        XCTAssertFalse(EpisodeNotes.startsWithHTML(Data("<https://example.org/lamps>\n## Solar lamps".utf8)))
+    }
+
+    func testMarkdownAndTextKeepMarkdownParsingAfterAnHTMLFragment() throws {
+        let headings = ["Solar lamps", "Bakery ovens"]
+        let links = ["https://example.org/lamps", "https://example.org/ovens"]
+        let markdown = zip(headings, links).map { heading, link in
+            "## \(heading)\n[Read](\(link))"
+        }.joined(separator: "\n\n")
+        let data = Data("<div>Episode notes</div>\n\n\(markdown)".utf8)
+        XCTAssertTrue(EpisodeNotes.startsWithHTML(data))
+
+        let names: [(String, EpisodeNotes.Format)] = [("notes.md", .markdown), ("notes.txt", .text)]
+        for (name, format) in names {
+            let notes = try EpisodeNotes.load(data, fileName: name)
+            XCTAssertEqual(notes.sourceFormat, format)
+            XCTAssertEqual(notes.topics.map { $0.heading }, headings)
+            XCTAssertEqual(notes.topics.compactMap { $0.links.first?.url }, links)
+        }
+    }
+
+    func testPDFWithMisleadingExtensionReadsTextFromEveryPage() throws {
+        let data = NSMutableData()
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
+        var bounds = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        let headings = ["Lighthouse lamps", "Bakery ovens"]
+        let links = ["https://example.org/lamps", "https://example.org/ovens"]
+        for (heading, link) in zip(headings, links) {
+            context.beginPDFPage(nil)
+            for (text, y) in [(heading, 350.0), (link, 325.0)] {
+                let font = CTFontCreateWithName("Helvetica" as CFString, 12, nil)
+                let line = CTLineCreateWithAttributedString(NSAttributedString(
+                    string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]
+                ))
+                context.textPosition = CGPoint(x: 30, y: y)
+                CTLineDraw(line, context)
+            }
+            context.endPDFPage()
+        }
+        context.closePDF()
+        let bytes = data as Data
+        XCTAssertTrue(bytes.starts(with: "%PDF".utf8))
+        for name in ["notes.gdoc", "notes.docx"] {
+            let notes = try EpisodeNotes.load(bytes, fileName: name)
+            XCTAssertEqual(notes.sourceFormat, .text)
+            XCTAssertEqual(notes.topics.map { $0.heading }, headings)
+            XCTAssertEqual(notes.topics.compactMap { $0.links.first?.url }, links)
+        }
+    }
+
+    func testGoogleDocsLinkIDsAndResourceKeys() throws {
+        let examples: [(String, String, String?)] = [
+            (#"{"doc_id":"Direct_01","resource_id":"document:Other","resourcekey":"key-01"}"#, "Direct_01", "key-01"),
+            (#"{"doc_id":"Notes_01","resource_key":"key-01"}"#, "Notes_01", "key-01"),
+            (#"{"resource_id":"document:Resource-02"}"#, "Resource-02", nil),
+            (#"{"resource_id":"Resource_03"}"#, "Resource_03", nil),
+            (#"{"url":"https://docs.google.com/document/d/From-url_04/edit?usp=sharing&resourcekey=key_04"}"#, "From-url_04", "key_04"),
+        ]
+        for (json, id, key) in examples {
+            XCTAssertThrowsError(try loadAsGoogleDoc(Data(json.utf8))) { error in
+                guard case EpisodeNotes.LoadError.googleDoc(let link) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(link.id, id)
+                XCTAssertEqual(link.resourceKey, key)
+                XCTAssertEqual(link.exportURL.absoluteString,
+                               "https://docs.google.com/document/d/\(id)/export?format=md" + (key.map { "&resourcekey=\($0)" } ?? ""))
+            }
+        }
+        for name in ["notes", "notes.download", "notes.txt"] {
+            XCTAssertThrowsError(try EpisodeNotes.load(Data(#"{"doc_id":"UnknownExtension"}"#.utf8), fileName: name)) { error in
+                guard case EpisodeNotes.LoadError.googleDoc(let link) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(link.id, "UnknownExtension")
+            }
+        }
+    }
+
+    func testGoogleDocsLinkIgnoresEmptyResourceKeys() throws {
+        let examples: [(String, String?)] = [
+            (#"{"doc_id":"Notes_01","resource_key":""}"#, nil),
+            (#"{"doc_id":"Notes_01","resourcekey":""}"#, nil),
+            (#"{"url":"https://docs.google.com/document/d/Notes_01/edit?resourcekey="}"#, nil),
+            (#"{"url":"https://docs.google.com/document/d/Notes_01/edit?resourcekey=url_key","resource_key":"","resourcekey":""}"#, "url_key"),
+            (#"{"url":"https://docs.google.com/document/d/Notes_01/edit?resourcekey=","resource_key":"field_key","resourcekey":""}"#, "field_key"),
+            (#"{"url":"https://docs.google.com/document/d/Notes_01/edit?resourcekey=&resourcekey=url_key"}"#, "url_key"),
+        ]
+        for (json, key) in examples {
+            let data = Data(json.utf8)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+            let query = fields["url"].flatMap { URLComponents(string: $0)?.queryItems } ?? []
+            XCTAssertTrue(fields["resource_key"] == "" || fields["resourcekey"] == ""
+                          || query.contains { $0.name == "resourcekey" && $0.value == "" })
+
+            XCTAssertThrowsError(try loadAsGoogleDoc(data)) { error in
+                guard case EpisodeNotes.LoadError.googleDoc(let link) = error else { return XCTFail("\(error)") }
+                XCTAssertEqual(link.id, "Notes_01")
+                XCTAssertEqual(link.resourceKey, key)
+                XCTAssertEqual(link.exportURL.absoluteString,
+                               "https://docs.google.com/document/d/Notes_01/export?format=md" + (key.map { "&resourcekey=\($0)" } ?? ""))
+            }
+        }
+    }
+
+    func testGoogleDocsLinkRejectsInvalidIDsAddressesAndKeys() throws {
+        for json in [
+            #"{"doc_id":"id/extra","resource_id":"document:Valid"}"#,
+            #"{"resource_id":"document:bad%2Fid"}"#,
+            #"{"url":"https://docs.google.com.example.org/document/d/Valid/edit"}"#,
+            #"{"url":"https://docs.google.com@foreign.example/document/d/Valid/edit"}"#,
+            #"{"doc_id":"Valid","resourcekey":"key&extra=1"}"#,
+            #"{"doc_id":"Valid","resource_key":"key&extra=1"}"#,
+            #"{"url":"https://docs.google.com/document/d/Valid/edit?resourcekey=bad%26key","resource_key":""}"#,
+        ] {
+            XCTAssertThrowsError(try loadAsGoogleDoc(Data(json.utf8))) { error in
+                guard case EpisodeNotes.LoadError.invalidGoogleDoc = error else { return XCTFail("\(error)") }
+            }
+        }
+    }
+
+    func testUnknownAndGoogleDocsExtensionsFallBackToUTF8Text() throws {
+        let data = Data("## Solar lamps\nhttps://example.org/lamps".utf8)
+        let examples: [(String, EpisodeNotes.Format)] = [("notes", .text), ("notes.download", .text),
+                                                        ("notes.gdoc", .text), ("notes.txt", .text), ("notes.md", .markdown)]
+        for (name, format) in examples {
+            let notes = try EpisodeNotes.load(data, fileName: name)
+            XCTAssertEqual(notes.sourceFormat, format)
+            XCTAssertEqual(notes.topics.first?.heading, "Solar lamps")
+            XCTAssertEqual(notes.topics.first?.links.first?.url, "https://example.org/lamps")
+        }
+        let plainText = "Solar lamps\nhttps://example.org/lamps\nBakery ovens\nhttps://example.org/ovens"
+        let plain = try EpisodeNotes.load(Data(plainText.utf8), fileName: "notes.gdoc")
+        XCTAssertEqual(plain.sourceFormat, .text)
+        XCTAssertEqual(plain.topics.map { $0.heading }, ["Solar lamps", "Bakery ovens"])
+        for (bytes, name) in [(data + Data([0]), "notes.gdoc"), (data + Data([0]), "notes.download"),
+                              (data + Data([0xff]), "notes.download")] {
+            XCTAssertThrowsError(try EpisodeNotes.load(bytes, fileName: name)) { error in
+                guard case EpisodeNotes.LoadError.unsupported = error else { return XCTFail("\(error)") }
+            }
+        }
+    }
+
+    func testRejectedFilesReportExtensionSizeAndContentKindWithoutNotesText() throws {
+        let secret = "Private notes marker"
+        let binary = Data(repeating: 0, count: 17_000) + Data(secret.utf8)
+        let url = tempFile("gdoc")
+        try TestZip.write(["notes.txt": Data(secret.utf8)], to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let zip = try Data(contentsOf: url)
+        XCTAssertTrue(zip.starts(with: [0x50, 0x4b, 0x03, 0x04]))
+        XCTAssertNil(NotesDocx.blocks(from: zip))
+
+        for (data, kind) in [(binary, "binary data"), (zip, "ZIP archive"),
+                             (Data("{\"doc_id\":\"\(secret)".utf8), "malformed Google Docs link metadata"),
+                             (Data("%PDF \(secret)".utf8), "PDF")] {
+            XCTAssertThrowsError(try EpisodeNotes.load(data, fileName: "notes.gdoc")) { error in
+                let message = error.localizedDescription
+                XCTAssertTrue(message.contains("(.gdoc, \(data.count) bytes, \(kind))"), message)
+                XCTAssertFalse(message.contains(secret))
+            }
+        }
+    }
+
+    func testGoogleDocsFilesWithoutTopicsReportFileDetails() {
+        let secret = "Private notes marker"
+        for content in ["", "[]", secret] {
+            XCTAssertTrue(EpisodeNotes.parse(markdown: content).topics.isEmpty)
+            let data = Data(content.utf8)
+            XCTAssertThrowsError(try loadAsGoogleDoc(data)) { error in
+                guard case EpisodeNotes.LoadError.empty = error else { return XCTFail("\(error)") }
+                let message = error.localizedDescription
+                XCTAssertTrue(message.contains("(.gdoc, \(data.count) bytes, text)"), message)
+                XCTAssertTrue(message.contains("headings, bold lines or numbered items, with their links"), message)
+                if !content.isEmpty { XCTAssertFalse(message.contains(content), message) }
+            }
+        }
+    }
+
+    func testOversizedFileIsRejectedBeforeOpeningIt() throws {
+        let url = tempFile("gdoc")
+        try Data("## Solar lamps".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = try FileHandle(forWritingTo: url)
+        try file.truncate(atOffset: 50_000_001)
+        try file.close()
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        XCTAssertEqual(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, 50_000_001)
+        XCTAssertThrowsError(try FileHandle(forReadingFrom: url).close())
+
+        XCTAssertThrowsError(try EpisodeNotes.load(url)) { error in
+            let message = error.localizedDescription
+            XCTAssertTrue(message.contains("(.gdoc, 50000001 bytes, unknown content)"), message)
+            XCTAssertTrue(message.contains("50 MB"), message)
+        }
     }
 
     /// The shared paragraph logic that the AppKit and UIKit importers both use: headings from

@@ -250,7 +250,7 @@ final class MultitrackEditorModel {
     /// Content pass settings and the edit-cue list (tests inject one on a temporary file).
     @ObservationIgnored var contentPassStore: ContentPassStore?
     var contentPass: ContentPassStore { contentPassStore ?? .shared }
-    /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
+    /// A preview plan is loaded in the player ("▶ Across the cut", or Play Edit on an unapplied edit); stopping restores the edit.
     @ObservationIgnored var previewingPlan = false {
         willSet {
             #if os(iOS)
@@ -265,7 +265,7 @@ final class MultitrackEditorModel {
     /// Stopping a preview can restore the edit before the interruption ends.
     nonisolated var allowsInterruptionResume: Bool { interruptionResume.withLock { $0 } }
     #endif
-    /// "▶ Across the cut" while its preview is being built. Any newer play or stop cancels it.
+    /// The preview being built for "▶ Across the cut" or Play Edit. Any newer play or stop cancels it.
     @ObservationIgnored var acrossCutTask: Task<Void, Never>?
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
     /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
@@ -344,6 +344,14 @@ final class MultitrackEditorModel {
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
     @ObservationIgnored private var playbackKeepsView = false
+    @ObservationIgnored private var userHoldsView = false
+    /// A lane pan or scroll is still in progress, even if it hasn't moved since the last tick.
+    @ObservationIgnored var isViewportGestureActive = false
+    /// A Pencil is moving the playhead along the time bar. Playback ticks leave the playhead and the view alone
+    /// until the next `seek(to:)`.
+    @ObservationIgnored private(set) var isScrubbing = false
+    /// A Pencil on the time bar holds the viewport even before it starts scrubbing.
+    @ObservationIgnored var pencilHoldsTimeBar = false
     /// Displayed span from the list audition's lead-in to its end handle.
     @ObservationIgnored private var listAuditionViewSpan: ClosedRange<Double>?
     private var playbackAudition: PlaybackAudition?
@@ -462,6 +470,9 @@ final class MultitrackEditorModel {
     private(set) var notes: EpisodeNotes?
     /// Why the last notes file couldn't be attached.
     var notesError: String?
+    private(set) var notesProgress: String?
+    @ObservationIgnored private(set) var notesAttachmentTask: Task<Void, Never>?
+    @ObservationIgnored var googleDocTransport: GoogleDocNotes.Transport = { try await GoogleDocNotes.download($0) }
     /// The sidebar shows the notes' topics instead of the edit list.
     var showsNotesPanel: Bool {
         get { inspectorTab == .notes }
@@ -666,6 +677,7 @@ final class MultitrackEditorModel {
     }
 
     isolated deinit {
+        notesAttachmentTask?.cancel()
         if let listDefaultsObserver { NotificationCenter.default.removeObserver(listDefaultsObserver) }
     }
 
@@ -861,6 +873,7 @@ final class MultitrackEditorModel {
     /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
     func importTracks(_ urls: [URL], restore: Bool? = nil) {
         guard !isBusy, urls.count == 2 else { return }
+        cancelNotesAttachment()
         stop()
         trackURLs = urls
         status = .busy("Importing tracks…")
@@ -967,10 +980,39 @@ final class MultitrackEditorModel {
             }
             if let actionName { undoManager?.setActionName(actionName) }
         }
-        plan = new
-        player?.update(new)
+        updatePlaybackPlan(new)
         scheduleReviewSave()
         scheduleTopicMatch()
+    }
+
+    private func updatePlaybackPlan(_ new: EditPlan) {
+        if previewingPlan || acrossCutTask != nil {
+            let preservesPreview = plan.map {
+                $0.hasSamePlayback(as: new) && previewEditIsUnchanged(from: $0, to: new)
+            } ?? false
+            if !preservesPreview {
+                stop()
+                playheadOutput = nil
+            }
+        }
+        if playheadOutput != nil, plan?.segments != new.segments {
+            playheadOutput = nil
+        }
+        plan = new
+        if !previewingPlan { player?.update(new) }
+    }
+
+    private func previewEditIsUnchanged(from old: EditPlan, to new: EditPlan) -> Bool {
+        guard previewingPlan, case .edit(let id, _) = playbackAudition else { return true }
+        guard let before = old.edits.first(where: { $0.id == id }),
+              let after = new.edits.first(where: { $0.id == id }) else { return false }
+        return Self.hasSamePreviewEdit(before, as: after)
+    }
+
+    static func hasSamePreviewEdit(_ a: ReviewEdit, as b: ReviewEdit) -> Bool {
+        a.startFrame == b.startFrame && a.endFrame == b.endFrame && a.fadeFrames == b.fadeFrames
+            && a.scope == b.scope && a.isEnabled == b.isEnabled && a.isDetectedClick == b.isDetectedClick
+            && contentKinds.contains(a.kind) == contentKinds.contains(b.kind)
     }
 
     /// A pass is running off the main actor. It will install the plan it started from.
@@ -989,8 +1031,7 @@ final class MultitrackEditorModel {
         let currentSnapshot = self.lastTighten
         self.tightenActive = tightenActive
         self.lastTighten = lastTighten
-        plan = old
-        player?.update(old)
+        updatePlaybackPlan(old)
         // A selected audible section holds frames of the plan it was made on. It stays only while
         // the installed plan has exactly that section on that track.
         if let sel = selectedAudible {
@@ -1542,7 +1583,7 @@ final class MultitrackEditorModel {
         guard flaggedWords.hasAnything else { return }
         autoFlagged = true
         let p = plan.applyingFlaggedWords(transcript: transcript, terms: flaggedWords.activeTerms,
-                                          swearWords: flaggedWords.flagsSwearWords)
+                                          swearWords: flaggedWords.flagsSwearWords, preservesDecidedEdits: true)
         guard p.edits != plan.edits || p.deletedEdits != plan.deletedEdits else { return }
         setPlan(p, undoable: false)
         afterFlagging(announceNone: false)
@@ -1919,60 +1960,119 @@ final class MultitrackEditorModel {
 
     // MARK: Episode notes
 
-    /// Attach (or replace) the episode notes: parsed once, the file itself is only read.
-    /// Topics are matched to chapters and the first links' page titles fetched.
+    /// Attach notes from a local file. A Google Docs link starts an asynchronous attachment.
+    /// The result indicates whether notes were installed synchronously.
     @discardableResult
     func attachNotes(from url: URL) -> Bool {
-        guard !isBusy else { return false }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard !isBusy, !isClosed else { return false }
+        cancelNotesAttachment()
         do {
-            var n = try EpisodeNotes.load(url)
-            let replacing = notes != nil
-            // page titles already fetched for the same links stay
-            if let old = notes {
-                let urls = Set(n.topics.flatMap { $0.links.map(\.url) })
-                func keep(_ d: [String: String]?) -> [String: String]? {
-                    let kept = (d ?? [:]).filter { urls.contains($0.key) }
-                    return kept.isEmpty ? nil : kept
-                }
-                n.articleTitles = keep(old.articleTitles)
-                n.articleDescriptions = keep(old.articleDescriptions)
-                n.articleShortTitles = keep(old.articleShortTitles)
-                n.headingShortTitles = old.headingShortTitles
-            }
-            notes = n
-            makeShortTitles()
-            notesError = nil
-            if var p = plan {
-                // choices that point at topics of the old notes no longer apply
-                let ids = Set(n.topics.map(\.id))
-                for i in p.chapters.indices {
-                    if let t = p.chapters[i].topicID, !ids.contains(t) { p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil }
-                    if let t = p.chapters[i].matchedTopicID, !ids.contains(t) { p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil }
-                    if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
-                }
-                plan = p
-            }
-            lastMatchKey = nil
-            spokenOptions = [:]
-            let links = n.topics.reduce(0) { $0 + $1.links.count }
-            showsNotesPanel = true
-            note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
-            scheduleReviewSave()
-            if matchesTopicsAutomatically { matchTopicsNow() }
-            if fetchesArticleTitlesOnAttach { fetchArticleTitles() }
+            let data = try PickedEpisodeNotes.read(url)
+            installNotes(try EpisodeNotes.load(data, fileName: url.lastPathComponent))
             return true
+        } catch EpisodeNotes.LoadError.googleDoc(let link) {
+            let transport = googleDocTransport
+            startNotesAttachment("Fetching Google Doc…") {
+                try await GoogleDocNotes.fetch(link, fileName: url.lastPathComponent, transport: transport)
+            }
+            return false
         } catch {
-            notesError = error.localizedDescription
-            note(error.localizedDescription)
+            reportNotesError(error)
             return false
         }
     }
 
+    func attachPickedNotes(from url: URL) {
+        guard !isBusy, !isClosed else { return }
+        let transport = googleDocTransport
+        startNotesAttachment("Reading notes…") { [weak self] in
+            try await PickedEpisodeNotes.load(url, transport: transport) {
+                self?.notesProgress = "Fetching Google Doc…"
+            }
+        }
+    }
+
+    private func startNotesAttachment(_ progress: String, load: @escaping @MainActor () async throws -> EpisodeNotes) {
+        cancelNotesAttachment()
+        notesError = nil
+        notesProgress = progress
+        notesAttachmentTask = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.notesAttachmentTask = nil
+                    self?.notesProgress = nil
+                }
+            }
+            do {
+                let parsed = try await load()
+                try Task.checkCancellation()
+                if self?.isBusy == true {
+                    self?.notesProgress = "Waiting for the edit…"
+                    while self?.isBusy == true { try await Task.sleep(for: .milliseconds(100)) }
+                }
+                guard !Task.isCancelled, let self, !self.isClosed else { return }
+                self.installNotes(parsed)
+            } catch {
+                if !Task.isCancelled { self?.reportNotesError(error) }
+            }
+        }
+    }
+
+    private func cancelNotesAttachment() {
+        notesAttachmentTask?.cancel()
+        notesAttachmentTask = nil
+        notesProgress = nil
+    }
+
+    private func reportNotesError(_ error: Error) {
+        notesError = error.localizedDescription
+        note(error.localizedDescription)
+    }
+
+    private func installNotes(_ parsed: EpisodeNotes) {
+        var n = parsed
+        let replacing = notes != nil
+        // page titles already fetched for the same links stay
+        if let old = notes {
+            let urls = Set(n.topics.flatMap { $0.links.map(\.url) })
+            func keep(_ d: [String: String]?) -> [String: String]? {
+                let kept = (d ?? [:]).filter { urls.contains($0.key) }
+                return kept.isEmpty ? nil : kept
+            }
+            n.articleTitles = keep(old.articleTitles)
+            n.articleDescriptions = keep(old.articleDescriptions)
+            n.articleShortTitles = keep(old.articleShortTitles)
+            n.headingShortTitles = old.headingShortTitles
+        }
+        notes = n
+        makeShortTitles()
+        notesError = nil
+        if var p = plan {
+            // choices that point at topics of the old notes no longer apply
+            let ids = Set(n.topics.map(\.id))
+            for i in p.chapters.indices {
+                if let t = p.chapters[i].topicID, !ids.contains(t) { p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil }
+                if let t = p.chapters[i].matchedTopicID, !ids.contains(t) { p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil }
+                if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
+            }
+            plan = p
+        }
+        lastMatchKey = nil
+        spokenOptions = [:]
+        let links = n.topics.reduce(0) { $0 + $1.links.count }
+        showsNotesPanel = true
+        note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
+        scheduleReviewSave()
+        if matchesTopicsAutomatically { matchTopicsNow() }
+        if fetchesArticleTitlesOnAttach { fetchArticleTitles() }
+    }
+
     /// Detach the notes (the file is untouched). Titles stay; links that came from a topic go.
     func removeNotes() {
-        guard !isBusy, notes != nil else { return }
+        guard !isBusy else { return }
+        cancelNotesAttachment()
+        notesError = nil
+        guard notes != nil else { return }
         notes = nil
         showsNotesPanel = false
         if var p = plan {
@@ -1992,18 +2092,18 @@ final class MultitrackEditorModel {
     func chooseNotesFile() {
         guard !isBusy else { return }
         #if os(iOS)
-        PlatformFilePicker.open(types: Self.notesContentTypes) { [weak self] urls in
-            if let url = urls.first { self?.attachNotes(from: url) }
+        PlatformFilePicker.open(types: [.item]) { [weak self] urls in
+            if let url = urls.first { self?.attachPickedNotes(from: url) }
         }
         #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.notesContentTypes
         panel.allowsMultipleSelection = false
         panel.title = notes == nil ? "Attach Episode Notes" : "Replace Episode Notes"
-        panel.message = "Choose the show notes: a Google Doc downloaded as Markdown, Word (.docx), Web Page (.html), Rich Text or Plain Text."
+        panel.message = "Choose a Google Docs link (.gdoc) or notes downloaded as Markdown, Word, Web Page, Rich Text or Plain Text."
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        attachNotes(from: url)
+        attachPickedNotes(from: url)
         #endif
     }
 
@@ -2305,7 +2405,7 @@ final class MultitrackEditorModel {
         let (anchor, offset) = p.anchor(forOutput: max(0, dest))
         p.moves[i].anchorFrame = anchor
         p.moves[i].offsetFrames = offset
-        if commit { editsChanged(p, actionName: "Move Audio") } else { plan = p; player?.update(p) }
+        if commit { editsChanged(p, actionName: "Move Audio") } else { updatePlaybackPlan(p) }
     }
 
     func endMoveDrag() {
@@ -2378,9 +2478,8 @@ final class MultitrackEditorModel {
         do {
             try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) })
         } catch {
-            #if os(iOS)
-            if previewingPlan { player.pause() }
-            #endif
+            playbackError = "Playback failed: \(error.localizedDescription)"
+            stop()
             return
         }
         playbackDidStart(audition: audition)
@@ -2435,8 +2534,7 @@ final class MultitrackEditorModel {
             editsChanged(p, actionName: "Adjust Edit", changedEditID: id)
         } else {
             p.updateSegments()
-            plan = p           // live while dragging; undo is registered on commit
-            player?.update(p)
+            updatePlaybackPlan(p)   // live while dragging; undo is registered on commit
         }
     }
 
@@ -2482,9 +2580,8 @@ final class MultitrackEditorModel {
         p.silenceMutes[i] = adjusted
         sel.startFrame = adjusted.startFrame
         sel.endFrame = adjusted.endFrame
-        plan = p
+        updatePlaybackPlan(p)
         selectedSilence = sel
-        player?.update(p)
     }
 
     /// One undo step for a silence-edge drag. A click that did not move is not undoable.
@@ -2559,9 +2656,8 @@ final class MultitrackEditorModel {
             sel.endFrame = newEnd
         }
         guard sel != selectedAudible else { return }
-        plan = p
+        updatePlaybackPlan(p)
         selectedAudible = sel
-        player?.update(p)
     }
 
     /// One undo step for an audible-edge drag. A click that did not move is not undoable.
@@ -2902,7 +2998,13 @@ final class MultitrackEditorModel {
             return
         }
         // An applied content edit already removes the covered audio, so P plays it with original context.
-        playSelectedInPlan(original: original || plan?.coveringContentEdit(of: e) != nil)
+        let covered = plan?.coveringContentEdit(of: e) != nil
+        // An unapplied edit plays as if applied, on a copy of the plan.
+        if !original, !covered, !e.isEnabled {
+            auditionAcrossCut(e.id)
+            return
+        }
+        playSelectedInPlan(original: original || covered)
     }
 
     /// Play the selected edit with context before and after, as the current plan has it
@@ -2926,14 +3028,12 @@ final class MultitrackEditorModel {
     }
 
     private func prepareForPlayback() {
-        #if os(iOS)
-        // Across the Cut installs its plan with the transport stopped. A new request
+        // A preview installs its plan with the transport stopped. A new request
         // during a running preview takes over on the committed timeline.
         if previewingPlan && isPlaying {
             stop()
             return
         }
-        #endif
         cancelPendingPreview()
     }
 
@@ -2970,10 +3070,12 @@ final class MultitrackEditorModel {
         playbackError = nil
         playbackAudition = audition
         playbackKeepsView = keepsView
+        userHoldsView = false
         listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
+        if previewingPlan, let player { syncPlaybackPosition(player) }
         isPlaying = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -2984,15 +3086,21 @@ final class MultitrackEditorModel {
     func stop() {
         cancelPendingPreview()
         player?.pause()
-        if previewingPlan, let plan {
+        if previewingPlan {
+            if isPlaying, let player {
+                syncPlaybackPosition(player)
+            } else {
+                playheadOutput = nil
+            }
             previewingPlan = false
-            player?.update(plan)
+            if let plan { player?.update(plan) }
         }
         isPlaying = false
         timer?.invalidate()
         timer = nil
         playbackAudition = nil
         playbackKeepsView = false
+        userHoldsView = false
         listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
@@ -3016,9 +3124,7 @@ final class MultitrackEditorModel {
         p.settings.levelTracks = s.levelTracks
         p.settings.levelTargetDB = s.levelTargetDB
         p.settings.levelMaxBoostDB = s.levelMaxBoostDB
-        let leveled = session.relevel(p)
-        plan = leveled
-        player?.update(leveled)
+        updatePlaybackPlan(session.relevel(p))
     }
 
     /// The gain a track plays at (leveling plus the user's offset), as the lane shows it.
@@ -3077,20 +3183,33 @@ final class MultitrackEditorModel {
         setPlan(p, actionName: "Nudge Track \(lane) \(direction)")
     }
 
+    private func syncPlaybackPosition(_ player: EditPlayer) {
+        let position = player.playbackPosition(on: previewingPlan ? plan : nil)
+        let source = seconds(position.source)
+        playheadOutput = position.output.map { ($0, source) }
+        playhead = source
+    }
+
     private func tick() {
         guard let player else { return }
-        let source = seconds(player.position)
-        playheadOutput = player.outputPosition.map { ($0, source) }
-        playhead = source
+        if isScrubbing || pencilHoldsTimeBar {
+            if !player.isPlaying { stop() }
+            return
+        }
+        syncPlaybackPosition(player)
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
         if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound - 1.0 / rate
             || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }
-        if !playbackKeepsView && listAuditionViewSpan == nil {
-            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
-                                               viewportDuration: viewDuration)
+        if !isViewportGestureActive {
+            let pagedStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
+                                                     viewportDuration: viewDuration)
+            if pagedStart == viewStart { userHoldsView = false }
+            if !userHoldsView && !playbackKeepsView && listAuditionViewSpan == nil {
+                viewStart = pagedStart
+            }
         }
         // Check which edit to keep in view about four times per second.
         // The flash updates every tick, so it starts as the playhead enters the row.
@@ -3103,18 +3222,45 @@ final class MultitrackEditorModel {
         }
     }
 
-    func seek(to t: Double) {
+    /// Moves the playhead without seeking the player or scrolling the edits list. `seek(to:)` finishes the scrub.
+    func scrub(to t: Double) {
+        isScrubbing = true
+        placePlayhead(at: t)
+    }
+
+    func placePlayhead(at t: Double) {
         playhead = min(max(0, t), duration)
+    }
+
+    func seek(to t: Double) {
+        isScrubbing = false
+        placePlayhead(at: t)
+        let replacesPreview = previewingPlan
+        if replacesPreview {
+            let target = playhead
+            let wasPlaying = isPlaying
+            stop()
+            playhead = target
+            playheadOutput = nil
+            if wasPlaying { play(from: target) }
+        } else {
+            cancelPendingPreview()
+        }
         if isPlaying {
             // A timeline click returns viewport paging to ordinary playback.
             playbackKeepsView = false
+            userHoldsView = false
             listAuditionViewSpan = nil
-            player?.seek(to: frame(playhead))
+            if !replacesPreview { player?.seek(to: frame(playhead)) }
             let before = playheadEditID
             updatePlayheadEdit()
             timelineSeekJumpsList = playheadEditID != before
             return
         }
+        revealPausedPlayheadEdit()
+    }
+
+    func revealPausedPlayheadEdit() {
         // Paused: a click on the ruler or an empty stretch still brings the edit
         // at that time into the list. A click inside the selected edit stays on
         // that row when another edit overlaps it.
@@ -3135,6 +3281,10 @@ final class MultitrackEditorModel {
 
     func pan(by seconds: Double) {
         viewStart = max(0, min(viewStart + seconds, max(0, displayDuration - viewDuration)))
+    }
+
+    func holdViewAfterPan() {
+        if isPlaying { userHoldsView = true }
     }
 
     func zoomToFit() {
@@ -3229,6 +3379,7 @@ final class MultitrackEditorModel {
     /// or when the final save sets `reviewSaveError`.
     func close() -> Bool {
         guard detachesOnClose else {
+            cancelNotesAttachment()
             saveReviewNow()
             stop()
             return true
@@ -3241,6 +3392,7 @@ final class MultitrackEditorModel {
         pendingChapterTitle = nil
         pendingChapterURL = nil
         isClosed = true
+        cancelNotesAttachment()
         #if os(iOS)
         interruptionResume.withLock { $0 = false }
         #endif
@@ -3392,6 +3544,12 @@ final class MultitrackEditorModel {
         var id: URL { url }
         var title: String { log.sources.map { URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent }.joined(separator: " + ") }
         var canReopen: Bool { log.trackBookmarks?.count == 2 }
+
+        /// When it was saved and how far the review got, for the start screens.
+        var summary: String {
+            let reviewed = log.records.filter { $0.decision != nil }.count
+            return "Saved \(log.updated.formatted(date: .abbreviated, time: .shortened)) · \(log.records.count.formatted()) edits · \(reviewed.formatted()) reviewed"
+        }
     }
 
     nonisolated static func savedEdit(for sources: [SourceInfo], in folder: URL = reviewsDirectory) -> SavedEdit? {
@@ -3401,25 +3559,44 @@ final class MultitrackEditorModel {
     }
 
     /// Saved edits, newest first (for the start screen).
-    nonisolated static func savedEdits() -> [SavedEdit] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: reviewsDirectory, includingPropertiesForKeys: nil)) ?? []
+    nonisolated static func savedEdits(in folder: URL = reviewsDirectory) -> [SavedEdit] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         return files.filter { $0.lastPathComponent.hasPrefix("review-") && $0.pathExtension == "json" }
             .compactMap { url in (try? ReviewLog.read(url)).map { SavedEdit(url: url, log: $0) } }
             .sorted { $0.log.updated > $1.log.updated }
     }
 
-    /// Resolve a saved edit's track bookmarks (sandbox access for this run).
-    nonisolated static func reopenURLs(_ saved: SavedEdit) -> [URL]? {
-        guard let marks = saved.log.trackBookmarks, marks.count == 2 else { return nil }
+    /// Both tracks of a saved edit in track order, or nil when either can't be found.
+    /// Bookmarks give sandbox access for this run. A track without a working bookmark is
+    /// looked for in `importedFolder`, when there is one.
+    nonisolated static func reopenURLs(_ saved: SavedEdit, importedFolder: URL? = nil) -> [URL]? {
+        let marks = saved.log.trackBookmarks.flatMap { $0.count == 2 ? $0 : nil }
         var urls: [URL] = []
-        for m in marks {
+        for track in 0..<2 {
             var stale = false
-            guard let u = try? URL(resolvingBookmarkData: m, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
-                                   bookmarkDataIsStale: &stale) else { return nil }
-            _ = u.startAccessingSecurityScopedResource()
-            urls.append(u)
+            if let mark = marks?[track],
+               let u = try? URL(resolvingBookmarkData: mark, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
+                                bookmarkDataIsStale: &stale) {
+                _ = u.startAccessingSecurityScopedResource()
+                urls.append(u)
+            } else if let importedFolder, let u = importedTrack(track, of: saved.log, in: importedFolder) {
+                urls.append(u)
+            } else {
+                return nil
+            }
         }
         return urls
+    }
+
+    /// The file in `folder` with the saved track's name and contents. A saved edit restores only
+    /// onto the audio it was made from, so another recording with the same name doesn't count.
+    nonisolated private static func importedTrack(_ track: Int, of log: ReviewLog, in folder: URL) -> URL? {
+        guard log.sources.indices.contains(track) else { return nil }
+        let source = log.sources[track]
+        let url = folder.appendingPathComponent(URL(fileURLWithPath: source.path).lastPathComponent)
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped),
+              EpisodeNotes.sha256(data) == source.sha256 else { return nil }
+        return url
     }
 
     private static func askToContinue(_ log: ReviewLog) -> Bool {
@@ -3444,6 +3621,7 @@ final class MultitrackEditorModel {
     // MARK: Export
 
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        guard notesProgress == nil else { return }
         endTouchDrag?()
         guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")

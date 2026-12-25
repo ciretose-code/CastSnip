@@ -27,6 +27,7 @@ import AutoEditTitles
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the main window keeps per audio file (by SHA-256).
 struct ChapterTitleFileState: Codable, Equatable {
@@ -91,6 +92,8 @@ final class ChapterTitlesModel {
     private(set) var articles = ChapterTitleArticles()
     private(set) var fetchingArticleTitles = false
     var notesError: String?
+    private(set) var notesProgress: String?
+    @ObservationIgnored private var notesAttachmentTask: Task<Bool, Never>?
     /// Chapter starts and topics from the editor's mix sidecar.
     private(set) var editorTopics: [(start: Double, topicID: UUID)] = []
     private(set) var matched: [UUID: (topicID: UUID?, confidence: Double)] = [:]
@@ -104,6 +107,7 @@ final class ChapterTitlesModel {
         try await TitleTranscriber.transcribe($0, progress: $1)
     }
     @ObservationIgnored var articleTitleFetcher: @Sendable (URL) async -> ArticlePage? = { await ArticleTitles.fetch($0) }
+    @ObservationIgnored var googleDocTransport: GoogleDocNotes.Transport = { try await GoogleDocNotes.download($0) }
     @ObservationIgnored var articleTitleShortener: @Sendable (String, String?) async -> String = {
         await ArticleTitleShortener.shorten(title: $0, description: $1).text
     }
@@ -155,6 +159,7 @@ final class ChapterTitlesModel {
             self.duration = duration; return
         }
         self.document = document
+        cancelNotesAttachment()
         loadTask?.cancel(); transcribeTask?.cancel()
         spokenTasks.values.forEach { $0.cancel() }
         loadTask = nil; transcribeTask = nil; spokenTasks = [:]
@@ -430,27 +435,54 @@ final class ChapterTitlesModel {
     /// Attach (or replace) the episode notes for this file: parsed once, the file is only read.
     @discardableResult
     func attachNotes(from url: URL, chapterURLs: [String] = []) async -> Bool {
-        guard await ensurePrepared() != nil else { return false }
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let n = try EpisodeNotes.load(url)
-            notes = n
-            notesFromEditor = false
-            notesError = nil
-            articles = articles.merging(ChapterTitleArticles(notes: n))
-            userTopics = [:]; matched = [:]; editorTopics = []; matchKey = ""
-            saveState()
-            if fetchesArticleTitlesOnAttach { fetchArticleTitles(chapterURLs: chapterURLs) }
-            return true
-        } catch {
-            notesError = error.localizedDescription
-            return false
+        cancelNotesAttachment()
+        notesError = nil
+        notesProgress = "Reading notes…"
+        let task = Task { [weak self] () -> Bool in
+            guard let self else { return false }
+            defer {
+                if !Task.isCancelled {
+                    self.notesAttachmentTask = nil
+                    self.notesProgress = nil
+                }
+            }
+            guard !Task.isCancelled, await self.ensurePrepared() != nil, !Task.isCancelled else { return false }
+            do {
+                let parsed = try await PickedEpisodeNotes.load(url, transport: self.googleDocTransport) {
+                    self.notesProgress = "Fetching Google Doc…"
+                }
+                try Task.checkCancellation()
+                self.installNotes(parsed, chapterURLs: chapterURLs)
+                return true
+            } catch {
+                if !Task.isCancelled { self.notesError = error.localizedDescription }
+                return false
+            }
         }
+        notesAttachmentTask = task
+        return await task.value
+    }
+
+    private func installNotes(_ parsed: EpisodeNotes, chapterURLs: [String]) {
+        notes = parsed
+        notesFromEditor = false
+        notesError = nil
+        articles = articles.merging(ChapterTitleArticles(notes: parsed))
+        userTopics = [:]; matched = [:]; editorTopics = []; matchKey = ""
+        saveState()
+        if fetchesArticleTitlesOnAttach { fetchArticleTitles(chapterURLs: chapterURLs) }
+    }
+
+    func cancelNotesAttachment() {
+        notesAttachmentTask?.cancel()
+        notesAttachmentTask = nil
+        notesProgress = nil
     }
 
     /// Detach the notes (the notes file is untouched; chapter titles stay).
     func removeNotes() {
+        cancelNotesAttachment()
+        notesError = nil
         notes = nil
         notesFromEditor = false
         userTopics = [:]; matched = [:]; editorTopics = []; matchKey = ""
@@ -459,7 +491,7 @@ final class ChapterTitlesModel {
 
     func chooseNotesFile(chapterURLs: [String] = []) {
         #if os(iOS)
-        PlatformFilePicker.open(types: MultitrackEditorModel.notesContentTypes) { [weak self] urls in
+        PlatformFilePicker.open(types: [.item]) { [weak self] urls in
             guard let self, let url = urls.first else { return }
             Task { await self.attachNotes(from: url, chapterURLs: chapterURLs) }
         }
@@ -468,7 +500,7 @@ final class ChapterTitlesModel {
         panel.allowedContentTypes = MultitrackEditorModel.notesContentTypes
         panel.allowsMultipleSelection = false
         panel.title = notes == nil ? "Attach Episode Notes" : "Replace Episode Notes"
-        panel.message = "Choose the show notes: a Google Doc downloaded as Markdown, Word (.docx), Web Page (.html), Rich Text or Plain Text."
+        panel.message = "Choose a Google Docs link (.gdoc) or notes downloaded as Markdown, Word, Web Page, Rich Text or Plain Text."
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task { await attachNotes(from: url, chapterURLs: chapterURLs) }

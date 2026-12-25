@@ -10,6 +10,7 @@ import CoreGraphics
 import Foundation
 import Testing
 #if os(iOS)
+import SwiftUI
 import UIKit
 #endif
 @_spi(Testing) import AutoEditKit
@@ -96,15 +97,17 @@ struct EditRowSwipeTests {
         undo.endUndoGrouping()
     }
 
-    @Test func dragReadsAsASwipeOnlyWhenClearlyHorizontal() {
+    @Test func dragReadsAsASwipeWhenMoreAcrossThanUpOrDown() {
         let fast = CGSize(width: 300, height: 0)
         #expect(EditRowSwipe.read(.init(width: 10, height: 0), velocity: fast) == .swipe)
         #expect(EditRowSwipe.read(.init(width: -10, height: 0), velocity: .init(width: -300, height: 0)) == .swipe)
         #expect(EditRowSwipe.read(.init(width: 0, height: 10), velocity: .init(width: 0, height: 300)) == .scroll)
         #expect(EditRowSwipe.read(.init(width: 0, height: -40), velocity: .init(width: 0, height: -300)) == .scroll)
-        #expect(EditRowSwipe.read(.init(width: 20, height: 10), velocity: fast) == .scroll) // Exactly twice is still a scroll.
-        #expect(EditRowSwipe.read(.init(width: 21, height: 10), velocity: .init(width: 300, height: 100)) == .swipe)
-        #expect(EditRowSwipe.read(.init(width: 8.5, height: 8.5), velocity: fast) == .scroll)
+        // A 3:2 slant swipes, each way. An even diagonal scrolls.
+        #expect(EditRowSwipe.read(.init(width: 12, height: 8), velocity: .init(width: 300, height: 200)) == .swipe)
+        #expect(EditRowSwipe.read(.init(width: -12, height: 8), velocity: .init(width: -300, height: 200)) == .swipe)
+        #expect(EditRowSwipe.read(.init(width: 10, height: 10), velocity: fast) == .scroll)
+        #expect(EditRowSwipe.read(.init(width: 8, height: 12), velocity: .init(width: 200, height: 300)) == .scroll)
         // A drag that starts across and turns up or down scrolls the list.
         #expect(EditRowSwipe.read(.init(width: 30, height: 0), velocity: .init(width: 100, height: 400)) == .scroll)
         // A finger that paused after moving across still swipes. No movement scrolls.
@@ -115,18 +118,43 @@ struct EditRowSwipeTests {
     @Test func releasedSwipeGivesYesRightAndNoLeftPastTheThreshold() throws {
         let swipe = EditRowSwipe.read(.init(width: 12, height: 0), velocity: .zero)
         try #require(swipe == .swipe)
-        #expect(swipe.verdict(.init(width: 120, height: 0)) == true)
-        #expect(swipe.verdict(.init(width: -120, height: 0)) == false)
-        #expect(swipe.verdict(.init(width: 119.9, height: 0)) == nil)
-        #expect(swipe.verdict(.init(width: -119.9, height: 0)) == nil)
+        #expect(swipe.verdict(.init(width: 56, height: 0)) == true)
+        #expect(swipe.verdict(.init(width: -56, height: 0)) == false)
+        #expect(swipe.verdict(.init(width: 55.9, height: 0)) == nil)
+        #expect(swipe.verdict(.init(width: -55.9, height: 0)) == nil)
         // Drift that stays more across than down keeps the verdict.
-        #expect(swipe.verdict(.init(width: 120, height: 60)) == true)
+        #expect(swipe.verdict(.init(width: 56, height: 28)) == true)
         // A drag that ended more up or down than across springs back.
         #expect(swipe.verdict(.init(width: 150, height: 160)) == nil)
         #expect(swipe.verdict(.init(width: -150, height: -151)) == nil)
         #expect(swipe.verdict(.init(width: 150, height: 150)) == nil)
         #expect(swipe.verdict(.init(width: 150, height: 149)) == true)
+        // Speed does not rescue a vertical ending.
+        #expect(swipe.verdict(.init(width: 60, height: 60), velocity: .init(width: 900, height: 0)) == nil)
         #expect(EditRowSwipe.scroll.verdict(.init(width: 200, height: 0)) == nil)
+    }
+
+    @Test func flickGivesTheVerdictAndAFastReverseTakesItBack() throws {
+        func verdict(_ x: CGFloat, _ speed: CGFloat) -> Bool? {
+            EditRowSwipe.swipe.verdict(.init(width: x, height: 0), velocity: .init(width: speed, height: 0))
+        }
+        try #require(verdict(24, 0) == nil)
+        try #require(verdict(-24, 0) == nil)
+        #expect(verdict(24, 500) == true)
+        #expect(verdict(-24, -500) == false)
+        #expect(verdict(23.9, 500) == nil)
+        #expect(verdict(-23.9, -500) == nil)
+        #expect(verdict(24, 499) == nil)
+        #expect(verdict(-24, -499) == nil)
+        // A fast release against the travel gives nothing at any distance.
+        try #require(verdict(100, 0) == true)
+        try #require(verdict(-100, 0) == false)
+        #expect(verdict(30, -500) == nil)
+        #expect(verdict(100, -500) == nil)
+        #expect(verdict(-100, 500) == nil)
+        // A slow drift back past the threshold still counts.
+        #expect(verdict(100, -499) == true)
+        #expect(verdict(-100, 499) == false)
     }
 
     @Test func swipeHintUsesThePanelButtonVerbs() throws {
@@ -158,8 +186,8 @@ struct EditRowSwipeTests {
         #expect(verbs.no == "Keep Audio")
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-    func swipeJudgesTheRowLikeTheKeyAsOneUndoStep(isFiller: Bool) async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
+    func swipeJudgesTheRowLikeTheKeyAsOneUndoStep(isFiller: Bool, flick: Bool) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, undo, edits) = try await editor(dir) { [proposed($0, at: 1), proposed($0, at: 5)] }
@@ -168,11 +196,14 @@ struct EditRowSwipeTests {
         let before = try #require(model.plan)
         try #require(label(model, first.id) == "unreviewed")
         try #require(model.visibleEdits.map { $0.id } == [first.id, second.id])
+        try #require(model.acceptsTouchVerdict)
         try #require(!undo.canUndo)
 
         step(undo) {
-            let translation = CGSize(width: isFiller ? 150 : -150, height: 4)
-            #expect(EditRowSwipe.swipe.commit(translation, edit: first.id, in: model) == isFiller)
+            let side: CGFloat = isFiller ? 1 : -1
+            let translation = CGSize(width: side * (flick ? 24 : 150), height: 4)
+            let velocity = CGSize(width: flick ? side * 500 : 0, height: 0)
+            #expect(EditRowSwipe.swipe.commit(translation, velocity: velocity, edit: first.id, in: model) == isFiller)
         }
         let judged = try #require(model.plan?.edits.first { $0.id == first.id })
         #expect(judged.decision == (isFiller ? .accepted : .rejected))
@@ -206,7 +237,7 @@ struct EditRowSwipeTests {
         try #require(model.neighbour(of: nil, offset: 1) == g.id)
 
         step(undo) {
-            #expect(EditRowSwipe.swipe.commit(.init(width: 150, height: 0), edit: c.id, in: model) == true)
+            #expect(EditRowSwipe.swipe.commit(.init(width: 150, height: 0), velocity: .zero, edit: c.id, in: model) == true)
         }
         let judged = try #require(model.plan?.edits.first { $0.id == c.id })
         #expect(judged.decision == .accepted)
@@ -229,16 +260,20 @@ struct EditRowSwipeTests {
 
         model.status = .busy("Testing")
         try #require(model.isBusy)
-        #expect(EditRowSwipe.swipe.commit(.init(width: 200, height: 0), edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(.init(width: 200, height: 0), velocity: .zero, edit: first.id, in: model) == nil)
         #expect(model.plan?.edits == before.edits)
         #expect(model.selectedEditID == first.id)
         #expect(!undo.canUndo)
 
         model.status = .ready
         try #require(model.acceptsTouchVerdict)
-        #expect(EditRowSwipe.swipe.commit(.init(width: 119, height: 0), edit: first.id, in: model) == nil)
-        #expect(EditRowSwipe.scroll.commit(.init(width: 200, height: 0), edit: first.id, in: model) == nil)
-        #expect(EditRowSwipe.swipe.commit(.init(width: 200, height: 210), edit: first.id, in: model) == nil)
+        let reversal = CGSize(width: 100, height: 0)
+        try #require(EditRowSwipe.swipe.verdict(reversal) == true)
+        #expect(EditRowSwipe.swipe.commit(.init(width: 55.9, height: 0), velocity: .zero, edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(.init(width: 23.9, height: 0), velocity: .init(width: 900, height: 0), edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(reversal, velocity: .init(width: -900, height: 0), edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.scroll.commit(.init(width: 200, height: 0), velocity: .zero, edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(.init(width: 200, height: 210), velocity: .zero, edit: first.id, in: model) == nil)
         #expect(model.plan?.edits == before.edits)
         #expect(model.selectedEditID == first.id)
         #expect(!undo.canUndo)
@@ -261,7 +296,7 @@ struct EditRowSwipeTests {
 
         model.showsShortcuts = true
         #expect(!model.acceptsTouchVerdict)
-        #expect(EditRowSwipe.swipe.commit(translation, edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == nil)
         #expect(!model.pencilDoubleTapped())
         model.showsShortcuts = false
 
@@ -271,7 +306,7 @@ struct EditRowSwipeTests {
         try #require(!model.isBusy)
         try #require(model.chapterFindRun != nil) // The failed card is still up.
         #expect(!model.acceptsTouchVerdict)
-        #expect(EditRowSwipe.swipe.commit(translation, edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == nil)
         #expect(!model.pencilDoubleTapped())
         #expect(model.plan?.edits == before.edits)
         #expect(model.selectedEditID == first.id)
@@ -279,7 +314,7 @@ struct EditRowSwipeTests {
 
         model.dismissChapterFindOverlay()
         #expect(model.acceptsTouchVerdict)
-        step(undo) { #expect(EditRowSwipe.swipe.commit(translation, edit: first.id, in: model) == true) }
+        step(undo) { #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == true) }
         #expect(model.plan?.edits.first { $0.id == first.id }?.decision == .accepted)
     }
 
@@ -300,7 +335,7 @@ struct EditRowSwipeTests {
         try #require(model.beginDrag())
         try #require(model.isDragInProgress)
         #expect(!model.acceptsTouchVerdict)
-        #expect(EditRowSwipe.swipe.commit(translation, edit: first.id, in: model) == nil)
+        #expect(EditRowSwipe.swipe.commit(translation, velocity: .zero, edit: first.id, in: model) == nil)
         #expect(!model.pencilDoubleTapped())
         #expect(model.plan?.edits == before.edits)
         #expect(model.selectedEditID == first.id)
@@ -367,21 +402,93 @@ struct EditRowSwipeTests {
     }
 
     #if os(iOS)
-    @Test func swipeHintShowsInFullByTheCommitDistance() throws {
+    /// Reports a set translation, velocity and state.
+    private final class StubPan: UIPanGestureRecognizer {
+        var moved = CGPoint.zero, speed = CGPoint.zero
+        var phase = UIGestureRecognizer.State.possible
+        override func translation(in view: UIView?) -> CGPoint { moved }
+        override func velocity(in view: UIView?) -> CGPoint { speed }
+        override var state: UIGestureRecognizer.State { get { phase } set { phase = newValue } }
+    }
+
+    @Test func rowPanBeginsOnASlantAndReportsItsReleaseVelocity() throws {
+        let stub = StubPan()
+        let coordinator = EditRowSwipePan.Coordinator()
+        coordinator.canBegin = { true }
+        stub.moved = CGPoint(x: 12, y: 0)
+        stub.speed = CGPoint(x: 300, y: 200)
+        try #require(coordinator.gestureRecognizerShouldBegin(stub))
+        stub.moved = CGPoint(x: 12, y: 8)
+        #expect(coordinator.gestureRecognizerShouldBegin(stub))
+        coordinator.canBegin = { false }
+        #expect(!coordinator.gestureRecognizerShouldBegin(stub))
+        coordinator.canBegin = { true }
+        stub.moved = CGPoint(x: 10, y: 10)
+        #expect(!coordinator.gestureRecognizerShouldBegin(stub))
+
+        var changes: [CGSize] = []
+        var ends: [(translation: CGSize, velocity: CGSize, released: Bool)] = []
+        let pan = EditRowSwipePan(canBegin: { true }, changed: { changes.append($0) },
+                                  ended: { ends.append((translation: $0, velocity: $1, released: $2)) })
+        stub.moved = CGPoint(x: -24, y: 3)
+        stub.speed = CGPoint(x: -500, y: 10)
+        for phase in [UIGestureRecognizer.State.began, .changed, .ended, .cancelled, .failed] {
+            stub.phase = phase
+            pan.report(stub)
+        }
+        let translation = CGSize(width: -24, height: 3), velocity = CGSize(width: -500, height: 10)
+        #expect(changes == [translation, translation])
+        #expect(ends.map { $0.released } == [true, false, false])
+        #expect(ends.allSatisfy { $0.translation == translation && $0.velocity == velocity })
+    }
+
+    @Test(arguments: [true, false]) func swipeHintShowsItsIconInFullByTheCommitDistance(yes: Bool) throws {
         let traits = UITraitCollection(preferredContentSizeCategory: .large)
         let size = UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traits).pointSize
-        let font = UIFont.systemFont(ofSize: size, weight: .semibold)
-        let symbol = UIImage.SymbolConfiguration(font: font)
-        let iconWidths = ["checkmark", "xmark"].compactMap { UIImage(systemName: $0, withConfiguration: symbol)?.size.width }
-        let icon = try #require(iconWidths.max())
-        let widths = ["Filler", "Not a Filler", "Mute", "Fine", "Remove", "Keep", "Mute Click", "Keep Audio"].map { verb in
-            let text = ceil((verb as NSString).size(withAttributes: [.font: font]).width)
-            return (verb: verb, width: icon + EditRowSwipe.hintSpacing + text + 2 * EditRowSwipe.hintPadding)
+        let symbol = UIImage.SymbolConfiguration(font: UIFont.systemFont(ofSize: size, weight: .semibold))
+        let iconWidth = UIImage(systemName: yes ? "checkmark" : "xmark", withConfiguration: symbol)?.size.width
+        let icon = try #require(iconWidth)
+        let iconEnd = EditRowSwipe.hintPadding + icon
+        #expect(iconEnd <= EditRowSwipe.commitDistance)
+
+        let rowWidth: CGFloat = 200, scale: CGFloat = 2
+        /// Total alpha drawn between two distances from the row's outer edge.
+        func ink(_ verb: String, from near: CGFloat, to far: CGFloat) throws -> Int {
+            let hint = EditRowSwipeHint(verb: verb, yes: yes, width: EditRowSwipe.commitDistance)
+                .frame(width: rowWidth, height: 30, alignment: yes ? .leading : .trailing)
+                .environment(\.dynamicTypeSize, .large)
+            let renderer = ImageRenderer(content: hint)
+            renderer.scale = scale
+            let rendered = renderer.cgImage
+            let image = try #require(rendered)
+            let area = CGRect(x: (yes ? near : rowWidth - far) * scale, y: 0,
+                              width: (far - near) * scale, height: CGFloat(image.height)).integral
+            let cropped = image.cropping(to: area)
+            let strip = try #require(cropped)
+            var bytes = [UInt8](repeating: 0, count: strip.width * strip.height * 4)
+            let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+                guard let context = CGContext(data: buffer.baseAddress, width: strip.width, height: strip.height,
+                                              bitsPerComponent: 8, bytesPerRow: strip.width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                context.draw(strip, in: CGRect(x: 0, y: 0, width: strip.width, height: strip.height))
+                return true
+            }
+            try #require(drawn)
+            return stride(from: 3, to: bytes.count, by: 4).reduce(0) { $0 + Int(bytes[$1]) }
         }
-        try #require(widths.contains { $0.width > 80 })
-        for (verb, width) in widths {
-            #expect(width <= EditRowSwipe.commitDistance, "\(verb)")
-        }
+
+        // The edge shows the icon alone, whatever the verb. 10% allows for pixel rounding.
+        let wide = "MMMMMMMM"
+        let alone = try ink("", from: 0, to: iconEnd)
+        let besideVerb = try ink(wide, from: 0, to: iconEnd)
+        try #require(alone > 0)
+        #expect(abs(besideVerb - alone) * 10 <= alone)
+        // The verb has ink in the uncovered strip and none behind the row's own text.
+        let uncovered = try ink(wide, from: iconEnd, to: EditRowSwipe.commitDistance)
+        try #require(uncovered > 0)
+        let pastTheHint = try ink(wide, from: EditRowSwipe.commitDistance, to: rowWidth)
+        #expect(pastTheHint == 0)
     }
 
     @Test(.timeLimit(.minutes(1))) func pencilDoubleTapFollowsTheSystemSetting() async throws {

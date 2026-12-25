@@ -56,6 +56,73 @@ struct ChapterTitlesModelTests {
         return url
     }
 
+    @Test(.timeLimit(.minutes(1))) func googleDocUsesMarkdownTopicsAndLeavesNotesInPlaceOnFailure() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let original = try #require(titles.notes)
+        let link = try GoogleDocNotesFixture.writeLink(in: dir)
+        for failure in GoogleDocNotesFixture.Failure.allCases {
+            titles.googleDocTransport = { try failure.reply(to: $0) }
+            let attached = await titles.attachNotes(from: link)
+            #expect(!attached)
+            #expect(titles.notesError == failure.message, "\(failure)")
+            #expect(titles.notes == original)
+            #expect(titles.notesProgress == nil)
+        }
+        let markdown = Data(Self.notesText.utf8)
+        titles.googleDocTransport = { url in
+            #expect(url.absoluteString == "https://docs.google.com/document/d/Notes_01/export?format=md&resourcekey=key-01")
+            return try GoogleDocNotesFixture.reply(to: url, type: "text/plain; charset=utf-8", body: markdown)
+        }
+        try #require(await titles.attachNotes(from: link))
+        let fetched = try #require(titles.notes)
+        #expect(fetched.fileName == link.lastPathComponent)
+        #expect(fetched.sourceFormat == .markdown)
+        #expect(fetched.sha256 == original.sha256)
+        #expect(GoogleDocNotesFixture.topics(fetched) == GoogleDocNotesFixture.topics(original))
+        #expect(titles.notesError == nil && titles.notesProgress == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ["close", "replace", "remove"])
+    func lateGoogleDocReplyIsDiscarded(_ action: String) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let audio = dir.appendingPathComponent("episode.wav")
+        try Data("audio".utf8).write(to: audio)
+        let titles = model(dir)
+        titles.open(url: audio, duration: 20)
+        try #require(await titles.attachNotes(from: try writeNotes(dir)))
+        let original = try #require(titles.notes)
+        let replacement = dir.appendingPathComponent("replacement.md")
+        try Data("## Replacement notes".utf8).write(to: replacement)
+        let link = try GoogleDocNotesFixture.writeLink(in: dir)
+        let pending = GoogleDocNotesFixture.Pending()
+        defer { Task { await pending.finish() } }
+        titles.googleDocTransport = { try await pending.reply(to: $0) }
+        let task = Task { await titles.attachNotes(from: link) }
+        let request = try await pending.waitForRequest()
+        try #require(request.path == "/document/d/Notes_01/export")
+        try #require(titles.notes == original)
+        #expect(titles.notesProgress == "Fetching Google Doc…")
+
+        switch action {
+        case "close": titles.open(url: nil, duration: 0)
+        case "replace": try #require(await titles.attachNotes(from: replacement))
+        default: titles.removeNotes()
+        }
+        let expected = titles.notes
+        try #require(expected != original)
+        await pending.finish()
+        #expect(await task.value == false)
+        #expect(titles.notes == expected)
+        #expect(titles.notesError == nil && titles.notesProgress == nil)
+    }
+
     @Test(.timeLimit(.minutes(1)), .enabled(if: TestHost.hasLexicalTagger, "needs on-device linguistic assets (missing in the iPad simulator)")) func mixFromTheEditorShowsTheSameOptions() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

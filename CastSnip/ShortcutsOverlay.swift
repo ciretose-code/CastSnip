@@ -48,7 +48,7 @@ enum ShortcutCatalog {
             Row(label: "Play / pause", keys: ["Space"], check: pos(.space, .togglePlay),
                 detail: "Starts or stops playback from the playhead. It works from anywhere in the editor, except while you are typing in a text field."),
             Row(label: "Play selection", keys: ["P"], check: ch("p", .playSelected),
-                detail: "Plays the selected edit with a few seconds before and after it, the way your current plan would sound: edits you have applied are cut or muted, the rest play as recorded. For a long cut it plays across the cut so you hear the join."),
+                detail: "Plays the selected edit with a few seconds before and after it, the way it would sound applied, even if you have not applied it. Listening does not apply it, and other edits play as your current plan has them. If an applied long edit already covers it, you hear the original audio. For a long cut it plays across the cut so you hear the join."),
             Row(label: "Play original", keys: ["O"], check: ch("o", .playOriginal),
                 detail: "Like Play selection, but plays the untouched recording. For a cut, that is the audio being removed, so you can judge whether the edit is right."),
             Row(label: "Previous edit", keys: ["K", "↑"], check: ch("k", .stepEdit(-1)),

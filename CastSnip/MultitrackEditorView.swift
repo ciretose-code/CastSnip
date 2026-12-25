@@ -189,13 +189,14 @@ struct MultitrackEditorView: View {
             primaryAction: { perform(EditorExportAction.primary) }
             .help("Mix & Finish: mixes the edit and opens it in CastSnip for titles, chapters and art. "
                   + "The arrow also exports the two edited tracks for Ferrite.")
-            .disabled(model.plan == nil || passesLocked)
+            .disabled(model.plan == nil || passesLocked || model.notesProgress != nil)
             Button { showsEditList.toggle() } label: { Label("Edit List", systemImage: "sidebar.trailing") }
                 .help(showsEditList ? "Hide the edit list (⌥⌘I)" : "Show the edit list (⌥⌘I)")
         }
     }
 
     private func perform(_ action: EditorExportAction) {
+        guard model.notesProgress == nil else { return }
         #if os(macOS)
         switch action {
         case .mixAndOpen: mixAndOpen()
@@ -410,7 +411,11 @@ struct MultitrackEditorView: View {
             if let caption = model.pointerCaption {
                 Text(caption).foregroundStyle(.secondary).monospacedDigit()
             }
-            ForEach([model.playbackError, model.reviewSaveError].compactMap { $0 }, id: \.self) { message in
+            if let progress = model.notesProgress {
+                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                Text(progress).foregroundStyle(.secondary)
+            }
+            ForEach([model.playbackError, model.reviewSaveError, model.notesError].compactMap { $0 }, id: \.self) { message in
                 Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red).lineLimit(2)
             }
             if model.backgroundTranscribing, !model.isBusy {
@@ -560,7 +565,7 @@ struct MultitrackEditorView: View {
         guard !model.isBusy, model.plan != nil, let p = providers.first else { return false }
         _ = p.loadObject(ofClass: URL.self) { url, _ in
             guard let url, MultitrackEditorModel.isNotesFile(url) else { return }
-            DispatchQueue.main.async { model.attachNotes(from: url) }
+            DispatchQueue.main.async { model.attachPickedNotes(from: url) }
         }
         return true
     }
@@ -612,36 +617,45 @@ struct MultitrackEditorView: View {
     #endif
 }
 
-/// A clearly horizontal drag swipes the row. Right is Yes and left is No, as Y and N.
+/// A drag that starts more across than up or down swipes the row. Right is Yes and left is No, as Y and N.
 enum EditRowSwipe: Equatable {
     case scroll, swipe
 
-    /// Horizontal distance in points required at release to give a verdict. The widest hint
-    /// shows in full by then at the default text size.
-    static let commitDistance: CGFloat = 120
+    /// Horizontal distance in points that gives a verdict unless the release is a fast reversal.
+    /// The hint's icon shows in full by then at the default text size.
+    static let commitDistance: CGFloat = 56
+    /// A flick gives a verdict from this distance, at `flickSpeed` or faster.
+    static let flickDistance: CGFloat = 24
+    /// Horizontal points per second at release. This fast along the travel is a flick.
+    /// This fast against the travel takes the swipe back.
+    static let flickSpeed: CGFloat = 500
     /// The hint's icon-to-verb spacing and its inset from the row's edge.
     static let hintSpacing: CGFloat = 4
     static let hintPadding: CGFloat = 8
 
-    /// Read once before the row pan begins. A swipe travels more than twice as far across as up
-    /// or down and has at least as much horizontal as vertical speed.
+    /// Read once before the row pan begins. A swipe travels farther across than up or down and
+    /// has at least as much horizontal as vertical speed.
     static func read(_ translation: CGSize, velocity: CGSize) -> EditRowSwipe {
-        let across = abs(translation.width) > 2 * abs(translation.height)
+        let across = abs(translation.width) > abs(translation.height)
         return across && abs(velocity.width) >= abs(velocity.height) ? .swipe : .scroll
     }
 
-    /// Yes to the right, No to the left, or nil if the drag falls short or ends at least
-    /// as far up or down as across.
-    func verdict(_ translation: CGSize) -> Bool? {
-        guard self == .swipe, abs(translation.width) >= Self.commitDistance,
-              abs(translation.width) > abs(translation.height) else { return nil }
+    /// Yes to the right, No to the left. Nil if the drag is short and not a flick, is released
+    /// fast against its travel, or ends at least as far up or down as across.
+    func verdict(_ translation: CGSize, velocity: CGSize = .zero) -> Bool? {
+        let distance = abs(translation.width)
+        guard self == .swipe, distance > abs(translation.height) else { return nil }
+        let speed = translation.width > 0 ? velocity.width : -velocity.width
+        guard speed > -Self.flickSpeed else { return nil }
+        guard distance >= Self.commitDistance
+                || (distance >= Self.flickDistance && speed >= Self.flickSpeed) else { return nil }
         return translation.width > 0
     }
 
     /// Select the row so it stays listed until the verdict advances to the next edit.
     @MainActor @discardableResult
-    func commit(_ translation: CGSize, edit id: UUID, in model: MultitrackEditorModel) -> Bool? {
-        guard model.acceptsTouchVerdict, let isFiller = verdict(translation) else { return nil }
+    func commit(_ translation: CGSize, velocity: CGSize, edit id: UUID, in model: MultitrackEditorModel) -> Bool? {
+        guard model.acceptsTouchVerdict, let isFiller = verdict(translation, velocity: velocity) else { return nil }
         if model.selectedEditID != id { model.selectedEditID = id }
         model.judge(id, isFiller: isFiller)
         return isFiller
@@ -655,6 +669,29 @@ enum EditRowSwipe: Equatable {
         return ("Filler", "Not a Filler")
     }
 }
+
+#if os(iOS)
+/// The verdict hint a swipe uncovers. The icon sits at the row's outer edge so it shows first.
+/// The verb is cut off where the moved row begins.
+struct EditRowSwipeHint: View {
+    let verb: String
+    let yes: Bool
+    let width: CGFloat
+
+    var body: some View {
+        HStack(spacing: EditRowSwipe.hintSpacing) {
+            if yes { Image(systemName: "checkmark") }
+            Text(verb)
+            if !yes { Image(systemName: "xmark") }
+        }
+        .font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
+        .padding(.horizontal, EditRowSwipe.hintPadding)
+        .frame(width: width, alignment: yes ? .leading : .trailing)
+        .frame(maxHeight: .infinity)
+        .clipped()
+    }
+}
+#endif
 
 /// Right-hand list of chapters and individual edits with kind filters.
 struct EditListView: View {
@@ -977,7 +1014,7 @@ struct EditListView: View {
     }
 
     #if os(iOS)
-    /// Slide the row over its verdict hint. A short, mostly vertical or cancelled release springs back.
+    /// Slide the row over its verdict hint. A release that gives no verdict springs back.
     private func swipeToJudge(_ row: some View, _ edit: ReviewEdit) -> some View {
         let moved = rowSwipe?.id == edit.id ? rowSwipe?.translation ?? .zero : .zero
         let dx = moved.width
@@ -990,19 +1027,13 @@ struct EditListView: View {
                 if dx != 0 {
                     HStack(spacing: 0) {
                         if !yes { Spacer(minLength: 0) }
-                        HStack(spacing: EditRowSwipe.hintSpacing) {
-                            Image(systemName: yes ? "checkmark" : "xmark")
-                            Text(yes ? verbs.yes : verbs.no)
-                        }
-                        .font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, EditRowSwipe.hintPadding)
-                        .frame(width: abs(dx), alignment: yes ? .leading : .trailing)
-                        .frame(maxHeight: .infinity)
-                        .clipped()
+                        EditRowSwipeHint(verb: yes ? verbs.yes : verbs.no, yes: yes, width: abs(dx))
+                            .foregroundStyle(tint)
                         if yes { Spacer(minLength: 0) }
                     }
                     .background(tint.opacity(EditRowSwipe.swipe.verdict(moved) != nil ? 0.35 : 0.15))
+                    // Gone at release, so the row's text does not slide back over the verb.
+                    .transition(.identity)
                 }
             }
             .gesture(EditRowSwipePan(
@@ -1011,10 +1042,10 @@ struct EditListView: View {
                     let next = RowSwipe(id: edit.id, translation: translation)
                     if next != rowSwipe { rowSwipe = next }
                 },
-                ended: { translation, released in
+                ended: { translation, velocity, released in
                     guard rowSwipe?.id == edit.id else { return }
                     withAnimation(reduceMotion ? nil : .snappy) { rowSwipe = nil }
-                    if released { EditRowSwipe.swipe.commit(translation, edit: edit.id, in: model) }
+                    if released { EditRowSwipe.swipe.commit(translation, velocity: velocity, edit: edit.id, in: model) }
                 }))
     }
     #endif

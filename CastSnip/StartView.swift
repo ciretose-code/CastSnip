@@ -14,6 +14,7 @@ import AppKit
 import UIKit
 import AutoEditKit
 #endif
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -26,11 +27,20 @@ final class Workspace {
     let chapterTitles: ChapterTitlesModel
     /// "Suggest Summary" for that file (the same transcript, notes and articles).
     let summary: SummarySuggestionModel
+    /// The iPad Imported folder to search when a track bookmark can't be resolved.
+    @ObservationIgnored var importedFolder: URL?
+    /// iPad: where the open edit is recorded for the next launch. Tests use their own suite.
+    @ObservationIgnored var defaults: UserDefaults = .standard
+    /// iPad: the review folder for edits opened here. Tests use a temporary folder.
+    @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
 
     init() {
         let titles = ChapterTitlesModel()
         chapterTitles = titles
         summary = SummarySuggestionModel(titles: titles)
+        #if os(iOS)
+        importedFolder = ImportedFilesStore.shared.directory
+        #endif
     }
 
     #if os(iOS)
@@ -58,25 +68,72 @@ final class Workspace {
     }
     #endif
 
-    func openHostTracks(_ urls: [URL], restore: Bool? = nil) {
+    /// `reopening`: the review log an automatic reopen expects to restore.
+    func openHostTracks(_ urls: [URL], restore: Bool? = nil, reopening reviewFileName: String? = nil) {
         guard urls.count == 2 else { return }
         // On iPad, save and detach the current edit before opening another.
         if let open = multitrack, open.detachesOnClose, !open.close() { explain(open); return }
         multitrack?.stop()
         let model = MultitrackEditorModel(listDefaults: .standard)
+        #if os(iOS)
+        SessionRestore.saveMultitrack(nil, defaults: defaults)   // the previous edit has closed
+        model.reviewsFolder = reviewsFolder
+        // Changed tracks can load a different review. Allow saves only after checking its name.
+        model.savesReviews = reviewFileName == nil
+        #endif
         model.importTracks(urls, restore: restore)
         multitrack = model
         savedEditCache = [:]
+        #if os(iOS)
+        recordWhenLoaded(model, reopening: reviewFileName)
+        #endif
     }
 
     func continueEdit(_ saved: MultitrackEditorModel.SavedEdit) {
-        guard let urls = MultitrackEditorModel.reopenURLs(saved) else {
+        guard let urls = MultitrackEditorModel.reopenURLs(saved, importedFolder: importedFolder) else {
             PlatformDialog.inform("Choose the tracks again",
                                   message: "This edit was saved before tracks could be reopened automatically. Drop or choose \(saved.title) once; your edit will be restored.")
             return
         }
         openHostTracks(urls, restore: true)
     }
+
+    #if os(iOS)
+    /// At launch: reopens the edit that was open when the app ended. False when none was recorded.
+    /// The record is removed first and written back once the edit has loaded, so an edit that
+    /// never finishes loading is not tried again. A missing edit or track opens nothing.
+    func reopenLastEdit() -> Bool {
+        guard let name = SessionRestore.multitrack(defaults: defaults) else { return false }
+        // The episode record goes too, so an unfinished reopen leads to the start screen.
+        SessionRestore.save(url: nil, playhead: 0, defaults: defaults)
+        SessionRestore.saveMultitrack(nil, defaults: defaults)
+        let url = reviewsFolder.appendingPathComponent(name)
+        guard let log = try? ReviewLog.read(url),
+              let urls = MultitrackEditorModel.reopenURLs(.init(url: url, log: log), importedFolder: importedFolder),
+              urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return true }
+        openHostTracks(urls, restore: true, reopening: name)
+        return true
+    }
+
+    /// Records the edit once its tracks have loaded. An automatic reopen that did not restore
+    /// the expected review log closes, which leaves the start screen.
+    private func recordWhenLoaded(_ model: MultitrackEditorModel, reopening name: String?) {
+        withObservationTracking {
+            _ = model.status
+        } onChange: { [weak self, weak model] in
+            // This runs before the new status is stored. The task runs after the import has finished.
+            Task { @MainActor [weak self, weak model] in
+                guard let self, let model, self.multitrack === model else { return }
+                if let name, model.reviewLogURL?.lastPathComponent != name {
+                    self.finishClosing(model)
+                } else if model.plan != nil {
+                    if name != nil { model.savesReviews = true }
+                    SessionRestore.saveMultitrack(model.reviewFileName, defaults: self.defaults)
+                }
+            }
+        }
+    }
+    #endif
 
     /// The saved multitrack edit that made `file` (a mix or the MP3 encoded from it), if any.
     /// Cached per file (toolbars ask on every redraw; review logs are read from disk).
@@ -106,6 +163,9 @@ final class Workspace {
     private func finishClosing(_ m: MultitrackEditorModel) {
         guard m.close() else { explain(m); return }
         multitrack = nil
+        #if os(iOS)
+        SessionRestore.saveMultitrack(nil, defaults: defaults)
+        #endif
         savedEditCache = [:]
     }
 
@@ -315,7 +375,7 @@ private struct ContinueList: View {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(s.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                                Text("Saved \(s.log.updated.formatted(date: .abbreviated, time: .shortened)) · \(s.log.records.count) edits · \(s.log.records.filter { $0.decision != nil }.count) reviewed")
+                                Text(s.summary)
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer(minLength: 8)

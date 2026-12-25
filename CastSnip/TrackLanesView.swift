@@ -11,6 +11,8 @@
 
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 import SwiftUI
 import AutoEditKit
@@ -32,7 +34,13 @@ enum SilenceWaveform {
 
 struct TrackLanesView: View {
     @Bindable var model: MultitrackEditorModel
-    private let rulerHeight: CGFloat = 22
+    /// Height of the time bar above the lanes. On iPad it is a full touch target.
+    #if os(iOS)
+    static let rulerHeight: CGFloat = 44
+    #else
+    static let rulerHeight: CGFloat = 22
+    #endif
+    private var rulerHeight: CGFloat { Self.rulerHeight }
     private let laneLabels = ["A", "B"]
 
     private let gutterWidth: CGFloat = 46
@@ -571,6 +579,24 @@ struct TrackLanesView: View {
         }
     }
 
+    /// The label on a chapter's flag.
+    static func flagTitle(_ c: ChapterMark) -> String {
+        c.title.isEmpty ? (c.keywords.isEmpty ? "Chapter" : c.keywords) : c.title
+    }
+
+    /// Width of a chapter's flag, used to draw it on iPad and to hit-test touches on it.
+    /// The label is caption 2 text, cut off at 180 points.
+    static func flagWidth(_ c: ChapterMark, selected: Bool) -> CGFloat {
+        #if os(macOS)
+        let size = PlatformFont.preferredFont(forTextStyle: .caption2, options: [:]).pointSize
+        #else
+        let size = PlatformFont.preferredFont(forTextStyle: .caption2).pointSize
+        #endif
+        let font = PlatformFont.systemFont(ofSize: size, weight: selected ? .bold : .regular)
+        let label = NSAttributedString(string: flagTitle(c), attributes: [.font: font])
+        return min(180, label.size().width.rounded(.up)) + 8
+    }
+
     /// Chapter marks: a line across both lanes and a flag in the ruler.
     private func drawChapterMarks(_ ctx: GraphicsContext, _ f: Frame, colors chapterColors: [UUID: Int]) {
         let width = f.width
@@ -585,10 +611,13 @@ struct TrackLanesView: View {
             let w: CGFloat = selected ? 2.5 : (c.status == .rejected ? 1 : 1.5)
             ctx.stroke(line, with: .color(color.opacity(c.status == .rejected ? 0.6 : 1)),
                        style: StrokeStyle(lineWidth: w, dash: c.status == .accepted ? [] : [5, 3]))
-            let title = c.title.isEmpty ? (c.keywords.isEmpty ? "Chapter" : c.keywords) : c.title
-            let label = ctx.resolve(Text(title).font(.caption2.weight(selected ? .bold : .regular)).foregroundStyle(EditPalette.chapterLabel(colorIndex: colorIndex, status: c.status)))
-            let size = label.measure(in: CGSize(width: 180, height: rulerHeight))
-            let flag = CGRect(x: cx, y: 2, width: min(180, size.width) + 8, height: rulerHeight - 4)
+            let label = ctx.resolve(Text(Self.flagTitle(c)).font(.caption2.weight(selected ? .bold : .regular)).foregroundStyle(EditPalette.chapterLabel(colorIndex: colorIndex, status: c.status)))
+            #if os(macOS)
+            let flagWidth = min(180, label.measure(in: CGSize(width: 180, height: rulerHeight)).width) + 8
+            #else
+            let flagWidth = Self.flagWidth(c, selected: selected)
+            #endif
+            let flag = CGRect(x: cx, y: 2, width: flagWidth, height: rulerHeight - 4)
             ctx.fill(Path(roundedRect: flag, cornerRadius: 3), with: .color(color.opacity(c.status == .pending ? 0.75 : 0.95)))
             if c.status != .accepted {
                 ctx.stroke(Path(roundedRect: flag, cornerRadius: 3), with: .color(.white.opacity(0.7)), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
@@ -637,7 +666,7 @@ struct TrackLanesView: View {
             path.addLine(to: CGPoint(x: px, y: rulerHeight))
             if isLabel {
                 ctx.draw(Text(MultitrackEditorModel.clock(t, tenths: ticks.label < 1)).font(.caption2).foregroundStyle(.secondary),
-                         at: CGPoint(x: px + 3, y: 7), anchor: .leading)
+                         at: CGPoint(x: px + 3, y: rulerHeight - 15), anchor: .leading)
             }
             t += ticks.major
         }
@@ -651,16 +680,18 @@ struct TrackLanesView: View {
 final class LaneInteractionController {
     struct Geometry { var width, rulerHeight, laneHeight: CGFloat }
     /// How near a point must be, in points: an edge of the selected edit, silence mute or audible section (`handle`), a chapter line in
-    /// the lanes (`chapterLine`), and a chapter's flag in the ruler, left and right of its line
-    /// (`flagLeading`, `flagTrailing`). A press that moves no more than `slop` is a click. With
+    /// the lanes (`chapterLine`), and a chapter's flag in the ruler (`flagLeading`, `flagTrailing`).
+    /// A press that moves no more than `slop` is a click. With
     /// `nearestHandle`, a press within reach of both edges takes the nearer one. The start edge wins
     /// ties and takes precedence when `nearestHandle` is off.
     struct Reach {
         var handle, chapterLine, flagLeading, flagTrailing, slop: CGFloat
         var nearestHandle = false
+        /// Measures `flagTrailing` from the right edge of the flag as drawn instead of from the chapter's line.
+        var flagAsDrawn = false
         static let mouse = Reach(handle: 6, chapterLine: 3, flagLeading: 4, flagTrailing: 120, slop: 3)
-        static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 22, flagTrailing: 120, slop: 10, nearestHandle: true)
-        static let pencil = Reach(handle: 8, chapterLine: 6, flagLeading: 6, flagTrailing: 120, slop: 4, nearestHandle: true)
+        static let touch = Reach(handle: 22, chapterLine: 22, flagLeading: 6, flagTrailing: 6, slop: 10, nearestHandle: true, flagAsDrawn: true)
+        static let pencil = Reach(handle: 8, chapterLine: 6, flagLeading: 6, flagTrailing: 6, slop: 4, nearestHandle: true, flagAsDrawn: true)
     }
     let model: MultitrackEditorModel
     var geometry: Geometry
@@ -713,7 +744,9 @@ final class LaneInteractionController {
             // flags extend right of the line; the latest one starting left of the pointer wins
             return marks.last { m in
                 let mx = xFor(model.displayTime(m))
-                return p.x >= mx - reach.flagLeading && p.x <= mx + reach.flagTrailing
+                guard p.x >= mx - reach.flagLeading else { return false }
+                let flag = reach.flagAsDrawn ? TrackLanesView.flagWidth(m, selected: m.id == model.selectedChapterID) : 0
+                return p.x <= mx + flag + reach.flagTrailing
             }
         }
         return marks.min { abs(xFor(model.displayTime($0)) - p.x) < abs(xFor(model.displayTime($1)) - p.x) }
