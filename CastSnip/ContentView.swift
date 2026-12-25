@@ -19,6 +19,7 @@ struct ContentView: View {
     @Environment(AudioFile.self) var podcastAudioFile
     @Environment(\.openPodcast) private var openPodcast
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.documentActions) private var documentActions
     #endif
     @Environment(Workspace.self) private var workspace
@@ -135,6 +136,8 @@ struct ContentView: View {
         // A trailing column in regular width; a sheet in compact width (Split View, Slide Over).
         .inspector(isPresented: $showInspector) {
             inspector
+                .playgroundInspectorSheetHost()
+                .sheetHosts(isActive: sizeClass == .compact)
                 .inspectorColumnWidth(min: 300, ideal: InspectorWidthStore.defaultWidth, max: 520)
         }
         .task { await DeviceFeatures.shared.refreshIfNeeded() }

@@ -268,6 +268,7 @@ struct CastSnipApp: App {
                 .navigationTitle(windowTitle)
                 .dialogHost()
                 .filePickerHost()
+                .playgroundSheetHost()
                 .task(id: scenePhase) {
                     if scenePhase == .active { await LocalNotesFiles.shared.reload() }
                 }
@@ -326,7 +327,7 @@ struct CastSnipApp: App {
                     Text(KeyboardShortcutsHelp.text)
                 }
                 .sheet(isPresented: $showAutofillBrowser) {
-                    AutofillMemoryView()
+                    AutofillMemoryView().sheetHosts()
                 }
         }
         #endif

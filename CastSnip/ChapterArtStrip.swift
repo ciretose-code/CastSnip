@@ -31,6 +31,8 @@ struct ChapterArtStrip: View {
     let onClear: () -> Void
     /// The caller owns the paste so it can validate the chapter after the lookup.
     let onPaste: @MainActor (PlatformPasteboard) async -> Void
+    /// Whether the chapter is still in the open document. Asked when Image Playground returns an image on iPad.
+    let isInDocument: () -> Bool
     #if os(iOS)
     var touchControls = true
     #else
@@ -39,13 +41,18 @@ struct ChapterArtStrip: View {
     @Environment(\.isEnabled) private var isEnabled
 
     static let thumb: CGFloat = 64
+    #if os(iOS)
+    static let pasteHelpID = "chapter-art-paste-help"
+    #endif
     @State private var showHidden = false
     @State private var cropping: CropTarget?
     @State private var dropTargeted = false
+    #if os(macOS)
     @State private var showPlayground = false
-    @State private var playgroundMadeImage = false
-    #if os(iOS)
+    #else
     @State private var showArtSettings = false
+    @Environment(PlaygroundPresenter.self) private var playground: PlaygroundPresenter?
+    @Environment(\.playgroundInspectorHost) private var playgroundInspectorHost
     #endif
 
     struct CropTarget: Identifiable {
@@ -86,10 +93,20 @@ struct ChapterArtStrip: View {
                     .padding(.vertical, 2)
                 }
                 .frame(height: Self.thumb + 6)
+                #if os(iOS)
+                .chapterDetailFrame("artTiles")
+                #endif
             } else if entry != nil, entry?.loading != true, !request.hasLinks {
                 Text("No link for this chapter: add one to find article images, generate art, or drop an image here.")
                     .font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             }
+            #if os(iOS)
+            if let help = entry?.pasteHelp {
+                Text(help).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    .chapterDetailFrame("pasteHelp")
+                    .id(Self.pasteHelpID)
+            }
+            #endif
             if let m = entry?.message {
                 Text(m).font(.caption2).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } else if let n = entry?.notice {
@@ -117,14 +134,12 @@ struct ChapterArtStrip: View {
         .onAppear { model.load(request) }
         .onChange(of: request.key) { model.load(request) }
         .focusedSceneValue(\.hideCurrentChapterArt, hideCurrentAction)
+        #if os(macOS)
         .imagePlaygroundSheet(isPresented: $showPlayground,
                               concepts: model.playgroundConcepts(for: request).map { ImagePlaygroundConcept.text($0) },
-                              onCompletion: { url in addPlayground(url) })
+                              onCompletion: { url in Self.addPlayground(url, for: request, model: model, onPick: onPick) })
         .imagePlaygroundGenerationStyle(model.playgroundStyle, in: [.illustration, .animation, .sketch, .externalProvider])
-        .onChange(of: showPlayground) { _, shown in
-            if shown { playgroundMadeImage = false }
-            else if touchControls, !playgroundMadeImage { model.playgroundClosedWithoutImage(request) }
-        }
+        #endif
         #if os(iOS)
         .sheet(isPresented: $showArtSettings) {
             NavigationStack {
@@ -135,6 +150,7 @@ struct ChapterArtStrip: View {
                         ToolbarItem(placement: .confirmationAction) { Button("Done") { showArtSettings = false } }
                     }
             }
+            .sheetHosts()
         }
         #endif
         .sheet(item: $cropping) { target in
@@ -144,6 +160,7 @@ struct ChapterArtStrip: View {
                     cropping = nil
                     if let region, let (url, picked) = model.pickCrop(c, for: request, region: region) { onPick(c, url, picked) }
                 }
+                .sheetHosts()
             }
         }
     }
@@ -211,7 +228,7 @@ struct ChapterArtStrip: View {
             if let img = c.imageURL { Button("Open Original Image") { PlatformWorkspace.open(img) } }
             #if os(iOS)
             Divider()
-            PasteImageButton { pasteImage() }
+            Button("Paste Image", systemImage: "doc.on.clipboard") { pasteImage() }
             #endif
         }
     }
@@ -236,13 +253,36 @@ struct ChapterArtStrip: View {
     }
 
     /// The image Image Playground's sheet saved: joins the strip (AI badge) and becomes the chapter's art.
-    private func addPlayground(_ url: URL) {
-        playgroundMadeImage = true
+    private static func addPlayground(_ url: URL, for request: ChapterArtRequest, model: ChapterArtModel, prompt: String? = nil,
+                                      styleID: String? = nil,
+                                      onPick: (ArtCandidate, URL, PlatformImage) -> Void) {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else { model.reportPlaygroundFailure(request, "couldn't read the image it made."); return }
-        if let added = model.addPlaygroundImage(data, for: request) { onPick(added.candidate, added.url, added.image) }
+        if let added = model.addPlaygroundImage(data, for: request, prompt: prompt, styleID: styleID) { onPick(added.candidate, added.url, added.image) }
     }
+
+    #if os(iOS)
+    /// Fixes this chapter, its concepts and the style for one use of Image Playground.
+    func playgroundSession(model: ChapterArtModel) -> PlaygroundSession {
+        let concepts = model.playgroundConcepts(for: request), styleID = model.playgroundStyleID
+        return PlaygroundSession(concepts: concepts, style: model.playgroundStyle, available: model.playgroundAvailable(),
+                                 onImage: { [request, onPick, isInDocument] url in
+            guard isInDocument() else { return }
+            Self.addPlayground(url, for: request, model: model, prompt: concepts.joined(separator: " | "),
+                               styleID: styleID, onPick: onPick)
+        }, onCloseWithoutImage: { [request] in
+            model.playgroundClosedWithoutImage(request)
+        })
+    }
+
+    private func openPlayground() {
+        // A narrow window shows the inspector as a sheet, and the root can't present another over it.
+        let inspectorIsSheet = PlatformWorkspace.frontViewController()?.presentingViewController != nil
+        let host = inspectorIsSheet ? (playgroundInspectorHost ?? .window) : .window
+        playground?.open(playgroundSession(model: model), at: host)
+    }
+    #endif
 
     private func pasteImage() {
         Task { await onPaste(.general) }
@@ -280,7 +320,11 @@ struct ChapterArtStrip: View {
     private var generateButton: some View {
         let can = model.canGenerate()
         return Button {
+            #if os(macOS)
             showPlayground = model.startGenerating(request)
+            #else
+            if model.startGenerating(request) { openPlayground() }
+            #endif
         } label: {
             Label("Generate", systemImage: "wand.and.stars")
                 .frame(minWidth: touchControls ? 44 : nil, minHeight: touchControls ? 44 : nil)
@@ -334,6 +378,7 @@ struct ChapterArtStrip: View {
 /// topic's links. Picking sets the chapter image (undoable), as choosing a file does.
 struct ChapterArtSection: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
     @Environment(ChapterArtModel.self) private var model
     @Environment(\.undoManager) private var undoManager
     let chapter: Chapter
@@ -349,14 +394,15 @@ struct ChapterArtSection: View {
 
     var body: some View {
         Section {
-            Self.strip(for: chapter, in: audioFile, titles: titles, model: model, undoManager: undoManager)
+            Self.strip(for: chapter, in: audioFile, workspace: workspace, titles: titles, model: model, undoManager: undoManager)
         }
     }
 
     @MainActor
-    static func strip(for chapter: Chapter, in audioFile: AudioFile, titles: ChapterTitlesModel, model: ChapterArtModel,
+    static func strip(for chapter: Chapter, in audioFile: AudioFile, workspace: Workspace, titles: ChapterTitlesModel, model: ChapterArtModel,
                       undoManager: UndoManager?) -> ChapterArtStrip {
-        ChapterArtStrip(request: request(for: chapter, in: audioFile, titles: titles), isCurrent: { url in
+        let podcast = audioFile.podcast
+        return ChapterArtStrip(request: request(for: chapter, in: audioFile, titles: titles), isCurrent: { url in
             guard let p = model.pickedImages[chapter.id], let image = chapter.image else { return false }
             return p.image === image && p.url == url
         }, onPick: { _, url, image in
@@ -365,6 +411,11 @@ struct ChapterArtSection: View {
             setArt(ArtState(image: nil, pick: nil), for: chapter, in: audioFile, model: model, undoManager: undoManager)
         }, onPaste: { board in
             await pasteImage(for: chapter, in: audioFile, titles: titles, model: model, undoManager: undoManager, from: board)
+        }, isInDocument: { [weak audioFile, weak podcast, weak workspace] in
+            guard let audioFile, let podcast, let workspace else { return false }
+            return workspace.multitrack == nil && audioFile.podcast === podcast
+                && podcast.chapters.contains { $0 === chapter }
+                && !audioFile.isLoading && audioFile.readOnlyReason == nil
         })
     }
 
@@ -398,7 +449,10 @@ struct ChapterArtSection: View {
                 && chapter.artworkRevision == revision && !audioFile.isLoading && audioFile.readOnlyReason == nil
         }
         // A paste without an image leaves an earlier one that is still waiting alone.
-        guard let added = await model.pasteOwnImage(for: request, from: pasteboard, whenRead: {
+        // An alert is visible wherever the inspector is scrolled.
+        guard let added = await model.pasteOwnImage(for: request, from: pasteboard, onRejected: {
+            PlatformDialog.inform("No Image Pasted", message: $0)
+        }, whenRead: {
             chapter.artworkRevision &+= 1
             revision = chapter.artworkRevision
         }, whileWanted: isCurrent),
@@ -416,6 +470,9 @@ struct ChapterArtEditorSection: View {
     /// The title as typed so far (for prompts and labels).
     let title: String
     @Environment(ChapterArtModel.self) private var art
+    #if os(iOS)
+    var onPasteHelp: () -> Void = {}
+    #endif
 
     private var request: ChapterArtRequest {
         let topic = model.topic(for: mark)
@@ -430,6 +487,9 @@ struct ChapterArtEditorSection: View {
         VStack(alignment: .leading, spacing: 6) {
             currentArt
             strip
+        }
+        .onChange(of: art.pasteHelpRevision) {
+            if art.entry(request)?.pasteHelp != nil { onPasteHelp() }
         }
         #else
         HStack(alignment: .top, spacing: 6) {
@@ -465,38 +525,26 @@ struct ChapterArtEditorSection: View {
         }
     }
 
-    private var strip: some View {
-        ChapterArtStrip(request: request, isCurrent: { url in
+    var strip: ChapterArtStrip {
+        let model = self.model, id = mark.id
+        return ChapterArtStrip(request: request, isCurrent: { url in
             mark.artPath == url.path
-        }, onPick: { c, url, _ in
-            model.setChapterArt(mark.id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
+        }, onPick: { [weak model] c, url, _ in
+            model?.setChapterArt(id, path: url.path, source: c.origin.rawValue, imageURL: c.imageURL?.absoluteString)
         }, onClear: {
-            model.setChapterArt(mark.id, path: nil, source: nil, imageURL: nil)
+            model.setChapterArt(id, path: nil, source: nil, imageURL: nil)
         }, onPaste: { board in
             if let added = await art.pasteOwnImage(for: request, from: board) {
                 model.setChapterArt(mark.id, path: added.url.path, source: added.candidate.origin.rawValue,
                                     imageURL: added.candidate.imageURL?.absoluteString)
             }
+        }, isInDocument: { [weak model] in
+            guard let model, !model.isClosed else { return false }
+            return model.plan?.chapters.contains { $0.id == id } == true
         }, touchControls: touchControls)
     }
 }
 
-
-#if os(iOS)
-/// Paste Image in a touch-and-hold menu, disabled while the clipboard has no image.
-struct PasteImageButton: View {
-    let paste: () -> Void
-    // Copying in another app changes neither this view nor its model. These check the clipboard again on return.
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.appearsActive) private var appearsActive
-
-    var body: some View {
-        let _ = (scenePhase, appearsActive)
-        Button("Paste Image", systemImage: "doc.on.clipboard", action: paste)
-            .disabled(!PlatformPasteboard.general.hasImage)
-    }
-}
-#endif
 
 /// Reading an image from a drop (Finder file, image data, or a browser image drag) or the clipboard.
 enum ArtDrop {

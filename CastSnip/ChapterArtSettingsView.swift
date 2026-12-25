@@ -71,7 +71,7 @@ struct ChapterArtSettingsView: View {
                     if let pasteNote { Text(pasteNote).font(.caption).foregroundStyle(.secondary) }
                 }
             } footer: {
-                Text("Article images are found without a key. Image Playground runs on this Mac for free: Generate (✨) opens it with the chapter's subject and the Image Playground prompt, and the image you keep joins the strip. Gemini and OpenAI need an API key; each image is one paid request.")
+                Text(Self.sourceFooter)
             }
             Section {
                 TextEditor(text: Binding(get: { model.styleText }, set: { model.styleText = $0 }))
@@ -86,7 +86,7 @@ struct ChapterArtSettingsView: View {
             } header: {
                 Text("Style")
             } footer: {
-                Text("Used for every chapter so the art looks like one set: Generate with Gemini or OpenAI and Copy Prompt both include it. Image Playground can't take a long prompt, so it uses the Image Playground prompt above instead.")
+                Text(Self.styleFooter)
             }
             ForEach(ArtProvider.allCases, id: \.self) { p in
                 Section {
@@ -138,6 +138,9 @@ struct ChapterArtSettingsView: View {
         .formStyle(.grouped)
         .padding()
     }
+
+    private static let sourceFooter = "Article images are found without a key. Image Playground runs on this \(DeviceName.short) for free: Generate (✨) opens it with the chapter's subject and the Image Playground prompt, and the image you keep joins the strip. Gemini and OpenAI need an API key; each image is one paid request."
+    private static let styleFooter = "Used for every chapter so the art looks like one set: Generate with Gemini or OpenAI and Copy Prompt both include it. Image Playground can't take a long prompt, so it uses the Image Playground prompt above instead."
 
     private func commitPlaygroundPrompt() {
         playgroundPromptDraft.commit(to: model)

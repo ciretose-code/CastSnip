@@ -32,6 +32,9 @@ import AutoEditKit
 struct MultitrackEditorView: View {
     @Bindable var model: MultitrackEditorModel
     @Environment(\.undoManager) private var undoManager
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
     /// Opens a mixed episode in the main CastSnip editor, with the sidecar the previous mix
     /// of this edit had (so what was typed on that mix can be carried over).
     var openInEditor: (URL, ChapterSidecar?) -> Void
@@ -94,6 +97,8 @@ struct MultitrackEditorView: View {
                 #if os(macOS)
                 .inspectorColumnWidth(min: 260, ideal: editListWidth)
                 #else
+                .playgroundInspectorSheetHost()
+                .sheetHosts(isActive: sizeClass == .compact)
                 .inspectorColumnWidth(min: 300, ideal: 380, max: 520)
                 #endif
         }
@@ -1951,7 +1956,7 @@ struct ChapterPanel: View {
                 measuredTouchHeader(compact: compact)
                 ScrollViewReader { proxy in
                     ScrollView {
-                        touchContent
+                        touchContent(proxy)
                     }
                     .scrollBounceBehavior(.basedOnSize)
                     .scrollDismissesKeyboard(.interactively)
@@ -1990,7 +1995,7 @@ struct ChapterPanel: View {
         }
     }
 
-    private var touchContent: some View {
+    private func touchContent(_ proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 touchTitleField
@@ -2010,7 +2015,11 @@ struct ChapterPanel: View {
                 draft = $0
                 if model.pendingChapterTitle?.id == mark.id { model.pendingChapterTitle = nil }
             }, onURLFocus: { linkFocused = $0 })
-            ChapterArtEditorSection(mark: mark, model: model, title: draft)
+            ChapterArtEditorSection(mark: mark, model: model, title: draft, onPasteHelp: {
+                DispatchQueue.main.async {
+                    proxy.scrollTo(ChapterArtStrip.pasteHelpID, anchor: .top)
+                }
+            })
                 .disabled(model.isBusy)
                 .chapterDetailFrame("art")
             touchTiming

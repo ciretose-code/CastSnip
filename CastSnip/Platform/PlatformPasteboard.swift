@@ -120,8 +120,21 @@ final class PlatformPasteboard {
         #endif
     }
 
-    /// Whether an image type is listed. Reads the type list and never the contents, so iPadOS doesn't ask to allow a paste.
-    var hasImage: Bool { typeIdentifiers.contains { UTType($0)?.conforms(to: .image) == true } }
+    enum ContentKind { case empty, image, file, link, text, other }
+
+    /// What the listed types describe. Reads the type list and never the contents, so iPadOS doesn't ask to allow a paste.
+    var contentKind: ContentKind {
+        let identifiers = typeIdentifiers
+        if identifiers.isEmpty { return .empty }
+        let types = identifiers.compactMap { UTType($0) }
+        func lists(_ type: UTType) -> Bool { types.contains { $0.conforms(to: type) } }
+        if lists(.image) { return .image }
+        // A file URL is also a URL, and a copied link usually comes with its text.
+        if lists(.fileURL) { return .file }
+        if lists(.url) { return .link }
+        if lists(.text) { return .text }
+        return .other
+    }
 
     /// File URLs on the pasteboard (a copied file).
     var fileURLs: [URL] {

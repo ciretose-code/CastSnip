@@ -77,6 +77,10 @@ private struct ChapterInspector: View {
 
     private var isLocked: Bool { ChapterTimeline.isStartLocked(chapter, in: audioFile.podcast.chapters) }
 
+    private var artRequest: ChapterArtRequest {
+        ChapterArtSection.request(for: chapter, in: audioFile, titles: workspace.chapterTitles)
+    }
+
     private var endMillis: UInt32 {
         let sorted = audioFile.podcast.chapters.sorted()
         guard let index = sorted.firstIndex(of: chapter) else { return chapter.endTime }
@@ -94,12 +98,13 @@ private struct ChapterInspector: View {
                         caption: nil,
                         prompt: "Select a chapter image"
                     ) { image in
+                        chapterArt.clearPasteHelp(artRequest)
                         ChapterArtSection.setArt(.init(image: image, pick: nil), for: chapter, in: audioFile,
                                                  model: chapterArt, undoManager: undoManager)
                     }
                     #if os(iOS)
                     .contextMenu {
-                        PasteImageButton {
+                        Button("Paste Image", systemImage: "doc.on.clipboard") {
                             Task {
                                 await ChapterArtSection.pasteImage(for: chapter, in: audioFile, titles: workspace.chapterTitles,
                                                                    model: chapterArt, undoManager: undoManager)

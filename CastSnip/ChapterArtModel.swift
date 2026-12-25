@@ -95,6 +95,8 @@ final class ChapterArtModel {
         var message: String?
         /// Brief, non-error feedback ("Prompt copied …").
         var notice: String?
+        /// Why Paste Image found nothing to use. Separate from `message`, which a finished lookup clears.
+        var pasteHelp: String?
         /// Why Generate made nothing, shown with Copy Prompt and the art settings.
         var generateHelp: String?
         /// Configuration help is evaluated against the current settings when the entry is read.
@@ -102,6 +104,9 @@ final class ChapterArtModel {
     }
 
     private(set) var entries: [String: Entry] = [:]
+    /// Advances on every rejected paste, even when the help text is unchanged. It is kept here rather than
+    /// on an entry because a chapter without links changes entries while its title is typed.
+    private(set) var pasteHelpRevision = 0
     /// Metadata window: the image each chapter got from a strip (current while the chapter still shows it).
     @ObservationIgnored var pickedImages: [UUID: (url: URL, image: PlatformImage)] = [:]
     /// Settings → Chapter Art.
@@ -394,6 +399,7 @@ final class ChapterArtModel {
         snapshotTried.remove(key)
         entries[key, default: Entry()].loading = true
         entries[key]?.message = nil
+        entries[key]?.pasteHelp = nil
         tasks[key] = Task { [weak self] in await self?.find(r, key: key, keeping: generated) }
     }
 
@@ -486,6 +492,7 @@ final class ChapterArtModel {
         }
         keptFiles[r.key, default: []].insert(url)
         entries[r.key]?.notice = nil
+        entries[r.key]?.pasteHelp = nil
         label(.pick, r, picked: c)
         return (url, image)
     }
@@ -518,6 +525,7 @@ final class ChapterArtModel {
             return nil
         }
         cropURLs["\(r.key)#\(c.rank)"] = url
+        entries[r.key]?.pasteHelp = nil
         keptFiles[r.key, default: []].insert(url)
         label(.pick, r, picked: c, crop: region.integral)
         return (url, image)
@@ -627,16 +635,17 @@ final class ChapterArtModel {
             entries[r.key]?.generateHelp = nil
             return false
         }
-        clearGenerateHelp(r.key)
+        // The sheet opens without changing the strip. An earlier message goes when the sheet closes.
         if source == .imagePlayground { return true }
+        clearGenerateHelp(r.key)
         generate(r)
         return false
     }
 
     /// Image Playground's sheet closed and gave no image.
     func playgroundClosedWithoutImage(_ r: ChapterArtRequest) {
-        entries[r.key, default: Entry()].generateHelp = "Image Playground closed without an image. If it was empty, it isn't ready on this "
-            + "\(DeviceName.short). You can copy the prompt into ChatGPT or Gemini, then paste the image here."
+        entries[r.key, default: Entry()].generateHelp =
+            "Image Playground closed without an image. If it was empty, tap the wand once more, or use Copy Prompt."
         entries[r.key]?.showsGenerateBlocker = false
     }
 
@@ -657,7 +666,7 @@ final class ChapterArtModel {
     func generate(_ r: ChapterArtRequest) {
         let key = r.key
         guard entries[key]?.generating != true else { return }
-        guard case .api(let p) = source else { return }   // Image Playground runs in its sheet (the strip)
+        guard case .api(let p) = source else { return }   // Image Playground runs in its sheet
         let model = self.model(for: p)
         entries[key, default: Entry()].generating = true
         entries[key]?.message = nil
@@ -695,7 +704,7 @@ final class ChapterArtModel {
         }
     }
 
-    // MARK: Image Playground (its sheet makes the image; the strip presents it)
+    // MARK: Image Playground (its sheet makes the image; the strip presents it on the Mac, PlaygroundSheet on iPad)
     //
     // The sheet (imagePlaygroundSheet) rather than ImageCreator: ImageCreator is deprecated in macOS 27
     // ("Use ImagePlaygroundViewController or imagePlaygroundSheet") and returned .notSupported on this
@@ -711,13 +720,15 @@ final class ChapterArtModel {
 
     /// The image Image Playground's sheet produced: squared, kept with its original, added to the strip
     /// as generated art, and picked (the caller hands it to onPick, so it's undoable).
-    func addPlaygroundImage(_ data: Data, for r: ChapterArtRequest) -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
+    func addPlaygroundImage(_ data: Data, for r: ChapterArtRequest, prompt: String? = nil,
+                            styleID: String? = nil) -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
         let key = r.key
+        clearGenerateHelp(key)
         let rank = (entries[key]?.manifest?.candidates.map(\.rank).max() ?? 0) + 1
         let c: ArtCandidate
         do {
-            c = try ArtCandidate.generated(data, rank: rank, generator: "imageplayground:\(playgroundStyleID)",
-                                           prompt: playgroundConcepts(for: r).joined(separator: " | "))
+            c = try ArtCandidate.generated(data, rank: rank, generator: "imageplayground:\(styleID ?? playgroundStyleID)",
+                                           prompt: prompt ?? playgroundConcepts(for: r).joined(separator: " | "))
         } catch {
             entries[key, default: Entry()].message = "Couldn't use the Image Playground image: \(error.localizedDescription)"
             return nil
@@ -727,7 +738,6 @@ final class ChapterArtModel {
         save(m, key: key)
         entries[key]?.message = nil
         entries[key]?.notice = nil
-        clearGenerateHelp(key)
         label(.generate, r, picked: c)
         guard let (url, image) = pick(c, for: r) else { return nil }
         return (c, url, image)
@@ -735,6 +745,7 @@ final class ChapterArtModel {
 
     /// The sheet returned a file that couldn't be read.
     func reportPlaygroundFailure(_ r: ChapterArtRequest, _ why: String) {
+        clearGenerateHelp(r.key)
         entries[r.key, default: Entry()].message = "Image Playground: \(why)"
         label(.generate, r, picked: nil, error: why)
     }
@@ -759,6 +770,7 @@ final class ChapterArtModel {
         pasteboard.setString(chatPrompt(for: r))
         entries[r.key, default: Entry()].notice = Self.copiedNotice
         clearGenerateHelp(r.key)
+        clearPasteHelp(r)
         label(.copyPrompt, r, picked: nil)
     }
 
@@ -786,13 +798,23 @@ final class ChapterArtModel {
 
     /// Paste Image: the clipboard's image, added and picked as a dropped one is.
     /// `whenRead` runs once a usable image was read; `whileWanted` is asked after the lookup.
+    /// `onRejected` gets the explanation when the clipboard has no usable image (iPad).
     func pasteOwnImage(for r: ChapterArtRequest, from pasteboard: PlatformPasteboard = .general,
+                       onRejected: @MainActor (String) -> Void = { _ in },
                        whenRead: () -> Void = {}, whileWanted: () -> Bool = { true })
         async -> (candidate: ArtCandidate, url: URL, image: PlatformImage)? {
         guard let data = ArtDrop.imageData(from: pasteboard) else {
-            reportUnusableDrop(r, pasted: true)
+            #if os(macOS)
+            entries[r.key, default: Entry()].message = "The clipboard has no image to use."
+            #else
+            let help = Self.pasteHelpText(for: pasteboard.contentKind)
+            entries[r.key, default: Entry()].pasteHelp = help
+            pasteHelpRevision &+= 1
+            onRejected(help)
+            #endif
             return nil
         }
+        entries[r.key]?.pasteHelp = nil
         // Read the clipboard now, then wait for the request's manifest before assigning a rank.
         whenRead()
         load(r)
@@ -801,10 +823,25 @@ final class ChapterArtModel {
         return addOwnImage(data, for: r)
     }
 
-    /// A drop or paste that held no usable image.
-    func reportUnusableDrop(_ r: ChapterArtRequest, pasted: Bool = false) {
-        entries[r.key, default: Entry()].message = pasted ? "The clipboard has no image to use."
-                                                          : "That drop had no image. Drag the image itself (or its file) onto the strip."
+    /// Names the kind of thing on the clipboard, never what it says.
+    static func pasteHelpText(for kind: PlatformPasteboard.ContentKind) -> String {
+        let found = switch kind {
+        case .empty: "The clipboard is empty."
+        case .image: "The clipboard's image couldn't be read. If asked, allow the paste."
+        case .file: "The clipboard has a file that can't be used as an image."
+        case .link: "The clipboard has a link, not an image."
+        case .text: "The clipboard has text, not an image."
+        case .other: "The clipboard has no image to use."
+        }
+        return found + " Copy the image itself, then choose Paste Image again."
+    }
+
+    /// The chapter got its picture another way.
+    func clearPasteHelp(_ r: ChapterArtRequest) { entries[r.key]?.pasteHelp = nil }
+
+    /// A drop that held no usable image.
+    func reportUnusableDrop(_ r: ChapterArtRequest) {
+        entries[r.key, default: Entry()].message = "That drop had no image. Drag the image itself (or its file) onto the strip."
     }
 
     // MARK: Labels

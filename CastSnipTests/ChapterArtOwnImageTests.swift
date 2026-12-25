@@ -80,6 +80,19 @@ struct ChapterArtOwnImageTests {
         return try ChapterArtLabel.read(try #require(files.first))
     }
 
+    /// A rejected metadata paste: help and an alert on iPad, the strip's message on the Mac.
+    private func checkRejectedPaste(_ m: ChapterArtModel, _ r: ChapterArtRequest, _ kind: PlatformPasteboard.ContentKind) throws {
+        #if os(macOS)
+        #expect(m.entry(r)?.message == "The clipboard has no image to use." && m.entry(r)?.pasteHelp == nil)
+        #else
+        let help = ChapterArtModel.pasteHelpText(for: kind)
+        #expect(m.entry(r)?.pasteHelp == help)
+        let notice = try #require(DialogCenter.shared.current)
+        #expect(notice.title == "No Image Pasted" && notice.message == help)
+        DialogCenter.shared.dismiss(notice.id)
+        #endif
+    }
+
     @Test(.timeLimit(.minutes(1))) func copyPromptIsTheGeneratePromptForAChatApp() async throws {
         let (dir, m, r) = try setup()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -185,7 +198,7 @@ struct ChapterArtOwnImageTests {
         }
 
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
-        try #require(board.hasImage && chapter.image == nil && m.candidates(r).isEmpty)
+        try #require(board.contentKind == .image && chapter.image == nil && m.candidates(r).isEmpty)
         try #require(!file.hasUnsavedChanges && !undo.canUndo)
         m.playgroundClosedWithoutImage(r)
         try #require(m.entry(r)?.generateHelp != nil)
@@ -202,10 +215,10 @@ struct ChapterArtOwnImageTests {
         #expect(chapter.image === pasted)
 
         board.setString("no image")
-        try #require(!board.hasImage)
+        try #require(board.contentKind == .text)
         await paste()
         #expect(chapter.image === pasted && m.candidates(r).count == 1)
-        #expect(m.entry(r)?.message == "The clipboard has no image to use.")
+        try checkRejectedPaste(m, r, .text)
         await m.work()
     }
 
@@ -228,7 +241,7 @@ struct ChapterArtOwnImageTests {
         defer { board.release() }
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
         try #require(m.entry(r) == nil && m.cache.load(key: r.key)?.candidates.first?.rank == 1)
-        try #require(board.hasImage && chapter.image === pick.image)
+        try #require(board.contentKind == .image && chapter.image === pick.image)
         await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: board)
         await m.work()
 
@@ -248,7 +261,7 @@ struct ChapterArtOwnImageTests {
         defer { board.release() }
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
         m.load(r)
-        try #require(m.entry(r)?.loading == true && m.candidates(r).isEmpty && board.hasImage)
+        try #require(m.entry(r)?.loading == true && m.candidates(r).isEmpty && board.contentKind == .image)
         let added = try #require(await m.pasteOwnImage(for: r, from: board))
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 6), type: .png)
         let second = try #require(await m.pasteOwnImage(for: r, from: board))
@@ -292,8 +305,9 @@ struct ChapterArtOwnImageTests {
         }
         m.fetcher = delayed
         if fromStrip { m.findAgain(r) }
-        let strip = ChapterArtSection.strip(for: chapter, in: file, titles: titles, model: m, undoManager: undo)
-        try #require(board.hasImage && chapter.image == nil && !undo.canUndo)
+        let workspace = Workspace(defaults: m.defaults)
+        let strip = ChapterArtSection.strip(for: chapter, in: file, workspace: workspace, titles: titles, model: m, undoManager: undo)
+        try #require(board.contentKind == .image && chapter.image == nil && !undo.canUndo)
         let revision = chapter.artworkRevision
         let paste = Task {
             if fromStrip { await strip.onPaste(board) }
@@ -331,12 +345,13 @@ struct ChapterArtOwnImageTests {
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
         m.load(r)
         await m.work()
-        try #require(!m.candidates(r).isEmpty && board.hasImage && chapter.image == nil)
+        try #require(!m.candidates(r).isEmpty && board.contentKind == .image && chapter.image == nil)
         let delayed = DelayedArtWeb(try #require(m.fetcher as? FakeArtWeb))
         defer { Task { await delayed.release() } }
         m.fetcher = delayed
         m.findAgain(r)
-        let strip = ChapterArtSection.strip(for: chapter, in: file, titles: titles, model: m, undoManager: undo)
+        let workspace = Workspace(defaults: m.defaults)
+        let strip = ChapterArtSection.strip(for: chapter, in: file, workspace: workspace, titles: titles, model: m, undoManager: undo)
         let revision = chapter.artworkRevision
         let paste = Task { await strip.onPaste(board) }
         for _ in 0..<200 {
@@ -370,7 +385,7 @@ struct ChapterArtOwnImageTests {
         defer { board.release(); empty.release() }
         board.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
         empty.setString("no image")
-        try #require(board.hasImage && !empty.hasImage)
+        try #require(board.contentKind == .image && empty.contentKind == .text)
         let delayed = DelayedArtWeb(try #require(m.fetcher as? FakeArtWeb))
         defer { Task { await delayed.release() } }
         m.fetcher = delayed
@@ -384,10 +399,137 @@ struct ChapterArtOwnImageTests {
         try #require(await delayed.requested)
         try #require(chapter.image == nil && m.entry(r)?.loading == true)
         await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: empty)
-        try #require(m.entry(r)?.message == "The clipboard has no image to use." && chapter.image == nil)
+        try checkRejectedPaste(m, r, .text)
+        try #require(chapter.image == nil)
         await delayed.release()
         await paste.value
         await m.work()
         #expect(chapter.image != nil && m.candidates(r).last?.origin == .dropped)
+        #expect(m.entry(r)?.pasteHelp == nil)
     }
+
+    @Test func aPasteWithNothingUsableSaysWhatIsOnTheClipboard() async throws {
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let web = try #require(m.fetcher as? FakeArtWeb)
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://a.example/story", startTime: 0)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let undo = UndoManager()
+        let advice = " Copy the image itself, then choose Paste Image again."
+        try #require(m.entry(r) == nil && web.gets.isEmpty)
+        try #require(chapter.image == nil && m.candidates(r).isEmpty && !undo.canUndo && !file.hasUnsavedChanges)
+        // The link leads straight to an image the fake web would serve.
+        let cases: [(fill: (PlatformPasteboard) -> Void, kind: PlatformPasteboard.ContentKind, found: String)] = [
+            ({ _ in }, .empty, "The clipboard is empty."),
+            ({ $0.setLink("https://a.example/hero.png") }, .link, "The clipboard has a link, not an image."),
+            ({ $0.setString("private words") }, .text, "The clipboard has text, not an image."),
+            ({ $0.setImageData(Data("damaged".utf8), type: .png) }, .image, "The clipboard's image couldn't be read. If asked, allow the paste."),
+        ]
+        for c in cases {
+            let board = PlatformPasteboard.unique()
+            defer { board.release() }
+            c.fill(board)
+            try #require(board.contentKind == c.kind && ArtDrop.imageData(from: board) == nil)
+            await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: undo, from: board)
+            try checkRejectedPaste(m, r, c.kind)
+            #expect(ChapterArtModel.pasteHelpText(for: c.kind) == c.found + advice)
+            #expect(chapter.image == nil && m.candidates(r).isEmpty && !undo.canUndo && !file.hasUnsavedChanges)
+        }
+        #expect(web.gets.isEmpty, "a link is never fetched")
+    }
+
+    #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func pasteHelpOutlastsTheLookupAndGoesOnceArtIsUsed() async throws {
+        let (dir, m, r) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let link = PlatformPasteboard.unique(), image = PlatformPasteboard.unique()
+        defer { link.release(); image.release() }
+        link.setLink("https://a.example/share")
+        image.setImageData(FakeArtWeb.png(width: 900, height: 600, seed: 5), type: .png)
+        try #require(link.contentKind == .link && image.contentKind == .image)
+        let help = ChapterArtModel.pasteHelpText(for: .link)
+        m.load(r)
+        try #require(m.entry(r)?.loading == true && m.entry(r)?.pasteHelp == nil)
+        let rejectedDuringLookup = await m.pasteOwnImage(for: r, from: link) == nil
+        #expect(rejectedDuringLookup)
+        try #require(m.entry(r)?.pasteHelp == help)
+        await m.work()
+        try #require(m.entry(r)?.loading == false)
+        #expect(m.entry(r)?.pasteHelp == help)
+
+        let found = try #require(m.candidates(r).first)
+        _ = try #require(m.pick(found, for: r))
+        #expect(m.entry(r)?.pasteHelp == nil)
+
+        let rejectedBeforePaste = await m.pasteOwnImage(for: r, from: link) == nil
+        #expect(rejectedBeforePaste)
+        try #require(m.entry(r)?.pasteHelp == help)
+        _ = try #require(await m.pasteOwnImage(for: r, from: image))
+        #expect(m.entry(r)?.pasteHelp == nil)
+
+        let rejectedBeforeClear = await m.pasteOwnImage(for: r, from: link) == nil
+        #expect(rejectedBeforeClear)
+        try #require(m.entry(r)?.pasteHelp == help)
+        m.clearPasteHelp(r)
+        #expect(m.entry(r)?.pasteHelp == nil)
+
+        let rejectedBeforeCopy = await m.pasteOwnImage(for: r, from: link) == nil
+        try #require(rejectedBeforeCopy && m.entry(r)?.pasteHelp == help)
+        let prompt = PlatformPasteboard.unique()
+        defer { prompt.release() }
+        m.copyPrompt(r, pasteboard: prompt)
+        #expect(m.entry(r)?.pasteHelp == nil && m.entry(r)?.notice == ChapterArtModel.copiedNotice)
+        await m.work()
+    }
+
+    @Test(arguments: [false, true])
+    func everyRejectedMetadataPasteShowsAnAlert(fromTiles: Bool) async throws {
+        try #require(DialogCenter.shared.current == nil)
+        let (dir, m, _) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://a.example/story", startTime: 0)
+        file.podcast.chapters = [chapter]
+        let titles = ChapterTitlesModel(directory: dir)
+        let r = ChapterArtSection.request(for: chapter, in: file, titles: titles)
+        let workspace = Workspace(defaults: m.defaults)
+        let strip = ChapterArtSection.strip(for: chapter, in: file, workspace: workspace, titles: titles, model: m, undoManager: nil)
+        if fromTiles {
+            m.load(r)
+            await m.work()
+            try #require(!m.candidates(r).isEmpty)
+        }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setLink("https://a.example/share")
+        try #require(board.contentKind == .link && ArtDrop.imageData(from: board) == nil)
+        for _ in 0..<2 {
+            if fromTiles { await strip.onPaste(board) }
+            else {
+                await ChapterArtSection.pasteImage(for: chapter, in: file, titles: titles, model: m, undoManager: nil, from: board)
+            }
+            try checkRejectedPaste(m, r, .link)
+            #expect(DialogCenter.shared.current == nil)
+        }
+    }
+    #endif
+
+    #if os(macOS)
+    @Test func aRejectedPasteReplacesTheDropMessage() async throws {
+        let (dir, m, r) = try setup()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        m.reportUnusableDrop(r)
+        try #require(m.entry(r)?.message == "That drop had no image. Drag the image itself (or its file) onto the strip.")
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setString("no image")
+        try #require(board.contentKind == .text && ArtDrop.imageData(from: board) == nil)
+        let rejected = await m.pasteOwnImage(for: r, from: board) == nil
+        #expect(rejected)
+        #expect(m.entry(r)?.message == "The clipboard has no image to use." && m.entry(r)?.pasteHelp == nil)
+    }
+    #endif
 }

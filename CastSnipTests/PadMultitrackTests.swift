@@ -317,6 +317,225 @@ struct PadMultitrackTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func playgroundImageStaysWithItsChapterMark() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let art = ChapterArtModel(directory: folder, defaults: UserDefaults(suiteName: "chapter-art-\(UUID().uuidString)")!, environment: [:])
+        art.playgroundAvailable = { true }
+        let first = ChapterMark(anchorFrame: model.frame(2), title: "First", status: .pending, score: 0.8)
+        let second = ChapterMark(anchorFrame: model.frame(10), title: "Second", status: .pending, score: 0.7)
+        model.addChapterSuggestions([first, second])
+        model.selectChapter(first.id, audition: false)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        let mark = try #require(model.selectedChapter)
+        try #require(mark.id == first.id && model.chapters.count == 2 && model.chapters.allSatisfy { $0.artPath == nil })
+        try #require(!model.isBusy && !model.isClosed && !undo.canUndo)
+        let strip = ChapterArtEditorSection(mark: mark, model: model, title: mark.title).strip
+        let r = strip.request
+        let url = folder.appendingPathComponent("playground.png")
+        try FakeArtWeb.png(width: 1024, height: 1024, seed: 7).write(to: url)
+        try #require(strip.isInDocument() && art.candidates(r).isEmpty)
+
+        let presenter = PlaygroundPresenter()
+        presenter.open(strip.playgroundSession(model: art))
+        let shown = try #require(presenter.presentation)
+        try #require(presenter.isPresented && shown.session.concepts == ["First", ArtPrompt.housePlaygroundPrompt])
+        model.selectChapter(second.id, audition: false)
+        try #require(model.selectedChapterID == second.id && strip.isInDocument())
+        undo.beginUndoGrouping()
+        presenter.finish(url, for: shown)
+        undo.endUndoGrouping()
+        presenter.didClose(shown)
+        #expect(model.chapters.first { $0.id == first.id }?.artPath != nil)
+        #expect(model.chapters.first { $0.id == second.id }?.artPath == nil)
+        #expect(undo.undoActionName == "Chapter Art")
+        try #require(undo.canUndo && art.candidates(r).count == 1)
+        undo.undo()
+        try #require(model.chapters.count == 2 && model.chapters.allSatisfy { $0.artPath == nil })
+
+        let count = art.candidates(r).count
+        let restored = try #require(model.chapters.first { $0.id == first.id })
+        let restoredStrip = ChapterArtEditorSection(mark: restored, model: model, title: restored.title).strip
+        try #require(restoredStrip.isInDocument() && restoredStrip.request.key == r.key)
+        presenter.open(restoredStrip.playgroundSession(model: art))
+        let restoredPresentation = try #require(presenter.presentation)
+        undo.beginUndoGrouping()
+        model.clearChapters()
+        undo.endUndoGrouping()
+        try #require(model.chapters.isEmpty && undo.canUndo && presenter.isPresented)
+        presenter.finish(url, for: restoredPresentation)
+        presenter.didClose(restoredPresentation)
+        #expect(model.chapters.isEmpty && art.candidates(r).count == count)
+
+        undo.undo()
+        let reopened = try #require(model.chapters.first { $0.id == first.id })
+        let reopenedStrip = ChapterArtEditorSection(mark: reopened, model: model, title: reopened.title).strip
+        try #require(reopenedStrip.isInDocument() && reopenedStrip.request.key == r.key)
+        presenter.open(reopenedStrip.playgroundSession(model: art))
+        let reopenedPresentation = try #require(presenter.presentation)
+        workspace.closeMultitrack(confirm: false)
+        try #require(model.isClosed && model.chapters.contains { $0.id == first.id } && presenter.isPresented)
+        undo.beginUndoGrouping()
+        presenter.finish(url, for: reopenedPresentation)
+        undo.endUndoGrouping()
+        #expect(art.candidates(r).count == count)
+        await art.work()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func playgroundMetadataImageIsDroppedWhenMultitrackOpens() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = try #require(UserDefaults(suiteName: "chapter-art-\(UUID().uuidString)"))
+        let workspace = Workspace(defaults: defaults)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let art = ChapterArtModel(directory: folder, defaults: defaults, environment: [:])
+        let file = AudioFile()
+        let podcast = file.podcast
+        podcast.url = folder.appendingPathComponent("episode.mp3")
+        let chapter = Chapter(title: "", url: "https://a.example/story", startTime: 0)
+        podcast.chapters = [chapter]
+        file.selectedChapter = chapter
+        let documentID = file.chapterDocumentID
+        let undo = UndoManager()
+        let strip = ChapterArtSection.strip(for: chapter, in: file, workspace: workspace,
+                                          titles: workspace.chapterTitles, model: art, undoManager: undo)
+        let url = folder.appendingPathComponent("playground.png")
+        try FakeArtWeb.png(width: 1024, height: 1024, seed: 9).write(to: url)
+        try #require(workspace.multitrack == nil && strip.isInDocument() && art.candidates(strip.request).isEmpty && chapter.image == nil)
+        let presenter = PlaygroundPresenter()
+        presenter.open(strip.playgroundSession(model: art))
+        let shown = try #require(presenter.presentation)
+        let model = try await openTracks(in: workspace, folder: folder)
+        try #require(workspace.multitrack === model && presenter.isPresented)
+        try #require(file.podcast === podcast && file.chapterDocumentID == documentID && podcast.chapters.contains { $0 === chapter })
+        try #require(!file.isLoading && file.readOnlyReason == nil && !file.hasUnsavedChanges && !undo.canUndo)
+        presenter.finish(url, for: shown)
+        #expect(!strip.isInDocument())
+        #expect(chapter.image == nil && art.candidates(strip.request).isEmpty && !file.hasUnsavedChanges && !undo.canUndo)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func playgroundGetsTheDraftTitleTopicAndPrompt() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let defaults = try #require(UserDefaults(suiteName: "chapter-art-\(UUID().uuidString)"))
+        let workspace = Workspace(defaults: defaults)
+        let model = try await openTracks(in: workspace, folder: folder, duration: 30)
+        defer { workspace.closeMultitrack(confirm: false) }
+        model.fetchesArticleTitlesOnAttach = false
+        model.matchesTopicsAutomatically = false
+        let heading = "Notes heading"
+        let notes = folder.appendingPathComponent("notes.md")
+        try "## \(heading)\n- Chapter link: https://topic.example.org/story".write(to: notes, atomically: true, encoding: .utf8)
+        try #require(model.attachNotes(from: notes))
+        let topic = try #require(model.notes?.topics.first)
+        var mark = ChapterMark(anchorFrame: model.frame(2), title: "", status: .pending, score: 0.8)
+        mark.topicID = topic.id
+        model.addChapterSuggestions([mark])
+        model.selectChapter(mark.id, audition: false)
+        let selected = try #require(model.selectedChapter)
+        try #require(selected.id == mark.id && selected.title.isEmpty && model.topic(for: selected)?.heading == heading)
+        let art = ChapterArtModel(directory: folder, defaults: defaults, environment: [:])
+        art.source = .imagePlayground
+        art.playgroundAvailable = { true }
+        try #require(art.source == .imagePlayground && art.canGenerate())
+        let prompt = ArtPrompt.housePlaygroundPrompt
+        let cases: [(draft: String, concepts: [String])] = [
+            ("", [heading, prompt]), (" \n\t", [heading, prompt]),
+            ("  Actual draft  ", ["Actual draft", heading, prompt]),
+        ]
+        for c in cases {
+            let strip = ChapterArtEditorSection(mark: selected, model: model, title: c.draft).strip
+            #expect(strip.playgroundSession(model: art).concepts == c.concepts)
+        }
+    }
+
+    @Observable final class PasteHelpDraft {
+        var title = "Solar Lamps"
+    }
+
+    private struct PasteHelpDraftView: View {
+        let draft: PasteHelpDraft
+        let mark: ChapterMark
+        let model: MultitrackEditorModel
+        let onPasteHelp: () -> Void
+
+        var body: some View {
+            ChapterArtEditorSection(mark: mark, model: model, title: draft.title, onPasteHelp: onPasteHelp)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func typingBackToAnEarlierTitleDoesNotRevealPasteHelp() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let first = ChapterMark(anchorFrame: model.frame(0.5), title: "Solar Lamps", status: .pending, score: 0.8)
+        model.addChapterSuggestions([first])
+        model.selectedChapterID = first.id
+        let mark = try #require(model.selectedChapter)
+        let defaults = try #require(UserDefaults(suiteName: "chapter-paste-\(UUID().uuidString)"))
+        let art = ChapterArtModel(directory: folder, defaults: defaults)
+        art.fetcher = FakeArtWeb()
+        let draft = PasteHelpDraft()
+        let request = ChapterArtEditorSection(mark: mark, model: model, title: draft.title).strip.request
+        try #require(!request.hasLinks && request.chapterTitle == draft.title)
+        let revised = ChapterArtEditorSection(mark: mark, model: model, title: "Solar Lampsx").strip.request
+        try #require(revised.key != request.key && art.entry(revised) == nil)
+        var calls = 0
+        let root = PasteHelpDraftView(draft: draft, mark: mark, model: model, onPasteHelp: { calls += 1 })
+            .environment(art)
+        let shown = try showInWindow(root, size: CGSize(width: 380, height: 240))
+        defer { shown.done() }
+        for _ in 0..<40 where art.entry(request) == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(art.entry(request) != nil && calls == 0)
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setLink("https://example.org/share")
+        try #require(board.contentKind == .link && ArtDrop.imageData(from: board) == nil)
+        let rejected = await art.pasteOwnImage(for: request, from: board) == nil
+        try #require(rejected && art.entry(request)?.pasteHelp != nil)
+        for _ in 0..<40 where calls == 0 {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(calls == 1)
+
+        draft.title = "Solar Lampsx"
+        for _ in 0..<40 where art.entry(revised) == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(art.entry(revised) != nil && art.entry(revised)?.pasteHelp == nil)
+        draft.title = "Solar Lamps"
+        for _ in 0..<5 {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(calls == 1)
+
+        let rejectedAgain = await art.pasteOwnImage(for: request, from: board) == nil
+        try #require(rejectedAgain && art.entry(request)?.pasteHelp != nil)
+        for _ in 0..<40 where calls < 2 {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(calls == 2)
+        await art.work()
+    }
+
     #if DEBUG
     /// Resolve the actual section bounds, including sections below the scroll viewport.
     private func measureChapterDetails<V: View>(_ view: V, report: @escaping ([String: CGRect]) -> Void) -> some View {
@@ -328,6 +547,17 @@ struct PadMultitrackTests {
             }
             .allowsHitTesting(false)
         }
+    }
+
+    private func chapterDetailScroll(in view: UIView, viewport: CGRect) -> UIScrollView? {
+        if let scroll = view as? UIScrollView,
+           abs(scroll.bounds.width - viewport.width) < 1,
+           abs(scroll.bounds.height - viewport.height) < 1,
+           scroll.contentSize.height > scroll.bounds.height { return scroll }
+        for child in view.subviews {
+            if let scroll = chapterDetailScroll(in: child, viewport: viewport) { return scroll }
+        }
+        return nil
     }
 
     private func chapterCollections(in view: UIView) -> [UICollectionView] {
@@ -821,7 +1051,7 @@ struct PadMultitrackTests {
             ChapterArtSection(chapter: chapter, titles: titles)
         }
         let root = measureChapterDetails(content) { frames = $0 }
-            .environment(audioFile).environment(art).frame(width: 320)
+            .environment(audioFile).environment(Workspace(defaults: art.defaults)).environment(art).frame(width: 320)
         let shown = try showInWindow(root, size: CGSize(width: 320, height: 800))
         defer { shown.done() }
         for _ in 0..<40 where frames["generate"] == nil || frames["linkMenu"] == nil {
@@ -833,6 +1063,19 @@ struct PadMultitrackTests {
             #expect(frame.width >= 44 && frame.height >= 44)
         }
         await art.work()
+        try #require(frames["pasteHelp"] == nil)
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setLink("https://example.org/share")
+        try #require(board.contentKind == .link)
+        await ChapterArtSection.pasteImage(for: chapter, in: audioFile, titles: titles, model: art, undoManager: nil, from: board)
+        let notice = try #require(DialogCenter.shared.current)
+        DialogCenter.shared.dismiss(notice.id)
+        for _ in 0..<40 where frames["pasteHelp"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect((frames["pasteHelp"]?.height ?? 0) > 0)
         try #require(frames["generateHelp"] == nil)
         #expect(!art.startGenerating(request))
         for _ in 0..<40 where frames["generateHelp"] == nil {
@@ -840,6 +1083,82 @@ struct PadMultitrackTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect((frames["generateHelp"]?.height ?? 0) > 44)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func rejectedPastesRevealHelpInAShortChapterPanel() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let workspace = Workspace()
+        let model = try await openTracks(in: workspace, folder: folder)
+        defer { workspace.closeMultitrack(confirm: false) }
+        let first = ChapterMark(anchorFrame: model.frame(0.5), title: "Solar Lamps", status: .pending, score: 0.8)
+        model.addChapterSuggestions([first])
+        model.selectedChapterID = first.id
+        let mark = try #require(model.selectedChapter)
+        let request = ChapterArtRequest(primary: mark.url, secondary: [], chapterTitle: mark.title,
+                                        topicHeading: nil, window: "editor", episode: model.episodeLabel)
+        let defaults = try #require(UserDefaults(suiteName: "chapter-paste-\(UUID().uuidString)"))
+        let art = ChapterArtModel(directory: folder, defaults: defaults)
+        art.fetcher = FakeArtWeb()
+        art.snapshotter = nil
+        art.load(request)
+        await art.work()
+        let added = art.addOwnImage(FakeArtWeb.png(width: 900, height: 600, seed: 5), for: request)
+        try #require(added != nil && art.candidates(request).count == 1)
+        try #require(art.entry(request)?.pasteHelp == nil)
+        await art.work()
+
+        let size = CGSize(width: 380, height: 240)
+        var frames: [String: CGRect] = [:]
+        let root = measureChapterDetails(ChapterPanel(mark: mark, model: model)) { frames = $0 }
+            .environment(art).dynamicTypeSize(.large).frame(width: size.width, height: size.height)
+        let shown = try showInWindow(root, size: size)
+        defer { shown.done() }
+        for _ in 0..<40 where frames["artTiles"] == nil || frames["scroll"] == nil {
+            shown.layout()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        board.setLink("https://example.org/share")
+        try #require(board.contentKind == .link)
+
+        for attempt in 0..<2 {
+            let viewport = try #require(frames["scroll"])
+            let tiles = try #require(frames["artTiles"])
+            let scroll = try #require(chapterDetailScroll(in: shown.root, viewport: viewport))
+            // Put the tile row just inside the bottom of the clipped viewport, as before a long press.
+            let offset = scroll.contentOffset.y + tiles.maxY - viewport.maxY + 1
+            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: offset), animated: false)
+            for _ in 0..<40 where abs((frames["artTiles"]?.maxY ?? .infinity) - (frames["scroll"]?.maxY ?? 0)) > 2 {
+                shown.layout()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let scrolled = try #require(frames["scroll"])
+            let visibleTiles = try #require(frames["artTiles"])
+            try #require(scrolled.insetBy(dx: -1, dy: -1).contains(visibleTiles))
+            try #require(abs(visibleTiles.maxY - scrolled.maxY) <= 2)
+            if attempt == 0 {
+                try #require(frames["pasteHelp"] == nil)
+            } else {
+                let hiddenHelp = try #require(frames["pasteHelp"])
+                try #require(hiddenHelp.minY >= scrolled.maxY)
+            }
+
+            // Hosted tests cannot open a SwiftUI context menu; invoke its paste operation directly.
+            let pasted = await art.pasteOwnImage(for: request, from: board)
+            try #require(pasted == nil && art.entry(request)?.pasteHelp == ChapterArtModel.pasteHelpText(for: .link))
+            // A missing frame must keep the loop waiting; contains(.null) is true.
+            for _ in 0..<40 where frames["pasteHelp"].map({ frames["scroll"]?.contains($0) == true }) != true {
+                shown.layout()
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let revealed = try #require(frames["pasteHelp"])
+            let finalViewport = try #require(frames["scroll"])
+            #expect(revealed.height > 0 && revealed.height <= finalViewport.height)
+            #expect(finalViewport.insetBy(dx: -1, dy: -1).contains(revealed))
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func metadataLinkRowRefreshesTopicAfterRetimingWithoutTitleOptions() async throws {

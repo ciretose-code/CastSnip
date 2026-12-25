@@ -788,6 +788,7 @@ struct PadSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+        .sheetHosts()
     }
 }
 
@@ -832,6 +833,7 @@ struct EncodeOptionsSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .dialogCover()
     }
 }
 #endif

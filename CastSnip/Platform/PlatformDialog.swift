@@ -4,8 +4,8 @@
 //
 //  Confirmations and notices from model code. On the Mac they stay the app-modal NSAlert
 //  they have always been (the answer arrives before the call returns). On iPad they are
-//  SwiftUI alerts shown by `DialogHost` at the root of the window, and the answer arrives
-//  when the user taps a button.
+//  SwiftUI alerts shown by the front `DialogHost` (the window's, or an open sheet's),
+//  and the answer arrives when the user taps a button.
 //
 
 import SwiftUI
@@ -69,6 +69,32 @@ enum PlatformDialog {
     }
 }
 
+/// The views that can present a picker or an alert, in the order they appeared. An open
+/// sheet comes after the window behind it.
+struct PresentationHosts {
+    private var ids: [UUID] = []
+    /// The host in front. A view behind an open sheet can't present anything.
+    var top: UUID? { ids.last }
+
+    mutating func add(_ id: UUID) { if !ids.contains(id) { ids.append(id) } }
+    mutating func remove(_ id: UUID) { ids.removeAll { $0 == id } }
+}
+
+/// Registers a visible, active host and distinguishes deactivation from disappearance.
+struct HostRegistration: ViewModifier {
+    var isActive = true
+    let add: () -> Void
+    let remove: () -> Void
+    var deactivate: (() -> Void)? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { if isActive { add() } }
+            .onChange(of: isActive) { _, active in if active { add() } else { (deactivate ?? remove)() } }
+            .onDisappear(perform: remove)
+    }
+}
+
 /// The alerts waiting to be shown on iPad (one at a time, in order).
 @MainActor
 @Observable
@@ -76,6 +102,13 @@ final class DialogCenter {
     static let shared = DialogCenter()
     private(set) var current: DialogRequest?
     private var queue: [DialogRequest] = []
+    private(set) var hosts = PresentationHosts()
+
+    func addHost(_ id: UUID) { hosts.add(id) }
+    func removeHost(_ id: UUID) { hosts.remove(id) }
+
+    /// The alert `host` should show. An unanswered alert moves to the next host when a sheet closes.
+    func request(for host: UUID) -> DialogRequest? { hosts.top == host ? current : nil }
 
     func present(_ r: DialogRequest) {
         if current == nil { current = r } else { queue.append(r) }
@@ -87,7 +120,9 @@ final class DialogCenter {
         r.answer(index)
     }
 
-    func dismiss(_ id: UUID) {
+    /// A host that has been covered or removed can no longer dismiss the alert.
+    func dismiss(_ id: UUID, from host: UUID? = nil) {
+        guard host == nil || hosts.top == host else { return }
         guard let r = current, r.id == id else { return }
         guard let onDismiss = r.onDismiss else {
             answer(r.choices.count - 1, for: id)
@@ -101,17 +136,19 @@ final class DialogCenter {
 /// Shows `DialogCenter`'s alerts (iPad). On the Mac the alerts are modal NSAlerts instead.
 struct DialogHost: ViewModifier {
     @State private var center = DialogCenter.shared
+    var isActive = true
+    @State private var host = UUID()
 
     func body(content: Content) -> some View {
         #if os(macOS)
         content
         #else
-        let request = center.current
+        let request = center.request(for: host)
         content.alert(request?.title ?? "", isPresented: Binding(
-            get: { request != nil && center.current?.id == request?.id },
+            get: { request != nil && center.request(for: host)?.id == request?.id },
             set: { shown in
                 if !shown, let id = request?.id {
-                    Task { @MainActor in center.dismiss(id) }
+                    Task { @MainActor in center.dismiss(id, from: host) }
                 }
             }
         ), presenting: request) { r in
@@ -121,11 +158,25 @@ struct DialogHost: ViewModifier {
         } message: { r in
             Text(r.message)
         }
+        .modifier(HostRegistration(isActive: isActive, add: { center.addHost(host) }, remove: { center.removeHost(host) }))
         #endif
     }
 }
 
+/// For a sheet that closes as it asks a question: alerts wait until it has closed.
+struct DialogCover: ViewModifier {
+    @State private var center = DialogCenter.shared
+    @State private var host = UUID()
+
+    func body(content: Content) -> some View {
+        content.modifier(HostRegistration(add: { center.addHost(host) }, remove: { center.removeHost(host) }))
+    }
+}
+
 extension View {
-    /// Hosts model-initiated alerts (`PlatformDialog`) for this window.
-    func dialogHost() -> some View { modifier(DialogHost()) }
+    /// Hosts model-initiated alerts (`PlatformDialog`) for this window or sheet.
+    func dialogHost(isActive: Bool = true) -> some View { modifier(DialogHost(isActive: isActive)) }
+
+    /// Holds alerts back while this sheet is open.
+    func dialogCover() -> some View { modifier(DialogCover()) }
 }
