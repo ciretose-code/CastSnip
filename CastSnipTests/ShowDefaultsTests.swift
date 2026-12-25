@@ -141,6 +141,24 @@ struct ShowDefaultsTests {
                 == EncodeFormat(bitrate: .kbps64, channels: .stereo, sampleRate: .hz48000))
     }
 
+    @Test func loudnessIsOffUntilChosenThenAppliesToEveryEncode() {
+        let suite = "CastSnip.ShowDefaultsTests.loudness.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = EncodeBitrateStore(defaults: defaults)
+        #expect(store.loudnessTarget == .lufs16)
+        #expect(store.initialFormat(sourceChannels: 2, showFormat: nil).loudness == nil)
+        #expect(store.initialFormat(sourceChannels: 2, showFormat: .showDefault) == .showDefault)
+
+        store.normalizesLoudness = true
+        store.loudnessTarget = .lufs19
+        let reloaded = EncodeBitrateStore(defaults: defaults)
+        #expect(reloaded.initialFormat(sourceChannels: 2, showFormat: nil).loudness == .lufs19)
+        #expect(reloaded.initialFormat(sourceChannels: 2, showFormat: .showDefault).loudness == .lufs19)
+        #expect(EncodeLoudness.resolved(-3) == .podcastDefault)
+    }
+
     @Test func feedURLDraftReachesTheStoreOnlyWhenCommitted() {
         let (show, _) = isolated(.neutral)
         show.feedURL = "https://show.example/feed.xml"

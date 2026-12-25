@@ -14,13 +14,16 @@ extension EncodeBitrateStore {
         let popup: NSPopUpButton
         let channelsPopup: NSPopUpButton
         let sampleRatePopup: NSPopUpButton
+        let loudnessCheckbox: NSButton
+        let loudnessTarget: EncodeLoudness
         let tagsCheckbox: NSButton
 
         /// The format selected in the panel.
         var format: EncodeFormat {
             EncodeFormat(bitrate: EncodeBitrate.resolved(popup.selectedTag()),
                          channels: channelsPopup.selectedTag() == 1 ? .mono : .stereo,
-                         sampleRate: EncodeSampleRate.resolved(sampleRatePopup.selectedTag()))
+                         sampleRate: EncodeSampleRate.resolved(sampleRatePopup.selectedTag()),
+                         loudness: loudnessCheckbox.state == .on ? loudnessTarget : nil)
         }
     }
 
@@ -42,7 +45,7 @@ extension EncodeBitrateStore {
     @discardableResult
     func attachAccessory(to panel: NSSavePanel, tagging: ID3TaggingStore,
                          format: EncodeFormat? = nil) -> AccessoryControls {
-        let start = format ?? EncodeFormat(bitrate: bitrate, channels: channels ?? .stereo, sampleRate: sampleRate)
+        let start = format ?? initialFormat(sourceChannels: 2, showFormat: nil)
 
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
         for option in EncodeBitrate.allCases {
@@ -74,12 +77,16 @@ extension EncodeBitrateStore {
         bitrateRow.alignment = .leading
         bitrateRow.spacing = 6
 
+        let loudnessCheckbox = NSButton(checkboxWithTitle: loudnessTarget.checkboxTitle, target: nil, action: nil)
+        loudnessCheckbox.state = start.loudness == nil ? .off : .on
+        loudnessCheckbox.toolTip = EncodeLoudness.checkboxHelp
+
         let checkbox = tagging.makeCheckbox()
         checkbox.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         // Vertical layout + explicit width: NSSavePanel otherwise clamps a single
         // horizontal row between the separator lines and squashes the popup.
-        let stack = NSStackView(views: [bitrateRow, checkbox])
+        let stack = NSStackView(views: [bitrateRow, loudnessCheckbox, checkbox])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -91,6 +98,7 @@ extension EncodeBitrateStore {
         panel.accessoryView = stack
 
         return AccessoryControls(popup: popup, channelsPopup: channelsPopup, sampleRatePopup: ratePopup,
+                                 loudnessCheckbox: loudnessCheckbox, loudnessTarget: loudnessTarget,
                                  tagsCheckbox: checkbox)
     }
 

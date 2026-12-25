@@ -3,6 +3,7 @@
 //  CastSnip
 //
 
+import AutoEditKit
 import Foundation
 import SwiftUI
 
@@ -13,6 +14,12 @@ enum EmptyEditorCopy {
 }
 
 enum EncodeCopy {
+    static func loudness(_ loudness: Loudness?) -> String {
+        guard let loudness, loudness.integrated != nil || loudness.truePeak.isFinite else { return "—" }
+        let integrated = loudness.integrated.map { String(format: "%.1f", $0) } ?? "—"
+        return integrated + String(format: " LUFS, peak %.1f dBTP", loudness.truePeak)
+    }
+
     static func aacFallbackMessage(for output: URL) -> String? {
         guard output.pathExtension.lowercased() == "m4a" else { return nil }
         return "LAME failed to encode the MP3, so CastSnip wrote an AAC (.m4a) file. The file omits Show, Episode, and other episode tags."

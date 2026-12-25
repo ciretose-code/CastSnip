@@ -6,6 +6,7 @@
 //  episode metadata that is usually set once per file.
 //
 
+import AutoEditKit
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -236,6 +237,13 @@ private struct EpisodeInspector: View {
                 LabeledContent("Size") {
                     Text(audioFile.podcast.getFileSizeFormatted()).textSelection(.enabled)
                 }
+                LabeledContent("Loudness") {
+                    if audioFile.podcast.loudness == nil, audioFile.podcast.file != nil {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(EncodeCopy.loudness(audioFile.podcast.loudness)).monospacedDigit().textSelection(.enabled)
+                    }
+                }
                 if !feedText.isEmpty {
                     EpisodePermalinkRow(status: permalinkStatus(for: checkKey)) { feedCheckAttempt += 1 }
                 }
@@ -252,6 +260,16 @@ private struct EpisodeInspector: View {
             let feed = await EpisodePermalink.fetch(from: url)
             guard !Task.isCancelled else { return }
             checkedFeed = (checkKey, feed)
+        }
+        .task(id: ObjectIdentifier(audioFile.podcast)) {
+            let podcast = audioFile.podcast
+            guard podcast.loudness == nil, podcast.file != nil, let url = podcast.url else { return }
+            let work = Task.detached(priority: .utility) {
+                (try? Loudness.measure(url)) ?? Loudness(integrated: nil, truePeak: -.infinity)
+            }
+            let measured = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            guard !Task.isCancelled else { return }
+            podcast.loudness = measured
         }
     }
 

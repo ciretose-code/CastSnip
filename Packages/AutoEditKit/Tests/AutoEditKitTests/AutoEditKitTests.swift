@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @_spi(Testing) @testable import AutoEditKit
 
@@ -449,6 +450,339 @@ final class TrackGainTests: XCTestCase {
         XCTAssertTrue(isCopyable([Float](repeating: 0, count: 2)))
         let limiter = PeakLimiter(sampleRate: rate)
         XCTAssertFalse(isCopyable(limiter))
+    }
+
+    private func writeFile(_ channels: [[Float]], sampleRate: Double = 48000, in dir: URL) throws -> URL {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: sampleRate,
+                                                 channels: AVAudioChannelCount(channels.count)))
+        let url = dir.appendingPathComponent("\(UUID().uuidString).wav")
+        let file = try AVAudioFile(forWriting: url, settings: format.settings)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(channels[0].count)))
+        buffer.frameLength = buffer.frameCapacity
+        for (c, x) in channels.enumerated() { buffer.floatChannelData![c].update(from: x, count: x.count) }
+        try file.write(from: buffer)
+        return url
+    }
+
+    /// 1 kHz tones one after the other, each at a peak level in dBFS.
+    private func tones(_ parts: [(db: Double, seconds: Double)], sampleRate: Double = 48000, phase: Double = 0) -> [Float] {
+        parts.flatMap { part -> [Float] in
+            let amplitude = pow(10, part.db / 20)
+            return (0..<Int(part.seconds * sampleRate)).map {
+                Float(amplitude * sin(2 * Double.pi * 1000 * Double($0) / sampleRate + phase))
+            }
+        }
+    }
+
+    func testLoudnessOfKnownTones() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func measured(_ x: [Float], files: Int = 2, channels: Int? = nil, sampleRate: Double = 48000) throws -> Double? {
+            let url = try writeFile([[Float]](repeating: x, count: files), sampleRate: sampleRate, in: dir)
+            return try Loudness.measure(url, channels: channels).integrated
+        }
+        // A 1 kHz stereo tone reads its peak level in dBFS; one channel reads 3 dB less.
+        let steady = tones([(-23, 5)])
+        XCTAssertEqual(try XCTUnwrap(measured(steady)), -23, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(measured(steady, files: 1)), -26, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(measured(steady, files: 1, channels: 2)), -23, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(measured(steady, channels: 1)), -26, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(measured(tones([(-23, 5)], sampleRate: 44100), sampleRate: 44100)), -23, accuracy: 0.1)
+
+        // The quiet ends are more than 10 LU down: ungated, this file would read about -24.2.
+        let ungated = -23 + 10 * log10((60 + 20 * pow(10, -1.3)) / 80)
+        XCTAssertLessThan(ungated, -24)
+        XCTAssertEqual(try XCTUnwrap(measured(tones([(-36, 10), (-23, 60), (-36, 10)]))), -23, accuracy: 0.1)
+        // Nothing above the -70 LUFS gate, and nothing as long as one gating block.
+        XCTAssertNil(try measured(tones([(-75, 5)])))
+        XCTAssertNil(try measured(tones([(-23, 0.3)])))
+    }
+
+    func testKWeightingMatchesThePublishedFilter() {
+        let shelf = Biquad.shelf(48000), highPass = Biquad.highPass(48000)
+        let actual = [shelf.b0, shelf.b1, shelf.b2, shelf.a1, shelf.a2, highPass.a1, highPass.a2]
+        let published = [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585,
+                         -1.99004745483398, 0.99007225036621]
+        for (a, b) in zip(actual, published) { XCTAssertEqual(a, b, accuracy: 1e-6) }
+    }
+
+    func testFractionalHopsIncludeTheComplete400MillisecondBlock() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let rate = 11025.0
+        let x = tones([(-23, 0.4)], sampleRate: rate)
+        XCTAssertEqual(x.count, 4410)
+        let short = try writeFile([Array(x.dropLast()), Array(x.dropLast())], sampleRate: rate, in: dir)
+        XCTAssertNil(try Loudness.measure(short).integrated)
+        let complete = try writeFile([x, x], sampleRate: rate, in: dir)
+        XCTAssertEqual(try AVAudioFile(forReading: complete).length, 4410)
+        XCTAssertEqual(try XCTUnwrap(Loudness.measure(complete).integrated), -23, accuracy: 0.2)
+    }
+
+    func testTruePeakIsReadBetweenSamples() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A quarter of the sample rate, 45 degrees off: every sample is 3 dB under the crest.
+        let x = (0..<48000).map { Float(0.5 * sin(Double.pi / 2 * Double($0) + Double.pi / 4)) }
+        XCTAssertLessThan(x.map(abs).max()!, 0.354)
+        let peak = try Loudness.measure(writeFile([x], in: dir)).truePeak
+        XCTAssertEqual(peak, 20 * log10(0.5), accuracy: 0.2)
+    }
+
+    /// A Hann-windowed burst of two tones, as fractions of the sample rate, that meet in one
+    /// crest of 1.05 at `center`.
+    private func burst(_ low: Double, _ high: Double, center: Double) -> [Float] {
+        (0..<512).map { i in
+            let t = Double(i) - center
+            let window = 0.5 * (1 + cos(2 * Double.pi * t / 511))
+            return Float(0.525 * window * (cos(2 * Double.pi * low * t) + cos(2 * Double.pi * high * t)))
+        }
+    }
+
+    /// The level in dB between samples, from the full sinc sum instead of the meter's filter.
+    private func reconstructed(_ x: [Float], at time: Double) -> Double {
+        let value = x.enumerated().reduce(0.0) { sum, sample in
+            let distance = Double.pi * (time - Double(sample.offset))
+            return sum + Double(sample.element) * sin(distance) / distance
+        }
+        return 20 * log10(abs(value))
+    }
+
+    func testTruePeakFindsCrestsNearTheTopOfTheBand() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let crest = 20 * log10(1.05)
+        // The eighth-sample crests fall between the phases of a 4x interpolator.
+        for (rate, low, center) in [(48000.0, 0.05, 255.5), (48000, 0.05, 255.125),
+                                    (44100, 0.05, 255.4), (16000, 1.0 / 16, 255.5),
+                                    (16000, 0.05, 255.125)] {
+            let x = burst(low, 0.5 - low, center: center)
+            XCTAssertEqual(reconstructed(x, at: center), crest, accuracy: 0.01)
+            XCTAssertLessThan(20 * log10(Double(x.map(abs).max()!)), crest - 0.2)
+            let peak = try Loudness.measure(writeFile([x], sampleRate: rate, in: dir)).truePeak
+            XCTAssertEqual(peak, crest, accuracy: 0.1, "\(rate) Hz, crest at \(center)")
+        }
+    }
+
+    func testNormalizingLimitsACrestBetweenSamplesOfAShortBurst() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let x = burst(1.0 / 16, 7.0 / 16, center: 255.5)            // 1 and 7 kHz
+        XCTAssertLessThan(20 * log10(Double(x.map(abs).max()!)), -2)
+        XCTAssertGreaterThan(reconstructed(x, at: 255.5), 0.4)
+        let input = try writeFile([x], sampleRate: 16000, in: dir)
+        XCTAssertNil(try Loudness.measure(input).integrated)
+        let output = dir.appendingPathComponent("burst.caf")
+        XCTAssertTrue(try Loudness.normalize(input, to: output, channels: 1, target: -16))
+        let y = try AudioIO.decodeMono(output).samples
+        XCTAssertEqual(y.count, x.count)
+        XCTAssertEqual(reconstructed(y, at: 255.5), -1, accuracy: 0.1)
+    }
+
+    func testNormalizingLimitsAnOffGridCrestAt48kHz() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let center = 255.125
+        let x = burst(0.05, 0.45, center: center).map { $0 * 0.87 }
+        XCTAssertLessThan(20 * log10(Double(x.map(abs).max()!)), -1)
+        XCTAssertGreaterThan(reconstructed(x, at: center), -0.8)
+        let input = try writeFile([x], in: dir)
+        XCTAssertNil(try Loudness.measure(input).integrated)
+        let output = dir.appendingPathComponent("off-grid.caf")
+        XCTAssertTrue(try Loudness.normalize(input, to: output, channels: 1, target: -16))
+        let y = try AudioIO.decodeMono(output).samples
+        XCTAssertEqual(y.count, x.count)
+        XCTAssertEqual(reconstructed(y, at: center), -1, accuracy: 0.03)
+        XCTAssertLessThanOrEqual(reconstructed(y, at: center), -1)
+    }
+
+    func testNormalizingReachesTheTargetAndHoldsTheTruePeakCeiling() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let output = dir.appendingPathComponent("out.caf")
+
+        let quiet = tones([(-30, 5)])
+        let quietURL = try writeFile([quiet, quiet], in: dir)
+        XCTAssertEqual(try XCTUnwrap(Loudness.measure(quietURL).integrated), -30, accuracy: 0.1)
+        XCTAssertTrue(try Loudness.normalize(quietURL, to: output, channels: 2, target: -16))
+        XCTAssertEqual(try XCTUnwrap(Loudness.measure(output).integrated), -16, accuracy: 0.1)
+        XCTAssertEqual(try AVAudioFile(forReading: output).length, AVAudioFramePosition(quiet.count))
+
+        // A short burst whose true peak is 3 dB over its samples, quieter on the right.
+        var left = tones([(-32, 20)])
+        for i in 0..<2400 { left[480_000 + i] = Float(0.5 * sin(Double.pi / 2 * Double(i) + Double.pi / 4)) }
+        let burstURL = try writeFile([left, left.map { $0 * 0.5 }], in: dir)
+        let source = try Loudness.measure(burstURL)
+        XCTAssertGreaterThan(source.truePeak - 16 - (try XCTUnwrap(source.integrated)), 3)
+        XCTAssertTrue(try Loudness.normalize(burstURL, to: output, channels: 2, target: -16))
+        let normalized = try Loudness.measure(output)
+        XCTAssertEqual(try XCTUnwrap(normalized.integrated), -16, accuracy: 0.1)
+        XCTAssertEqual(normalized.truePeak, -1, accuracy: 0.1)
+        XCTAssertLessThanOrEqual(normalized.truePeak, -0.999)
+        let file = try AVAudioFile(forReading: output)
+        XCTAssertEqual(file.length, AVAudioFramePosition(left.count))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 960_000))
+        try file.read(into: buffer)
+        let y = try XCTUnwrap(buffer.floatChannelData)
+        XCTAssertLessThan((0..<Int(buffer.frameLength)).map { abs(y[1][$0] - 0.5 * y[0][$0]) }.max()!, 1e-5)
+
+        let silence = try writeFile([[Float](repeating: 0, count: 48000)], in: dir)
+        let unwritten = dir.appendingPathComponent("silence.caf")
+        XCTAssertFalse(try Loudness.normalize(silence, to: unwritten, channels: 1, target: -16))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unwritten.path))
+    }
+
+    func testNormalizingGatesAgainAfterTheGain() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let x = tones([(-25, 10), (-39, 10), (-72, 10)])
+        let input = try writeFile([x, x], in: dir)
+        let source = try Loudness.measure(input)
+        let integrated = try XCTUnwrap(source.integrated)
+        XCTAssertEqual(integrated, -25.06, accuracy: 0.1)
+        // The plain difference lifts the last tone over the absolute gate and lands almost 3 LU low.
+        let gain = Float(pow(10, (-16 - integrated) / 20))
+        let shifted = x.map { $0 * gain }
+        XCTAssertEqual(try XCTUnwrap(Loudness.measure(writeFile([shifted, shifted], in: dir)).integrated), -18.78, accuracy: 0.1)
+
+        let output = dir.appendingPathComponent("gated.caf")
+        XCTAssertTrue(try Loudness.normalize(input, to: output, channels: 2, target: -16))
+        let normalized = try Loudness.measure(output)
+        XCTAssertEqual(try XCTUnwrap(normalized.integrated), -16, accuracy: 0.1)
+        XCTAssertLessThan(normalized.truePeak, -6)                   // far from needing the limiter
+    }
+
+    func testNormalizingUsesTheRepresentableGainAtTheAbsoluteGate() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let output = dir.appendingPathComponent("rounded-gain.caf")
+        // The first quiet tone crosses the gate when the gain rounds to Float. The second
+        // crosses only when the individual samples are rounded after applying that gain.
+        for (quietest, phase, scaledEstimate) in [(-79.0630015, 0.0, -18.78), (-79.06300172, 0.05, -16)] {
+            let x = tones([(-25, 10), (-39, 10)]) + tones([(quietest, 10)], phase: phase)
+            let input = try writeFile([x, x], in: dir)
+            let source = try Loudness.measure(input)
+            let idealGain = -16 - (try XCTUnwrap(source.integrated))
+            let gain = Float(pow(10, idealGain / 20))
+            let plane = [Float](repeating: 0, count: TruePeak.before) + x + [Float](repeating: 0, count: TruePeak.after)
+            var meter = LoudnessMeter(sampleRate: 48000, channels: 2)
+            meter.add([plane, plane], count: x.count)
+            XCTAssertEqual(try XCTUnwrap(meter.integrated(gainDB: idealGain)), -16, accuracy: 0.01)
+            XCTAssertEqual(try XCTUnwrap(meter.integrated(gainDB: 20 * log10(Double(gain)))),
+                           scaledEstimate, accuracy: 0.1)
+            let shifted = x.map { $0 * gain }
+            XCTAssertEqual(try XCTUnwrap(Loudness.measure(writeFile([shifted, shifted], in: dir)).integrated),
+                           -18.78, accuracy: 0.1)
+
+            XCTAssertTrue(try Loudness.normalize(input, to: output, channels: 2, target: -16))
+            let normalized = try Loudness.measure(output)
+            XCTAssertEqual(try XCTUnwrap(normalized.integrated), -16, accuracy: 0.1)
+            XCTAssertLessThan(normalized.truePeak, -6)
+        }
+    }
+
+    func testScaledLoudnessMatchesMeasuringScaledAudio() throws {
+        func meter(_ x: [Float]) -> LoudnessMeter {
+            var meter = LoudnessMeter(sampleRate: 48000, channels: 2)
+            let plane = [Float](repeating: 0, count: TruePeak.before) + x + [Float](repeating: 0, count: TruePeak.after)
+            meter.add([plane, plane], count: x.count)
+            return meter
+        }
+        // Up brings the quietest tone over the absolute gate, down takes it below.
+        for (quietest, gainDB) in [(-72.0, 9.0), (-69, -3)] {
+            let x = tones([(quietest + 47, 10), (quietest + 33, 10), (quietest, 10)])
+            let source = meter(x)
+            let gain = Float(pow(10, gainDB / 20))
+            let expected = try XCTUnwrap(meter(x.map { $0 * gain }).integrated())
+            XCTAssertGreaterThan(abs(expected - (try XCTUnwrap(source.integrated()) + gainDB)), 2)
+            XCTAssertEqual(try XCTUnwrap(source.integrated(gainDB: gainDB)), expected, accuracy: 0.01)
+        }
+    }
+
+    func testNormalizingRefusesToWriteOverTheSource() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = try writeFile([tones([(-30, 1)])], in: dir)
+        XCTAssertNotNil(try Loudness.measure(input).integrated)
+        let original = try Data(contentsOf: input)
+        let symlink = dir.appendingPathComponent("symlink.wav"), hardLink = dir.appendingPathComponent("hard-link.wav")
+        let alias = dir.appendingPathComponent("alias.wav")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: input)
+        try FileManager.default.linkItem(at: input, to: hardLink)
+        try URL.writeBookmarkData(input.bookmarkData(options: .suitableForBookmarkFile), to: alias)
+        XCTAssertEqual(try URL(resolvingAliasFileAt: alias).lastPathComponent, input.lastPathComponent)
+
+        for output in [input, symlink, hardLink, alias] {
+            XCTAssertThrowsError(try Loudness.normalize(input, to: output, channels: 1, target: -16), output.lastPathComponent) {
+                XCTAssertTrue("\($0)".contains("source file"), "\($0)")
+            }
+            XCTAssertEqual(try Data(contentsOf: input), original)
+        }
+    }
+
+    func testNormalizingRefusesADestinationRedirectedToTheSource() throws {
+        let fm = FileManager.default
+        // Redirect during measurement, the gain-only render, and the limiting render.
+        for (trigger, target) in [(0.25, -16.0), (0.75, -16), (1.0, -16), (0.7, 3), (1.0, 3)] {
+            let dir = try tempDir()
+            defer { try? fm.removeItem(at: dir) }
+            let recordings = dir.appendingPathComponent("recordings")
+            let empty = dir.appendingPathComponent("empty")
+            let destination = dir.appendingPathComponent("destination")
+            try fm.createDirectory(at: recordings, withIntermediateDirectories: true)
+            try fm.createDirectory(at: empty, withIntermediateDirectories: true)
+            let input = try writeFile([tones([(-30, 1)])], in: recordings)
+            let output = destination.appendingPathComponent(input.lastPathComponent)
+            let original = try Data(contentsOf: input)
+            XCTAssertNotNil(try Loudness.measure(input).integrated)
+            try fm.createSymbolicLink(at: destination, withDestinationURL: empty)
+            XCTAssertFalse(fm.fileExists(atPath: output.path))
+            var redirected = false
+            var redirectError: Error?
+            XCTAssertThrowsError(try Loudness.normalize(input, to: output, channels: 1, target: target) { progress in
+                guard progress >= trigger, !redirected else { return }
+                redirected = true
+                do {
+                    try fm.removeItem(at: destination)
+                    try fm.createSymbolicLink(at: destination, withDestinationURL: recordings)
+                } catch {
+                    redirectError = error
+                }
+            }) {
+                XCTAssertTrue("\($0)".contains("source file"), "\($0)")
+            }
+            XCTAssertTrue(redirected)
+            XCTAssertNil(redirectError)
+            XCTAssertEqual(output.resolvingSymlinksInPath().path, input.resolvingSymlinksInPath().path)
+            XCTAssertEqual(try Data(contentsOf: input), original)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: recordings.path), [input.lastPathComponent])
+            XCTAssertTrue(try fm.contentsOfDirectory(atPath: empty.path).isEmpty)
+        }
+    }
+
+    func testNormalizingUngatedAudioLimitsOnlyWhenItExceedsTheCeiling() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let loud = tones([(0, 0.3)])
+        let input = try writeFile([loud], in: dir)
+        let source = try Loudness.measure(input)
+        XCTAssertNil(source.integrated)
+        XCTAssertGreaterThan(source.truePeak, -0.5)
+        let output = dir.appendingPathComponent("limited.caf")
+        XCTAssertTrue(try Loudness.normalize(input, to: output, channels: 1, target: -16))
+        let limited = try Loudness.measure(output)
+        XCTAssertNil(limited.integrated)
+        XCTAssertEqual(limited.truePeak, -1, accuracy: 0.1)
+        XCTAssertLessThanOrEqual(limited.truePeak, -0.999)
+        XCTAssertEqual(try AVAudioFile(forReading: output).length, AVAudioFramePosition(loud.count))
+
+        let quiet = try writeFile([tones([(-20, 0.3)])], in: dir)
+        let quietSource = try Loudness.measure(quiet)
+        XCTAssertNil(quietSource.integrated)
+        XCTAssertLessThan(quietSource.truePeak, -1)
+        let unwritten = dir.appendingPathComponent("quiet.caf")
+        XCTAssertFalse(try Loudness.normalize(quiet, to: unwritten, channels: 1, target: -16))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unwritten.path))
     }
 
     func testStartingAndSeekingDuringReleaseMatchExport() throws {

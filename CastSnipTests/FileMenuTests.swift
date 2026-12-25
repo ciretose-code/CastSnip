@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 import Foundation
 @testable import CastSnip
@@ -205,6 +206,17 @@ struct EncodeBitrateTests {
         second.bitrate = .kbps128
         let third = EncodeBitrateStore(defaults: defaults)
         #expect(third.bitrate == .kbps128)
+    }
+
+    @Test @MainActor func encodePanelCheckboxDecidesTheLoudness() {
+        let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+        let controls = EncodeBitrateStore.AccessoryControls(
+            popup: NSPopUpButton(), channelsPopup: NSPopUpButton(), sampleRatePopup: NSPopUpButton(),
+            loudnessCheckbox: checkbox, loudnessTarget: .lufs19, tagsCheckbox: NSButton())
+        checkbox.state = .off
+        #expect(controls.format.loudness == nil)
+        checkbox.state = .on
+        #expect(controls.format.loudness == .lufs19)
     }
 
     /// The editor's Export button is a split button whose click is Mix & Finish.
