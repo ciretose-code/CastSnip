@@ -32,6 +32,13 @@ struct TrackTimeParsingTests {
         #expect(ID3Parser.parseTrackTime("") == nil)
         #expect(ID3Parser.parseTrackTime("1:xx") == nil)
         #expect(ID3Parser.parseTrackTime("a:00:00") == nil)
+        #expect(ID3Parser.parseTrackTime("nan") == nil)
+    }
+
+    @Test(arguments: ["5000000", "inf", "1e308", "71583:00", "71582:47.296", "1194:00:00", "4294967295:00:00"])
+    func parseTrackTimeRejectsNonfiniteAndOverflowingTimes(_ input: String) throws {
+        try #require(ID3Parser.parseTrackTime("1:30.500") == 90_500)
+        #expect(ID3Parser.parseTrackTime(input) == nil)
     }
 
     @Test func parseTrackTimeAcceptsValidTimes() {
@@ -40,6 +47,23 @@ struct TrackTimeParsingTests {
         #expect(ID3Parser.parseTrackTime("1:30:45") == 5_445_000)
         #expect(ID3Parser.parseTrackTime("0:00") == 0)
         #expect(ID3Parser.parseTrackTime("1:30.500") == 90_500)
+        #expect(ID3Parser.parseTrackTime("1.001") == 1_001)
+        #expect(ID3Parser.parseTrackTime("4294967.295") == UInt32.max)
+        #expect(ID3Parser.parseTrackTime("71582:47.295") == UInt32.max)
+    }
+
+    @Test func fractionalMillisecondsPreserveThePlatformConversion() throws {
+        let seconds = "1.004"
+        let legacy = try #require(Float(seconds))
+        try #require(UInt32(legacy * 1000) == 1003)
+        #if os(macOS)
+        let expected: UInt32 = 1003
+        #else
+        let expected: UInt32 = 1004
+        #endif
+        #expect(ID3Parser.parseTrackTime(seconds) == expected)
+        #expect(ID3Parser.parseTrackTime("1:\(seconds)") == 60_000 + expected)
+        #expect(ID3Parser.parseTrackTime("1:01:\(seconds)") == 3_660_000 + expected)
     }
 }
 

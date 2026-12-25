@@ -214,6 +214,50 @@ struct PadMultitrackTests {
         #expect(shown.root.hitTest(middle, with: nil)?.isDescendant(of: title) == true)
     }
 
+    @Test(.timeLimit(.minutes(1)), arguments: ["row", "title", "link"])
+    func activatingAnAlreadySelectedChapterShowsItsDetails(_ action: String) async throws {
+        let audioFile = AudioFile()
+        let chapter = Chapter(title: "Selected", url: "https://example.com", startTime: 0, endTime: 1000)
+        audioFile.podcast.chapters = [chapter]
+        var pane = EditorInspector.Pane.episode
+        var keepsPane = false
+        var suppressSeek = false
+        let paneBinding = Binding(get: { pane }, set: { pane = $0 })
+        let keepsPaneBinding = Binding(get: { keepsPane }, set: { keepsPane = $0 })
+        let suppressSeekBinding = Binding(get: { suppressSeek }, set: { suppressSeek = $0 })
+        try #require(audioFile.selectedChapter == nil)
+        ContentView.selectChapterFromWaveform(at: 0.5, audioFile: audioFile,
+                                              suppressSeekOnNextSelection: suppressSeekBinding,
+                                              keepsPaneOnNextSelection: keepsPaneBinding)
+        try #require(keepsPane && suppressSeek && audioFile.selectedChapter === chapter)
+        ContentView.chapterSelectionChanged(chapter, inspectorPane: paneBinding, keepsPaneOnNextSelection: keepsPaneBinding,
+                                            suppressSeekOnNextSelection: suppressSeekBinding, onSeek: { _ in Issue.record("Unexpected seek") })
+        try #require(!keepsPane && !suppressSeek && pane == .episode)
+        let root = ContentView.chapterList(playheadMillis: 0, inspectorPane: paneBinding,
+                                           keepsPaneOnNextSelection: keepsPaneBinding, onAdd: {}, onSeek: { _ in })
+            .environment(audioFile).environment(Workspace())
+        let shown = try showInWindow(root, size: CGSize(width: 1000, height: 600), makeKey: true)
+        defer { shown.done() }
+        for _ in 0..<40 where chapterField(in: shown.root, text: "Selected") == nil {
+            try await Task.sleep(for: .milliseconds(50))
+            shown.layout()
+        }
+        try #require(audioFile.selectedChapter === chapter && pane == .episode)
+        if action == "row" {
+            let rows = try #require(rowView(in: shown.root))
+            let cell = try #require(rows.visibleCells.first { chapterField(in: $0, text: "Selected") != nil })
+            let index = try #require(rows.indexPath(for: cell))
+            rows.selectItem(at: index, animated: false, scrollPosition: [])
+            rows.delegate?.collectionView?(rows, didSelectItemAt: index)
+        } else {
+            let field = try #require(chapterField(in: shown.root, text: action == "title" ? chapter.title : chapter.url))
+            try #require(field.becomeFirstResponder())
+        }
+        for _ in 0..<40 where pane == .episode { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(pane == .chapter)
+        #expect(audioFile.selectedChapter === chapter)
+    }
+
     @Test(.serialized, .timeLimit(.minutes(1)), arguments: [false, true])
     func focusedChapterFieldIsSavedBeforeWorkspaceClose(editLink: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory
@@ -861,11 +905,16 @@ struct PadMultitrackTests {
         audio.podcast.url = HiddenMix.folder(forReview: review).appendingPathComponent("\(UUID().uuidString)/previous.wav")
         audio.podcast.title = "Unsaved title"
         audio.markAsModified()
+        var checkpointed: [String] = []
+        audio.checkpointEditsNow = {
+            #expect(audio.hasUnsavedChanges)
+            checkpointed.append(audio.podcast.title)
+        }
         var opened: [URL] = []
         func open() {
             ContentView.openMix(mix, previousSidecar: nil, workspace: workspace, podcastAudioFile: audio) { url in
                 #expect(workspace.multitrack == nil)
-                #expect(!audio.hasUnsavedChanges)
+                #expect(audio.hasUnsavedChanges)
                 opened.append(url)
             }
         }
@@ -879,12 +928,15 @@ struct PadMultitrackTests {
         #expect(audio.hasUnsavedChanges)
         #expect(RemixCarryOver.take(for: mix) == nil)
         #expect(opened.isEmpty)
+        #expect(checkpointed.isEmpty)
 
         model.reviewsFolder = folder.appendingPathComponent("Reviews", isDirectory: true)
         audio.podcast.title = "Updated before retry"
         open()
         #expect(opened == [mix])
+        #expect(checkpointed.isEmpty)
         #expect(RemixCarryOver.take(for: mix)?.title == "Updated before retry")
+        audio.checkpointEditsNow = nil
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1709,6 +1761,44 @@ struct ContinueEditTests {
         try await waitReady(model)
     }
 
+    #if os(iOS)
+    @Test(.timeLimit(.minutes(1))) func continueEditRejectsTracksChangedAfterResolution() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (saved, _) = try await savedEdit(dir)
+        let urls = try #require(MultitrackEditorModel.reopenURLs(saved, importedFolder: imported(dir)))
+        let before = try Data(contentsOf: saved.url)
+        let replacement = dir.appendingPathComponent("replacement.wav")
+        try writeTone(440, to: replacement)
+        let changed = try Data(contentsOf: replacement)
+        try #require(EpisodeNotes.sha256(changed) != saved.log.sources[0].sha256)
+        try #require(!saved.log.records.isEmpty)
+        let suite = dir.lastPathComponent
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = Workspace(defaults: defaults)
+        workspace.importedFolder = imported(dir)
+        workspace.reviewsFolder = saved.url.deletingLastPathComponent()
+        workspace.transcribesInBackground = false
+        defer { workspace.closeMultitrack(confirm: false) }
+
+        workspace.continueEdit(saved) { resolved in
+            guard resolved == urls else { return false }
+            return (try? changed.write(to: resolved[0], options: .atomic)) != nil
+        }
+        let pending = try #require(workspace.trackReopenTask)
+        await pending.value
+        try #require(try Data(contentsOf: urls[0]) == changed)
+        for _ in 0..<200 where workspace.multitrack != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(workspace.multitrack == nil)
+        #expect(SessionRestore.multitrack(defaults: defaults) == nil)
+        #expect(try Data(contentsOf: saved.url) == before)
+        #expect(MultitrackEditorModel.savedEdits(in: workspace.reviewsFolder).map { $0.url } == [saved.url])
+    }
+    #endif
+
     @Test(.timeLimit(.minutes(1)), arguments: [false, true])
     func aMissingTrackOpensNothingAndKeepsTheSavedEdit(replaced: Bool) async throws {
         let dir = try tempDir()
@@ -1787,8 +1877,8 @@ struct MultitrackRelaunchTests {
         return Sandbox(root: root, suite: suite, defaults: defaults)
     }
 
-    private func launch(_ box: Sandbox) -> CastSnipApp {
-        let app = CastSnipApp(launchDefaults: box.defaults)
+    private func launch(_ box: Sandbox, paths: ContainerPaths = .init()) -> CastSnipApp {
+        let app = CastSnipApp(launchDefaults: box.defaults, paths: paths)
         app.workspace.reviewsFolder = box.reviews
         app.workspace.importedFolder = box.root.appendingPathComponent("Imported", isDirectory: true)
         app.workspace.transcribesInBackground = false
@@ -1916,6 +2006,91 @@ struct MultitrackRelaunchTests {
 
         app.workspace.closeMultitrack(confirm: false)
         try #require(app.workspace.multitrack == nil)
+        #expect(box.recorded == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func mixAndFinishRestoresTheMetadataEditAfterMovingTheContainer(legacy: Bool) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        let model = try await open(tracks("one", in: box), in: app, box)
+        let review = try #require(box.recorded)
+        model.settings = AutoEditSettingsStore(defaults: box.defaults)
+        model.settings.tightenOnExport = false
+        model.playhead = 2
+        model.addChapterAtPlayhead()
+        let mark = try #require(model.chapters.first?.id)
+        model.renameChapter(mark, to: "Opening")
+        let containers = box.root.resolvingSymlinksInPath().appendingPathComponent("Containers/Data/Application")
+        let home = containers.appendingPathComponent(UUID().uuidString)
+        let nextHome = containers.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let paths = ContainerPaths(home: home.path)
+        let storagePaths = legacy ? ContainerPaths(home: nil) : paths
+        let drafts = EditDrafts(folder: home.appendingPathComponent("Drafts"), importedDirectory: home.appendingPathComponent("Imported"),
+                               defaults: box.defaults, paths: storagePaths)
+        let audio = app.podcastAudioFile
+        var document = DocumentOpenState()
+        let route = DocumentLoad.Route(document: { document }, setDocument: { document = $0 },
+                                       audioFile: audio, drafts: drafts, dialogs: DialogCenter(),
+                                       defaults: box.defaults, paths: storagePaths)
+        var load: Task<Void, Never>?
+        let view = MultitrackEditorView(model: model, windowWidth: 1180, openInEditor: { url, previous in
+            ContentView.openMix(url, previousSidecar: previous, workspace: app.workspace, podcastAudioFile: audio) { mix in
+                #expect(SessionRestore.multitrack(defaults: box.defaults) == nil)
+                load = route.open(mix)
+            }
+        }, close: {})
+        try #require(box.recorded == review && app.workspace.multitrack === model)
+        view.padPerform(.mixAndOpen, root: home.appendingPathComponent("Mixes"), defaults: box.defaults)
+        try await wait { load != nil }
+        let task = try #require(load)
+        let mix = try #require(document.fileURL)
+        // The restore record must exist before any background notification or draft save.
+        #expect(SessionRestore.load(defaults: box.defaults, paths: paths)?.url == mix)
+        try #require(app.workspace.multitrack == nil && model.isClosed)
+        model.saveNow()
+        #expect(model.didSaveReview == nil)
+        #expect(box.recorded == nil)
+        await task.value
+        try #require(audio.podcast.file != nil && audio.podcast.url == mix)
+        try #require(audio.podcast.title != "Edited episode")
+        try #require(SessionRestore.load(defaults: box.defaults, paths: paths)?.playhead == 0)
+        try #require(drafts.stored(for: mix) == .none)
+        audio.getTitle().wrappedValue = "Edited episode"
+        let player = AudioPlayerManager()
+        ContentView.loadPlayer(player, url: mix, audioFile: audio)
+        try #require(player.duration > 3)
+        player.seek(to: 3)
+        try #require(player.currentTime == 3 && audio.sessionPlayhead.position(for: mix) == 3)
+        try #require(audio.hasUnsavedChanges && audio.podcast.title == "Edited episode")
+        try await wait { FileManager.default.fileExists(atPath: drafts.draftFolder(for: mix).path) }
+        #expect(SessionRestore.load(defaults: box.defaults, paths: paths)?.playhead == 3)
+
+        try FileManager.default.moveItem(at: home, to: nextHome)
+        try #require(!FileManager.default.fileExists(atPath: mix.path))
+        let nextPaths = ContainerPaths(home: nextHome.path)
+        let nextDrafts = EditDrafts(folder: nextHome.appendingPathComponent("Drafts"), importedDirectory: nextHome.appendingPathComponent("Imported"),
+                                   defaults: box.defaults, paths: nextPaths)
+        let relaunched = launch(box, paths: nextPaths)
+        let reopened = relaunched.podcastAudioFile
+        var restoredDocument = DocumentOpenState()
+        let restoredRoute = DocumentLoad.Route(document: { restoredDocument }, setDocument: { restoredDocument = $0 },
+                                               audioFile: reopened, drafts: nextDrafts, dialogs: DialogCenter(),
+                                               defaults: box.defaults, paths: nextPaths)
+        try #require(relaunched.workspace.restoreGate.loading == .episode)
+        relaunched.restoreAfterLaunch(route: restoredRoute)
+        try await wait { relaunched.workspace.restoreGate.loading == nil }
+        let movedMix = URL(fileURLWithPath: nextPaths.resolve(paths.stored(mix.path)))
+        #expect(restoredDocument.fileURL == movedMix)
+        #expect(reopened.podcast.url == movedMix)
+        #expect(reopened.podcast.title == "Edited episode")
+        #expect(reopened.hasUnsavedChanges)
+        let restoredPlayer = AudioPlayerManager()
+        ContentView.loadPlayer(restoredPlayer, url: movedMix, audioFile: reopened)
+        #expect(restoredPlayer.currentTime == 3)
         #expect(box.recorded == nil)
     }
 

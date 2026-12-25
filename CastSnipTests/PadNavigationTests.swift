@@ -26,19 +26,22 @@ struct PadNavigationTests {
         #expect(PadNavigation.leave(hasUnsavedChanges: false, canAutosave: true) == [.leave])
         // edits on the app's own MP3 copy: saved first, then switch (no prompt)
         #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: true) == [.autosave, .leave])
-        // edits that can't be written in place: ask
-        #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false) == [.ask])
+        // edits that can't be written in place: keep the draft before leaving
+        #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false) == [.keepDraft, .leave])
     }
 
-    @Test func autosaveThatFailsAsksInsteadOfLeaving() {
+    @Test func autosaveThatFailsTriesKeepingTheDraft() throws {
         let plan = PadNavigation.leave(hasUnsavedChanges: true, canAutosave: true)
         #expect(plan.first == .autosave)
         let rest = Array(plan.dropFirst())
         // written: carry on and leave
         #expect(PadNavigation.afterAutosave(written: true, remaining: rest) == [.leave])
-        // not written: the edits are still only in memory, so ask; never leave
-        #expect(PadNavigation.afterAutosave(written: false, remaining: rest) == [.ask])
-        #expect(!PadNavigation.afterAutosave(written: false, remaining: [.leave, .leave]).contains(.leave))
+        #expect(PadNavigation.afterAutosave(written: false, remaining: rest) == [.keepDraft, .leave])
+        let draftSteps = PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false)
+        try #require(draftSteps.first == .keepDraft)
+        let afterDraft = Array(draftSteps.dropFirst())
+        #expect(PadNavigation.afterKeepingDraft(written: true, remaining: afterDraft) == [.leave])
+        #expect(PadNavigation.afterKeepingDraft(written: false, remaining: afterDraft) == [.ask])
     }
 
     @Test func saveThatEncodesLeavesOnlyOnceTheMP3IsWritten() {

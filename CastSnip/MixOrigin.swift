@@ -27,11 +27,66 @@ import Foundation
 enum MixOrigin {
     static let key = "mixOrigins"
     static let maxEntries = 200
+    private static let paths = ContainerPaths()
+
+    private static func pathKey(_ file: URL) -> String { paths.stored(file.standardizedFileURL.path) }
+
+    /// Normalize all the records for a file together, using the recorded revision to resolve
+    /// collisions between paths from different containers.
+    private static func migrateTables(_ defaults: UserDefaults) {
+        guard paths.home != nil else { return }
+        let identityKey = "mixOriginIdentities"
+        let keys = [key, identityKey, "mixChapterSources", "mixChapterReturns", "mixChapterDiskBaselines"]
+        var tables = keys.map { defaults.dictionary(forKey: $0) ?? [:] }
+        let allPaths = Set(tables.flatMap { $0.keys })
+        let groups = Dictionary(grouping: allPaths, by: { paths.stored($0) })
+        var changed = false
+        for (path, aliases) in groups where aliases.contains(where: { $0 != path }) {
+            let winner: String?
+            if aliases.count == 1 {
+                winner = aliases[0]
+            } else {
+                let file = URL(fileURLWithPath: paths.resolve(path))
+                let identity = FileIdentity(file)
+                let matching = aliases.filter { alias in
+                    guard let identity, let data = tables[1][alias] as? Data,
+                          let recorded = try? JSONDecoder().decode(FileIdentity.self, from: data) else { return false }
+                    return identity == recorded
+                }
+                if matching.contains(path) {
+                    winner = path
+                } else if matching.count == 1 {
+                    winner = matching[0]
+                } else if matching.isEmpty, aliases.contains(path),
+                          tables[1][path] != nil || aliases.allSatisfy({ tables[1][$0] == nil }) {
+                    winner = path
+                } else {
+                    // Ambiguous or stale records cannot establish the current file's origin.
+                    winner = nil
+                }
+            }
+            for index in tables.indices {
+                let value = winner.flatMap { tables[index][$0] }
+                for alias in aliases { tables[index][alias] = nil }
+                tables[index][path] = value
+            }
+            if winner == nil { tables[1][path] = Data() }
+            changed = true
+        }
+        if changed {
+            for (key, table) in zip(keys, tables) { defaults.set(table, forKey: key) }
+        }
+    }
+
+    private static func dataTable(_ defaults: UserDefaults, key: String) -> [String: Data] {
+        migrateTables(defaults)
+        return defaults.dictionary(forKey: key) as? [String: Data] ?? [:]
+    }
 
     /// The saved edit's review log file name (`review-<sha>-<sha>.json`) that made `file`.
     static func review(for file: URL, defaults: UserDefaults = .standard) -> String? {
         guard identityMatches(file, defaults: defaults) else { return nil }
-        let path = file.standardizedFileURL.path
+        let path = pathKey(file)
         if let review = table(defaults)[path] { return review }
         if recordedIdentities(defaults)[path] != nil { return nil }
         return HiddenMix.review(forMix: file)
@@ -39,9 +94,9 @@ enum MixOrigin {
 
     static func record(file: URL, review: String, defaults: UserDefaults = .standard) {
         var t = table(defaults)
-        t[file.standardizedFileURL.path] = review
+        t[pathKey(file)] = review
         if t.count > maxEntries {   // drop entries whose files are gone
-            t = t.filter { FileManager.default.fileExists(atPath: $0.key) }
+            t = t.filter { FileManager.default.fileExists(atPath: paths.resolve($0.key)) }
         }
         defaults.set(t, forKey: key)
         // WAV mix origins can be registered before rendering replaces the file.
@@ -61,7 +116,7 @@ enum MixOrigin {
 
     /// Only an association established at render or encode time can prove a deletion.
     static func canDeleteChapters(for file: URL, sidecar: ChapterSidecar, complete: Bool, defaults: UserDefaults) -> Bool {
-        guard complete, recordedIdentities(defaults)[file.standardizedFileURL.path] != nil,
+        guard complete, recordedIdentities(defaults)[pathKey(file)] != nil,
               identityMatches(file, defaults: defaults) else { return false }
         guard let identity = FileIdentity(file) else { return false }
         return persistedBaseline(for: file, sidecar: sidecar, defaults: defaults)?.verifiedIdentity == identity
@@ -87,15 +142,15 @@ enum MixOrigin {
     }
 
     private static func recordedIdentities(_ defaults: UserDefaults) -> [String: Data] {
-        defaults.dictionary(forKey: "mixOriginIdentities") as? [String: Data] ?? [:]
+        dataTable(defaults, key: "mixOriginIdentities")
     }
 
     private static func recordIdentity(_ file: URL, defaults: UserDefaults) {
         var records = recordedIdentities(defaults)
-        records[file.standardizedFileURL.path] = FileIdentity(file).flatMap { try? JSONEncoder().encode($0) }
+        records[pathKey(file)] = FileIdentity(file).flatMap { try? JSONEncoder().encode($0) }
             ?? (FileManager.default.fileExists(atPath: file.path) ? Data() : nil)
         if records.count > maxEntries {
-            records = records.filter { FileManager.default.fileExists(atPath: $0.key) }
+            records = records.filter { FileManager.default.fileExists(atPath: paths.resolve($0.key)) }
         }
         defaults.set(records, forKey: "mixOriginIdentities")
     }
@@ -103,13 +158,13 @@ enum MixOrigin {
     /// Older encoded files recorded only their path. Pin the loaded revision to reject
     /// later replacements while leaving the original association unverified.
     static func pinLoadedMP3(_ file: URL, defaults: UserDefaults) {
-        guard AudioFile.isMP3(file), recordedIdentities(defaults)[file.standardizedFileURL.path] == nil,
+        guard AudioFile.isMP3(file), recordedIdentities(defaults)[pathKey(file)] == nil,
               let review = review(for: file, defaults: defaults) else { return }
         record(file: file, review: review, defaults: defaults)
     }
 
     private static func identityMatches(_ file: URL, defaults: UserDefaults) -> Bool {
-        guard let data = recordedIdentities(defaults)[file.standardizedFileURL.path] else { return true }
+        guard let data = recordedIdentities(defaults)[pathKey(file)] else { return true }
         guard let recorded = try? JSONDecoder().decode(FileIdentity.self, from: data) else { return false }
         return FileIdentity(file) == recorded
     }
@@ -124,12 +179,12 @@ enum MixOrigin {
     /// The review is captured before writing, which may replace the source itself.
     static func carry(from: URL, to: URL, defaults: UserDefaults = .standard,
                       chapters: MetadataChapterBaseline?, includesChapters: Bool, sourceReview: String?) {
-        let path = to.standardizedFileURL.path
+        let path = pathKey(to)
         let r = sourceReview
-        var copies = defaults.dictionary(forKey: "mixChapterSources") as? [String: Data] ?? [:]
+        var copies = dataTable(defaults, key: "mixChapterSources")
         guard r != nil || table(defaults)[path] != nil || copies[path] != nil
-                || defaults.dictionary(forKey: "mixChapterReturns")?[path] != nil
-                || defaults.dictionary(forKey: "mixChapterDiskBaselines")?[path] != nil else { return }
+                || dataTable(defaults, key: "mixChapterReturns")[path] != nil
+                || dataTable(defaults, key: "mixChapterDiskBaselines")[path] != nil else { return }
         var sidecar = r != nil && includesChapters ? chapters?.sidecar ?? chapterSidecar(for: from, defaults: defaults) : nil
         if let r {
             record(file: to, review: r, defaults: defaults)
@@ -145,7 +200,7 @@ enum MixOrigin {
         }
         copies[path] = sidecar.flatMap { try? JSONEncoder().encode($0) } ?? Data()
         if copies.count > maxEntries {
-            copies = copies.filter { FileManager.default.fileExists(atPath: $0.key) }
+            copies = copies.filter { FileManager.default.fileExists(atPath: paths.resolve($0.key)) }
         }
         defaults.set(copies, forKey: "mixChapterSources")
         var chapters = chapters
@@ -160,7 +215,7 @@ enum MixOrigin {
                                mixRoot: URL = MixCache.directory) -> ChapterSidecar? {
         guard identityMatches(file, defaults: defaults) else { return nil }
         if AudioFile.isMP3(file),
-           let data = defaults.dictionary(forKey: "mixChapterSources")?[file.standardizedFileURL.path] as? Data {
+           let data = dataTable(defaults, key: "mixChapterSources")[pathKey(file)] {
             return try? JSONDecoder().decode(ChapterSidecar.self, from: data)
         }
         if let sidecar = try? ChapterSidecar.read(ChapterSidecar.url(forMix: file)) { return sidecar }
@@ -203,7 +258,7 @@ enum MixOrigin {
 
     private static func readBaseline(for file: URL, sidecar: ChapterSidecar, key: String, defaults: UserDefaults) -> MetadataChapterBaseline? {
         guard identityMatches(file, defaults: defaults),
-              let data = defaults.dictionary(forKey: key)?[file.standardizedFileURL.path] as? Data,
+              let data = dataTable(defaults, key: key)[pathKey(file)],
               let baseline = try? JSONDecoder().decode(MetadataChapterBaseline.self, from: data),
               baseline.sidecar == sidecar else { return nil }
         return baseline
@@ -218,16 +273,17 @@ enum MixOrigin {
     }
 
     private static func writeBaseline(_ baseline: MetadataChapterBaseline?, for file: URL, key: String, defaults: UserDefaults) {
-        var records = defaults.dictionary(forKey: key) as? [String: Data] ?? [:]
-        records[file.standardizedFileURL.path] = baseline.flatMap { try? JSONEncoder().encode($0) }
+        var records = dataTable(defaults, key: key)
+        records[pathKey(file)] = baseline.flatMap { try? JSONEncoder().encode($0) }
         if records.count > maxEntries {
-            records = records.filter { FileManager.default.fileExists(atPath: $0.key) }
+            records = records.filter { FileManager.default.fileExists(atPath: paths.resolve($0.key)) }
         }
         defaults.set(records, forKey: key)
     }
 
     private static func table(_ defaults: UserDefaults) -> [String: String] {
-        (defaults.dictionary(forKey: key) as? [String: String]) ?? [:]
+        migrateTables(defaults)
+        return defaults.dictionary(forKey: key) as? [String: String] ?? [:]
     }
 
     /// The saved edit that made `file`: the recorded origin, else (files made before origins
@@ -239,7 +295,7 @@ enum MixOrigin {
             return e
         }
         // A known replacement must not inherit an association based on its filename.
-        guard recordedIdentities(defaults)[file.standardizedFileURL.path] == nil else { return nil }
+        guard recordedIdentities(defaults)[pathKey(file)] == nil else { return nil }
         let name = file.deletingPathExtension().lastPathComponent
         guard let number = name.matches(of: /\d+/).last.map({ String($0.output) }) else { return nil }
         let matching = edits.filter { e in

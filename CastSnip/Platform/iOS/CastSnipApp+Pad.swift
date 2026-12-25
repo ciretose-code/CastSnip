@@ -18,6 +18,23 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class PadAppState {
+    var document = DocumentOpenState()
+    let imports: ImportedFilesStore
+    let dialogs: DialogCenter
+    let bookmarks: SecurityScopedBookmarkStore
+    let recentFiles: RecentFilesStore
+    let shareEncodedOutput: @MainActor ([URL]) -> Void
+
+    init(imports: ImportedFilesStore = .shared, dialogs: DialogCenter = .shared,
+         bookmarks: SecurityScopedBookmarkStore = .shared, recentFiles: RecentFilesStore = .shared,
+         shareEncodedOutput: @escaping @MainActor ([URL]) -> Void = { PlatformWorkspace.revealOrShare($0) }) {
+        self.imports = imports
+        self.dialogs = dialogs
+        self.bookmarks = bookmarks
+        self.recentFiles = recentFiles
+        self.shareEncodedOutput = shareEncodedOutput
+    }
+
     var showSettings = false
     /// The Encode options sheet (format and tags), before encoding.
     var encodeOptions: EncodeOptions?
@@ -27,6 +44,23 @@ final class PadAppState {
     var aircheckExport: AircheckExporter.FolderExport?
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
+    struct Episode {
+        let document: DocumentOpenState
+        let podcast: Podcast
+    }
+
+    struct LeaveQuestion {
+        let id = UUID()
+        let episode: Episode
+        let action: CastSnipApp.PendingDocumentAction
+        let failure: String
+        let outputWarning: String?
+    }
+
+    var leaveQuestion: LeaveQuestion?
+    var pendingDiscard: UUID?
+    /// Keep edits to a resolved review's host as a draft until the episode changes.
+    var keepsReviewHostDraft = false
     /// A leave-dialog Save waiting on an encode.
     let saveByEncoding = SaveByEncoding()
 
@@ -60,20 +94,20 @@ extension CastSnipApp {
         noteIncomingFile()
         Task {
             do {
-                let copy = try await ImportedFilesStore.shared.importFile(url)
+                let copy = try await pad.imports.importFile(url)
                 switch PadNavigation.incoming(copy) {
                 case .openInEditor(let file):
-                    ImportedFilesStore.shared.highlighted = nil
+                    pad.imports.highlighted = nil
                     leaveEpisode(then: .open(file))
                 case .showInImported(let file):
-                    ImportedFilesStore.shared.highlighted = file
+                    pad.imports.highlighted = file
                     pad.show("Imported \(file.lastPathComponent)")
                     leaveEpisode(then: .close)
                 }
             } catch is CancellationError {
                 // The import was cancelled from the Imported list.
             } catch {
-                ImportedFilesStore.shared.lastError = error.localizedDescription
+                pad.imports.lastError = error.localizedDescription
                 pad.show(error.localizedDescription)
             }
         }
@@ -90,28 +124,142 @@ extension CastSnipApp {
         leaveEpisode(then: .close)
     }
 
-    /// Leave the open episode, then open another file or close: edits on the app's own MP3
-    /// copy are saved first (as on going to the background); others ask Save / Don't Save.
-    func leaveEpisode(then action: PendingDocumentAction) {
+    /// Leave the open episode after saving its MP3 or keeping its draft.
+    @discardableResult
+    func leaveEpisode(then action: PendingDocumentAction) -> Task<Void, Never>? {
         workspace.closeMultitrack(confirm: false)
-        guard workspace.multitrack == nil else { return }
-        var steps = PadNavigation.leave(hasUnsavedChanges: podcastAudioFile.hasUnsavedChanges, canAutosave: canAutosave)
-        while !steps.isEmpty {
-            switch steps.removeFirst() {
-            case .autosave: steps = PadNavigation.afterAutosave(written: autosave(), remaining: steps)
-            case .ask: request(action)   // the Save / Don't Save / Cancel alert
-            case .leave: perform(action)
-            }
+        guard workspace.multitrack == nil else { return nil }
+        return requestEpisodeLeave(then: action, allowAutosave: true)
+    }
+
+    private func requestEpisodeLeave(then action: PendingDocumentAction, allowAutosave: Bool,
+                                     outputWarning: String? = nil) -> Task<Void, Never>? {
+        let load = padRoute.requestLeave(then: action, canAutosave: allowAutosave && canAutosave, autosave: { autosave() }) { failure in
+            pad.leaveQuestion = .init(episode: currentEpisode, action: action, failure: failure, outputWarning: outputWarning)
         }
+        return reportOutputWarning(outputWarning, after: load)
+    }
+
+    var showDiscardAlert: Bool { pad.leaveQuestion != nil }
+
+    private var currentEpisode: PadAppState.Episode {
+        .init(document: pad.document, podcast: podcastAudioFile.podcast)
+    }
+
+    private func isCurrent(_ episode: PadAppState.Episode) -> Bool {
+        pad.document == episode.document && podcastAudioFile.podcast === episode.podcast
+    }
+
+    func cancelLeaveQuestion(_ question: PadAppState.LeaveQuestion) {
+        if pad.leaveQuestion?.id == question.id { pad.leaveQuestion = nil }
+    }
+
+    func answerLeaveQuestion(_ question: PadAppState.LeaveQuestion, save: Bool) {
+        guard pad.leaveQuestion?.id == question.id else { return }
+        cancelLeaveQuestion(question)
+        guard isCurrent(question.episode) else { return }
+        let perform: (PendingDocumentAction) -> Void = { action in
+            self.reportOutputWarning(question.outputWarning, after: self.padRoute.perform(action))
+        }
+        if save {
+            padSave { saved in
+                guard saved, self.isCurrent(question.episode) else { return }
+                perform(question.action)
+                SessionRestore.save(after: question.action, defaults: self.workspace.defaults)
+            }
+        } else {
+            Self.leaveWithoutSaving(question.action, audioFile: podcastAudioFile, drafts: pad.imports.drafts,
+                                     dialogs: pad.dialogs, perform: perform)
+        }
+    }
+
+    /// A multitrack edit can cover the metadata editor while its episode stays loaded.
+    func withKeptEpisodeEdits(_ action: @escaping () -> Void) {
+        guard let failure = padRoute.leaveFailure(canAutosave: canAutosave, autosave: { autosave() }) else {
+            pad.leaveQuestion = nil
+            pad.pendingDiscard = nil
+            action()
+            return
+        }
+        let episode = currentEpisode
+        PlatformDialog.confirm("Couldn’t keep unsaved edits", message: failure, confirm: "Retry", style: .warning) { retry in
+            guard retry, self.isCurrent(episode) else { return }
+            self.withKeptEpisodeEdits(action)
+        }
+    }
+
+    func padChooseHostTracks(picker: FilePickerCenter = .shared) {
+        workspace.chooseHostTracks(picker: picker, beforeOpening: withKeptEpisodeEdits)
+    }
+
+    func padBackToMultitrack(_ saved: MultitrackEditorModel.SavedEdit) {
+        reopenMultitrack(saved, returningChapters: true)
+    }
+
+    func padContinueMultitrack(_ saved: MultitrackEditorModel.SavedEdit) {
+        reopenMultitrack(saved, returningChapters: false)
+    }
+
+    private func reopenMultitrack(_ saved: MultitrackEditorModel.SavedEdit, returningChapters: Bool) {
+        workspace.cancelTrackReopen()
+        let episode = currentEpisode
+        @MainActor func check(overlaps: Bool = false) -> Bool {
+            guard isCurrent(episode), workspace.multitrack == nil else { return false }
+            if overlaps { pad.keepsReviewHostDraft = true }
+            guard let failure = padRoute.leaveFailure(canAutosave: canAutosave, autosave: { autosave() }) else {
+                return true
+            }
+            pad.dialogs.present(DialogRequest(title: "Couldn’t keep unsaved edits", message: failure, style: .warning,
+                                              choices: [.init(title: "Retry", role: nil), .init(title: "Cancel", role: .cancel)]) { answer in
+                guard answer == 0, self.isCurrent(episode) else { return }
+                self.reopenMultitrack(saved, returningChapters: returningChapters)
+            })
+            return false
+        }
+        // Defer MP3 writes until we know which files the review will reopen.
+        if !canAutosave, !check() { return }
+        let beforeOpening: @MainActor @Sendable ([URL]) -> Bool = { urls in
+            let overlaps = self.autosaveURL.map { file in
+                urls.contains { $0.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() }
+            } ?? false
+            guard check(overlaps: overlaps) else { return false }
+            self.pad.leaveQuestion = nil
+            self.pad.pendingDiscard = nil
+            return true
+        }
+        if returningChapters {
+            workspace.backToEdit(saved, audioFile: podcastAudioFile, file: fileURL, beforeOpening: beforeOpening)
+        } else {
+            workspace.continueEdit(saved, beforeOpening: beforeOpening)
+        }
+    }
+
+    func padDiscardEdits() {
+        guard workspace.multitrack == nil, podcastAudioFile.hasUnsavedChanges,
+              !podcastAudioFile.isLoading, podcastAudioFile.readOnlyReason == nil, autosaveURL != nil,
+              pad.pendingDiscard == nil else { return }
+        workspace.cancelTrackReopen()
+        let episode = currentEpisode
+        let id = UUID()
+        pad.pendingDiscard = id
+        pad.dialogs.present(DialogRequest(title: "Discard edits?",
+                                          message: "This will delete your kept edits and reload the metadata from the file.",
+                                          style: .warning, choices: [.init(title: "Discard Edits", role: .destructive),
+                                                                    .init(title: "Cancel", role: .cancel)]) { answer in
+            guard self.pad.pendingDiscard == id else { return }
+            self.pad.pendingDiscard = nil
+            guard answer == 0, self.isCurrent(episode), self.workspace.multitrack == nil else { return }
+            self.padRoute.discardAndReload()
+        })
     }
 
     /// A file picked or dropped: copy it in the background (unless it's already ours), then open it.
     func importAndOpen(_ url: URL) {
         if !cancelLaunchRestore() { workspace.cancelTrackReopen() }
-        if Self.isOwnFile(url) { request(.open(url)); return }
+        if pad.imports.contains(url) || Self.isOwnFile(url) { request(.open(url)); return }
         Task {
             do {
-                request(.open(try await ImportedFilesStore.shared.importFile(url)))
+                request(.open(try await pad.imports.importFile(url)))
             } catch is CancellationError {
                 // The import was cancelled from the Imported list.
             } catch {
@@ -132,26 +280,32 @@ extension CastSnipApp {
 
     /// The window's open route (see `DocumentLoad.Route`).
     var padRoute: DocumentLoad.Route {
-        DocumentLoad.Route(document: { DocumentOpenState(fileURL: fileURL, reloadID: documentReloadID) },
+        DocumentLoad.Route(document: { pad.document },
                            setDocument: {
-                               fileURL = $0.fileURL
-                               documentReloadID = $0.reloadID
+                               pad.leaveQuestion = nil
+                               pad.pendingDiscard = nil
+                               pad.keepsReviewHostDraft = false
+                               if let options = pad.encodeOptions, options.requiresTags {
+                                   pad.saveByEncoding.finish(options.id, saved: false)
+                                   pad.encodeOptions = nil
+                               }
+                               pad.document = $0
                            },
-                           audioFile: podcastAudioFile, drafts: .shared, dialogs: .shared,
+                           audioFile: podcastAudioFile, drafts: pad.imports.drafts, dialogs: pad.dialogs,
                            remember: { url in
-                               SecurityScopedBookmarkStore.shared.rememberAndAccess(url)
-                               RecentFilesStore.shared.remember(url)
-                           })
+                               pad.bookmarks.rememberAndAccess(url)
+                               recentFiles.remember(url)
+                           }, defaults: workspace.defaults)
     }
 
     func sceneChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
             // Record the episode and playhead before a draft write that iPadOS may interrupt.
-            SessionRestore.save(window: fileURL, audioFile: podcastAudioFile)
+            SessionRestore.save(window: fileURL, audioFile: podcastAudioFile, defaults: workspace.defaults)
             keepUnsavedEdits()
         case .active:
-            EditDrafts.shared.askAboutChangedFile(podcastAudioFile, dialogs: .shared)
+            pad.imports.drafts.askAboutChangedFile(podcastAudioFile, dialogs: pad.dialogs)
             let restarted = BackgroundWork.shared.resumeInterrupted()
             if !restarted.isEmpty { pad.show("Picked up where you left off: \(restarted.joined(separator: ", ")).") }
         default:
@@ -176,16 +330,20 @@ extension CastSnipApp {
 
     /// The open file is the app's own MP3 copy, so edits can be written into it without asking.
     var canAutosave: Bool {
-        guard let url = autosaveURL else { return false }
-        return Self.isOwnFile(url) && podcastAudioFile.canSaveInPlace(to: url)
+        guard pad.pendingDiscard == nil, !pad.keepsReviewHostDraft,
+              workspace.trackReopenTask == nil, let url = autosaveURL else { return false }
+        if let model = workspace.multitrack,
+           model.trackURLs.contains(where: { $0.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) { return false }
+        return (pad.imports.contains(url) || Self.isOwnFile(url)) && podcastAudioFile.canSaveInPlace(to: url)
     }
 
     /// The end of the launch grace period: go back to what was open, unless the launch opened
     /// something else. In that case the recorded edit is no longer the last thing open.
-    func restoreAfterLaunch() {
+    func restoreAfterLaunch(route: DocumentLoad.Route? = nil) {
+        let route = route ?? padRoute
         let gate = workspace.restoreGate
         guard !gate.decided else { return }
-        let somethingOpen = fileURL != nil || podcastAudioFile.podcast.url != nil || workspace.multitrack != nil
+        let somethingOpen = route.document().fileURL != nil || route.audioFile.podcast.url != nil || workspace.multitrack != nil
         guard gate.shouldRestore(somethingOpen: somethingOpen) else {
             if workspace.multitrack == nil { SessionRestore.saveMultitrack(nil, defaults: workspace.defaults) }
             return
@@ -194,17 +352,14 @@ extension CastSnipApp {
         case .edit:
             if !workspace.reopenLastEdit() { gate.finish(.edit) }
         case .episode:
-            guard let load = padRoute.restoreSession(hasMultitrack: false, defaults: workspace.defaults) else {
+            guard let load = route.restoreSession(hasMultitrack: false, defaults: workspace.defaults) else {
                 gate.finish(.episode)
                 return
             }
             Task { @MainActor in
                 await load.value
                 guard gate.loading == .episode else { return }
-                if podcastAudioFile.podcast.file == nil {
-                    applyClose()
-                    SessionRestore.save(url: nil, playhead: 0, defaults: workspace.defaults)
-                }
+                if route.audioFile.podcast.file == nil { route.close() }
                 gate.finish(.episode)
             }
         case nil:
@@ -229,13 +384,13 @@ extension CastSnipApp {
     /// Keeps a draft when the episode's edits can't be written into the audio file. The draft is
     /// complete on disk before this returns.
     func keepUnsavedEdits() {
+        podcastAudioFile.commitPendingChapterTime()
         guard podcastAudioFile.hasUnsavedChanges else { return }
-        if canAutosave, autosave() { return }
-        if case .failed(let why) = EditDrafts.shared.keepWhileBackgrounding(podcastAudioFile, window: fileURL) {
-            logger.error("Unsaved edits not kept: \(why)")
-            podcastAudioFile.errorMessage = "Your unsaved edits couldn't be kept in case CastSnip is closed: \(why) "
-                + "Save them before switching away from CastSnip."
-        }
+        if !showDiscardAlert, canAutosave, autosave() { return }
+        let drafts = pad.imports.drafts
+        let outcome = drafts.keepWhileBackgrounding(podcastAudioFile, window: fileURL)
+        if case .failed(let why) = outcome { logger.error("Unsaved edits not kept: \(why)") }
+        drafts.reportCheckpoint(outcome, in: podcastAudioFile)
     }
 
     // MARK: Save, Save As
@@ -243,19 +398,23 @@ extension CastSnipApp {
     /// Save writes tags into an MP3 after the long-silence check. A Save before leaving
     /// waits for a tagged MP3 if the episode needs encoding first.
     func padSave(done: ((Bool) -> Void)? = nil) {
+        workspace.cancelTrackReopen()
         if let multitrack = workspace.multitrack {
             // Ordinary Save targets the review. The leave alert is asking about the episode behind it.
             guard let done else { multitrack.saveNow(); return }
             workspace.closeMultitrack(confirm: false)
             guard workspace.multitrack == nil else { done(false); return }
         }
+        podcastAudioFile.commitPendingChapterTime()
         guard let url = fileURL ?? podcastAudioFile.podcast.url else { done?(false); return }
+        let episode = currentEpisode
         guard podcastAudioFile.canSaveInPlace(to: url) else {
             showEncodeOptions(for: url, onSave: done)
             return
         }
         confirmSilence { go in
-            guard go else { done?(false); return }
+            guard go, self.isCurrent(episode) else { done?(false); return }
+            self.workspace.cancelTrackReopen()
             let written = self.write(to: url, includeTags: true)
             done?(written)
         }
@@ -263,18 +422,18 @@ extension CastSnipApp {
 
     /// Save As: a tagged copy in Exports, then the share sheet.
     func padSaveAs() {
+        podcastAudioFile.commitPendingChapterTime()
         guard let source = fileURL ?? podcastAudioFile.podcast.url else { return }
         guard AudioFile.isMP3(source) else { showEncodeOptions(for: source, isSaveAs: true); return }
         confirmSilence { go in
             guard go, self.autosaveURL?.standardizedFileURL == source.standardizedFileURL else { return }
             do {
-                let drafts = EditDrafts.shared
+                let drafts = self.pad.imports.drafts
                 let requested = ExportsFolder.url.appendingPathComponent(source.deletingPathExtension().lastPathComponent + ".mp3")
-                let (dest, result) = try drafts.saveCopy(self.podcastAudioFile, from: source, to: requested)
-                if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: .shared) }
+                let (dest, result) = try self.padRoute.saveCopy(from: source, to: requested)
+                if let failure = result.resolutionError { drafts.offerResolutionRetry(failure, in: self.pad.dialogs) }
                 self.workspace.summary.fileSaved(summary: self.podcastAudioFile.podcast.summary)
-                RecentFilesStore.shared.remember(dest)
-                self.fileURL = dest
+                self.recentFiles.remember(dest)
                 PlatformWorkspace.revealOrShare([dest])
             } catch {
                 self.logger.error("Save failed: \(error.localizedDescription)")
@@ -324,7 +483,8 @@ extension CastSnipApp {
     /// the background, it starts again on return.
     func padEncode(format: EncodeFormat, includeTags: Bool, source: URL? = nil, saveID: UUID? = nil,
                    isSaveAs: Bool = false) {
-        let podcast = podcastAudioFile.podcast
+        let episode = currentEpisode
+        let podcast = episode.podcast
         guard let loaded = PadNavigation.autosaveTarget(window: fileURL, loaded: podcast.url),
               (source ?? loaded).standardizedFileURL == loaded.standardizedFileURL else {
             pad.saveByEncoding.finish(saveID, saved: false)
@@ -341,13 +501,14 @@ extension CastSnipApp {
                 return
             }
             let audioFile = self.podcastAudioFile
-            guard audioFile.podcast === podcast, podcast.file != nil, !audioFile.isLoading,
+            guard self.isCurrent(episode), podcast.file != nil, !audioFile.isLoading,
                   PadNavigation.autosaveTarget(window: self.fileURL, loaded: podcast.url)?.standardizedFileURL
                     == source.standardizedFileURL else {
                 self.pad.saveByEncoding.finish(saveID, saved: false)
                 return
             }
-            let snapshot = includeTags ? EditDrafts.shared.encodeSnapshot(for: audioFile, source: source) : nil
+            audioFile.commitPendingChapterTime()
+            let snapshot = includeTags ? pad.imports.drafts.encodeSnapshot(for: audioFile, source: source) : nil
             if includeTags, snapshot == nil {
                 audioFile.errorMessage = EditDrafts.SaveError.draftUnresolved.localizedDescription
                 self.pad.saveByEncoding.finish(saveID, saved: false)
@@ -355,14 +516,15 @@ extension CastSnipApp {
             }
             let sourceReview = MixOrigin.review(for: source)
             let chapterOrigin = snapshot == nil ? nil : MetadataChapterBaseline.forEncoding(audioFile, source: source)
-            self.runEncode(from: source, format: format, podcast: podcast, snapshot: snapshot,
+            self.runEncode(from: source, format: format, episode: episode, snapshot: snapshot,
                            chapterOrigin: chapterOrigin, sourceReview: sourceReview, saveID: saveID, isSaveAs: isSaveAs)
         }
     }
 
-    private func runEncode(from source: URL, format: EncodeFormat, podcast: Podcast,
+    private func runEncode(from source: URL, format: EncodeFormat, episode: PadAppState.Episode,
                            snapshot: EditDrafts.EncodeSnapshot?, chapterOrigin: MetadataChapterBaseline?,
                            sourceReview: String?, saveID: UUID?, isSaveAs: Bool) {
+        let podcast = episode.podcast
         let name = source.deletingPathExtension().lastPathComponent + ".mp3"
         let dest = isSaveAs ? ExportsFolder.url.appendingPathComponent(name) : (try? ExportsFolder.destination(for: name))
         guard let dest else {
@@ -380,7 +542,7 @@ extension CastSnipApp {
                 if let job { BackgroundWork.shared.end(job, success: success) }
             }
             do {
-                let drafts = EditDrafts.shared
+                let drafts = pad.imports.drafts
                 let written = try await ExportsFolder.writeAtomically(to: dest, avoidingDrafts: isSaveAs ? drafts : nil) { temp in
                     try await PodcastEncoder.encode(from: source, to: temp, includeTags: snapshot != nil, preparedTag: snapshot?.tag,
                                                     bitrateKbps: format.bitrate.rawValue, channels: format.channels,
@@ -397,33 +559,32 @@ extension CastSnipApp {
                                 sourceReview: sourceReview)
                 try await workspace.chapterTitles.carryOver(from: source, to: written)
                 success = true
-                let resolutionError = drafts.encodeFinished(snapshot, written: written)
-                if let resolutionError { drafts.offerResolutionRetry(resolutionError, in: .shared) }
-                guard podcastAudioFile.podcast === podcast,
-                      (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL,
-                      snapshot.map({ drafts.isCurrent($0, in: podcastAudioFile) }) ?? true,
-                      !showDiscardAlert, pad.saveByEncoding.canOpenOutput(for: saveID) else {
-                    RecentFilesStore.shared.remember(written)
-                    PlatformWorkspace.revealOrShare([written])
+                if isCurrent(episode) { podcastAudioFile.commitPendingChapterTime() }
+                let openingOutput = isCurrent(episode)
+                    && (fileURL ?? podcast.url)?.standardizedFileURL == source.standardizedFileURL
+                    && (snapshot.map { drafts.isCurrent($0, in: podcastAudioFile) } ?? true)
+                    && !showDiscardAlert && pad.saveByEncoding.canOpenOutput(for: saveID)
+                let resolutionError = drafts.encodeFinished(snapshot, written: written, openingOutput: openingOutput)
+                if let resolutionError { drafts.offerResolutionRetry(resolutionError, in: pad.dialogs) }
+                guard openingOutput else {
+                    recentFiles.remember(written)
+                    pad.shareEncodedOutput([written])
                     pad.saveByEncoding.finish(saveID, saved: false)
                     return
                 }
                 workspace.summary.fileSaved(summary: podcast.summary)
-                if AudioFile.isMP3(written) {
-                    applyOpen(written)
-                } else {
-                    await padRoute.open(written).value
-                    guard fileURL == written, podcastAudioFile.podcast.url == written else {
-                        PlatformWorkspace.revealOrShare([written])
-                        pad.saveByEncoding.finish(saveID, saved: false)
-                        return
-                    }
-                    if let message = EncodeCopy.aacFallbackMessage(for: written) {
-                        let prior = podcastAudioFile.errorMessage
-                        podcastAudioFile.errorMessage = prior.map { $0 + "\n\n" + message } ?? message
-                    }
+                if saveID != nil, snapshot != nil, AudioFile.isMP3(written) {
+                    // A Save before leaving completes against the source episode.
+                    recentFiles.remember(written)
+                    pad.shareEncodedOutput([written])
+                    pad.saveByEncoding.finish(saveID, written: written, includeTags: true)
+                    return
                 }
-                PlatformWorkspace.revealOrShare([written])
+                let load = openEncodedOutput(written)
+                if !AudioFile.isMP3(written) {
+                    await load?.value
+                }
+                pad.shareEncodedOutput([written])
                 pad.saveByEncoding.finish(saveID, written: written, includeTags: snapshot != nil)
             } catch is CancellationError {
                 // The resumed encode resolves any waiting Save after a background interruption.
@@ -438,10 +599,30 @@ extension CastSnipApp {
                                           cancel: { if !outputWritten { work.cancel() } },
                                           resume: {
                                               guard !outputWritten else { return }
-                                              self.runEncode(from: source, format: format, podcast: podcast,
+                                              self.runEncode(from: source, format: format, episode: episode,
                                                              snapshot: snapshot, chapterOrigin: chapterOrigin,
                                                              sourceReview: sourceReview, saveID: saveID, isSaveAs: isSaveAs)
                                           })
+    }
+
+    /// A tagged MP3 has already resolved the edits it covers. Keep any remaining edits
+    /// as a draft before switching to the output.
+    @discardableResult
+    func openEncodedOutput(_ written: URL) -> Task<Void, Never>? {
+        requestEpisodeLeave(then: .open(written), allowAutosave: false,
+                            outputWarning: EncodeCopy.aacFallbackMessage(for: written))
+    }
+
+    @discardableResult
+    private func reportOutputWarning(_ message: String?, after load: Task<Void, Never>?) -> Task<Void, Never>? {
+        guard let message, let load else { return load }
+        let document = pad.document
+        return Task { @MainActor in
+            await load.value
+            guard pad.document == document, podcastAudioFile.podcast.url == document.fileURL else { return }
+            let prior = podcastAudioFile.errorMessage
+            podcastAudioFile.errorMessage = prior.map { $0 + "\n\n" + message } ?? message
+        }
     }
 
     // MARK: Export Chapter Clips

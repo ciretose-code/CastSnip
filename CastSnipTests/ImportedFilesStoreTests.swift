@@ -736,6 +736,31 @@ struct ExportsAndRestoreTests {
         #expect(SessionRestore.load(defaults: defaults) == nil)
     }
 
+    @Test(arguments: [false, true])
+    func restoresOldAbsoluteContainerPathsOnlyWhenTheirFilesExist(privateVar: Bool) throws {
+        let suite = "restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("episode.wav")
+        try Data([0]).write(to: file)
+        let old = (privateVar ? "/private/var" : "/var") + "/mobile/Containers/Data/Application/\(UUID().uuidString)/episode.wav"
+        let paths = ContainerPaths(home: home.path)
+        try #require(old != file.path && !FileManager.default.fileExists(atPath: old))
+        defaults.set(old, forKey: "sessionRestore.path")
+        defaults.set(2.5, forKey: "sessionRestore.playhead")
+        #expect(SessionRestore.load(defaults: defaults, paths: paths)?.url == file)
+        #expect(SessionRestore.load(defaults: defaults, paths: paths)?.playhead == 2.5)
+        #expect(paths.resolve("/external/episode.wav") == "/external/episode.wav")
+        #expect(paths.resolve(old + ".missing") == old + ".missing")
+        SessionRestore.save(url: file, playhead: 3, defaults: defaults, paths: paths)
+        #expect(defaults.string(forKey: "sessionRestore.path") == "container:/episode.wav")
+        try FileManager.default.removeItem(at: file)
+        #expect(SessionRestore.load(defaults: defaults, paths: paths) == nil)
+    }
+
     @Test @MainActor func leavingTheEpisodeUpdatesWhatARelaunchRestores() throws {
         let suite = "restore-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))

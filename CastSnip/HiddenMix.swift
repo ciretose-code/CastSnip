@@ -118,8 +118,9 @@ enum HiddenMix {
             // Keep the parent folders in place while resolving the drafts' keys.
             for mix in files where mix.pathExtension.lowercased() == "wav" {
                 guard try fm.attributesOfItem(atPath: mix.path)[.type] as? FileAttributeType == .typeRegular else { continue }
+                let identity = try? drafts?.identity(of: mix)
                 try fm.removeItem(at: mix)
-                if let failure = drafts?.importedFileDeleted(at: mix) { failures.append(failure) }
+                if let failure = drafts?.importedFileDeleted(at: mix, identity: identity) { failures.append(failure) }
             }
             try fm.removeItem(at: target)
         } catch let error as CocoaError where (error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile)

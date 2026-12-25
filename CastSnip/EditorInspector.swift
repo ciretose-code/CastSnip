@@ -160,7 +160,7 @@ private struct ChapterInspector: View {
 
             Section {
                 LabeledContent("Start") {
-                    ChapterTimeField(millis: chapter.startTime, showHours: showHours) { proposed in
+                    ChapterTimeField(chapter: chapter, showHours: showHours) { proposed in
                         onRetime(chapter, proposed)
                     }
                     .disabled(isLocked)
@@ -181,16 +181,41 @@ private struct ChapterInspector: View {
 
 /// Start-time field that commits on Return or when focus leaves, and shows the clamped result.
 private struct ChapterTimeField: View {
-    let millis: UInt32
+    let chapter: Chapter
+    private var millis: UInt32 { chapter.startTime }
     let showHours: Bool
     let onCommit: (UInt32) -> UInt32
 
     @State private var text = ""
     @State private var isInvalid = false
     @FocusState private var isFocused: Bool
+    #if os(iOS)
+    @Environment(AudioFile.self) private var audioFile
+    @State private var editID = UUID()
+    #endif
+
+    private var editingText: Binding<String> {
+        #if os(iOS)
+        Binding(get: { text }, set: { value in
+            guard !audioFile.isLoading, audioFile.readOnlyReason == nil,
+                  audioFile.podcast.chapters.contains(where: { $0 === chapter }) else { return }
+            if audioFile.pendingChapterTimeEdit?.id != editID {
+                audioFile.commitPendingChapterTime()
+            }
+            text = value
+            audioFile.pendingChapterTimeEdit = (editID, {
+                guard !audioFile.isLoading, audioFile.readOnlyReason == nil,
+                      audioFile.podcast.chapters.contains(where: { $0 === chapter }) else { return }
+                commit(value)
+            })
+        })
+        #else
+        $text
+        #endif
+    }
 
     var body: some View {
-        TextField("Start", text: $text)
+        TextField("Start", text: editingText)
             .labelsHidden()
             .monospacedDigit()
             .multilineTextAlignment(.trailing)
@@ -204,11 +229,22 @@ private struct ChapterTimeField: View {
             .onChange(of: isFocused) { if !isFocused { commit() } }
             .onChange(of: millis) { if !isFocused { sync(millis) } }
             .onAppear { sync(millis) }
+            #if os(iOS)
+            .onDisappear { audioFile.commitPendingChapterTime(for: editID) }
+            #endif
             .help("Type a time like 1:23.500")
     }
 
     private func commit() {
-        guard let parsed = ID3Parser.parseTrackTime(text) else {
+        #if os(iOS)
+        audioFile.commitPendingChapterTime(for: editID)
+        #else
+        commit(text)
+        #endif
+    }
+
+    private func commit(_ value: String) {
+        guard let parsed = ID3Parser.parseTrackTime(value) else {
             isInvalid = true
             return
         }
@@ -243,8 +279,7 @@ private struct EpisodeInspector: View {
                 HStack {
                     Spacer()
                     ArtworkWell(image: audioFile.podcast.logo, size: ArtworkWell.inspectorSize, caption: nil, prompt: "Select a cover art image") { image in
-                        audioFile.podcast.logo = image
-                        audioFile.markAsModified()
+                        audioFile.setCoverArt(image)
                     }
                     .accessibilityLabel(EditorAccessibility.coverArt)
                     .accessibilityHint(EditorAccessibility.coverArtHint)

@@ -263,8 +263,9 @@ final class ImportedFilesStore {
 
     /// Deletes an imported file and its draft.
     func remove(_ file: ImportedFile) {
+        let identity = try? drafts.identity(of: file.url)
         if (try? FileManager.default.removeItem(at: file.url)) != nil {
-            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url)
+            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url, identity: identity)
         }
         reload()
     }
@@ -347,6 +348,69 @@ enum ExportsFolder {
     }
 }
 
+/// Stable storage paths for files inside the iPad data container.
+struct ContainerPaths {
+    private static let prefix = "container:/"
+    let home: String?
+
+    static var appHome: String? {
+        #if os(iOS)
+        NSHomeDirectory()
+        #else
+        nil
+        #endif
+    }
+
+    init(home: String? = Self.appHome) {
+        self.home = home.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+    }
+
+    private func comparable(_ path: String) -> String {
+        path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
+    }
+
+    func stored(_ path: String, requiringExistingFile: Bool = true) -> String {
+        guard let home else { return path }
+        let root = comparable(home) + "/"
+        let resolved = comparable(resolve(path, requiringExistingFile: requiringExistingFile))
+        guard resolved.hasPrefix(root) else { return path }
+        return Self.prefix + resolved.dropFirst(root.count)
+    }
+
+    func resolve(_ path: String, requiringExistingFile: Bool = true) -> String {
+        guard let home else { return path }
+        if path.hasPrefix(Self.prefix) {
+            let rest = String(path.dropFirst(Self.prefix.count))
+            guard !rest.isEmpty, !rest.split(separator: "/").contains("..") else { return path }
+            return home + "/" + rest
+        }
+        let root = comparable(home) + "/"
+        if comparable(path).hasPrefix(root) {
+            return home + "/" + comparable(path).dropFirst(root.count)
+        }
+        let marker = "/Containers/Data/Application/"
+        guard path.hasPrefix("/") else { return path }
+        var start = path.startIndex
+        var missingCandidate: String?
+        while let range = path.range(of: marker, range: start..<path.endIndex) {
+            start = range.upperBound
+            let parts = path[start...].split(separator: "/", maxSplits: 1)
+            guard parts.count == 2, UUID(uuidString: String(parts[0])) != nil,
+                  !parts[1].split(separator: "/").contains("..") else { continue }
+            let candidate = home + "/" + parts[1]
+            if FileManager.default.fileExists(atPath: candidate) { return candidate }
+            missingCandidate = candidate
+        }
+        return requiringExistingFile ? path : missingCandidate ?? path
+    }
+
+    /// The spelling of a path identifies the current container only if it is already inside it.
+    func isCurrentContainerPath(_ path: String) -> Bool {
+        guard let home else { return false }
+        return comparable(path).hasPrefix(comparable(home) + "/")
+    }
+}
+
 /// iPad: what was open, so a relaunch after the app ended goes back to it: the episode and its
 /// position, or the multitrack edit (whose review log holds its own view and playhead).
 enum SessionRestore {
@@ -359,6 +423,19 @@ enum SessionRestore {
         private var url: URL?
         private var seconds: Double = 0
         private var needsSeek = false
+        private var checkpoint: ((URL, Double) -> Void)?
+
+        mutating func record(for url: URL, defaults: UserDefaults, paths: ContainerPaths) {
+            keepOnly(for: url)
+            SessionRestore.save(url: url, playhead: position(for: url), defaults: defaults, paths: paths)
+            self.url = url.standardizedFileURL
+            let path = paths.stored(url.path)
+            checkpoint = { file, seconds in
+                guard file.standardizedFileURL == url.standardizedFileURL,
+                      defaults.string(forKey: SessionRestore.pathKey) == path else { return }
+                defaults.set(seconds, forKey: SessionRestore.playheadKey)
+            }
+        }
 
         mutating func prepare(for url: URL, seconds: Double) {
             self.url = url.standardizedFileURL
@@ -378,28 +455,32 @@ enum SessionRestore {
             guard needsSeek, self.url == url.standardizedFileURL, duration > 0 else { return nil }
             needsSeek = false
             seconds = min(seconds, duration)
+            checkpoint?(url, seconds)
             return seconds
         }
 
         mutating func update(for url: URL, seconds: Double) {
-            guard !needsSeek else { return }
+            guard !needsSeek, checkpoint == nil || self.url == url.standardizedFileURL else { return }
+            let seconds = max(seconds, 0)
+            guard self.url != url.standardizedFileURL || self.seconds != seconds else { return }
             self.url = url.standardizedFileURL
-            self.seconds = max(seconds, 0)
+            self.seconds = seconds
+            checkpoint?(url, seconds)
         }
     }
 
     /// Requests the saved episode when the window is empty and holds its position until playback is ready.
     @MainActor
     static func reopenLastEpisode(window: URL?, audioFile: AudioFile, hasMultitrack: Bool,
-                                  defaults: UserDefaults = .standard, open: (URL) -> Void) {
+                                  defaults: UserDefaults = .standard, paths: ContainerPaths = .init(), open: (URL) -> Void) {
         guard window == nil, audioFile.podcast.url == nil, !hasMultitrack,
-              let last = load(defaults: defaults) else { return }
+              let last = load(defaults: defaults, paths: paths) else { return }
         audioFile.sessionPlayhead.prepare(for: last.url, seconds: last.playhead)
         open(last.url)
     }
 
-    static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard) {
-        defaults.set(url?.path, forKey: pathKey)
+    static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard, paths: ContainerPaths = .init()) {
+        defaults.set(url.map { paths.stored($0.path) }, forKey: pathKey)
         defaults.set(playhead, forKey: playheadKey)
     }
 
@@ -434,8 +515,10 @@ enum SessionRestore {
     }
 
     /// The last document, if it still exists.
-    static func load(defaults: UserDefaults = .standard) -> (url: URL, playhead: Double)? {
-        guard let path = defaults.string(forKey: pathKey), FileManager.default.fileExists(atPath: path) else { return nil }
+    static func load(defaults: UserDefaults = .standard, paths: ContainerPaths = .init()) -> (url: URL, playhead: Double)? {
+        guard let stored = defaults.string(forKey: pathKey) else { return nil }
+        let path = paths.resolve(stored)
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         return (URL(fileURLWithPath: path), defaults.double(forKey: playheadKey))
     }
 }

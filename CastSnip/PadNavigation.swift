@@ -28,20 +28,25 @@ enum PadNavigation {
     enum LeaveStep: Equatable {
         /// Write the edits into the app's own MP3 copy (as when the app goes to the background).
         case autosave
-        /// Ask Save / Don't Save / Cancel (edits that can't be written in place).
+        /// Keep the edits in the episode's draft.
+        case keepDraft
+        /// Ask Save / Don't Save / Cancel when keeping the edits failed.
         case ask
         case leave
     }
 
     static func leave(hasUnsavedChanges: Bool, canAutosave: Bool) -> [LeaveStep] {
         guard hasUnsavedChanges else { return [.leave] }
-        return canAutosave ? [.autosave, .leave] : [.ask]
+        return canAutosave ? [.autosave, .leave] : [.keepDraft, .leave]
     }
 
-    /// What is left to do once the autosave step has run. When the edits were written, the
-    /// rest of the plan stands. When they weren't (the write failed), ask instead of leaving,
-    /// so the edits are never dropped without a word.
+    /// Continue with the remaining steps after a successful autosave.
+    /// If the file write failed, try keeping a draft.
     static func afterAutosave(written: Bool, remaining: [LeaveStep]) -> [LeaveStep] {
+        written ? remaining : [.keepDraft, .leave]
+    }
+
+    static func afterKeepingDraft(written: Bool, remaining: [LeaveStep]) -> [LeaveStep] {
         written ? remaining : [.ask]
     }
 
@@ -127,11 +132,11 @@ final class LaunchRestoreGate {
     private var incomingArrived = false
     private(set) var decided = false
 
-    init(defaults: UserDefaults? = nil) {
+    init(defaults: UserDefaults? = nil, paths: ContainerPaths = .init()) {
         guard let defaults else { return }
         if SessionRestore.multitrack(defaults: defaults) != nil {
             loading = .edit
-        } else if SessionRestore.load(defaults: defaults) != nil {
+        } else if SessionRestore.load(defaults: defaults, paths: paths) != nil {
             loading = .episode
         }
     }

@@ -727,6 +727,107 @@ struct ChapterTitlesModelTests {
         #expect(saved.notes == nil && saved.transcript == nil)
         saved.removeNotes()
     }
+
+    @Test(.timeLimit(.minutes(1))) func changedTagsRecoverNotesUsingAMovedContainerAlias() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let containers = dir.resolvingSymlinksInPath().appendingPathComponent("Containers/Data/Application")
+        let home = containers.appendingPathComponent(UUID().uuidString)
+        let moved = containers.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let audio = home.appendingPathComponent("episode.wav")
+        try Data("first revision".utf8).write(to: audio)
+        let original = ChapterTitlesModel(directory: home.appendingPathComponent("AppSupport"), paths: ContainerPaths(home: nil))
+        original.fetchesArticleTitlesOnAttach = false
+        original.open(url: audio, duration: 20)
+        let firstSHA = try #require(await original.ensurePrepared())
+        try #require(await original.attachNotes(from: try writeNotes(dir)))
+        let notes = try #require(original.notes)
+        let aliases = home.appendingPathComponent("AppSupport/ChapterTitles/files.json")
+        let old = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: aliases))
+        try #require(old[audio.path] == firstSHA)
+        try FileManager.default.moveItem(at: home, to: moved)
+        let nextAudio = moved.appendingPathComponent(audio.lastPathComponent)
+        try Data("second revision".utf8).write(to: nextAudio)
+        try #require(!FileManager.default.fileExists(atPath: audio.path))
+        let titles = ChapterTitlesModel(directory: moved.appendingPathComponent("AppSupport"), paths: ContainerPaths(home: moved.path))
+        titles.fetchesArticleTitlesOnAttach = false
+        titles.open(url: nextAudio, duration: 20)
+        let secondSHA = try #require(await titles.ensurePrepared())
+        try #require(secondSHA != firstSHA)
+        #expect(titles.notes?.sha256 == notes.sha256)
+        #expect(titles.notes?.topics == notes.topics)
+        let updated = try JSONDecoder().decode([String: String].self,
+                                               from: Data(contentsOf: moved.appendingPathComponent("AppSupport/ChapterTitles/files.json")))
+        #expect(updated == ["container:/episode.wav": secondSHA])
+    }
+
+    @Test(arguments: ["newer", "current tie", "historical tie", "missing current", "missing historical"])
+    func competingContainerAliasesUseSavedDatesOrTheCurrentPath(_ scenario: String) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let containers = dir.resolvingSymlinksInPath().appendingPathComponent("Containers/Data/Application")
+        let firstHome = containers.appendingPathComponent("00000000-0000-0000-0000-000000000001")
+        let secondHome = containers.appendingPathComponent("00000000-0000-0000-0000-000000000002")
+        let home = containers.appendingPathComponent("00000000-0000-0000-0000-000000000003")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let audio = home.appendingPathComponent("episode.wav")
+        let directory = home.appendingPathComponent("AppSupport")
+        let stateDirectory = directory.appendingPathComponent("ChapterTitles")
+        let original = ChapterTitlesModel(directory: directory, paths: ContainerPaths(home: nil))
+        original.fetchesArticleTitlesOnAttach = false
+        try Data("first audio revision".utf8).write(to: audio)
+        original.open(url: audio, duration: 20)
+        let firstSHA = try #require(await original.ensurePrepared())
+        try #require(await original.attachNotes(from: try writeNotes(dir)))
+        let oldNotes = try #require(original.notes)
+        original.open(url: nil, duration: 0)
+        try Data("second audio revision".utf8).write(to: audio)
+        original.open(url: audio, duration: 20)
+        let secondSHA = try #require(await original.ensurePrepared())
+        let replacement = dir.appendingPathComponent("revised.md")
+        try "# Show notes\n\n## Revised topic\nA revised description.\n".write(to: replacement, atomically: true, encoding: .utf8)
+        try #require(await original.attachNotes(from: replacement))
+        let newNotes = try #require(original.notes)
+        try #require(firstSHA != secondSHA && oldNotes.sha256 != newNotes.sha256)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var first = try #require(original.loadState(firstSHA))
+        var second = try #require(original.loadState(secondSHA))
+        first.updated = Date(timeIntervalSince1970: 100)
+        second.updated = scenario.hasPrefix("missing") ? nil : Date(timeIntervalSince1970: scenario == "newer" ? 200 : 100)
+        let firstState = stateDirectory.appendingPathComponent("chapter-titles-\(firstSHA.prefix(16)).json")
+        try encoder.encode(first).write(to: firstState)
+        let secondState = stateDirectory.appendingPathComponent("chapter-titles-\(secondSHA.prefix(16)).json")
+        try encoder.encode(second).write(to: secondState)
+        let oldPath = firstHome.appendingPathComponent(audio.lastPathComponent).path
+        let revisedPath = scenario.hasSuffix("current") || scenario == "current tie"
+            ? audio.path : secondHome.appendingPathComponent(audio.lastPathComponent).path
+        let aliases = stateDirectory.appendingPathComponent("files.json")
+        try encoder.encode([oldPath: firstSHA, revisedPath: secondSHA]).write(to: aliases)
+        try Data("third revision with changed tags".utf8).write(to: audio)
+        let paths = ContainerPaths(home: home.path)
+        try #require(oldPath < revisedPath && paths.stored(oldPath) == paths.stored(revisedPath))
+        try #require(!FileManager.default.fileExists(atPath: oldPath))
+        try #require(original.loadState(firstSHA)?.updated == first.updated)
+        if scenario.hasPrefix("missing") {
+            let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: secondState)) as? [String: Any])
+            try #require(json["updated"] == nil)
+        } else {
+            try #require(original.loadState(secondSHA)?.updated == second.updated)
+        }
+
+        let reopened = ChapterTitlesModel(directory: directory, paths: paths)
+        reopened.fetchesArticleTitlesOnAttach = false
+        reopened.open(url: audio, duration: 20)
+        let thirdSHA = try #require(await reopened.ensurePrepared())
+        try #require(thirdSHA != firstSHA && thirdSHA != secondSHA)
+        let expected = scenario == "historical tie" || scenario == "missing historical" ? nil : newNotes.sha256
+        #expect(reopened.notes?.sha256 == expected)
+        if expected != nil { #expect(reopened.loadState(thirdSHA)?.notes?.sha256 == newNotes.sha256) }
+    }
+
 }
 
 /// The notes text shared with `MultitrackNotesTests`.

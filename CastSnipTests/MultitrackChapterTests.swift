@@ -486,6 +486,38 @@ struct MultitrackChapterTests {
         model.status = .ready
     }
 
+    @Test(.timeLimit(.minutes(1))) func playStartsAtAChapterInsideRoomWithRemovedTimeShown() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, _) = try await loadedModel(dir, chapterReviewStyle: .sidebar)
+        model.undoManager = nil
+        let player = try #require(model.player)
+        let requests = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        player.setPlaybackRequestObserver { request in requests.withLock { $0.append(request) } }
+        model.playsAudio = true
+        defer { model.stop() }
+        var plan = try #require(model.plan)
+        plan.gaps = [Gap(atFrame: model.frame(3), lengthFrames: model.frame(2))]
+        plan.updateSegments()
+        let output = model.frame(4)
+        let mark = plan.placing(ChapterMark(anchorFrame: 0, status: .accepted), atOutput: output)
+        try #require(plan.outputFrame(of: mark) == output && plan.gapSegment(atOutput: output) != nil)
+        plan.chapters.append(mark)
+        model.editsChanged(plan, actionName: "Insert Room")
+        let wasShowingRemovedTime = model.showTightened
+        defer { model.showTightened = wasShowingRemovedTime }
+        model.showTightened = true
+        model.tapChapterRow(mark.id)
+        let installed = try #require(model.plan)
+        try #require(!model.collapsed && !model.isPlaying)
+        try #require(installed.gapSegment(atOutput: output) != nil)
+        try #require(model.playheadOutput?.frame == output)
+        try #require(installed.outputFrame(ofSource: model.frame(model.playhead)) != output)
+        model.togglePlay()
+        try #require(model.isPlaying)
+        #expect(requests.withLock { $0.last?.startFrame } == output)
+    }
+
     @Test(.timeLimit(.minutes(1))) func sidebarChapterCheckboxChangesTheDecisionWithoutPlaying() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1589,6 +1621,8 @@ struct MultitrackChapterTests {
         f.audio.podcast.chapters.removeAll { $0.title == "Second" }
         let before = f.model.chapters
         try #require(before.contains { $0.id == f.second })
+        // A delayed save from the fixture's own model must not be mistaken for one by the failing import.
+        f.model.savesReviews = false
         let review = try #require(f.model.reviewLogURL)
         let saved = try Data(contentsOf: review)
         let workspace = Workspace(defaults: f.defaults)
@@ -1605,6 +1639,7 @@ struct MultitrackChapterTests {
         }
         guard case .failed = failing.status else { Issue.record("Expected import failure"); return }
         #expect(try Data(contentsOf: review) == saved)
+        f.model.savesReviews = true
         #expect(MixOrigin.baseline(for: f.mix, sidecar: f.sidecar, defaults: f.defaults) == nil)
         f.audio.isLoading = true
         #expect(MetadataChapterReturn(audioFile: f.audio, file: f.mix, review: f.review, defaults: f.defaults) == nil)

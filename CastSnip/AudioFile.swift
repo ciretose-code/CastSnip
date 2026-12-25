@@ -42,6 +42,20 @@ class AudioFile: Identifiable {
     /// While set, the window shows this reason in place of the editor.
     var readOnlyReason: String?
     @ObservationIgnored var sessionPlayhead = SessionRestore.Playhead()
+    @ObservationIgnored var checkpointEdits: (() -> Void)?
+    @ObservationIgnored var checkpointEditsNow: (() -> Void)?
+    #if os(iOS)
+    /// The inspector's typed start time, awaiting submission or a document action.
+    @ObservationIgnored var pendingChapterTimeEdit: (id: UUID, commit: @MainActor () -> Void)?
+
+    @MainActor
+    func commitPendingChapterTime(for id: UUID? = nil) {
+        guard let pending = pendingChapterTimeEdit, id == nil || pending.id == id else { return }
+        pendingChapterTimeEdit = nil
+        pending.commit()
+    }
+    #endif
+    @ObservationIgnored private(set) var carriedMetadataOnLoad = false
     @ObservationIgnored private(set) var editRevision: UInt64 = 0
     var selectedChapters: Set<Chapter> = []
     var selectedChapter: Chapter? {
@@ -57,8 +71,15 @@ class AudioFile: Identifiable {
     private let logger = Logger(subsystem: "com.castsnip", category: "AudioFile")
     
     @MainActor
-    func loadPodcast(from url: URL, defaults: UserDefaults = .standard, whileWanted: () -> Bool = { true }) async {
+    func loadPodcast(from url: URL, defaults: UserDefaults = .standard, diskOnly: Bool = false,
+                     whileWanted: () -> Bool = { true }) async {
         guard whileWanted() else { return }
+        #if os(iOS)
+        pendingChapterTimeEdit = nil
+        #endif
+        checkpointEdits = nil
+        checkpointEditsNow = nil
+        carriedMetadataOnLoad = false
         isLoading = true
         chapterMetadataLoaded = false
         chapterReadComplete = false
@@ -74,6 +95,7 @@ class AudioFile: Identifiable {
         readOnlyReason = nil
         let (loaded, markerError, chaptersLoaded) = await loadingPodcast(from: url)
         guard whileWanted() else { return }
+        selectedChapters = []
         podcast = loaded
         errorMessage = markerError
         loadedFileIdentity = identity
@@ -133,17 +155,20 @@ class AudioFile: Identifiable {
             errorMessage = "Warning: Could not determine audio duration."
         }
 
-        ShowAutofillStore.shared.applyToPodcastIfEmpty(podcast, filename: url.path)
+        if !diskOnly {
+            ShowAutofillStore.shared.applyToPodcastIfEmpty(podcast, filename: url.path)
+        }
 
         var didMutateOnOpen = false
         // Mix & Finish of an edit already mixed: what was typed on the previous mix comes back
-        if let carried = RemixCarryOver.take(for: url) {
+        if let carried = RemixCarryOver.take(for: url), !diskOnly {
             let outcome = carried.apply(to: podcast, newSidecar: try? ChapterSidecar.read(ChapterSidecar.url(forMix: url)))
             carryOverNote = outcome.note
+            carriedMetadataOnLoad = true
             didMutateOnOpen = true
         }
         // Require a readable audio file — AVURLAsset can exist for missing paths.
-        if podcast.file != nil {
+        if podcast.file != nil, !diskOnly {
             // Default year in memory for the Episode UI, but do not dirty solely for that.
             _ = Podcast.ensureDefaultYear(&podcast.year)
 
@@ -293,6 +318,7 @@ class AudioFile: Identifiable {
         editRevision += 1
         chapterDocumentRevision += 1
         hasUnsavedChanges = true
+        checkpointEdits?()
     }
     
     func markAsSaved() {
@@ -300,6 +326,12 @@ class AudioFile: Identifiable {
     }
 
     func closeDocument() {
+        #if os(iOS)
+        pendingChapterTimeEdit = nil
+        #endif
+        checkpointEdits = nil
+        checkpointEditsNow = nil
+        carriedMetadataOnLoad = false
         podcast = Podcast()
         chapterMetadataLoaded = false
         chapterReadComplete = false
@@ -350,6 +382,11 @@ class AudioFile: Identifiable {
             return Image(platformImage: logo)
         }
         return nil
+    }
+
+    func setCoverArt(_ image: PlatformImage) {
+        podcast.logo = image
+        markAsModified()
     }
     
     func getTitle() -> Binding<String> {

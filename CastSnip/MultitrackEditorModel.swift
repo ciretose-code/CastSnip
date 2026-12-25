@@ -3546,7 +3546,7 @@ final class MultitrackEditorModel {
     func togglePlay() {
         if isPlaying { stop(); return }
         // paused inside an inserted gap: resume from there, not from the gap's end
-        if collapsed, let o = playheadOutput, o.source == playhead, let p = plan, p.gapSegment(atOutput: o.frame) != nil {
+        if let o = playheadOutput, o.source == playhead, let p = plan, p.gapSegment(atOutput: o.frame) != nil {
             playOutput(from: Double(o.frame) / p.sampleRate, until: nil)
         } else {
             play(from: playhead)

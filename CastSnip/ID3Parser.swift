@@ -241,8 +241,17 @@ class ID3Parser {
         guard (1...3).contains(parts.count) else { return nil }
 
         func milliseconds(from secondsField: String) -> UInt32? {
-            guard let seconds = Float(secondsField), seconds >= 0 else { return nil }
-            return UInt32(seconds * 1000)
+            guard let seconds = Double(secondsField), seconds.isFinite, seconds >= 0 else { return nil }
+            // Decimal millisecond input can round one representable value below the integer.
+            guard let precise = UInt32(exactly: (seconds * 1000).nextUp.rounded(.towardZero)) else { return nil }
+            #if os(macOS)
+            // Preserve the legacy Float conversion wherever it fits in UInt32.
+            if let legacySeconds = Float(secondsField),
+               let legacy = UInt32(exactly: (legacySeconds * 1000).rounded(.towardZero)) {
+                return legacy
+            }
+            #endif
+            return precise
         }
 
         if parts.count == 1 {
@@ -253,7 +262,7 @@ class ID3Parser {
             guard let minutes = UInt32(parts[0]), let secondMillis = milliseconds(from: parts[1]) else {
                 return nil
             }
-            return (minutes * 60 * 1000) + secondMillis
+            return UInt32(exactly: UInt64(minutes) * 60_000 + UInt64(secondMillis))
         }
 
         guard let hours = UInt32(parts[0]),
@@ -262,7 +271,7 @@ class ID3Parser {
         else {
             return nil
         }
-        return (hours * 60 * 60 * 1000) + (minutes * 60 * 1000) + secondMillis
+        return UInt32(exactly: UInt64(hours) * 3_600_000 + UInt64(minutes) * 60_000 + UInt64(secondMillis))
     }
 
     static func trackToMillis(_ track: String) -> UInt32 {

@@ -43,6 +43,106 @@ struct MixOriginTests {
         #expect(MixOrigin.review(for: URL(fileURLWithPath: "/other.mp3"), defaults: d) == nil)
     }
 
+    #if os(iOS)
+    @Test func originTablesReadOldContainerPaths() throws {
+        let defaults = isolatedDefaults()
+        let home = try #require(ContainerPaths.appHome)
+        let dir = URL(fileURLWithPath: home).appendingPathComponent("tmp/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mix = dir.appendingPathComponent("episode.wav")
+        let mp3 = dir.appendingPathComponent("episode.mp3")
+        let review = "review-a-b.json"
+        let sidecar = ChapterSidecar(cues: [ChapterCue(frame: 0, title: "Opening")], sampleRate: 8000)
+        try AutoEditSession.writeWAV([Float](repeating: 0, count: 8000), rate: 8000, to: mix)
+        try sidecar.write(to: ChapterSidecar.url(forMix: mix))
+        try Data([1, 2, 3]).write(to: mp3)
+        MixOrigin.recordRenderedMix(file: mix, review: review, sidecar: sidecar, defaults: defaults)
+        let baseline = try #require(MixOrigin.persistedBaseline(for: mix, sidecar: sidecar, defaults: defaults))
+        MixOrigin.carry(from: mix, to: mp3, defaults: defaults, chapters: baseline)
+        let encodedSidecar = try #require(MixOrigin.chapterSidecar(for: mp3, defaults: defaults))
+        let encoded = try #require(MixOrigin.persistedBaseline(for: mp3, sidecar: encodedSidecar, defaults: defaults))
+        MixOrigin.store(encoded, for: mp3, defaults: defaults)
+        let paths = ContainerPaths()
+        let oldRoot = "/private/var/mobile/Containers/Data/Application/\(UUID().uuidString)/"
+        for key in ["mixOrigins", "mixOriginIdentities", "mixChapterSources", "mixChapterReturns", "mixChapterDiskBaselines"] {
+            let records = try #require(defaults.dictionary(forKey: key))
+            try #require(!records.isEmpty)
+            var old: [String: Any] = [:]
+            for (path, value) in records {
+                try #require(path.hasPrefix("container:/"))
+                let legacy = oldRoot + path.dropFirst("container:/".count)
+                try #require(!FileManager.default.fileExists(atPath: legacy))
+                old[legacy] = value
+            }
+            defaults.set(old, forKey: key)
+        }
+        #expect(MixOrigin.review(for: mp3, defaults: defaults) == review)
+        #expect(MixOrigin.chapterSidecar(for: mp3, defaults: defaults) == encodedSidecar)
+        #expect(MixOrigin.baseline(for: mp3, sidecar: encodedSidecar, defaults: defaults)?.sidecar == encodedSidecar)
+        #expect(MixOrigin.persistedBaseline(for: mp3, sidecar: encodedSidecar, defaults: defaults)?.sidecar == encodedSidecar)
+        #expect(MixOrigin.canDeleteChapters(for: mp3, sidecar: encodedSidecar, complete: true, defaults: defaults))
+        MixOrigin.store(nil, for: mp3, defaults: defaults)
+        #expect(MixOrigin.baseline(for: mp3, sidecar: encodedSidecar, defaults: defaults) == nil)
+        MixOrigin.record(file: mp3, review: review, defaults: defaults)
+        #expect(defaults.dictionary(forKey: MixOrigin.key)?[paths.stored(mp3.path)] as? String == review)
+    }
+    @Test func legacyOriginCollisionsKeepTheMatchingRevisionTogether() throws {
+        let defaults = isolatedDefaults()
+        let home = try #require(ContainerPaths.appHome)
+        let dir = URL(fileURLWithPath: home).appendingPathComponent("tmp/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mp3 = dir.appendingPathComponent("episode.mp3")
+        let mix = dir.appendingPathComponent("episode.wav")
+        let keys = [MixOrigin.key, "mixOriginIdentities", "mixChapterSources", "mixChapterReturns", "mixChapterDiskBaselines"]
+        let path = ContainerPaths().stored(mp3.path)
+        try #require(path.hasPrefix("container:/"))
+
+        func recordRevision(title: String, review: String, bytes: Data, returned: Bool) throws -> ChapterSidecar {
+            let sidecar = ChapterSidecar(cues: [ChapterCue(frame: 0, title: title)], sampleRate: 8000)
+            try AutoEditSession.writeWAV([Float](repeating: 0, count: 8000), rate: 8000, to: mix)
+            try sidecar.write(to: ChapterSidecar.url(forMix: mix))
+            try bytes.write(to: mp3, options: .atomic)
+            MixOrigin.recordRenderedMix(file: mix, review: review, sidecar: sidecar, defaults: defaults)
+            let baseline = try #require(MixOrigin.persistedBaseline(for: mix, sidecar: sidecar, defaults: defaults))
+            MixOrigin.carry(from: mix, to: mp3, defaults: defaults, chapters: baseline)
+            let encoded = try #require(MixOrigin.chapterSidecar(for: mp3, defaults: defaults))
+            if returned {
+                let baseline = try #require(MixOrigin.persistedBaseline(for: mp3, sidecar: encoded, defaults: defaults))
+                MixOrigin.store(baseline, for: mp3, defaults: defaults)
+            }
+            return encoded
+        }
+
+        let stale = try recordRevision(title: "Old chapter", review: "review-old-edit.json", bytes: Data([1, 2, 3]), returned: true)
+        let oldIdentity = try #require(MixOrigin.FileIdentity(mp3))
+        let oldRecords = keys.map { defaults.dictionary(forKey: $0)?[path] }
+        let current = try recordRevision(title: "New chapter", review: "review-new-edit.json", bytes: Data([4, 5, 6, 7]), returned: false)
+        let currentIdentity = try #require(MixOrigin.FileIdentity(mp3))
+        try #require(stale != current && oldIdentity != currentIdentity)
+        try #require(oldRecords.allSatisfy { $0 != nil })
+        try #require(MixOrigin.review(for: mp3, defaults: defaults) == "review-new-edit.json")
+        let suffix = String(path.dropFirst("container:/".count))
+        let oldPath = "/private/var/mobile/Containers/Data/Application/00000000-0000-0000-0000-000000000001/" + suffix
+        let newPath = "/private/var/mobile/Containers/Data/Application/FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF/" + suffix
+        try #require(oldPath < newPath && ContainerPaths().stored(oldPath) == path && ContainerPaths().stored(newPath) == path)
+        for (key, old) in zip(keys, oldRecords) {
+            var records = defaults.dictionary(forKey: key) ?? [:]
+            records[newPath] = records.removeValue(forKey: path)
+            records[oldPath] = old
+            defaults.set(records, forKey: key)
+        }
+        try #require(defaults.dictionary(forKey: "mixChapterReturns")?[newPath] == nil)
+        #expect(MixOrigin.review(for: mp3, defaults: defaults) == "review-new-edit.json")
+        #expect(MixOrigin.chapterSidecar(for: mp3, defaults: defaults) == current)
+        #expect(MixOrigin.persistedBaseline(for: mp3, sidecar: current, defaults: defaults)?.verifiedIdentity == currentIdentity)
+        #expect(MixOrigin.canDeleteChapters(for: mp3, sidecar: current, complete: true, defaults: defaults))
+        #expect(MixOrigin.baseline(for: mp3, sidecar: stale, defaults: defaults) == nil)
+        #expect(defaults.dictionary(forKey: "mixChapterReturns")?[path] == nil)
+    }
+    #endif
+
     @Test func unrelatedReplacementDoesNotFallBackToTheOldEpisodeNumber() throws {
         let defaults = isolatedDefaults()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -17,6 +17,9 @@ import UIKit
 struct ChapterListView: View {
     @Environment(AudioFile.self) private var audioFile
     @Environment(Workspace.self) private var workspace
+    #if os(iOS)
+    @Environment(\.documentActions) private var documentActions
+    #endif
     @State private var pendingDelete: Chapter?
     #if os(iOS)
     private enum RowField: Hashable { case title(Chapter.ID), link(Chapter.ID) }
@@ -26,6 +29,7 @@ struct ChapterListView: View {
     var playheadMillis: UInt32
     var onAdd: () -> Void
     var onSeek: (Chapter) -> Void
+    var onShowDetails: () -> Void = {}
 
     private var showHours: Bool { audioFile.podcast.shouldShowHours }
 
@@ -133,6 +137,7 @@ struct ChapterListView: View {
             .onChange(of: editedField) { _, field in
                 switch field {
                 case .title(let id), .link(let id):
+                    onShowDetails()
                     if audioFile.selectedChapter?.id != id { audioFile.selectedChapter = chapter(for: id) }
                 case nil: break
                 }
@@ -164,9 +169,8 @@ struct ChapterListView: View {
         ) {
             Button("Delete", role: .destructive) {
                 if let pendingDelete {
-                    ChapterTimeline.removeChapter(pendingDelete, from: &audioFile.podcast.chapters)
+                    audioFile.deleteChapter(pendingDelete)
                     audioFile.selectedChapter = nil
-                    audioFile.markAsModified()
                 }
                 pendingDelete = nil
             }
@@ -187,7 +191,13 @@ struct ChapterListView: View {
                         .font(.headline)
                     Text("You can return to the multitrack edit to find and accept chapters.")
                         .foregroundStyle(.secondary)
-                    Button("Back to Multitrack Edit") { workspace.continueEdit(saved) }
+                    Button("Back to Multitrack Edit") {
+                        #if os(iOS)
+                        documentActions.continueMultitrack(saved)
+                        #else
+                        workspace.continueEdit(saved)
+                        #endif
+                    }
                         .buttonStyle(.borderedProminent)
                     if let notes = Self.emptyMixNotes(for: url, titles: titles, savedNotes: saved.log.notes),
                        !notes.topics.isEmpty {
@@ -264,6 +274,7 @@ struct ChapterListView: View {
             get: { audioFile.selectedChapter?.id },
             set: { id in
                 #if os(iOS)
+                if id != nil { onShowDetails() }
                 // A tap on the selected row goes back to its start. A new selection seeks by itself.
                 if let id, id == audioFile.selectedChapter?.id, let chapter = chapter(for: id) {
                     onSeek(chapter)
@@ -299,8 +310,8 @@ extension AudioFile {
             set: { newValue in
                 guard newValue != chapter.title else { return }
                 chapter.title = newValue
-                self.markAsModified()
                 ShowAutofillStore.shared.applyToChapterIfEmpty(chapter)
+                self.markAsModified()
             }
         )
     }
@@ -332,6 +343,31 @@ extension AudioFile {
         markAsModified()
         rememberChapterIfFilled(chapter)
     }
+
+    func addChapter(at millis: UInt32, durationMillis: UInt32) -> Chapter {
+        let chapter = ChapterTimeline.insertChapter(into: &podcast.chapters, atPlayhead: millis, durationMillis: durationMillis)
+        markAsModified()
+        return chapter
+    }
+
+    func deleteChapter(_ chapter: Chapter) {
+        ChapterTimeline.removeChapter(chapter, from: &podcast.chapters)
+        markAsModified()
+    }
+
+    #if os(iOS)
+    /// Checkpoint marker changes even while a touch drag is still in progress.
+    @discardableResult
+    func moveChapterStart(_ chapter: Chapter, to millis: UInt32, durationMillis: UInt32) -> UInt32 {
+        let old = chapter.startTime
+        let sorted = podcast.chapters.sorted()
+        let previous = sorted.firstIndex(of: chapter).flatMap { $0 > 0 ? sorted[$0 - 1] : nil }
+        let oldEnd = previous?.endTime
+        let applied = ChapterTimeline.moveStart(of: chapter, to: millis, in: podcast.chapters, durationMillis: durationMillis)
+        if applied != old || previous?.endTime != oldEnd { markAsModified() }
+        return applied
+    }
+    #endif
 
     private func rememberChapterIfFilled(_ chapter: Chapter) {
         guard !chapter.url.isEmpty || chapter.image != nil else { return }

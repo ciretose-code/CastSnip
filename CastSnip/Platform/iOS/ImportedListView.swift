@@ -287,7 +287,9 @@ private struct DraftDeletionErrors: View {
             if let error = store.draftDeletionErrors[url] {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(error.localizedDescription).font(.caption).foregroundStyle(.red)
-                    Button("Retry Draft Deletion") { store.retryDraftDeletion(for: url) }
+                    if error.canRetry {
+                        Button("Retry Draft Deletion") { store.retryDraftDeletion(for: url) }
+                    }
                 }
             }
         }

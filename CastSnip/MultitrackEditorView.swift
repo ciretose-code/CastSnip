@@ -37,6 +37,8 @@ struct MultitrackEditorView: View {
     var openInEditor: (URL, ChapterSidecar?) -> Void
     /// Leave the multitrack editor (back to the start screen).
     var close: () -> Void
+    /// Keep metadata edits on the episode behind this editor before starting a mix.
+    var checkpointEpisode: () -> Void
     @State private var notesDropTargeted = false
     /// The edit list side panel (right), hidden with the toolbar button or ⌥⌘I.
     @AppStorage("multitrackShowsEditList") private var showsEditList = true
@@ -47,10 +49,12 @@ struct MultitrackEditorView: View {
 
     /// `windowWidth` is the width of the window showing this editor, which may not be the key window.
     init(model: MultitrackEditorModel, windowWidth: CGFloat,
-         openInEditor: @escaping (URL, ChapterSidecar?) -> Void, close: @escaping () -> Void) {
+         openInEditor: @escaping (URL, ChapterSidecar?) -> Void, close: @escaping () -> Void,
+         checkpointEpisode: @escaping () -> Void = {}) {
         self.model = model
         self.openInEditor = openInEditor
         self.close = close
+        self.checkpointEpisode = checkpointEpisode
         _editListWidth = State(initialValue: Self.editListOpeningWidth(windowWidth: windowWidth))
     }
 
@@ -211,7 +215,10 @@ struct MultitrackEditorView: View {
     }
 
     func mixWithChapterCheck(ask: (@MainActor (DialogRequest) -> Void)? = nil, mix: @escaping () -> Void) {
-        model.confirmMixAndFinish(ask: ask, showInspector: { showsEditList = true }, mix: mix)
+        model.confirmMixAndFinish(ask: ask, showInspector: { showsEditList = true }) {
+            checkpointEpisode()
+            mix()
+        }
     }
 
     #if os(macOS)

@@ -37,13 +37,13 @@ final class Workspace {
     let restoreGate: LaunchRestoreGate
     #endif
 
-    init(defaults: UserDefaults = .standard, restoreAtLaunch: Bool = false) {
+    init(defaults: UserDefaults = .standard, restoreAtLaunch: Bool = false, paths: ContainerPaths = .init()) {
         self.defaults = defaults
         let titles = ChapterTitlesModel()
         chapterTitles = titles
         summary = SummarySuggestionModel(titles: titles)
         #if os(iOS)
-        restoreGate = LaunchRestoreGate(defaults: restoreAtLaunch ? defaults : nil)
+        restoreGate = LaunchRestoreGate(defaults: restoreAtLaunch ? defaults : nil, paths: paths)
         importedFolder = ImportedFilesStore.shared.directory
         #endif
     }
@@ -73,7 +73,7 @@ final class Workspace {
     }
     #endif
 
-    /// `reopening`: the review log an automatic reopen expects to restore.
+    /// `reopening`: the review log a reopen expects to restore.
     @discardableResult
     func openHostTracks(_ urls: [URL], restore: Bool? = nil, reopening reviewFileName: String? = nil,
                         outputFrame: Int64? = nil, returning chapters: MetadataChapterReturn? = nil) -> Bool {
@@ -92,12 +92,18 @@ final class Workspace {
         model.savesReviews = reviewFileName == nil
         model.transcribesInBackground = transcribesInBackground
         model.didSaveReview = { [weak self, weak model] name, frame in
-            guard let self, let model, self.multitrack === model else { return }
+            guard let self, let model, self.multitrack === model, !model.isClosed else { return }
             SessionRestore.saveMultitrack(name, outputFrame: frame, defaults: self.defaults)
         }
         #endif
         model.importTracks(urls, restore: restore, holdsBackgroundTranscript: reviewFileName != nil) { [weak self] loaded in
             guard self?.multitrack === loaded, let chapters else { return }
+            #if os(iOS)
+            if let reviewFileName {
+                guard loaded.reviewLogURL?.lastPathComponent == reviewFileName else { return }
+                loaded.savesReviews = true
+            }
+            #endif
             loaded.returnChapters(chapters)
         }
         multitrack = model
@@ -109,15 +115,24 @@ final class Workspace {
         return true
     }
 
-    func backToEdit(_ saved: MultitrackEditorModel.SavedEdit, audioFile: AudioFile, file: URL?) {
+    func backToEdit(_ saved: MultitrackEditorModel.SavedEdit, audioFile: AudioFile, file: URL?,
+                    beforeOpening: @escaping @MainActor @Sendable ([URL]) -> Bool = { _ in true }) {
         let chapters = MetadataChapterReturn(audioFile: audioFile, file: file, review: saved.url.lastPathComponent,
                                              defaults: defaults)
-        continueEdit(saved, returning: chapters)
+        continueEdit(saved, returning: chapters, beforeOpening: beforeOpening)
     }
 
-    func continueEdit(_ saved: MultitrackEditorModel.SavedEdit, returning chapters: MetadataChapterReturn? = nil) {
+    func continueEdit(_ saved: MultitrackEditorModel.SavedEdit, returning chapters: MetadataChapterReturn? = nil,
+                      beforeOpening: @escaping @MainActor @Sendable ([URL]) -> Bool = { _ in true }) {
         let open: @MainActor @Sendable (Workspace, [URL]?) -> Bool = { workspace, urls in
-            if let urls { return workspace.openHostTracks(urls, restore: true, returning: chapters) }
+            if let urls {
+                guard beforeOpening(urls) else { return false }
+                #if os(iOS)
+                return workspace.openHostTracks(urls, restore: true, reopening: saved.url.lastPathComponent, returning: chapters)
+                #else
+                return workspace.openHostTracks(urls, restore: true, returning: chapters)
+                #endif
+            }
             PlatformDialog.inform("Choose the tracks again",
                                   message: "This edit was saved before tracks could be reopened automatically. Drop or choose \(saved.title) once; your edit will be restored.")
             return false
@@ -183,15 +198,15 @@ final class Workspace {
         return true
     }
 
-    /// Records the edit once its tracks have loaded. An automatic reopen that did not restore
-    /// the expected review log closes, which leaves the start screen.
+    /// Records the edit once its tracks have loaded. A reopen that did not restore
+    /// the expected review log closes.
     private func recordWhenLoaded(_ model: MultitrackEditorModel, reopening name: String?, outputFrame: Int64?) {
         withObservationTracking {
             _ = model.status
         } onChange: { [weak self, weak model] in
             // This runs before the new status is stored. The task runs after the import has finished.
             Task { @MainActor [weak self, weak model] in
-                guard let self, let model, self.multitrack === model else { return }
+                guard let self, let model, self.multitrack === model, !model.isClosed else { return }
                 if let name, model.plan == nil || model.reviewLogURL?.lastPathComponent != name {
                     self.finishClosing(model)
                 } else if let plan = model.plan {
@@ -220,7 +235,7 @@ final class Workspace {
     func savedEdit(forFile file: URL) -> MultitrackEditorModel.SavedEdit? {
         let key = file.standardizedFileURL.path
         if let cached = savedEditCache[key] { return cached }
-        let found = MixOrigin.savedEdit(for: file, in: MultitrackEditorModel.savedEdits())
+        let found = MixOrigin.savedEdit(for: file, in: MultitrackEditorModel.savedEdits(in: reviewsFolder), defaults: defaults)
         savedEditCache[key] = .some(found)
         return found
     }
@@ -247,6 +262,7 @@ final class Workspace {
         guard m.close() else { explain(m); return }
         multitrack = nil
         #if os(iOS)
+        m.didSaveReview = nil
         SessionRestore.saveMultitrack(nil, defaults: defaults)
         restoreGate.finish(.edit)
         #endif
@@ -263,14 +279,17 @@ final class Workspace {
     }
 
     /// File panel for two tracks (one panel with both selected, or one at a time).
-    func chooseHostTracks() {
-        #if os(iOS)
+    #if os(iOS)
+    func chooseHostTracks(picker: FilePickerCenter = .shared,
+                          beforeOpening: @escaping (@escaping () -> Void) -> Void = { $0() }) {
         cancelTrackReopen()
-        PlatformFilePicker.open(types: [.mp3, .wav, .aiff, .mpeg4Audio], allowsMultiple: true) { [weak self] urls in
+        picker.present(FilePickerRequest(types: [.mp3, .wav, .aiff, .mpeg4Audio], allowsMultiple: true) { [weak self] urls in
             guard urls.count >= 2 else { return }
-            self?.openHostTracks(Self.ordered(Array(urls.prefix(2))))
-        }
-        #else
+            beforeOpening { self?.openHostTracks(Self.ordered(Array(urls.prefix(2)))) }
+        })
+    }
+    #else
+    func chooseHostTracks() {
         var urls: [URL] = []
         for title in ["Choose both hosts' tracks (or track A first)", "Choose track B (second host)"] {
             let panel = NSOpenPanel()
@@ -282,8 +301,8 @@ final class Workspace {
             if urls.count >= 2 { break }
         }
         openHostTracks(Self.ordered(Array(urls.prefix(2))))
-        #endif
     }
+    #endif
 
     /// Two files dropped or picked together have no order: sort by name (A first).
     nonisolated static func ordered(_ urls: [URL]) -> [URL] {

@@ -18,6 +18,10 @@ struct DocumentActions {
     var save: () -> Void = {}
     var encode: () -> Void = {}
     var exportAirchecks: () -> Void = {}
+    #if os(iOS)
+    var continueMultitrack: (MultitrackEditorModel.SavedEdit) -> Void = { _ in }
+    var backToMultitrack: (MultitrackEditorModel.SavedEdit) -> Void = { _ in }
+    #endif
 }
 
 private struct DocumentActionsKey: EnvironmentKey {

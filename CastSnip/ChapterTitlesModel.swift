@@ -40,7 +40,7 @@ struct ChapterTitleFileState: Codable, Equatable {
     /// The notes came with a mix from the multitrack editor.
     var notesFromEditor: Bool?
     var articles = ChapterTitleArticles()
-    var updated = Date()
+    var updated: Date? = Date()
 }
 
 @MainActor
@@ -139,8 +139,11 @@ final class ChapterTitlesModel {
     @ObservationIgnored private var carried: [URL: (state: ChapterTitleFileState, transcript: ChapterTranscript?)] = [:]
 
     /// `directory`: where state, labels and transcripts go (default Application Support/AutoEdit).
-    init(directory: URL? = nil) {
+    @ObservationIgnored private let paths: ContainerPaths
+
+    init(directory: URL? = nil, paths: ContainerPaths = .init()) {
         self.directory = directory
+        self.paths = paths
     }
 
     isolated deinit { chapterTitleWork.retain([:]) }
@@ -228,7 +231,7 @@ final class ChapterTitlesModel {
             if let t = c.transcript { try? store(transcript: t, sha: sha) }
             changed = true
         }
-        if state == nil, let old = aliases()[url.standardizedFileURL.path], old != sha, let s = loadState(old), abs(s.duration - duration) < 0.1 {
+        if state == nil, let old = alias(for: url.standardizedFileURL.path), old != sha, let s = loadState(old), abs(s.duration - duration) < 0.1 {
             // the same file saved again (new tags, same audio)
             state = s
             if let t = loadOwnTranscript(old) { try? store(transcript: t, sha: sha) }
@@ -264,7 +267,7 @@ final class ChapterTitlesModel {
             transcript = ChapterTranscript(titleTranscript: t, audioSHA256: sha)
             transcriptSource = "suggest-titles"
         }
-        rememberAlias(path: url.standardizedFileURL.path, sha: sha)
+        rememberAlias(path: paths.stored(url.standardizedFileURL.path), sha: sha)
         if changed { saveState() }
         phase = .ready
         makeShortTitles()
@@ -652,10 +655,27 @@ final class ChapterTitlesModel {
         (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: aliasesURL))) ?? [:]
     }
 
+    private func alias(for path: String) -> String? {
+        let key = paths.stored(path)
+        let matches = aliases().filter { paths.stored($0.key) == key }
+        let hashes = Set(matches.values)
+        if hashes.count <= 1 { return hashes.first }
+
+        let dated = hashes.compactMap { hash -> (hash: String, date: Date)? in
+            guard let date = loadState(hash)?.updated else { return nil }
+            return (hash, date)
+        }.sorted { $0.date > $1.date }
+        if dated.count == hashes.count, dated[0].date > dated[1].date { return dated[0].hash }
+
+        let current = Set(matches.filter { paths.isCurrentContainerPath($0.key) }.values)
+        return current.count == 1 ? current.first : nil
+    }
+
     private func rememberAlias(path: String, sha: String) {
-        var a = aliases()
-        guard a[path] != sha else { return }
+        let previous = aliases()
+        var a = previous.filter { paths.stored($0.key) != path }
         a[path] = sha
+        guard a != previous else { return }
         try? FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
         try? JSONEncoder().encode(a).write(to: aliasesURL, options: .atomic)
     }
