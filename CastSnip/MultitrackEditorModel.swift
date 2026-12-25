@@ -2703,11 +2703,12 @@ final class MultitrackEditorModel {
         selectedAudible = keep
     }
 
-    func endDrag(_ id: UUID) {
+    func endDrag(_ id: UUID, enableOnMove: Bool = true) {
         guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
         if let i = current.edits.firstIndex(where: { $0.id == id }),
-           current.edits[i] != origin.edits.first(where: { $0.id == id }) {
+           current.edits[i] != origin.edits.first(where: { $0.id == id }),
+           enableOnMove || current.edits[i].isEnabled {
             current.edits[i].decision = .adjusted
             current.edits[i].isEnabled = true
         }

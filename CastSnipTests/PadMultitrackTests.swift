@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import Observation
 import SwiftUI
 import Testing
 #if os(macOS)
@@ -1200,8 +1201,7 @@ struct MultitrackRelaunchTests {
     }
 
     private func launch(_ box: Sandbox) -> CastSnipApp {
-        let app = CastSnipApp()
-        app.workspace.defaults = box.defaults
+        let app = CastSnipApp(launchDefaults: box.defaults)
         app.workspace.reviewsFolder = box.reviews
         app.workspace.importedFolder = box.root.appendingPathComponent("Imported", isDirectory: true)
         app.workspace.transcribesInBackground = false
@@ -1430,10 +1430,24 @@ struct MultitrackRelaunchTests {
         let app = launch(box)
         defer { app.workspace.closeMultitrack(confirm: false) }
 
+        try #require(box.recorded == saved.name)
+        try #require(app.workspace.multitrack == nil)
+        #expect(app.workspace.restoreGate.loading == .edit)
         app.restoreAfterLaunch()
+        try #require(app.workspace.trackReopenTask != nil && app.workspace.multitrack == nil)
+        #expect(app.workspace.restoreGate.loading == .edit)
+        withObservationTracking {
+            _ = app.workspace.restoreGate.loading
+        } onChange: { [weak workspace = app.workspace, name = saved.name] in
+            MainActor.assumeIsolated {
+                #expect(workspace?.multitrack?.reviewLogURL?.lastPathComponent == name)
+                #expect(workspace?.multitrack?.savesReviews == true)
+            }
+        }
         let model = try await reopenedModel(app)
         try await waitRecorded(model, box)
 
+        #expect(app.workspace.restoreGate.loading == nil)
         let cut = try #require(model.plan?.edits.first { $0.id == saved.cut.id })
         #expect(cut.startFrame == saved.cut.startFrame)
         #expect(cut.endFrame == saved.cut.endFrame)
@@ -1497,7 +1511,8 @@ struct MultitrackRelaunchTests {
         #expect(box.recorded == nil && box.recordedFrame == nil)
     }
 
-    @Test(.timeLimit(.minutes(1))) func anIncomingFileWinsOverTheRecordedEdit() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func anIncomingFileWinsOverTheRecordedEdit(duringLookup: Bool) async throws {
         let box = try sandbox()
         defer { box.remove() }
         let ended = try sandbox()
@@ -1507,12 +1522,60 @@ struct MultitrackRelaunchTests {
         let app = launch(box)
         defer { app.workspace.closeMultitrack(confirm: false) }
 
-        app.pad.restoreGate.noteIncoming()
-        app.restoreAfterLaunch()
+        try #require(box.recorded == saved.name)
+        var pending: Task<Void, Never>?
+        if duringLookup {
+            app.restoreAfterLaunch()
+            pending = try #require(app.workspace.trackReopenTask)
+        }
+        try #require(app.workspace.multitrack == nil)
+        try #require(app.workspace.restoreGate.loading == .edit)
 
+        app.noteIncomingFile()
+        #expect(app.workspace.restoreGate.loading == nil)
+        app.restoreAfterLaunch()
+        if let pending {
+            await pending.value
+            #expect(pending.isCancelled)
+        }
+
+        #expect(app.workspace.trackReopenTask == nil)
         #expect(app.workspace.multitrack == nil)
         #expect(box.recorded == nil)
         #expect(try Data(contentsOf: saved.log) == before)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func episodesCancelsTheRecordedEdit(duringLookup: Bool) async throws {
+        let box = try sandbox()
+        defer { box.remove() }
+        let ended = try sandbox()
+        defer { ended.remove() }
+        let saved = try await leaveAnEditOpen(box, ended: ended)
+        let app = launch(box)
+        defer { app.workspace.closeMultitrack(confirm: false) }
+        try #require(box.recorded == saved.name)
+        var pending: Task<Void, Never>?
+        if duringLookup {
+            app.restoreAfterLaunch()
+            pending = try #require(app.workspace.trackReopenTask)
+        }
+        try #require(app.workspace.multitrack == nil)
+        try #require(app.workspace.restoreGate.loading == .edit)
+
+        app.padShowEpisodes()
+        #expect(app.workspace.restoreGate.loading == nil)
+        app.restoreAfterLaunch()
+        if let pending {
+            await pending.value
+            #expect(pending.isCancelled)
+        }
+
+        #expect(app.workspace.trackReopenTask == nil)
+        #expect(app.workspace.multitrack == nil)
+        #expect(box.recorded == nil)
+        #expect(SessionRestore.load(defaults: box.defaults) == nil)
+        #expect(!episodeWasRequested(app, saved.episode))
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: UnavailableEdit.allCases)
@@ -1560,10 +1623,13 @@ struct MultitrackRelaunchTests {
 
         let app = launch(box)
         defer { app.workspace.closeMultitrack(confirm: false) }
+        try #require(box.recorded == saved.name)
+        try #require(app.workspace.restoreGate.loading == .edit)
         app.restoreAfterLaunch()
         let pending = try #require(app.workspace.trackReopenTask)
         await pending.value
 
+        #expect(app.workspace.restoreGate.loading == nil)
         #expect(app.workspace.multitrack == nil)
         #expect(box.recorded == nil)
         #expect(!episodeWasRequested(app, saved.episode))
@@ -1597,17 +1663,23 @@ struct MultitrackRelaunchTests {
         MultitrackEditorModel.saveTranscript(cached, for: log.sources)
         try #require(MultitrackEditorModel.savedTranscript(for: log.sources) == cached)
         let expected = matches ? reviewURL.lastPathComponent : "review-other.json"
-        app.workspace.transcribesInBackground = true
-        app.workspace.openHostTracks(urls, restore: true, reopening: expected)
-        let model = try quiet(app)
-        try #require(model.isBusy && model.transcript == nil)
+        SessionRestore.saveMultitrack(expected, defaults: box.defaults)
+        let reopened = launch(box)
+        defer { reopened.workspace.closeMultitrack(confirm: false) }
+        try #require(box.recorded == expected && reopened.workspace.restoreGate.loading == .edit)
+        reopened.workspace.transcribesInBackground = true
+        reopened.workspace.openHostTracks(urls, restore: true, reopening: expected)
+        let model = try quiet(reopened)
+        try #require(model.isBusy && model.transcript == nil && model.savesReviews == false)
+        #expect(reopened.workspace.restoreGate.loading == .edit)
         try await wait { matches ? box.recorded == expected : model.isClosed }
         try #require(model.reviewLogURL == reviewURL)
+        #expect(reopened.workspace.restoreGate.loading == nil)
         #expect(model.transcript == (matches ? cached : nil))
         if matches {
-            #expect(app.workspace.multitrack === model)
+            #expect(reopened.workspace.multitrack === model)
         } else {
-            #expect(app.workspace.multitrack == nil && box.recorded == nil)
+            #expect(reopened.workspace.multitrack == nil && box.recorded == nil)
         }
     }
 

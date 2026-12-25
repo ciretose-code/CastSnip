@@ -30,15 +30,20 @@ final class Workspace {
     /// The iPad Imported folder to search when a bookmark can't reopen the saved audio.
     @ObservationIgnored var importedFolder: URL?
     /// iPad: where the open edit is recorded for the next launch. Tests use their own suite.
-    @ObservationIgnored var defaults: UserDefaults = .standard
+    @ObservationIgnored var defaults: UserDefaults
     /// iPad: the review folder for edits opened here. Tests use a temporary folder.
     @ObservationIgnored var reviewsFolder: URL = MultitrackEditorModel.reviewsDirectory
+    #if os(iOS)
+    let restoreGate: LaunchRestoreGate
+    #endif
 
-    init() {
+    init(defaults: UserDefaults = .standard, restoreAtLaunch: Bool = false) {
+        self.defaults = defaults
         let titles = ChapterTitlesModel()
         chapterTitles = titles
         summary = SummarySuggestionModel(titles: titles)
         #if os(iOS)
+        restoreGate = LaunchRestoreGate(defaults: restoreAtLaunch ? defaults : nil)
         importedFolder = ImportedFilesStore.shared.directory
         #endif
     }
@@ -96,6 +101,7 @@ final class Workspace {
         savedEditCache = [:]
         #if os(iOS)
         recordWhenLoaded(model, reopening: reviewFileName, outputFrame: outputFrame)
+        if reviewFileName == nil { restoreGate.finish(.edit) }
         #endif
         return true
     }
@@ -123,8 +129,10 @@ final class Workspace {
     @ObservationIgnored var transcribesInBackground = true
 
     func cancelTrackReopen() {
-        trackReopenTask?.cancel()
+        guard let task = trackReopenTask else { return }
+        task.cancel()
         trackReopenTask = nil
+        restoreGate.finish(.edit)
     }
 
     private func resolveTrackReopen(in folder: URL?,
@@ -156,8 +164,12 @@ final class Workspace {
         resolveTrackReopen(in: importedFolder) {
             (try? ReviewLog.read(url)).map { .init(url: url, log: $0) }
         } then: { workspace, urls in
-            guard let urls, urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { return false }
-            return workspace.openHostTracks(urls, restore: true, reopening: saved.name, outputFrame: saved.outputFrame)
+            guard let urls, urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }),
+                  workspace.openHostTracks(urls, restore: true, reopening: saved.name, outputFrame: saved.outputFrame) else {
+                workspace.restoreGate.finish(.edit)
+                return false
+            }
+            return true
         }
         return true
     }
@@ -171,7 +183,7 @@ final class Workspace {
             // This runs before the new status is stored. The task runs after the import has finished.
             Task { @MainActor [weak self, weak model] in
                 guard let self, let model, self.multitrack === model else { return }
-                if let name, model.reviewLogURL?.lastPathComponent != name {
+                if let name, model.plan == nil || model.reviewLogURL?.lastPathComponent != name {
                     self.finishClosing(model)
                 } else if let plan = model.plan {
                     var restoredFrame: Int64?
@@ -184,7 +196,10 @@ final class Workspace {
                         model.savesReviews = true
                     }
                     SessionRestore.saveMultitrack(model.reviewFileName, outputFrame: restoredFrame, defaults: self.defaults)
-                    if name != nil { model.startBackgroundTranscript() }
+                    if name != nil {
+                        self.restoreGate.finish(.edit)
+                        model.startBackgroundTranscript()
+                    }
                 }
             }
         }
@@ -224,6 +239,7 @@ final class Workspace {
         multitrack = nil
         #if os(iOS)
         SessionRestore.saveMultitrack(nil, defaults: defaults)
+        restoreGate.finish(.edit)
         #endif
         savedEditCache = [:]
     }

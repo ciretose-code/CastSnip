@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Observation
 
 enum PadNavigation {
     /// What happens to a file that arrives from another app, after it's copied into Imported.
@@ -102,24 +103,59 @@ enum PadNavigation {
     static func canEditHostTracks(selectedCount: Int) -> Bool { selectedCount == 2 }
 }
 
-/// Launch: the last episode comes back only when the app wasn't opened with a file.
+/// Launch: the last edit or episode comes back only when the app wasn't opened with a file.
 /// Open in… on a cold launch delivers its URL shortly after the window appears, so restore
 /// waits for a moment and steps aside if a URL arrived (or something was opened).
 @MainActor
+@Observable
 final class LaunchRestoreGate {
     /// How long a cold launch waits for an incoming URL before restoring.
     static let grace: Duration = .milliseconds(700)
 
-    private(set) var incomingArrived = false
-    private var decided = false
+    enum Loading: Equatable {
+        case edit, episode
+
+        var title: String {
+            switch self {
+            case .edit: "Opening your edit…"
+            case .episode: "Opening your episode…"
+            }
+        }
+    }
+
+    private(set) var loading: Loading?
+    private var incomingArrived = false
+    private(set) var decided = false
+
+    init(defaults: UserDefaults? = nil) {
+        guard let defaults else { return }
+        if SessionRestore.multitrack(defaults: defaults) != nil {
+            loading = .edit
+        } else if SessionRestore.load(defaults: defaults) != nil {
+            loading = .episode
+        }
+    }
 
     func noteIncoming() { incomingArrived = true }
+
+    func cancel() {
+        decided = true
+        loading = nil
+    }
+
+    func finish(_ target: Loading) {
+        if loading == target { loading = nil }
+    }
 
     /// True once, at the end of the grace period, when nothing came in and nothing is open.
     func shouldRestore(somethingOpen: Bool) -> Bool {
         guard !decided else { return false }
         decided = true
-        return !incomingArrived && !somethingOpen
+        if incomingArrived || somethingOpen {
+            loading = nil
+            return false
+        }
+        return true
     }
 }
 

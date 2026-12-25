@@ -27,8 +27,6 @@ final class PadAppState {
     var aircheckExport: AircheckExporter.FolderExport?
     /// A short note at the bottom of the window (an import, a background interruption).
     var note: String?
-    /// Restoring the session at launch waits for (and yields to) an incoming file.
-    let restoreGate = LaunchRestoreGate()
     /// A leave-dialog Save waiting on an encode.
     let saveByEncoding = SaveByEncoding()
 
@@ -59,8 +57,7 @@ extension CastSnipApp {
     /// audio shows in the Imported list, highlighted.
     func receive(_ url: URL) {
         guard url.isFileURL else { return }
-        workspace.cancelTrackReopen()
-        pad.restoreGate.noteIncoming()
+        noteIncomingFile()
         Task {
             do {
                 let copy = try await ImportedFilesStore.shared.importFile(url)
@@ -82,8 +79,14 @@ extension CastSnipApp {
         }
     }
 
+    func noteIncomingFile() {
+        workspace.restoreGate.noteIncoming()
+        if !cancelLaunchRestore() { workspace.cancelTrackReopen() }
+    }
+
     /// The Episodes button: back to the start screen and the Imported list.
     func padShowEpisodes() {
+        if cancelLaunchRestore() { return }
         leaveEpisode(then: .close)
     }
 
@@ -104,7 +107,7 @@ extension CastSnipApp {
 
     /// A file picked or dropped: copy it in the background (unless it's already ours), then open it.
     func importAndOpen(_ url: URL) {
-        workspace.cancelTrackReopen()
+        if !cancelLaunchRestore() { workspace.cancelTrackReopen() }
         if Self.isOwnFile(url) { request(.open(url)); return }
         Task {
             do {
@@ -180,18 +183,47 @@ extension CastSnipApp {
     /// The end of the launch grace period: go back to what was open, unless the launch opened
     /// something else. In that case the recorded edit is no longer the last thing open.
     func restoreAfterLaunch() {
+        let gate = workspace.restoreGate
+        guard !gate.decided else { return }
         let somethingOpen = fileURL != nil || podcastAudioFile.podcast.url != nil || workspace.multitrack != nil
-        if pad.restoreGate.shouldRestore(somethingOpen: somethingOpen) {
-            restoreSession()
-        } else if workspace.multitrack == nil {
-            SessionRestore.saveMultitrack(nil, defaults: workspace.defaults)
+        guard gate.shouldRestore(somethingOpen: somethingOpen) else {
+            if workspace.multitrack == nil { SessionRestore.saveMultitrack(nil, defaults: workspace.defaults) }
+            return
+        }
+        switch gate.loading {
+        case .edit:
+            if !workspace.reopenLastEdit() { gate.finish(.edit) }
+        case .episode:
+            guard let load = padRoute.restoreSession(hasMultitrack: false, defaults: workspace.defaults) else {
+                gate.finish(.episode)
+                return
+            }
+            Task { @MainActor in
+                await load.value
+                guard gate.loading == .episode else { return }
+                if podcastAudioFile.podcast.file == nil {
+                    applyClose()
+                    SessionRestore.save(url: nil, playhead: 0, defaults: workspace.defaults)
+                }
+                gate.finish(.episode)
+            }
+        case nil:
+            break
         }
     }
 
-    /// Reopens the multitrack edit that was open, otherwise the last episode.
-    func restoreSession() {
-        guard !workspace.reopenLastEdit() else { return }
-        padRoute.restoreSession(hasMultitrack: workspace.multitrack != nil, defaults: workspace.defaults)
+    /// Closes a launch restore and invalidates any result that has yet to arrive.
+    func cancelLaunchRestore() -> Bool {
+        let gate = workspace.restoreGate
+        guard let loading = gate.loading else { return false }
+        gate.cancel()
+        switch loading {
+        case .edit: workspace.closeMultitrack(confirm: false)
+        case .episode: applyClose()
+        }
+        SessionRestore.saveMultitrack(nil, defaults: workspace.defaults)
+        SessionRestore.save(url: nil, playhead: 0, defaults: workspace.defaults)
+        return true
     }
 
     /// Keeps a draft when the episode's edits can't be written into the audio file. The draft is
@@ -455,7 +487,7 @@ struct PadRoot<Content: View>: View {
     let silenceSettings: SilenceSettingsStore
     @Environment(AudioFile.self) private var audioFile
     let encode: (PadAppState.EncodeOptions) -> Void
-    /// Back to the start screen (shown while an episode is open).
+    /// Back to the start screen while opening or editing a session.
     let showEpisodes: (() -> Void)?
     @ViewBuilder var content: Content
     @State private var work = BackgroundWork.shared

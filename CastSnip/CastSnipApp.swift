@@ -105,16 +105,37 @@ struct CastSnipApp: App {
     @State var showDiscardAlert = false
     @State var showShortcutsHelp = false
     @State var showAutofillBrowser = false
-    @State var workspace = Workspace()
     #if os(iOS)
+    @State var workspace: Workspace
     @Environment(\.scenePhase) private var scenePhase
     @State var pad = PadAppState()
+    private let launchOpenURL: URL?
+
+    private static var launchTrackURLs: [URL]? {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-multitrackTracks"), args.count > i + 2 {
+            return [URL(fileURLWithPath: args[i + 1]), URL(fileURLWithPath: args[i + 2])]
+        }
+        #endif
+        return nil
+    }
 
     init() {
+        self.init(launchDefaults: .standard)
+    }
+
+    init(launchDefaults: UserDefaults) {
+        let openURL = UITestLaunchArguments().resolvedOpenURL()
+        launchOpenURL = openURL
+        let restoreAtLaunch = openURL == nil && Self.launchTrackURLs == nil
+        _workspace = State(initialValue: Workspace(defaults: launchDefaults, restoreAtLaunch: restoreAtLaunch))
         AircheckExporter.removeAbandonedAttempts()
     }
     #endif
     #if os(macOS)
+    @State var workspace = Workspace()
+
     init() {
         // NSApp exists once launching finishes; apply the saved Settings → Appearance then.
         DispatchQueue.main.async { AppearanceMode.applyStored() }
@@ -140,15 +161,15 @@ struct CastSnipApp: App {
                 .dialogHost()
                 .filePickerHost()
                 .task {
-                    let launchLoad = UITestLaunchArguments().resolvedOpenURL().map { padRoute.open($0) }
+                    let launchLoad = launchOpenURL.map { padRoute.open($0) }
                     #if DEBUG
                     // Developer hook: [-multitrackModel <bundle>] -multitrackTracks <A> <B> [-multitrackAutoEdit]
                     let args = ProcessInfo.processInfo.arguments
                     if let i = args.firstIndex(of: "-multitrackModel"), args.count > i + 1 {
                         try? AutoEditModelStore.shared.install(from: URL(fileURLWithPath: args[i + 1]))
                     }
-                    if let i = args.firstIndex(of: "-multitrackTracks"), args.count > i + 2 {
-                        workspace.openHostTracks([URL(fileURLWithPath: args[i + 1]), URL(fileURLWithPath: args[i + 2])])
+                    if let urls = Self.launchTrackURLs {
+                        workspace.openHostTracks(urls)
                         if args.contains("-multitrackAutoEdit"), let m = workspace.multitrack {
                             while m.plan == nil { try? await Task.sleep(nanoseconds: 200_000_000) }
                             m.autoEditAll()
@@ -389,9 +410,17 @@ struct CastSnipApp: App {
     /// the Imported list's sheets and the encode progress.
     @ViewBuilder
     private var rootView: some View {
+        let loading = workspace.restoreGate.loading
         PadRoot(pad: pad, silenceSettings: silenceSettings, encode: padEncode,
-                showEpisodes: (podcastAudioFile.podcast.url != nil || workspace.multitrack != nil) ? { padShowEpisodes() } : nil) {
-            ContentView()
+                showEpisodes: (loading != nil || podcastAudioFile.podcast.url != nil || workspace.multitrack != nil)
+                    ? { padShowEpisodes() } : nil) {
+            if let loading {
+                ProgressView(loading.title)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(platformColor: .platformWindowBackground))
+            } else {
+                ContentView()
+            }
         }
     }
 
@@ -425,7 +454,7 @@ struct CastSnipApp: App {
 
     func requestOpenFromPanel() {
         #if os(iOS)
-        workspace.cancelTrackReopen()
+        if !cancelLaunchRestore() { workspace.cancelTrackReopen() }
         PlatformFilePicker.open(types: ImportedFilesStore.audioTypes) { urls in
             if let url = urls.first { importAndOpen(url) }
         }
@@ -469,7 +498,7 @@ struct CastSnipApp: App {
 
     func request(_ action: PendingDocumentAction) {
         #if os(iOS)
-        workspace.cancelTrackReopen()
+        if !cancelLaunchRestore() { workspace.cancelTrackReopen() }
         #endif
         if podcastAudioFile.hasUnsavedChanges {
             pendingAction = action
