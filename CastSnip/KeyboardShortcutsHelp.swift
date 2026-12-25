@@ -24,7 +24,6 @@ enum KeyboardShortcutsHelp {
     ⌘0     Zoom to fit
            Pinch or ⌘-scroll to zoom around the cursor
            ← / →  Pan the waveform by a quarter of the window (click it first)
-           Multitrack editor: = / + / - zoom, ⌘0 fit, ← / → pan
     ⌥⌘I    Show / hide inspector (edit list in the multitrack editor)
     ⌘K     Multitrack editor: show every key in a card (Esc or ⌘K closes it)
 
@@ -38,31 +37,23 @@ enum KeyboardShortcutsHelp {
     ⌘[     Previous chapter
     ⌘]     Next chapter
 
-    Multitrack editor: chapters
-    ⌥⌘]    Next chapter (plays around it)
-    ⌥⌘[    Previous chapter
-    ⌘↩     Accept suggested chapter
-    ⌥⌘⌫    Reject suggested chapter
-    ⌥⌘←/→  Nudge chapter 0.5 s
-    ⌘N     Add chapter at playhead
-    ⌥⌘A    Attach (or replace) the episode notes
 
-    Multitrack editor: view
-    T      Show / hide tightened pauses
-    H      Show / hide mutes (leaves only the audible waveform)
+    """ + multitrackText
 
-    Multitrack editor: mark a section while playing
-    [      Mark the start of a section at the playhead
-    ]      Mark the end: selects the section on both tracks
-    X      Cut the selection (or the selected mute) from both tracks
-
-    Multitrack editor: edit type (mutes a dragged selection, or retypes the selected edit)
-    ⌥F     Filler
-    ⌥N     Noise
-    ⌥C     Cough/sneeze
-    ⌥P     Pop
-    ⌥M     Other
-    """
+    /// The multitrack editor's sections, from the same table as the ⌘K card.
+    private static var multitrackText: String {
+        ShortcutCatalog.groups.compactMap { group -> String? in
+            let lines = group.rows.compactMap { row -> String? in
+                let keyCaps = row.multitrackHelpKeys ?? row.keys
+                guard !keyCaps.isEmpty else { return nil }
+                let keys = keyCaps.joined(separator: " / ")
+                return keys.padding(toLength: max(7, keys.count + 2), withPad: " ", startingAt: 0) + row.label
+            }
+            guard !lines.isEmpty else { return nil }
+            return (["Multitrack editor: \(group.title.lowercased())"] + lines).joined(separator: "\n")
+        }
+        .joined(separator: "\n\n")
+    }
 }
 
 // MARK: - Multitrack editor keys
