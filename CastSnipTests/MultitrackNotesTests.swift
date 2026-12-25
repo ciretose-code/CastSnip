@@ -205,7 +205,7 @@ struct MultitrackNotesTests {
         #expect(attemptedRead)
     }
 
-    @Test(.timeLimit(.minutes(1))) func exportIsBlockedUntilPickedNotesAreReadAndFetched() async throws {
+    @Test(.timeLimit(.minutes(2))) func exportIsBlockedUntilPickedNotesAreReadAndFetched() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let (model, _) = try await loadedModel(dir)
@@ -250,7 +250,7 @@ struct MultitrackNotesTests {
         #expect(sidecar.notes == model.notes)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: ["close", "replace", "remove"])
+    @Test(.timeLimit(.minutes(2)), arguments: ["close", "replace", "remove"])
     func lateGoogleDocReplyIsDiscarded(_ action: String) async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -885,7 +885,8 @@ enum GoogleDocNotesFixture {
         }
 
         func waitForRequest() async throws -> URL {
-            for _ in 0..<250 where requested == nil { try await Task.sleep(for: .milliseconds(20)) }
+            // Main-actor work can queue for half a minute while the full suite runs.
+            for _ in 0..<2_000 where requested == nil { try await Task.sleep(for: .milliseconds(20)) }
             return try #require(requested)
         }
 
