@@ -7,8 +7,8 @@
 
 import SwiftUI
 
-/// The multitrack editor's keys, grouped for the ⌘K card. A row that names a `check` is also
-/// verified against `EditorKeyMap` in tests, so the card cannot drift from what the keys do.
+/// The multitrack editor's keys, grouped for the ⌘K card and the Help window. A row that names a
+/// `check` is also verified against `EditorKeyMap` in tests, so neither can drift from what the keys do.
 enum ShortcutCatalog {
     struct Row: Identifiable, Equatable {
         var label: String
@@ -18,6 +18,8 @@ enum ShortcutCatalog {
         var check: (stroke: EditorKeyStroke, action: EditorKeyAction)?
         /// A key only a menu command owns (the editor's key map never sees it), so there is nothing to check.
         var menuOnly = false
+        /// Key caps in multitrack Help: nil uses the card's keys, empty marks a single-track-only row.
+        var multitrackHelpKeys: [String]? = nil
         /// What the key does, in plain words (shown when the pointer is over the row).
         var detail: String
         var id: String { label }
@@ -89,9 +91,9 @@ enum ShortcutCatalog {
                 detail: "Steps back through your changes, or forward again. A drag of a handle or clip counts as one step."),
         ]),
         Group(title: "View", rows: [
-            Row(label: "Zoom in", keys: ["=", "⌘="], check: ch("=", .zoom(2)),
+            Row(label: "Zoom in", keys: ["=", "⌘="], check: ch("=", .zoom(2)), multitrackHelpKeys: ["=", "+"],
                 detail: "Zooms the lanes in around the view. You can also pinch, or scroll with ⌘ held."),
-            Row(label: "Zoom out", keys: ["-", "⌘-"], check: ch("-", .zoom(0.5)),
+            Row(label: "Zoom out", keys: ["-", "⌘-"], check: ch("-", .zoom(0.5)), multitrackHelpKeys: ["-"],
                 detail: "Zooms the lanes out so you see more of the episode."),
             Row(label: "Zoom to fit", keys: ["⌘0"], check: cmd("0", .zoomToFit),
                 detail: "Fits the whole episode in the window."),
@@ -133,7 +135,7 @@ enum ShortcutCatalog {
                 detail: "Marks the selected suggestion as not a chapter start. It is kept as a label for the detector but not exported. Then moves to the next suggestion."),
             Row(label: "Nudge 0.5 s", keys: ["⌥⌘←", "⌥⌘→"], check: (EditorKeyStroke(key: .left, command: true, option: true), .nudgeChapter(-0.5)),
                 detail: "Moves the selected chapter half a second earlier or later."),
-            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil, menuOnly: true,
+            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil, menuOnly: true, multitrackHelpKeys: [],
                 detail: "Selects the previous or next chapter."),
             Row(label: "Previous / next, then play", keys: ["⌥⌘[", "⌥⌘]"], check: (EditorKeyStroke(key: nil, characters: "[", charactersIgnoringModifiers: "[", command: true, option: true), .stepChapter(-1)),
                 detail: "Selects the previous or next chapter and plays a few seconds around it."),

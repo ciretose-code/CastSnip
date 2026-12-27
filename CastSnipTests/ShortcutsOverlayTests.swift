@@ -30,6 +30,76 @@ struct ShortcutsOverlayTests {
         }
     }
 
+    @Test func helpWindowListsApplicableMultitrackKeys() throws {
+        // The table has the shared rows and the rows with different Help applicability.
+        let rows = ShortcutCatalog.groups.flatMap { $0.rows }
+        try #require(rows.contains { $0.label == "Untangle" })
+        try #require(rows.contains { $0.label == "Zoom in" && $0.keys == ["=", "⌘="] })
+        try #require(rows.contains { $0.label == "Zoom out" && $0.keys == ["-", "⌘-"] })
+        try #require(rows.contains { $0.label == "Previous / next chapter" && $0.menuOnly && $0.keys == ["⌘[", "⌘]"] })
+        let text = KeyboardShortcutsHelp.text
+        let start = try #require(text.range(of: "Multitrack editor: playback\n")?.lowerBound)
+        // The hand-written single-track shortcuts precede the multitrack sections.
+        #expect(text[..<start].contains("⌘=     Zoom in\n⌘-     Zoom out"))
+        #expect(text[..<start].hasSuffix("⌘[     Previous chapter\n⌘]     Next chapter\n\n"))
+        #expect(!text[..<start].contains("= / + / - zoom"))
+        #expect(String(text[start...]) == """
+        Multitrack editor: playback
+        Space  Play / pause
+        P      Play selection
+        O      Play original
+        K / ↑  Previous edit
+        J / ↓  Next edit
+
+        Multitrack editor: mark & cut
+        [      Mark section start
+        ]      Mark section end
+        X      Cut from both tracks
+        M      Mute selection
+        F      Mark as filler
+        G      Insert room
+        U      Untangle
+
+        Multitrack editor: review edits
+        Y      Yes, it's a filler
+        N      No, keep it
+        ↩      Enable / skip edit
+        ⌫      Delete selected
+        Z      Reveal selected
+        R      Restore tightened pause
+        ⌘Z / ⇧⌘Z  Undo / redo
+
+        Multitrack editor: view
+        = / +  Zoom in
+        -      Zoom out
+        ⌘0     Zoom to fit
+        ← / →  Pan
+        T      Tightened pauses
+        H      Show / hide mutes
+        ⌥⌘I    Edit list
+        ⌘K     This shortcuts card
+
+        Multitrack editor: edit type
+        ⌥F     Filler
+        ⌥N     Noise
+        ⌥C     Cough / sneeze
+        ⌥P     Pop
+        ⌥M     Other
+
+        Multitrack editor: tracks
+        1 / 2  Mute track A / B
+        ⇧1 / ⇧2  Solo track A / B
+
+        Multitrack editor: chapters
+        ⌘N     Add at playhead
+        ⌘↩     Accept suggested
+        ⌥⌘⌫    Reject suggested
+        ⌥⌘← / ⌥⌘→  Nudge 0.5 s
+        ⌥⌘[ / ⌥⌘]  Previous / next, then play
+        ⌥⌘A    Episode notes
+        """)
+    }
+
     @Test func rowsAreUniqueAndEveryRowShowsAKey() {
         let labels = ShortcutCatalog.groups.flatMap { $0.rows.map { "\($0.label)" } }
         #expect(Set(labels).count == labels.count)
