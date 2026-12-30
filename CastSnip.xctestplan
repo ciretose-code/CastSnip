@@ -18,6 +18,7 @@
   },
   "testTargets" : [
     {
+      "parallelizable" : false,
       "target" : {
         "containerPath" : "container:CastSnip.xcodeproj",
         "identifier" : "214BEA663C088992D2BA15EE",
