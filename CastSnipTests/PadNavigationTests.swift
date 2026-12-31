@@ -26,19 +26,22 @@ struct PadNavigationTests {
         #expect(PadNavigation.leave(hasUnsavedChanges: false, canAutosave: true) == [.leave])
         // edits on the app's own MP3 copy: saved first, then switch (no prompt)
         #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: true) == [.autosave, .leave])
-        // edits that can't be written in place: ask
-        #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false) == [.ask])
+        // edits that can't be written in place: keep the draft before leaving
+        #expect(PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false) == [.keepDraft, .leave])
     }
 
-    @Test func autosaveThatFailsAsksInsteadOfLeaving() {
+    @Test func autosaveThatFailsTriesKeepingTheDraft() throws {
         let plan = PadNavigation.leave(hasUnsavedChanges: true, canAutosave: true)
         #expect(plan.first == .autosave)
         let rest = Array(plan.dropFirst())
         // written: carry on and leave
         #expect(PadNavigation.afterAutosave(written: true, remaining: rest) == [.leave])
-        // not written: the edits are still only in memory, so ask; never leave
-        #expect(PadNavigation.afterAutosave(written: false, remaining: rest) == [.ask])
-        #expect(!PadNavigation.afterAutosave(written: false, remaining: [.leave, .leave]).contains(.leave))
+        #expect(PadNavigation.afterAutosave(written: false, remaining: rest) == [.keepDraft, .leave])
+        let draftSteps = PadNavigation.leave(hasUnsavedChanges: true, canAutosave: false)
+        try #require(draftSteps.first == .keepDraft)
+        let afterDraft = Array(draftSteps.dropFirst())
+        #expect(PadNavigation.afterKeepingDraft(written: true, remaining: afterDraft) == [.leave])
+        #expect(PadNavigation.afterKeepingDraft(written: false, remaining: afterDraft) == [.ask])
     }
 
     @Test func saveThatEncodesLeavesOnlyOnceTheMP3IsWritten() {
@@ -199,6 +202,62 @@ struct PadNavigationTests {
 
         let opened = LaunchRestoreGate()
         #expect(!opened.shouldRestore(somethingOpen: true), "something was opened during the grace period")
+    }
+
+    @Test func aRecordedEpisodeShowsLoadingBeforeRestore() throws {
+        let suite = "episode-launch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let episode = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).mp3")
+        try Data().write(to: episode)
+        defer { try? FileManager.default.removeItem(at: episode) }
+        SessionRestore.save(url: episode, playhead: 7, defaults: defaults)
+        try #require(SessionRestore.load(defaults: defaults)?.url.standardizedFileURL == episode.standardizedFileURL)
+        try #require(SessionRestore.multitrack(defaults: defaults) == nil)
+
+        #if os(iOS)
+        let app = CastSnipApp(launchDefaults: defaults)
+        let gate = app.workspace.restoreGate
+        #else
+        let gate = LaunchRestoreGate(defaults: defaults)
+        #endif
+        #expect(gate.loading == .episode)
+        #expect(!gate.decided)
+        #expect(SessionRestore.load(defaults: defaults)?.playhead == 7)
+
+        #if os(iOS)
+        try FileManager.default.removeItem(at: episode)
+        try #require(SessionRestore.load(defaults: defaults) == nil)
+        app.restoreAfterLaunch()
+        #expect(gate.loading == nil)
+        #expect(app.podcastAudioFile.podcast.url == nil)
+        #endif
+    }
+
+    @Test(arguments: [false, true])
+    func noAvailableRecordStartsWithoutLoading(missingEpisode: Bool) throws {
+        let suite = "empty-launch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        if missingEpisode {
+            let episode = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).mp3")
+            try Data().write(to: episode)
+            defer { try? FileManager.default.removeItem(at: episode) }
+            SessionRestore.save(url: episode, playhead: 7, defaults: defaults)
+            try #require(SessionRestore.load(defaults: defaults)?.playhead == 7)
+            try FileManager.default.removeItem(at: episode)
+        }
+        try #require(SessionRestore.load(defaults: defaults) == nil)
+        try #require(SessionRestore.multitrack(defaults: defaults) == nil)
+
+        #if os(iOS)
+        let app = CastSnipApp(launchDefaults: defaults)
+        let gate = app.workspace.restoreGate
+        #else
+        let gate = LaunchRestoreGate(defaults: defaults)
+        #endif
+        #expect(!gate.decided)
+        #expect(gate.loading == nil)
     }
 
     @Test func tappingAnImportedFileOpensItAndSelectModePairsTwo() {

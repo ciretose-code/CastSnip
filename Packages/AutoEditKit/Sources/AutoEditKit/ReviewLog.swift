@@ -47,6 +47,9 @@ public struct ReviewLog: Codable, Sendable {
     public var formatVersion = 1
     public var app: String
     public var updated: Date
+    /// When the edit itself last changed. `updated` also moves when an unchanged edit is saved again.
+    /// Nil in older files. Written as seconds since the Foundation reference date to retain full precision.
+    public var changed: Date?
     public var exported: Bool
     public var sources: [SourceInfo]
     public var sampleRate: Double
@@ -72,6 +75,8 @@ public struct ReviewLog: Codable, Sendable {
     /// Chapter starts (detected and added) with the user's decisions; nil in older files.
     /// `chapter_reviews.py` imports them as chapter labels.
     public var chapters: [ChapterRecord]?
+    /// Older chapter records did not save art. This distinguishes those from chapters with no art.
+    public var chapterArtSaved: Bool?
     /// The attached episode notes (topics and links; file name and SHA-256), nil if none.
     public var notes: EpisodeNotes?
     /// The user's per-track gain offsets in dB, applied after leveling. Older files default to 0 dB on both tracks.
@@ -113,6 +118,10 @@ public struct ReviewLog: Codable, Sendable {
         public var matchConfidence: Float?
         public var titleSource: String?
         public var titleOption: String?
+        /// Kept chapter art (nil in older reviews).
+        public var artPath: String?
+        public var artSource: String?
+        public var artImageURL: String?
     }
 
     public struct ViewState: Codable, Sendable, Equatable {
@@ -160,6 +169,7 @@ public struct ReviewLog: Codable, Sendable {
         moves = plan.moves
         trackOffsetDB = plan.trackOffsetDB
         trackShiftFrames = plan.hasTrackShift ? (0..<2).map { plan.shiftFrames($0) } : nil
+        chapterArtSaved = true
         chapters = plan.sortedChapters.map { m in
             let out = Double(plan.outputFrame(of: m)) / plan.sampleRate
             let proposed = plan.proposedOutputFrame(of: m).map { Double($0) / plan.sampleRate }
@@ -171,21 +181,36 @@ public struct ReviewLog: Codable, Sendable {
                                  moved: proposed.map { abs($0 - out) >= 0.05 } ?? false,
                                  url: m.url, urlEdited: m.urlEdited, topicID: m.topicID, topicHeading: nil, topicSource: m.topicSource,
                                  matchedTopicID: m.matchedTopicID, matchConfidence: m.matchConfidence,
-                                 titleSource: m.titleSource, titleOption: m.titleOption)
+                                 titleSource: m.titleSource, titleOption: m.titleOption,
+                                 artPath: m.artPath, artSource: m.artSource, artImageURL: m.artImageURL)
         }
     }
 
     /// The chapter marks as they were (empty for files written before chapters).
     public func restoredChapters() -> [ChapterMark] {
-        (chapters ?? []).map { r in
+        let records = chapters ?? []
+        var remainingIDs = Set(records.map(\.id))
+        var usedIDs = remainingIDs
+        return records.map { r in
             var m = ChapterMark(id: r.id, anchorFrame: r.anchorFrame, offsetFrames: r.offsetFrames, title: r.title,
                                 keywords: r.keywords, status: r.status, score: r.score, modelID: r.modelID, auditioned: r.auditioned)
+            // Keep the first occurrence of each saved ID and give later occurrences their own identity.
+            // The new ID is derived from the saved one, so every read of the same file gives the same marks.
+            if remainingIDs.remove(r.id) == nil {
+                var bytes = r.id.uuid
+                repeat {
+                    bytes.15 &+= 1
+                    if bytes.15 == 0 { bytes.14 &+= 1 }
+                    m.id = UUID(uuid: bytes)
+                } while !usedIDs.insert(m.id).inserted
+            }
             m.proposedAnchorFrame = r.proposedAnchorFrame
             m.proposedOffsetFrames = r.proposedOffsetFrames
             m.url = r.url; m.urlEdited = r.urlEdited
             m.topicID = r.topicID; m.topicSource = r.topicSource
             m.matchedTopicID = r.matchedTopicID; m.matchConfidence = r.matchConfidence
             m.titleSource = r.titleSource; m.titleOption = r.titleOption
+            m.artPath = r.artPath; m.artSource = r.artSource; m.artImageURL = r.artImageURL
             return m
         }
     }
@@ -200,7 +225,17 @@ public struct ReviewLog: Codable, Sendable {
 
     public static func read(_ url: URL) throws -> ReviewLog {
         let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
+        dec.dateDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer()
+            if decoder.codingPath.last?.stringValue == "changed", let seconds = try? value.decode(Double.self) {
+                return Date(timeIntervalSinceReferenceDate: seconds)
+            }
+            let string = try value.decode(String.self)
+            guard let date = ISO8601DateFormatter().date(from: string) else {
+                throw DecodingError.dataCorruptedError(in: value, debugDescription: "Expected an ISO 8601 date")
+            }
+            return date
+        }
         return try dec.decode(ReviewLog.self, from: Data(contentsOf: url))
     }
 
@@ -250,7 +285,16 @@ public struct ReviewLog: Codable, Sendable {
     public func write(to url: URL) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        enc.dateEncodingStrategy = .iso8601
+        enc.dateEncodingStrategy = .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            // Preserve the full change date for comparison against filesystem timestamps.
+            // Other dates retain their existing ISO 8601 representation.
+            if encoder.codingPath.last?.stringValue == "changed" {
+                try value.encode(date.timeIntervalSinceReferenceDate)
+            } else {
+                try value.encode(ISO8601DateFormatter().string(from: date))
+            }
+        }
         try enc.encode(self).write(to: url, options: .atomic)
     }
 

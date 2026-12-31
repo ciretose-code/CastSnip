@@ -72,13 +72,13 @@ final class ContentPassStore {
 
 extension MultitrackEditorModel {
     static let contentKinds: [ReviewEdit.Kind] = [.restart, .editCue, .contentTrim]
-    /// Context played before and after "▶ Across the cut".
+    /// Context played before and after a content edit's "▶ Across the cut".
     static let acrossContext = 3.0
 
     /// Content pass: long restarts, edit cues, content sections (Settings choose which).
     /// Re-running replaces the suggestions and keeps your decisions on ones that come back.
     func detectContent() {
-        guard let plan else { return }
+        guard !isBusy, let plan else { return }
         let options = contentPass.options
         guard contentPass.anythingOn else {
             status = .failed("Turn on Long Restarts or Content Sections (or add edit cues) in the Content menu or Settings → Auto Edit.")
@@ -116,9 +116,10 @@ extension MultitrackEditorModel {
         editsChanged(p, actionName: cut ? "Use Time Cut" : "Use Mute Both", changedEditID: id)
     }
 
-    /// "▶ Across the cut" plays the current plan with this edit enabled (Tighten cuts unchanged,
-    /// no Tighten pass), with 3 s of context on each side.
-    /// A newer play, stop, or change of session drops a pending preview.
+    /// "▶ Across the cut", and Play Edit on an unapplied edit: play the current plan with this edit
+    /// enabled (Tighten cuts unchanged, no Tighten pass). Content edits get 3 s of context on each
+    /// side, other kinds the audition context.
+    /// A newer play, timeline seek, or stop cancels a pending preview.
     func auditionAcrossCut(_ id: UUID) {
         guard let session, let p = plan, let e = p.edits.first(where: { $0.id == id }) else { return }
         markAuditioned(id)
@@ -135,40 +136,63 @@ extension MultitrackEditorModel {
         guard !Task.isCancelled else { return }
         acrossCutTask = nil
         // An import already in progress can replace the session after the preview starts.
-        guard self.session === session, let plan, let player else { return }
+        guard self.session === session, let player, let plan,
+              let current = plan.edits.first(where: { $0.id == edit.id }),
+              Self.hasSamePreviewEdit(edit, as: current) else { return }
         stop()
         previewingPlan = true
         var preview = preview
         preview.trackOffsetDB = plan.trackOffsetDB
         player.update(preview)
-        let rate = preview.sampleRate, context = Self.acrossContext
-        let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
-        let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
-        let start = max(0, a - context), end = b + context
+        let rate = preview.sampleRate
+        let start: Double, end: Double
+        if Self.contentKinds.contains(edit.kind) {
+            let a = Double(preview.outputFrame(ofSource: edit.startFrame)) / rate
+            let b = Double(preview.outputFrame(ofSource: edit.endFrame)) / rate
+            start = max(0, a - Self.acrossContext)
+            end = b + Self.acrossContext
+        } else {
+            let range = auditionRange(for: edit)
+            start = Double(preview.outputFrame(ofSource: frame(range.lowerBound))) / rate
+            end = Double(preview.outputFrame(ofSource: frame(range.upperBound))) / rate
+        }
         let sourceStart = preview.sourceFrame(ofOutput: frame(start))
         let sourceEnd = preview.sourceFrame(ofOutput: frame(end))
         let sourceFrames = sourceStart...max(sourceStart, sourceEnd)
         playOutput(from: start, until: end, audition: .edit(edit.id, sourceFrames: sourceFrames))
-        if !isPlaying {
-            previewingPlan = false
-            player.update(plan)
-        }
+        if !isPlaying && previewingPlan { stop() }
     }
 
-    /// The plan with the edit enabled. Its Tighten cuts stay exactly as they are (no Tighten pass).
+    /// The plan as applying the edit would leave it: enabled, with a mute over a span the other
+    /// track already mutes made a cut. Its Tighten cuts stay exactly as they are (no Tighten pass).
     nonisolated static func acrossCutPlan(_ plan: EditPlan, enabling id: UUID) -> EditPlan {
         var p = plan
-        if let i = p.edits.firstIndex(where: { $0.id == id }) { p.edits[i].isEnabled = true }
+        if let i = p.edits.firstIndex(where: { $0.id == id }), !p.edits[i].isEnabled {
+            p.edits[i].isEnabled = true
+            p.cutIfOtherTrackMuted(at: i)
+            p.promotingMutesOverMutedTracks()
+        }
         p.updateSegments()
         return p
     }
 
-    /// Explain why the time stays after a mute-both edit is played or applied and no
-    /// current Tighten cut shortens its span.
-    func gapStaysNote(_ e: ReviewEdit) -> String? {
-        guard e.scope == .muteBoth, e.isEnabled || e.auditioned, let plan else { return nil }
+    /// Warn about long silence before auditioning. Short gaps get a note after playback or apply.
+    func gapStaysNote(_ e: ReviewEdit) -> (text: String, offersTimeCut: Bool)? {
+        guard e.scope == .muteBoth, let plan else { return nil }
+        var remainingFrames = e.endFrame - e.startFrame
+        for cut in plan.cuts {
+            let start = max(cut.startFrame, e.startFrame)
+            let end = min(cut.endFrame, e.endFrame)
+            if end > start { remainingFrames -= end - start }
+        }
+        let remaining = Double(remainingFrames) / plan.sampleRate
+        if remaining > 5 {
+            return ("\(Self.clock(remaining)) of silence stays until you run Tighten.", true)
+        }
+
+        guard e.isEnabled || e.auditioned else { return nil }
         let shortened = plan.tightenCuts.contains { $0.startFrame < e.endFrame && $0.endFrame > e.startFrame }
-        return shortened ? nil : "The gap stays until you run Tighten."
+        return shortened ? nil : ("The gap stays until you run Tighten.", false)
     }
 
     /// Help text for the warning marker on an Edits list row: every join-check warning in full.

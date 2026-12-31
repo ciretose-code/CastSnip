@@ -46,8 +46,8 @@ struct ChapterTitleOptionsSection: View {
         .onAppear { model.prepare(); refresh(ranges) }
         .onChange(of: model.phase) { refresh(self.ranges) }
         .onChange(of: model.notes?.sha256) { refresh(self.ranges) }
-        .onChange(of: ranges.map(\.start)) { refresh(self.ranges) }
-        .onChange(of: range?.end) { refresh(self.ranges) }
+        .onChange(of: ranges) { refresh(self.ranges) }
+        .onChange(of: range.map { model.titleRequestKey(for: $0) }) { refresh(self.ranges) }
         .onChange(of: chapter.title) { model.titleChanged(chapter) }
     }
 
@@ -80,6 +80,13 @@ struct ChapterTitleOptionsSection: View {
                     EmptyView()
                 }
             }
+        }
+        if model.isGeneratingTitles(for: r) {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Finding chapter titles…")
+            }
+            .font(.caption).foregroundStyle(.secondary)
         }
         if !options.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
@@ -126,6 +133,9 @@ struct ChapterTitleOptionsSection: View {
             .disabled(model.fetchingArticleTitles || model.audioSHA256 == nil)
             .help("Fetch the linked articles' page titles (one request per link, no cookies)")
         }
+        if let progress = model.notesProgress {
+            Text(progress).font(.caption).foregroundStyle(.secondary)
+        }
         if let e = model.notesError {
             Text(e).font(.caption).foregroundStyle(.red)
         }
@@ -139,6 +149,11 @@ struct ChapterTitleOptionsSection: View {
             Button(model.notes == nil ? "Attach Episode Notes…" : "Replace Episode Notes…") {
                 model.chooseNotesFile(chapterURLs: chapterURLs)
             }
+            #if os(iOS)
+            LocalNotesMenuSection { url in
+                Task { await model.attachNotes(from: url, chapterURLs: chapterURLs) }
+            }
+            #endif
             if model.notes != nil {
                 Button("Fetch Article Titles Again") { model.fetchArticleTitles(chapterURLs: chapterURLs, refetch: true) }
                 Divider()

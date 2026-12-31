@@ -29,6 +29,7 @@ final class AudioPlayerManager: ObservableObject {
     private var isDisplayClockRunning = false
 
     var url: URL?
+    var didSeek: ((URL, TimeInterval) -> Void)?
     @Published var isPlaying: Bool = false
     @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
@@ -82,6 +83,7 @@ final class AudioPlayerManager: ObservableObject {
         let clamped = max(0, min(time, duration))
         player.currentTime = clamped
         setPublished(isPlaying: isPlaying, currentTime: clamped, duration: duration)
+        if let url { didSeek?(url, clamped) }
     }
 
     func jumpForward(_ seconds: TimeInterval = 15) {

@@ -321,13 +321,106 @@ struct ImportedFilesStoreTests {
         let batch = Task { await store.importAll([held, small]) }
 
         await waitForImport(store)
-        store.cancelImport(try #require(store.importing.first).id)
+        let item = try #require(store.importing.first)
+        try #require(item.name == "held.mp3")
+        try #require(store.files.isEmpty)
+        #expect(item.waitingCount == 1)
+        store.cancelImport(item.id)
+        #expect(store.importing.isEmpty)
+        store.cancelImport(item.id)
+        #expect(store.importing.isEmpty)
+        #expect(!hold.timedOut)
         hold.release()
         await batch.value
 
-        #expect(store.files.map(\.name) == ["small.mp3"])
+        #expect(store.files.isEmpty)
         #expect(store.lastError == nil)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == ["small.mp3"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path).isEmpty)
+    }
+
+    @Test func cancellingABatchKeepsCompletedFilesAndFailures() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let inbox = root.appendingPathComponent("Inbox")
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let finished = inbox.appendingPathComponent("finished.mp3")
+        let invalid = root.appendingPathComponent("notes.txt")
+        let held = root.appendingPathComponent("held.mp3")
+        let waiting = root.appendingPathComponent("waiting.mp3")
+        let last = root.appendingPathComponent("last.mp3")
+        for url in [finished, invalid, held, waiting, last] {
+            try Data(repeating: 1, count: 10).write(to: url)
+        }
+        let hold = try CoordinatedWriteHold(held)
+        defer { hold.release() }
+        let batch = Task {
+            await store.importBatch([.file(finished), .file(invalid), .file(held), .file(waiting),
+                                     .stagingFailure(name: "offline.mp3", message: "File unavailable"), .file(last)])
+        }
+
+        await waitForImport(store)
+        let item = try #require(store.importing.first)
+        try #require(item.name == "held.mp3")
+        try #require(store.files.map { $0.name } == ["finished.mp3"])
+        #expect(item.waitingCount == 2)
+        store.cancelImport(item.id)
+        #expect(store.importing.isEmpty)
+        #expect(!hold.timedOut)
+        hold.release()
+        await batch.value
+
+        #expect(store.files.map { $0.name } == ["finished.mp3"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: store.directory.path) == ["finished.mp3"])
+        let lines = try #require(store.lastError).components(separatedBy: "\n")
+        #expect(lines == ["notes.txt: \(ImportError.notAudio("notes.txt").localizedDescription)",
+                          "offline.mp3: File unavailable"])
+    }
+
+    @Test func cancellingOneBatchLeavesOtherImportsRunning() async throws {
+        let root = try temp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ImportedFilesStore(directory: root.appendingPathComponent("Imported"))
+        store.freeSpace = { nil }
+        let held = root.appendingPathComponent("held.mp3")
+        let waiting = root.appendingPathComponent("waiting.mp3")
+        let other = root.appendingPathComponent("other.mp3")
+        let otherWaiting = root.appendingPathComponent("other-waiting.mp3")
+        let single = root.appendingPathComponent("single.mp3")
+        for url in [held, waiting, other, otherWaiting, single] {
+            try Data(repeating: 1, count: 10).write(to: url)
+        }
+        let hold = try CoordinatedWriteHold(held)
+        defer { hold.release() }
+        let otherHold = try CoordinatedWriteHold(other)
+        defer { otherHold.release() }
+        let singleHold = try CoordinatedWriteHold(single)
+        defer { singleHold.release() }
+        let batch = Task { await store.importAll([held, waiting]) }
+        let otherBatch = Task { await store.importAll([other, otherWaiting]) }
+        let singleImport = Task { try await store.importFile(single) }
+
+        for _ in 0..<1000 where store.importing.count < 3 { await Task.yield() }
+        try #require(Set(store.importing.map { $0.name }) == ["held.mp3", "other.mp3", "single.mp3"])
+        let item = try #require(store.importing.first { $0.name == "held.mp3" })
+        let otherItem = try #require(store.importing.first { $0.name == "other.mp3" })
+        let singleItem = try #require(store.importing.first { $0.name == "single.mp3" })
+        #expect(otherItem.waitingCount == 1)
+        #expect(singleItem.waitingCount == 0)
+        store.cancelImport(item.id)
+        store.cancelImport(item.id)
+        #expect(Set(store.importing.map { $0.id }) == [otherItem.id, singleItem.id])
+        hold.release()
+        otherHold.release()
+        singleHold.release()
+        await batch.value
+        await otherBatch.value
+        _ = try await singleImport.value
+
+        #expect(Set(store.files.map { $0.name }) == ["other.mp3", "other-waiting.mp3", "single.mp3"])
+        #expect(store.importing.isEmpty)
+        #expect(store.lastError == nil)
     }
 
     @Test func aSymlinkedImportedFolderListsTheURLsImportReturns() async throws {
@@ -641,6 +734,31 @@ struct ExportsAndRestoreTests {
         #expect(r.url.path == file.path && r.playhead == 42.5)
         try FileManager.default.removeItem(at: file)
         #expect(SessionRestore.load(defaults: defaults) == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func restoresOldAbsoluteContainerPathsOnlyWhenTheirFilesExist(privateVar: Bool) throws {
+        let suite = "restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("episode.wav")
+        try Data([0]).write(to: file)
+        let old = (privateVar ? "/private/var" : "/var") + "/mobile/Containers/Data/Application/\(UUID().uuidString)/episode.wav"
+        let paths = ContainerPaths(home: home.path)
+        try #require(old != file.path && !FileManager.default.fileExists(atPath: old))
+        defaults.set(old, forKey: "sessionRestore.path")
+        defaults.set(2.5, forKey: "sessionRestore.playhead")
+        #expect(SessionRestore.load(defaults: defaults, paths: paths)?.url == file)
+        #expect(SessionRestore.load(defaults: defaults, paths: paths)?.playhead == 2.5)
+        #expect(paths.resolve("/external/episode.wav") == "/external/episode.wav")
+        #expect(paths.resolve(old + ".missing") == old + ".missing")
+        SessionRestore.save(url: file, playhead: 3, defaults: defaults, paths: paths)
+        #expect(defaults.string(forKey: "sessionRestore.path") == "container:/episode.wav")
+        try FileManager.default.removeItem(at: file)
+        #expect(SessionRestore.load(defaults: defaults, paths: paths) == nil)
     }
 
     @Test @MainActor func leavingTheEpisodeUpdatesWhatARelaunchRestores() throws {

@@ -56,6 +56,49 @@ struct PlatformLayerTests {
         #expect(board.data(for: .png) == png)
     }
 
+    @Test func pasteboardNamesItsKindOfContent() throws {
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        try #require(board.typeIdentifiers.isEmpty)
+        #expect(board.contentKind == .empty)
+        board.setString("plain")
+        try #require(board.string == "plain")
+        #expect(board.contentKind == .text)
+        board.setHTML("<p>hi</p>", rtf: nil)
+        try #require(board.typeIdentifiers.contains(UTType.html.identifier))
+        #expect(board.contentKind == .text)
+        board.setLink("https://a.example/share")
+        try #require(board.typeIdentifiers.contains(UTType.utf8PlainText.identifier))
+        try #require(board.typeIdentifiers.contains(UTType.url.identifier))
+        #expect(board.contentKind == .link, "a link wins over its plain-text copy")
+        board.setImageData(Data("file:///tmp/notes.txt".utf8), type: .fileURL)
+        try #require(board.typeIdentifiers.contains(UTType.fileURL.identifier))
+        #expect(board.contentKind == .file)
+        board.setImageData(Data("%PDF".utf8), type: .pdf)
+        try #require(board.typeIdentifiers.contains(UTType.pdf.identifier))
+        #expect(board.contentKind == .other)
+        let image = TestImage.solid(.green, side: 2)
+        board.setImageData(try #require(image.pngRepresentation()), type: .png)
+        try #require(board.typeIdentifiers.contains(UTType.png.identifier))
+        #expect(board.contentKind == .image)
+        board.setImageData(try #require(image.jpegRepresentation(compression: 0.8)), type: .jpeg)
+        try #require(board.typeIdentifiers.contains(UTType.jpeg.identifier))
+        #expect(board.contentKind == .image)
+    }
+
+    #if os(iOS)
+    @Test func pasteboardFindsImagesAfterTheFirstItem() throws {
+        let board = PlatformPasteboard.unique()
+        defer { board.release() }
+        let png = try #require(TestImage.solid(.green, side: 2).pngRepresentation())
+        board.base.setItems([[UTType.utf8PlainText.identifier: "plain"], [UTType.png.identifier: png]])
+        try #require(board.base.numberOfItems == 2 && board.string == "plain")
+        try #require(!board.base.types.contains(UTType.png.identifier))
+        #expect(board.contentKind == .image)
+        #expect(ArtDrop.imageData(from: board) == png)
+    }
+    #endif
+
     @Test func srgbColorsKeepTheirComponents() throws {
         let c = PlatformColor.srgb(0x547BB5)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0

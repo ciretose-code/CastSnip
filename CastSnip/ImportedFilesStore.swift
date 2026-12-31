@@ -52,6 +52,7 @@ final class ImportedFilesStore {
     struct Importing: Identifiable, Equatable {
         let id = UUID()
         let name: String
+        let waitingCount: Int
     }
 
     /// Audio types CastSnip opens.
@@ -69,6 +70,8 @@ final class ImportedFilesStore {
     var lastError: String?
     /// A file just received from another app, shown highlighted in the Imported list.
     var highlighted: URL?
+    /// Counts finished encodes. One can resolve a kept draft while the Imported list is showing.
+    var encodesFinished = 0
 
     /// Free bytes on the volume (injectable for tests).
     @ObservationIgnored var freeSpace: () -> Int64? = {
@@ -115,11 +118,11 @@ final class ImportedFilesStore {
     /// Documents/Inbox is moved in instead. Throws `CancellationError` when cancelled.
     @discardableResult
     func importFile(_ source: URL) async throws -> URL {
-        try await importFile(source, clearingErrorOnSuccess: true)
+        try await importFile(source, clearingErrorOnSuccess: true, waitingCount: 0)
     }
 
     @discardableResult
-    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool) async throws -> URL {
+    private func importFile(_ source: URL, clearingErrorOnSuccess: Bool, waitingCount: Int) async throws -> URL {
         if contains(source) { return directory.appendingPathComponent(source.lastPathComponent) }
         guard Self.isAudio(source) else { throw ImportError.notAudio(source.lastPathComponent) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -130,17 +133,18 @@ final class ImportedFilesStore {
             try Self.checkSpace(for: Self.fileSize(source) ?? 0, free: freeSpace())
             url = try place(source, as: source.lastPathComponent)
         } else {
-            url = try await copyIn(source)
+            url = try await copyIn(source, waitingCount: waitingCount)
         }
         if clearingErrorOnSuccess { lastError = nil }
         reload()
         return url
     }
 
-    /// Stops a running import and removes its hidden staging file after any in-progress copy ends.
+    /// Stops a running import (and its batch) and removes its hidden staging file after any in-progress copy ends.
     func cancelImport(_ id: Importing.ID) {
-        cancellers[id]?()
+        guard let cancel = cancellers.removeValue(forKey: id) else { return }
         importing.removeAll { $0.id == id }
+        cancel()
     }
 
     /// Identifies Open in…'s copy by checking for this app's Documents/Inbox.
@@ -157,17 +161,24 @@ final class ImportedFilesStore {
     /// Imports the staged files and publishes one report for all failures in this batch.
     func importBatch(_ items: [BatchItem]) async {
         var failures: [String] = []
+        var waitingCount = items.reduce(into: 0) { count, item in
+            if case .file = item { count += 1 }
+        }
+        var cancelled = false
         for item in items {
             switch item {
             case .file(let url):
+                guard !cancelled else { continue }
+                waitingCount -= 1
                 do {
-                    try await importFile(url, clearingErrorOnSuccess: false)
+                    try await importFile(url, clearingErrorOnSuccess: false, waitingCount: waitingCount)
                 } catch is CancellationError {
-                    // A cancelled import is omitted from the batch report.
+                    cancelled = true
                 } catch {
                     failures.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }
             case .stagingFailure(let name, let message):
+                // Staging failures have already occurred when the batch begins.
                 failures.append("\(name): \(message)")
             }
         }
@@ -175,7 +186,7 @@ final class ImportedFilesStore {
     }
 
     /// Reads `source` off the main actor into a hidden file in Imported, then moves it to a free name.
-    private func copyIn(_ source: URL) async throws -> URL {
+    private func copyIn(_ source: URL, waitingCount: Int) async throws -> URL {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
         let name = source.lastPathComponent
@@ -185,7 +196,7 @@ final class ImportedFilesStore {
         let work = Task.detached(priority: .userInitiated) {
             try Self.copy(source, to: staging, free: free, coordinator: coordinator)
         }
-        let item = Importing(name: name)
+        let item = Importing(name: name, waitingCount: waitingCount)
         importing.append(item)
         cancellers[item.id] = {
             work.cancel()
@@ -254,8 +265,9 @@ final class ImportedFilesStore {
 
     /// Deletes an imported file and its draft.
     func remove(_ file: ImportedFile) {
+        let identity = try? drafts.identity(of: file.url)
         if (try? FileManager.default.removeItem(at: file.url)) != nil {
-            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url)
+            draftDeletionErrors[file.url] = drafts.importedFileDeleted(at: file.url, identity: identity)
         }
         reload()
     }
@@ -338,17 +350,94 @@ enum ExportsFolder {
     }
 }
 
-/// iPad: the document that was open, and where, so a relaunch after the system ended the app
-/// reopens it at the same position.
+/// Stable storage paths for files inside the iPad data container.
+struct ContainerPaths {
+    private static let prefix = "container:/"
+    let home: String?
+
+    static var appHome: String? {
+        #if os(iOS)
+        NSHomeDirectory()
+        #else
+        nil
+        #endif
+    }
+
+    init(home: String? = Self.appHome) {
+        self.home = home.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+    }
+
+    private func comparable(_ path: String) -> String {
+        path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
+    }
+
+    func stored(_ path: String, requiringExistingFile: Bool = true) -> String {
+        guard let home else { return path }
+        let root = comparable(home) + "/"
+        let resolved = comparable(resolve(path, requiringExistingFile: requiringExistingFile))
+        guard resolved.hasPrefix(root) else { return path }
+        return Self.prefix + resolved.dropFirst(root.count)
+    }
+
+    func resolve(_ path: String, requiringExistingFile: Bool = true) -> String {
+        guard let home else { return path }
+        if path.hasPrefix(Self.prefix) {
+            let rest = String(path.dropFirst(Self.prefix.count))
+            guard !rest.isEmpty, !rest.split(separator: "/").contains("..") else { return path }
+            return home + "/" + rest
+        }
+        let root = comparable(home) + "/"
+        if comparable(path).hasPrefix(root) {
+            return home + "/" + comparable(path).dropFirst(root.count)
+        }
+        let marker = "/Containers/Data/Application/"
+        guard path.hasPrefix("/") else { return path }
+        var start = path.startIndex
+        var missingCandidate: String?
+        while let range = path.range(of: marker, range: start..<path.endIndex) {
+            start = range.upperBound
+            let parts = path[start...].split(separator: "/", maxSplits: 1)
+            guard parts.count == 2, UUID(uuidString: String(parts[0])) != nil,
+                  !parts[1].split(separator: "/").contains("..") else { continue }
+            let candidate = home + "/" + parts[1]
+            if FileManager.default.fileExists(atPath: candidate) { return candidate }
+            missingCandidate = candidate
+        }
+        return requiringExistingFile ? path : missingCandidate ?? path
+    }
+
+    /// The spelling of a path identifies the current container only if it is already inside it.
+    func isCurrentContainerPath(_ path: String) -> Bool {
+        guard let home else { return false }
+        return comparable(path).hasPrefix(comparable(home) + "/")
+    }
+}
+
+/// iPad: what was open, so a relaunch after the app ended goes back to it: the episode and its
+/// position, or the multitrack edit (whose review log holds its own view and playhead).
 enum SessionRestore {
     private static let pathKey = "sessionRestore.path"
     private static let playheadKey = "sessionRestore.playhead"
+    private static let multitrackKey = "sessionRestore.multitrack"
 
     /// The current or pending position belongs to one file in the window.
     struct Playhead {
         private var url: URL?
         private var seconds: Double = 0
         private var needsSeek = false
+        private var checkpoint: ((URL, Double) -> Void)?
+
+        mutating func record(for url: URL, defaults: UserDefaults, paths: ContainerPaths) {
+            keepOnly(for: url)
+            SessionRestore.save(url: url, playhead: position(for: url), defaults: defaults, paths: paths)
+            self.url = url.standardizedFileURL
+            let path = paths.stored(url.path)
+            checkpoint = { file, seconds in
+                guard file.standardizedFileURL == url.standardizedFileURL,
+                      defaults.string(forKey: SessionRestore.pathKey) == path else { return }
+                defaults.set(seconds, forKey: SessionRestore.playheadKey)
+            }
+        }
 
         mutating func prepare(for url: URL, seconds: Double) {
             self.url = url.standardizedFileURL
@@ -368,28 +457,32 @@ enum SessionRestore {
             guard needsSeek, self.url == url.standardizedFileURL, duration > 0 else { return nil }
             needsSeek = false
             seconds = min(seconds, duration)
+            checkpoint?(url, seconds)
             return seconds
         }
 
         mutating func update(for url: URL, seconds: Double) {
-            guard !needsSeek else { return }
+            guard !needsSeek, checkpoint == nil || self.url == url.standardizedFileURL else { return }
+            let seconds = max(seconds, 0)
+            guard self.url != url.standardizedFileURL || self.seconds != seconds else { return }
             self.url = url.standardizedFileURL
-            self.seconds = max(seconds, 0)
+            self.seconds = seconds
+            checkpoint?(url, seconds)
         }
     }
 
     /// Requests the saved episode when the window is empty and holds its position until playback is ready.
     @MainActor
     static func reopenLastEpisode(window: URL?, audioFile: AudioFile, hasMultitrack: Bool,
-                                  defaults: UserDefaults = .standard, open: (URL) -> Void) {
+                                  defaults: UserDefaults = .standard, paths: ContainerPaths = .init(), open: (URL) -> Void) {
         guard window == nil, audioFile.podcast.url == nil, !hasMultitrack,
-              let last = load(defaults: defaults) else { return }
+              let last = load(defaults: defaults, paths: paths) else { return }
         audioFile.sessionPlayhead.prepare(for: last.url, seconds: last.playhead)
         open(last.url)
     }
 
-    static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard) {
-        defaults.set(url?.path, forKey: pathKey)
+    static func save(url: URL?, playhead: Double, defaults: UserDefaults = .standard, paths: ContainerPaths = .init()) {
+        defaults.set(url.map { paths.stored($0.path) }, forKey: pathKey)
         defaults.set(playhead, forKey: playheadKey)
     }
 
@@ -407,9 +500,27 @@ enum SessionRestore {
         }
     }
 
+    /// Uses the review file name because the app container can move when the app is updated.
+    static func saveMultitrack(_ name: String?, outputFrame: Int64? = nil, defaults: UserDefaults = .standard) {
+        if let name, let outputFrame {
+            defaults.set(["name": name, "outputFrame": outputFrame], forKey: multitrackKey)
+        } else {
+            defaults.set(name, forKey: multitrackKey)
+        }
+    }
+
+    static func multitrack(defaults: UserDefaults = .standard) -> (name: String, outputFrame: Int64?)? {
+        if let record = defaults.dictionary(forKey: multitrackKey), let name = record["name"] as? String {
+            return (name, record["outputFrame"] as? Int64)
+        }
+        return defaults.string(forKey: multitrackKey).map { ($0, nil) }
+    }
+
     /// The last document, if it still exists.
-    static func load(defaults: UserDefaults = .standard) -> (url: URL, playhead: Double)? {
-        guard let path = defaults.string(forKey: pathKey), FileManager.default.fileExists(atPath: path) else { return nil }
+    static func load(defaults: UserDefaults = .standard, paths: ContainerPaths = .init()) -> (url: URL, playhead: Double)? {
+        guard let stored = defaults.string(forKey: pathKey) else { return nil }
+        let path = paths.resolve(stored)
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         return (URL(fileURLWithPath: path), defaults.double(forKey: playheadKey))
     }
 }

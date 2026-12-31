@@ -101,13 +101,39 @@ final class PlatformPasteboard {
         #endif
     }
 
+    /// The data representations of this type (across all items on iPad).
+    func dataItems(for type: UTType) -> [Data] {
+        #if os(macOS)
+        data(for: type).map { [$0] } ?? []
+        #else
+        base.data(forPasteboardType: type.identifier, inItemSet: nil) ?? []
+        #endif
+    }
+
     /// The identifiers of the types on the pasteboard, in its order.
     var typeIdentifiers: [String] {
         #if os(macOS)
         (base.types ?? []).map(\.rawValue)
         #else
-        base.types
+        var seen = Set<String>()
+        return (base.types(forItemSet: nil) ?? []).flatMap { $0 }.filter { seen.insert($0).inserted }
         #endif
+    }
+
+    enum ContentKind { case empty, image, file, link, text, other }
+
+    /// What the listed types describe. Reads the type list and never the contents, so iPadOS doesn't ask to allow a paste.
+    var contentKind: ContentKind {
+        let identifiers = typeIdentifiers
+        if identifiers.isEmpty { return .empty }
+        let types = identifiers.compactMap { UTType($0) }
+        func lists(_ type: UTType) -> Bool { types.contains { $0.conforms(to: type) } }
+        if lists(.image) { return .image }
+        // A file URL is also a URL, and a copied link usually comes with its text.
+        if lists(.fileURL) { return .file }
+        if lists(.url) { return .link }
+        if lists(.text) { return .text }
+        return .other
     }
 
     /// File URLs on the pasteboard (a copied file).

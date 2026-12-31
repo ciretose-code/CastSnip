@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Security
 import Testing
 @testable import AutoEditChapterArt
 
@@ -154,6 +155,22 @@ struct GenerationTests {
         #expect(ArtAPIKeys.key(for: .openai, environment: [:], useKeychain: false) == nil)
         let e = ArtGenerationError.missingKey(.openai).errorDescription ?? ""
         #expect(e.contains("OPENAI_API_KEY") && e.contains("Settings"))
+    }
+
+    @Test(arguments: [errSecAuthFailed, errSecUserCanceled, errSecInteractionNotAllowed, errSecDecode])
+    func generatorDistinguishesKeychainReadFailuresFromMissingKeys(_ status: OSStatus) throws {
+        try #require(status != errSecItemNotFound && status != errSecSuccess)
+        #expect(throws: ArtGenerationError.keychainReadFailed(.gemini, status)) {
+            try ArtAPIKeys.generator(.gemini, environment: [:], keychainLookup: { _ in (status, nil) })
+        }
+        #expect(throws: ArtGenerationError.missingKey(.gemini)) {
+            try ArtAPIKeys.generator(.gemini, environment: [:], keychainLookup: { _ in (errSecItemNotFound, nil) })
+        }
+        #expect(throws: ArtGenerationError.keychainReadFailed(.gemini, errSecDecode)) {
+            try ArtAPIKeys.generator(.gemini, environment: [:], keychainLookup: { _ in (errSecSuccess, nil) })
+        }
+        let recovered = try ArtAPIKeys.generator(.gemini, environment: [:], keychainLookup: { _ in (errSecSuccess, Data("test-key".utf8)) })
+        #expect(recovered.provider == .gemini)
     }
 }
 }   // ImageAnalysisTests

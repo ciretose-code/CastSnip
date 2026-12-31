@@ -115,10 +115,24 @@ struct AutoEditRun: Equatable {
     var fillersSkipped: Bool
     /// Why Find was skipped (for example, on-device speech is unavailable). The other passes still ran.
     var findFailure: String? = nil
+
+    /// The ring around the running pass's icon.
+    enum Ring: Equatable {
+        /// Filled to the 0...1 the pass reported.
+        case portion(Double)
+        /// Running, with no portion to report.
+        case activity
+    }
+
+    /// Only the running pass has a ring. A skipped Find loses it before the next pass starts.
+    func ring(around stage: Stage) -> Ring? {
+        guard case .working(let current, let fraction) = phase, current == stage else { return nil }
+        if stage == .find && findFailure != nil { return nil }
+        return fraction.map(Ring.portion) ?? .activity
+    }
 }
 
-/// The Find Chapters card. One step (transcript, then the chapter model), then the same
-/// sentence the pass used to leave in the footer.
+/// Find Chapters progress and result, presented in the card or the Chapters tab.
 struct ChapterFindRun: Equatable {
     enum Phase: Equatable, Sendable {
         /// `label` is the busy line: transcribing, waiting on the background transcript, or scoring.
@@ -152,6 +166,16 @@ struct ChapterFindRun: Equatable {
 @MainActor
 @Observable
 final class MultitrackEditorModel {
+    enum ChapterReviewStyle: Equatable, Sendable {
+        case card, sidebar
+
+        #if os(iOS)
+        static let platformDefault: Self = .sidebar
+        #else
+        static let platformDefault: Self = .card
+        #endif
+    }
+
     enum Status: Equatable {
         case empty
         case busy(String)
@@ -205,6 +229,12 @@ final class MultitrackEditorModel {
         didSet {
             cachedVisibleEdits = nil
             cachedAlreadySilentIDs = nil
+            if oldValue?.segments != plan?.segments || oldValue?.mutes != plan?.mutes ||
+                oldValue?.moves != plan?.moves || oldValue?.trackShiftFrames != plan?.trackShiftFrames ||
+                oldValue?.sources != plan?.sources {
+                invalidateTitleTranscript()
+            }
+            retainSpokenOptions()
         }
     }
     var status: Status = .empty {
@@ -228,10 +258,17 @@ final class MultitrackEditorModel {
     private(set) var autoEditRun: AutoEditRun? {
         didSet { if autoEditRun != nil { showsShortcuts = false } }   // one overlay at a time
     }
-    /// The Find Chapters card. Nil once it is dismissed, and while any other pass runs.
-    private(set) var chapterFindRun: ChapterFindRun? {
-        didSet { if chapterFindRun != nil { showsShortcuts = false } }
+    let chapterReviewStyle: ChapterReviewStyle
+    private var chapterFindProgress: ChapterFindRun?
+    /// The Find Chapters card is only used with card-style chapter review.
+    var chapterFindRun: ChapterFindRun? {
+        chapterReviewStyle == .card ? chapterFindProgress : nil
     }
+    var chapterFindSidebarPhase: ChapterFindRun.Phase? {
+        chapterReviewStyle == .sidebar ? chapterFindProgress?.phase : nil
+    }
+    /// Bumps when a sidebar Find Chapters starts, even if the Chapters tab was already selected.
+    private(set) var chapterInspectorRevealRevision = 0
     @ObservationIgnored private var autoEditStarted: Date?
     @ObservationIgnored private var chapterFindStarted: Date?
     /// What the running Auto Edit asked Find for, and which Find edits were already applied before it.
@@ -240,11 +277,37 @@ final class MultitrackEditorModel {
     /// Set once the user exports; untouched confident edits then count as weak accepts.
     private(set) var exported = false
     private(set) var reviewLogURL: URL?
+    /// The parts of a saved edit that count as a change to it.
+    private struct SavedContent: Equatable {
+        let plan: EditPlan
+        let notesSHA256: String?
+        let tightenActive: Bool
+
+        /// Playing an edit or a chapter is saved with the review but does not change the edit.
+        init(plan: EditPlan, notesSHA256: String?, tightenActive: Bool) {
+            var plan = plan
+            for i in plan.edits.indices { plan.edits[i].auditioned = false }
+            for i in plan.chapters.indices { plan.chapters[i].auditioned = false }
+            self.plan = plan
+            self.notesSHA256 = notesSHA256
+            self.tightenActive = tightenActive
+        }
+    }
+    /// What the last save or restore held, and when that content last changed.
+    @ObservationIgnored private var savedContent: SavedContent?
+    @ObservationIgnored private var savedContentChanged: Date?
     /// The saved edit's review log file name (MixOrigin links mixes and their MP3s to it).
     var reviewFileName: String? { plan.map { ReviewLog.fileName(for: $0.sources) } }
     private var saveTask: Task<Void, Never>?
     /// On-device word transcript of both tracks (False Starts, Repeats, Chapters), made once per pair of tracks.
-    @ObservationIgnored private(set) var transcript: Transcript?
+    private(set) var transcript: Transcript? {
+        didSet {
+            if oldValue != transcript {
+                invalidateTitleTranscript()
+                retainSpokenOptions()
+            }
+        }
+    }
     /// The background transcription started when tracks load (shared by every pass that needs it).
     @ObservationIgnored private var transcriptTask: Task<Transcript, Error>?
     /// The private Flagged Words list (`.shared`; tests set a store on a temporary file).
@@ -252,7 +315,7 @@ final class MultitrackEditorModel {
     /// Content pass settings and the edit-cue list (tests inject one on a temporary file).
     @ObservationIgnored var contentPassStore: ContentPassStore?
     var contentPass: ContentPassStore { contentPassStore ?? .shared }
-    /// A preview plan is loaded in the player ("▶ Across the cut"); stopping restores the edit.
+    /// A preview plan is loaded in the player ("▶ Across the cut", or Play Edit on an unapplied edit); stopping restores the edit.
     @ObservationIgnored var previewingPlan = false {
         willSet {
             #if os(iOS)
@@ -267,7 +330,7 @@ final class MultitrackEditorModel {
     /// Stopping a preview can restore the edit before the interruption ends.
     nonisolated var allowsInterruptionResume: Bool { interruptionResume.withLock { $0 } }
     #endif
-    /// "▶ Across the cut" while its preview is being built. Any newer play or stop cancels it.
+    /// The preview being built for "▶ Across the cut" or Play Edit. Any newer play or stop cancels it.
     @ObservationIgnored var acrossCutTask: Task<Void, Never>?
     var flaggedWords: FlaggedWordsStore { flaggedWordsStore ?? .shared }
     /// Flagged Words ran by itself for these tracks (once, when the transcript was ready).
@@ -347,7 +410,17 @@ final class MultitrackEditorModel {
     private(set) var timelineSeekJumpsList = false
     /// Playback ticks until `playheadEditID` is checked again.
     @ObservationIgnored private var playheadEditCountdown = 0
+    /// The time-bar landing awaiting gesture recognition in the current playback session.
+    @ObservationIgnored private var pendingTimelineSeekID: UUID?
     @ObservationIgnored private var playbackKeepsView = false
+    @ObservationIgnored private var userHoldsView = false
+    /// A lane pan or scroll is still in progress, even if it hasn't moved since the last tick.
+    @ObservationIgnored var isViewportGestureActive = false
+    /// A Pencil is moving the playhead along the time bar. Playback ticks leave the playhead and the view alone
+    /// until the next `seek(to:)`.
+    @ObservationIgnored private(set) var isScrubbing = false
+    /// A Pencil on the time bar holds the viewport even before it starts scrubbing.
+    @ObservationIgnored var pencilHoldsTimeBar = false
     /// Displayed span from the list audition's lead-in to its end handle.
     @ObservationIgnored private var listAuditionViewSpan: ClosedRange<Double>?
     private var playbackAudition: PlaybackAudition?
@@ -376,10 +449,26 @@ final class MultitrackEditorModel {
     }
     /// Selected moved clip or inserted room (mutually exclusive with an edit).
     var selectedMoveID: UUID? {
-        didSet { if selectedMoveID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet {
+            guard selectedMoveID != nil else { return }
+            selectedGapID = nil
+            selectedSilence = nil
+            selectedAudible = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
     }
     var selectedGapID: UUID? {
-        didSet { if selectedGapID != nil { selectedSilence = nil; selectedAudible = nil; selectedChapterID = nil; selectedTightenCut = nil; selectedTightenOverrideID = nil } }
+        didSet {
+            guard selectedGapID != nil else { return }
+            selectedMoveID = nil
+            selectedSilence = nil
+            selectedAudible = nil
+            selectedChapterID = nil
+            selectedTightenCut = nil
+            selectedTightenOverrideID = nil
+        }
     }
     /// A tightened pause (source range) selected on the lanes while Tightened is on.
     var selectedTightenCut: Cut? {
@@ -466,18 +555,25 @@ final class MultitrackEditorModel {
     private(set) var notes: EpisodeNotes?
     /// Why the last notes file couldn't be attached.
     var notesError: String?
+    private(set) var notesProgress: String?
+    @ObservationIgnored private(set) var notesAttachmentTask: Task<Void, Never>?
+    @ObservationIgnored var googleDocTransport: GoogleDocNotes.Transport = { try await GoogleDocNotes.download($0) }
     /// The sidebar shows the notes' topics instead of the edit list.
     var showsNotesPanel: Bool {
         get { inspectorTab == .notes }
         set { inspectorTab = newValue ? .notes : .edits }
     }
     private(set) var fetchingArticleTitles = false
-    /// Spoken title options per chapter, keyed by the chapter's range and the edit.
-    private(set) var spokenOptions: [UUID: (key: String, options: [ChapterTitleOption])] = [:]
-    @ObservationIgnored private var editedTranscriptCache: (key: String, transcript: ChapterTranscript)?
+    /// Spoken title options per chapter, keyed by the chapter's range and topic.
+    private let chapterTitleWork = ChapterTitleWork()
+    private var titleEditRevision = 0
+    @ObservationIgnored var chapterTitleGenerator: ChapterTitleGenerator.Generate = ChapterTitleGenerator.onDevice
+    @ObservationIgnored private var editedTranscriptCache: (revision: Int, transcript: ChapterTranscript)?
+    private var titleProjection: (revision: Int, transcript: ChapterTranscript)?
+    private var titlePreparationRequests: [UUID: String] = [:]
+    @ObservationIgnored private var titlePreparationTask: Task<Void, Never>?
     @ObservationIgnored private var matchTask: Task<Void, Never>?
     @ObservationIgnored private var lastMatchKey: String?
-    @ObservationIgnored private var spokenTasks: [UUID: Task<Void, Never>] = [:]
     /// Off in tests: attaching notes doesn't fetch the linked articles' titles.
     @ObservationIgnored var fetchesArticleTitlesOnAttach = true
     /// How a page title is fetched (tests replace it; no network in tests).
@@ -651,14 +747,33 @@ final class MultitrackEditorModel {
     var muteA = false
     var muteB = false
 
-    var undoManager: UndoManager?
+    var undoManager: UndoManager? {
+        didSet {
+            guard let undoManager, let deferredMetadataUndo else { return }
+            self.deferredMetadataUndo = nil
+            // The import may have completed before the new editor's view supplied its undo manager.
+            undoManager.removeAllActions()
+            undoManager.beginUndoGrouping()
+            undoManager.registerUndo(withTarget: self) { target in
+                target.restore(deferredMetadataUndo.plan, tightenActive: deferredMetadataUndo.tightened,
+                               lastTighten: deferredMetadataUndo.lastTighten)
+            }
+            undoManager.setActionName("Chapter Changes from Metadata")
+            undoManager.endUndoGrouping()
+        }
+    }
+    @ObservationIgnored private var deferredMetadataUndo: (plan: EditPlan, tightened: Bool, lastTighten: TightenInputs?)?
+    @ObservationIgnored private var pendingMetadataReturn: (request: MetadataChapterReturn, baseline: MetadataChapterBaseline)?
+    @ObservationIgnored private var restoredChapterArtKnown = true
     private var timer: Timer?
 
     @ObservationIgnored var settings: AutoEditSettingsStore
 
-    init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil) {
+    init(settings: AutoEditSettingsStore = .shared, listDefaults: UserDefaults? = nil,
+         chapterReviewStyle: ChapterReviewStyle = .platformDefault) {
         self.settings = settings
         self.listDefaults = listDefaults
+        self.chapterReviewStyle = chapterReviewStyle
         guard listDefaults != nil else { return }
         // A write can come from another model using a different instance for the same defaults.
         listDefaultsObserver = NotificationCenter.default.addObserver(
@@ -670,6 +785,9 @@ final class MultitrackEditorModel {
     }
 
     isolated deinit {
+        notesAttachmentTask?.cancel()
+        titlePreparationTask?.cancel()
+        chapterTitleWork.retain([:])
         if let listDefaultsObserver { NotificationCenter.default.removeObserver(listDefaultsObserver) }
     }
 
@@ -865,8 +983,10 @@ final class MultitrackEditorModel {
     // MARK: Import
 
     /// `restore`: nil = ask if a saved edit exists, true = restore it, false = start fresh.
-    func importTracks(_ urls: [URL], restore: Bool? = nil) {
+    func importTracks(_ urls: [URL], restore: Bool? = nil, holdsBackgroundTranscript: Bool = false,
+                      didRestore: (@MainActor @Sendable (MultitrackEditorModel) -> Void)? = nil) {
         guard !isBusy, urls.count == 2 else { return }
+        cancelNotesAttachment()
         stop()
         trackURLs = urls
         status = .busy("Importing tracks…")
@@ -884,6 +1004,11 @@ final class MultitrackEditorModel {
         lastTighten = nil
         exported = false
         reviewLogURL = nil
+        savedContent = nil
+        savedContentChanged = nil
+        deferredMetadataUndo = nil
+        pendingMetadataReturn = nil
+        restoredChapterArtKnown = true
         transcript = nil
         transcriptTask?.cancel()
         transcriptTask = nil
@@ -891,9 +1016,11 @@ final class MultitrackEditorModel {
         autoFlagged = false
         defersAutomaticFlagging = false
         selectedChapterID = nil
+        chapterFindProgress = nil
+        chapterFindStarted = nil
         notes = nil
         notesError = nil
-        spokenOptions = [:]
+        cancelSpokenOptions()
         editedTranscriptCache = nil
         lastMatchKey = nil
         let settings = settings.settings
@@ -906,14 +1033,16 @@ final class MultitrackEditorModel {
                 let player = try EditPlayer(session: session)
                 let saved = Self.savedEdit(for: plan.sources, in: reviewsFolder)
                 let resume = await MainActor.run { () -> Bool in
-                    guard let saved, saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
+                    guard let saved else { return false }
+                    if let restore { return restore }
+                    guard saved.log.userWork > 0 || !saved.log.records.isEmpty || !(saved.log.chapters ?? []).isEmpty
                             || !(saved.log.moves ?? []).isEmpty || !(saved.log.gaps ?? []).isEmpty
                             || saved.log.silenceApplied == true || saved.log.tightenApplied == true
                             || !(saved.log.tightenOverrides ?? []).isEmpty
                             || saved.log.notes != nil
                             || (saved.log.trackOffsetDB ?? []).contains(where: { $0 != 0 })
                             || (saved.log.trackShiftFrames ?? []).contains(where: { $0 != 0 }) else { return false }
-                    return restore ?? Self.askToContinue(saved.log)
+                    return Self.askToContinue(saved.log)
                 }
                 let reviewToBackUp = !resume && restore == nil ? saved?.url : nil
                 if let saved, resume {
@@ -921,7 +1050,8 @@ final class MultitrackEditorModel {
                 } else if !detachesOnClose, let reviewToBackUp {
                     Self.setAside(reviewToBackUp)
                 }
-                let tightened = resume && (saved?.log.tightenApplied ?? true)
+                // Legacy reviews without either Tighten field used an implicit Tighten pass.
+                let tightened = resume && (saved?.log.tightenApplied ?? (saved?.log.tightenCuts?.isEmpty != true))
                 let loadedPlan = plan
                 await MainActor.run {
                     if self.isClosed { return }   // closed while the tracks loaded
@@ -931,11 +1061,16 @@ final class MultitrackEditorModel {
                     self.session = session
                     self.player = player
                     self.tightenActive = tightened
+                    if resume && detachesOnClose, let saved { self.exported = saved.log.exported }
                     self.setPlan(loadedPlan, undoable: false)
                     if tightened { self.markTightened() }
                     if resume {
                         self.reviewLogURL = saved?.url
+                        self.restoredChapterArtKnown = saved?.log.chapterArtSaved == true
                         self.notes = saved?.log.notes
+                        self.savedContent = SavedContent(plan: loadedPlan, notesSHA256: saved?.log.notes?.sha256,
+                                                         tightenActive: tightened)
+                        self.savedContentChanged = saved.map { $0.log.changed ?? $0.log.updated }
                         self.makeShortTitles()
                         self.lastAction = "Continued your saved edit"
                         if let v = saved?.log.view {
@@ -955,7 +1090,8 @@ final class MultitrackEditorModel {
                     }
                     self.status = .ready
                     self.undoManager?.removeAllActions()
-                    self.startBackgroundTranscript()
+                    if resume { didRestore?(self) }
+                    if !holdsBackgroundTranscript { self.startBackgroundTranscript() }
                 }
             } catch {
                 await MainActor.run { self.status = .failed("\(error)") }
@@ -965,8 +1101,8 @@ final class MultitrackEditorModel {
 
     // MARK: Plan changes (all go through here for undo + playback)
 
-    private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil) {
-        if undoable, let old = plan {
+    private func setPlan(_ new: EditPlan, undoable: Bool = true, actionName: String? = nil, undoOrigin: EditPlan? = nil) {
+        if undoable, let old = undoOrigin ?? plan {
             let oldTighten = tightenActive
             // Restoring a pause refreshes this after the snapshot is taken.
             let oldSnapshot = lastTighten
@@ -976,10 +1112,49 @@ final class MultitrackEditorModel {
             if let actionName { undoManager?.setActionName(actionName) }
         }
         scopedResult = nil
-        plan = new
-        player?.update(new)
+        updatePlaybackPlan(new)
         scheduleReviewSave()
         scheduleTopicMatch()
+    }
+
+    private func updatePlaybackPlan(_ new: EditPlan) {
+        let old = plan
+        var stoppedPreview = false
+        if previewingPlan || acrossCutTask != nil {
+            let preservesPreview = old.map {
+                $0.gaps == new.gaps && $0.hasSamePlayback(as: new) && previewEditIsUnchanged(from: $0, to: new)
+            } ?? false
+            if !preservesPreview {
+                stop()
+                stoppedPreview = true
+            }
+        }
+        if let position = playheadOutput {
+            let gapChanged = old?.gaps != new.gaps && old?.gapSegment(atOutput: position.frame) != nil
+            if stoppedPreview || old?.segments != new.segments || gapChanged {
+                if position.source == playhead, let old,
+                   let output = new.outputFrame(inUnmovedGapAt: position.frame, in: old) {
+                    playheadOutput = (output, position.source)
+                } else {
+                    playheadOutput = nil
+                }
+            }
+        }
+        plan = new
+        if !previewingPlan { player?.update(new) }
+    }
+
+    private func previewEditIsUnchanged(from old: EditPlan, to new: EditPlan) -> Bool {
+        guard previewingPlan, case .edit(let id, _) = playbackAudition else { return true }
+        guard let before = old.edits.first(where: { $0.id == id }),
+              let after = new.edits.first(where: { $0.id == id }) else { return false }
+        return Self.hasSamePreviewEdit(before, as: after)
+    }
+
+    static func hasSamePreviewEdit(_ a: ReviewEdit, as b: ReviewEdit) -> Bool {
+        a.startFrame == b.startFrame && a.endFrame == b.endFrame && a.fadeFrames == b.fadeFrames
+            && a.scope == b.scope && a.isEnabled == b.isEnabled && a.isDetectedClick == b.isDetectedClick
+            && contentKinds.contains(a.kind) == contentKinds.contains(b.kind)
     }
 
     /// A pass is running off the main actor. It will install the plan it started from.
@@ -999,8 +1174,15 @@ final class MultitrackEditorModel {
         self.tightenActive = tightenActive
         self.lastTighten = lastTighten
         scopedResult = nil
-        plan = old
-        player?.update(old)
+        updatePlaybackPlan(old)
+        // A selected audible section holds frames of the plan it was made on. It stays only while
+        // the installed plan has exactly that section on that track.
+        if let sel = selectedAudible {
+            let section = old.audibleSection(track: sel.track, at: sel.startFrame)
+            if section?.lowerBound != sel.startFrame || section?.upperBound != sel.endFrame {
+                selectedAudible = nil
+            }
+        }
         scheduleReviewSave()
         scheduleTopicMatch()
         if let current {
@@ -1059,8 +1241,9 @@ final class MultitrackEditorModel {
                                 chapterFind: Bool = false, scope: PassScope? = nil,
                                 _ work: @escaping @Sendable (AutoEditSession, EditPlan) async throws -> (EditPlan, [ReviewEdit]),
                                 after: @escaping @MainActor (MultitrackEditorModel, [ReviewEdit]) -> Void) {
-        // A results card is still up. Another pass would replace the plan under it.
-        guard autoEditRun == nil, chapterFindRun == nil else { return }
+        // Another pass would replace the plan under a running pass or results card.
+        guard !isBusy, autoEditRun == nil, chapterFindRun == nil else { return }
+        endTouchDrag?()
         guard let session, var plan else { return }
         let levelsChanged = plan.settings.levelTracks != settings.settings.levelTracks
             || plan.settings.levelTargetDB != settings.settings.levelTargetDB
@@ -1073,7 +1256,12 @@ final class MultitrackEditorModel {
             autoEditRun = AutoEditRun(phase: .working(.silence, fraction: nil), fillersSkipped: start.fillersSkipped)
         } else if chapterFind {
             chapterFindStarted = Date()
-            chapterFindRun = ChapterFindRun(phase: .working(label))
+            chapterFindProgress = ChapterFindRun(phase: .working(label))
+            showsShortcuts = false
+            if chapterReviewStyle == .sidebar {
+                inspectorTab = .chapters
+                chapterInspectorRevealRevision &+= 1
+            }
         }
         let input = plan
         runPass(label, actionName: actionName, scope: scope, work: { try await work(session, input) }, apply: { current, result in
@@ -1091,6 +1279,7 @@ final class MultitrackEditorModel {
         apply: @escaping @MainActor (EditPlan, Result) -> EditPlan,
         after: @escaping @MainActor (MultitrackEditorModel, Result) -> Void
     ) {
+        endTouchDrag?()
         defersAutomaticFlagging = scope != nil
         status = .busy(label)
         passRunning = true
@@ -1130,9 +1319,9 @@ final class MultitrackEditorModel {
                         run.phase = .failed(message)
                         self.autoEditRun = run
                     }
-                    if var run = self.chapterFindRun {
+                    if var run = self.chapterFindProgress, case .working = run.phase {
                         run.phase = .failed(message)
-                        self.chapterFindRun = run
+                        self.chapterFindProgress = run
                     }
                 }
             }
@@ -1150,7 +1339,7 @@ final class MultitrackEditorModel {
         lastAction = "\(actionName) canceled by Undo"
         autoEditRun = nil
         autoEditStarted = nil
-        chapterFindRun = nil
+        chapterFindProgress = nil
         chapterFindStarted = nil
         if scope == nil { autoFlagIfNeeded() }
         return true
@@ -1233,6 +1422,7 @@ final class MultitrackEditorModel {
     }
 
     func detectFillers() {
+        guard !isBusy else { return }
         guard let modelURL = AutoEditModelStore.shared.currentURL else {
             status = .failed("Install a filler model in Settings → Auto Edit.")
             return
@@ -1402,31 +1592,32 @@ final class MultitrackEditorModel {
         autoEditStarted = nil
     }
 
-    /// Move the Find Chapters card from "transcribing" to scoring. Ignored once the card is gone.
+    /// Move Find Chapters from transcribing to scoring.
     private func noteChapterFindLabel(_ label: String) {
-        guard var run = chapterFindRun, case .working(let current) = run.phase, current != label else { return }
+        guard var run = chapterFindProgress, case .working(let current) = run.phase, current != label else { return }
         run.phase = .working(label)
-        chapterFindRun = run
+        chapterFindProgress = run
+        if chapterReviewStyle == .sidebar { status = .busy(label) }
     }
 
-    /// Fill the card with the sentence the pass just recorded, and keep it up.
-    private func finishChapterFindOverlay(pendingCount: Int, message: String) {
-        guard var run = chapterFindRun else { return }
+    /// Record the result in the chapter review interface.
+    private func finishChapterFind(pendingCount: Int, message: String) {
+        guard var run = chapterFindProgress else { return }
         guard plan != nil else {
             run.phase = .failed("Find Chapters stopped before it could finish.")
-            chapterFindRun = run
+            chapterFindProgress = run
             return
         }
         let elapsed = chapterFindStarted.map { Date().timeIntervalSince($0) } ?? 0
         run.phase = .finished(ChapterFindRun.Report.make(pendingCount: pendingCount, message: message, elapsed: elapsed))
-        chapterFindRun = run
+        chapterFindProgress = run
     }
 
     /// Close the Find Chapters card. Ignored while the transcript or chapter model is still running.
     func dismissChapterFindOverlay() {
-        guard let run = chapterFindRun else { return }
+        guard let run = chapterFindProgress else { return }
         if case .working = run.phase { return }
-        chapterFindRun = nil
+        chapterFindProgress = nil
         chapterFindStarted = nil
     }
 
@@ -1560,7 +1751,7 @@ final class MultitrackEditorModel {
     /// two-track transcript, for review. Flags start off: they never mute anything by
     /// themselves. Re-running keeps the flags (and your decisions) that come back.
     func detectFlaggedWords() {
-        guard let plan else { return }
+        guard !isBusy, let plan else { return }
         let terms = flaggedWords.activeTerms, swears = flaggedWords.flagsSwearWords
         guard flaggedWords.hasAnything else {
             status = .failed("Add words to flag (or turn on common swear words) in Settings → Auto Edit → Flagged Words.")
@@ -1593,7 +1784,7 @@ final class MultitrackEditorModel {
         guard flaggedWords.hasAnything else { return }
         autoFlagged = true
         let p = plan.applyingFlaggedWords(transcript: transcript, terms: flaggedWords.activeTerms,
-                                          swearWords: flaggedWords.flagsSwearWords)
+                                          swearWords: flaggedWords.flagsSwearWords, preservesDecidedEdits: true)
         guard p.edits != plan.edits || p.deletedEdits != plan.deletedEdits else { return }
         setPlan(p, undoable: false)
         afterFlagging(announceNone: false)
@@ -1743,12 +1934,18 @@ final class MultitrackEditorModel {
     /// again replaces pending and rejected suggestions; accepted and added chapters stay,
     /// and new suggestions near them are skipped.
     func detectChapters() {
-        guard let plan else { return }
+        detectChapters { transcript, plan in
+            try ChapterSuggester(model: ChapterModel.bundled()).suggestMarks(transcript: transcript, plan: plan)
+        }
+    }
+
+    func detectChapters(suggest: @escaping @Sendable (Transcript, EditPlan) throws -> [ChapterMark]) {
+        guard !isBusy, let plan else { return }
         let label = transcriptLabel("Finding chapters…", sources: plan.sources)
         run(label, actionName: "Find Chapters", chapterFind: true) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
             await self.noteChapterFindLabel("Finding chapters…")
-            let found = try ChapterSuggester(model: try ChapterModel.bundled()).suggestMarks(transcript: t, plan: plan)
+            let found = try suggest(t, plan)
             return Self.merging(found, into: plan)
         } after: { model in
             let pending = model.chapters.filter { $0.status == .pending }
@@ -1756,11 +1953,16 @@ final class MultitrackEditorModel {
             if pending.isEmpty {
                 message = "No new chapters found"
             } else {
-                message = "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
-                if model.selectedChapterID == nil { model.selectChapter(pending[0].id, audition: false) }
+                message = model.chapterReviewStyle == .sidebar
+                    ? "\(pending.count) chapter suggestion\(pending.count == 1 ? "" : "s")"
+                    : "\(pending.count) chapter suggestions: ⌘↩ accept, ⌥⌘⌫ reject, ⌥⌘] next"
+                if model.selectedChapterID == nil,
+                   model.chapterReviewStyle == .card || model.inspectorTab == .chapters {
+                    model.selectChapter(pending[0].id, audition: false)
+                }
             }
             model.lastAction = message
-            model.finishChapterFindOverlay(pendingCount: pending.count, message: message)
+            model.finishChapterFind(pendingCount: pending.count, message: message)
         }
     }
 
@@ -1809,6 +2011,241 @@ final class MultitrackEditorModel {
         change(&p.chapters[i], p)
         guard p.chapters[i] != before else { return }
         if let actionName { setPlan(p, actionName: actionName) } else { plan = p; scheduleReviewSave() }
+    }
+
+    /// Reconcile all chapter fields in one plan change, after the saved edit has been restored.
+    func returnChapters(_ request: MetadataChapterReturn, artDirectory: URL? = nil) {
+        guard status == .ready, !isClosed, request.isCurrent,
+              reviewLogURL?.lastPathComponent == request.review, var p = plan else { return }
+        if pendingMetadataReturn != nil {
+            saveReviewNow()
+            guard pendingMetadataReturn == nil else { return }
+        }
+        let before = p.chapters
+        var baseline = request.baseline()
+        let metadata = request.podcast.chapters
+        let matches = baseline.matches(metadata, mp3: AudioFile.isMP3(request.file))
+        let artDigests = metadata.map { MetadataChapterBaseline.artDigest($0.image) }
+        let canDelete = request.canDeleteChapters
+        let metadataChanged = matches.count != metadata.count || (canDelete && baseline.rows.indices.contains {
+            !baseline.rows[$0].synthetic && !matches.values.contains($0)
+        }) || matches.contains { i, j in
+            let row = baseline.rows[j], chapter = metadata[i]
+            return row.title != chapter.title || row.url != chapter.url || row.start != chapter.startTime
+                || !row.matchesArt(artDigests[i])
+        }
+        let duration = request.sidecar.mixDuration ?? request.podcast.file.map {
+            Double($0.length) / $0.processingFormat.sampleRate
+        } ?? 0
+        let timeline = request.sidecar.timeline ?? (abs(duration * p.sampleRate - Double(p.outputFrames)) <= 1
+            ? ChapterSidecar.Timeline(plan: p) : nil)
+        let exported = exportPlan(p)
+        var rows: [MetadataChapterBaseline.Row] = []
+        var added = 0, removed = 0, changed = 0, unplaced = 0, artFailures = 0, kept = 0
+
+        // Older sidecars can lack mark IDs. Only use an unambiguous accepted mark.
+        let knownIDs = Set(baseline.rows.compactMap { $0.markID })
+        func markID(for row: MetadataChapterBaseline.Row) -> UUID? {
+            if let id = row.markID { return id }
+            guard !row.synthetic, !baseline.returned || !row.identityOnly else { return nil }
+            let candidates = exported.chapters.filter { mark in
+                mark.status == .accepted && mark.displayTitle == row.title && !knownIDs.contains(mark.id)
+            }
+            if let timeline {
+                let anchor = timeline.anchor(at: Double(row.start) / 1000)
+                let timed = candidates.filter {
+                    abs($0.anchorFrame - anchor.frame) <= Int64(p.sampleRate / 1000) + 1
+                        && abs($0.offsetFrames - anchor.offset) <= Int64(p.sampleRate / 1000) + 1
+                }
+                if timed.count == 1 { return timed[0].id }
+            }
+            let sameTitle = baseline.rows.filter { !$0.synthetic && $0.markID == nil && $0.title == row.title }
+            return candidates.count == 1 && sameTitle.count == 1 ? candidates[0].id : nil
+        }
+
+        for j in baseline.rows.indices where !matches.values.contains(j) {
+            var row = baseline.rows[j]
+            if let id = markID(for: row), let i = p.chapters.firstIndex(where: { $0.id == id }),
+               p.chapters[i].status == .accepted {
+                if canDelete {
+                    p.chapters.remove(at: i)
+                    removed += 1
+                } else {
+                    kept += 1
+                    row.markID = id
+                    rows.append(row)
+                }
+            }
+        }
+
+        for (i, chapter) in metadata.enumerated() {
+            let old = matches[i].map { baseline.rows[$0] }
+            let digest = artDigests[i]
+            let titleChanged = old.map { $0.title != chapter.title } ?? true
+            let linkChanged = old.map { $0.url != chapter.url } ?? true
+            let artChanged = old.map { !$0.matchesArt(digest) } ?? true
+            let timeChanged = old.map { $0.start != chapter.startTime } ?? true
+            var row = MetadataChapterBaseline.Row(id: chapter.id, identity: chapter.sourceIdentity,
+                start: chapter.startTime, title: chapter.title, url: chapter.url, art: digest,
+                equivalentArt: artChanged ? nil : (old?.art == digest ? old?.equivalentArt : old?.art),
+                markID: old.flatMap(markID), editor: old?.editor, editorTitle: old?.editorTitle,
+                editorArtHash: old?.editorArtHash,
+                synthetic: old?.synthetic ?? false,
+                unplaced: old?.unplaced ?? false, identityOnly: true)
+            let newMark = old == nil || (row.synthetic && (titleChanged || linkChanged || artChanged))
+                || (old?.unplaced == true && row.markID == nil && (titleChanged || linkChanged || artChanged || timeChanged))
+            if newMark {
+                // An edited synthetic Intro becomes an ordinary, accepted chapter at the start.
+                let anchor: (Int64, Int64)? = row.synthetic ? p.anchor(forOutput: 0) : timeline?.anchor(at: Double(chapter.startTime) / 1000, in: p)
+                if let anchor {
+                    let mark = ChapterMark(anchorFrame: anchor.0, offsetFrames: anchor.1, status: .accepted)
+                    p.chapters.append(mark)
+                    row.markID = mark.id
+                    row.synthetic = false
+                    row.unplaced = false
+                    added += 1
+                } else {
+                    row.unplaced = true
+                    unplaced += 1
+                }
+            }
+            if let id = row.markID, let j = p.chapters.firstIndex(where: { $0.id == id }),
+               p.chapters[j].status == .accepted {
+                let original = p.chapters[j]
+                var mark = original
+                // Compare with the editor at the last successful return, or at export for a first return.
+                let editorTitle = exported.chapters.first { $0.id == id }?.displayTitle
+                let titleUnchanged = newMark || (editorTitle == (old?.editorTitle ?? old?.title)
+                    && (old?.editor.map { $0.title == mark.title && $0.keywords == mark.keywords } ?? true))
+                let linkUnchanged = newMark || (old?.editor.map { ($0.url ?? "") == (mark.url ?? "") }
+                    ?? ((mark.url ?? "") == old?.url))
+                let entry = request.sidecar.chapters.first {
+                    $0.markID == id || ($0.markID == nil && MetadataChapterBaseline.millis($0.start) == old?.start)
+                }
+                let legacyArtUnknown = !newMark && mark.artPath == nil
+                    && (!restoredChapterArtKnown || old?.editorArtUnknown == true)
+                let artUnchanged = newMark || legacyArtUnknown
+                    || ((old?.editor.map { $0.artPath == mark.artPath } ?? (mark.artPath == entry?.image))
+                        && (old?.editorArtHash.map { $0 == ChapterSidecar.Entry.hashImage(at: mark.artPath) } ?? true))
+                // A successful change refreshes only its own conflict baseline. An edit-side
+                // change to another field must still stand on a subsequent return.
+                var editorBaseline = old?.editor ?? original
+                if let old, old.editor == nil, !newMark {
+                    editorBaseline.url = old.url
+                    editorBaseline.artPath = entry?.image
+                    if let timeline {
+                        let anchor = timeline.anchor(at: Double(old.start) / 1000)
+                        let tolerance = Int64(p.sampleRate / 1000) + 1
+                        if abs(anchor.frame - original.anchorFrame) > tolerance
+                            || abs(anchor.offset - original.offsetFrames) > tolerance {
+                            editorBaseline.anchorFrame = anchor.frame
+                            editorBaseline.offsetFrames = anchor.offset
+                        }
+                    }
+                }
+                if (titleChanged || newMark), titleUnchanged {
+                    mark.title = chapter.title
+                    mark.titleSource = "typed"
+                    mark.titleOption = nil
+                    editorBaseline.title = mark.title
+                    editorBaseline.keywords = mark.keywords
+                    row.editorTitle = mark.displayTitle
+                }
+                if (newMark ? !chapter.url.isEmpty : linkChanged), linkUnchanged {
+                    mark.url = chapter.url
+                    mark.urlEdited = true
+                    editorBaseline.url = mark.url
+                }
+                if legacyArtUnknown {
+                    // Older logs did not save artwork. Keep the unknown state across an
+                    // unchanged return; restore the kept image when applying metadata changes.
+                    editorBaseline.artPath = nil
+                    row.editorArtHash = nil
+                    row.editorArtUnknown = true
+                    if metadataChanged, !artChanged, let image = entry?.image {
+                        mark.artPath = image
+                        mark.artSource = old?.editor?.artSource ?? "file"
+                        mark.artImageURL = old?.editor?.artImageURL
+                        editorBaseline.artPath = image
+                        row.editorArtHash = ChapterSidecar.Entry.hashImage(at: image)
+                        row.editorArtUnknown = nil
+                    }
+                }
+                if (artChanged || (newMark && chapter.image != nil)), artUnchanged {
+                    do {
+                        mark.artPath = try chapter.image.map { try ChapterArtModel.keepMetadataImage($0, in: artDirectory ?? ChapterArtModel.shared.chosenDirectory).path }
+                        mark.artSource = mark.artPath == nil ? nil : "file"
+                        mark.artImageURL = nil
+                        editorBaseline.artPath = mark.artPath
+                        row.editorArtHash = ChapterSidecar.Entry.hashImage(at: mark.artPath)
+                        row.editorArtUnknown = nil
+                    } catch {
+                        row.art = old?.art
+                        row.equivalentArt = old?.equivalentArt
+                        artFailures += 1
+                    }
+                }
+                if !newMark, timeChanged, let old {
+                    if let timeline {
+                        let previous = timeline.anchor(at: Double(old.start) / 1000)
+                        let tolerance = Int64(p.sampleRate / 1000) + 1
+                        let timeUnchanged = old.editor.map {
+                            $0.anchorFrame == mark.anchorFrame && $0.offsetFrames == mark.offsetFrames
+                        } ?? (abs(previous.frame - mark.anchorFrame) <= tolerance
+                            && abs(previous.offset - mark.offsetFrames) <= tolerance)
+                        if timeUnchanged {
+                            let anchor = timeline.anchor(at: Double(chapter.startTime) / 1000, in: p)
+                            mark.anchorFrame = anchor.frame
+                            mark.offsetFrames = anchor.offset
+                            editorBaseline.anchorFrame = mark.anchorFrame
+                            editorBaseline.offsetFrames = mark.offsetFrames
+                        }
+                        row.unplaced = false
+                    } else {
+                        row.unplaced = true
+                        unplaced += 1
+                    }
+                }
+                if mark != original {
+                    p.chapters[j] = mark
+                    if !newMark { changed += 1 }
+                }
+                row.editor = newMark ? mark : editorBaseline
+            }
+            rows.append(row)
+        }
+
+        // Keep the original marker identities for reloading the old WAV, and the metadata
+        // values just compared for the next trip back from that window.
+        baseline.rows = rows
+        baseline.returned = true
+        if p.chapters != before {
+            if undoManager == nil, let plan {
+                deferredMetadataUndo = (plan, tightenActive, lastTighten)
+            }
+            undoManager?.beginUndoGrouping()
+            setPlan(p, actionName: "Chapter Changes from Metadata")
+            undoManager?.endUndoGrouping()
+            if let selectedChapterID, !p.chapters.contains(where: { $0.id == selectedChapterID }) {
+                self.selectedChapterID = nil
+            }
+            // Publish the new comparison baseline only with a successful review-log save.
+            // A failed save can be retried by the normal save or close action.
+            pendingMetadataReturn = (request, baseline)
+            saveReviewNow()
+        } else if reviewSaveError == nil {
+            request.commit(baseline)
+        }
+        if added + removed + changed + unplaced + artFailures + kept > 0 {
+            var parts: [String] = []
+            if added > 0 { parts.append("\(added) added") }
+            if removed > 0 { parts.append("\(removed) deleted") }
+            if kept > 0 { parts.append("missing chapters kept (\(kept))") }
+            if changed > 0 { parts.append("\(changed) updated") }
+            if unplaced > 0 { parts.append("\(unplaced) could not be placed on the timeline") }
+            if artFailures > 0 { parts.append("\(artFailures) pictures could not be kept") }
+            lastAction = "Chapter changes from metadata: " + parts.joined(separator: ", ")
+        }
     }
 
     /// ⌘↩: accept the selected suggestion (it will be exported), then go to the next pending one.
@@ -1890,8 +2327,11 @@ final class MultitrackEditorModel {
     func endChapterDrag(_ id: UUID) {
         guard !isBusy, let origin = dragOrigin, let current = plan else { return }
         dragOrigin = nil
-        plan = origin
-        if current.chapters != origin.chapters { setPlan(current, actionName: "Move Chapter") }
+        if current.chapters != origin.chapters {
+            setPlan(current, actionName: "Move Chapter", undoOrigin: origin)
+        } else {
+            plan = origin
+        }
         hearChapter(id, before: 1.5)
     }
 
@@ -1926,13 +2366,22 @@ final class MultitrackEditorModel {
         return (offset > 0 ? eligible.first { p.outputFrame(of: $0) > here } : eligible.last { p.outputFrame(of: $0) < here })?.id
     }
 
-    /// ⌥⌘] / ⌥⌘[: select the next / previous chapter and play around it.
+    /// ⌥⌘] / ⌥⌘[: select the next / previous chapter and play around it. Sidebar decisions advance silently.
     func stepChapter(_ offset: Int, pendingOnly: Bool = false) {
         guard let next = chapterNeighbour(of: selectedChapterID, offset: offset, pendingOnly: pendingOnly) else {
             if pendingOnly, !chapters.contains(where: { $0.status == .pending }) { note("All chapter suggestions reviewed.") }
             return
         }
-        selectChapter(next, audition: true)
+        if pendingOnly, chapterReviewStyle == .sidebar, isPlaying {
+            // Keep the playhead and viewport following the current playback.
+            selectedChapterID = next
+        } else {
+            selectChapter(next, audition: !pendingOnly || chapterReviewStyle == .card)
+            if pendingOnly, chapterReviewStyle == .sidebar, let p = plan, let mark = selectedChapter {
+                // A source position alone cannot say where inside inserted room the chapter is.
+                playheadOutput = (p.outputFrame(of: mark), playhead)
+            }
+        }
     }
 
     func selectChapter(_ id: UUID?, audition: Bool) {
@@ -1940,6 +2389,26 @@ final class MultitrackEditorModel {
         guard let id, let m = selectedChapter else { return }
         revealChapter(m)
         if audition { hearChapter(id) }
+    }
+
+    /// In the side panel a row tap goes to the chapter without starting playback. Audio that is
+    /// already playing carries on from the chapter. Tapping the selected row goes back to its start.
+    func tapChapterRow(_ id: UUID) {
+        guard let p = plan, let mark = p.chapters.first(where: { $0.id == id }) else { return }
+        if chapterReviewStyle == .card {
+            noteListSelection(id)
+            selectChapter(id, audition: true)
+        } else {
+            rangeSelection = nil
+            selectedChapterID = id
+            if isPlaying {
+                playFromChapter(id)
+            } else {
+                cancelPendingPreview()
+            }
+            revealChapter(mark)
+            playheadOutput = (p.outputFrame(of: mark), playhead)
+        }
     }
 
     /// Scroll so the mark and a few seconds around it are visible; park the playhead on it.
@@ -1978,60 +2447,120 @@ final class MultitrackEditorModel {
 
     // MARK: Episode notes
 
-    /// Attach (or replace) the episode notes: parsed once, the file itself is only read.
-    /// Topics are matched to chapters and the first links' page titles fetched.
+    /// Attach notes from a local file. A Google Docs link starts an asynchronous attachment.
+    /// The result indicates whether notes were installed synchronously.
     @discardableResult
     func attachNotes(from url: URL) -> Bool {
-        guard !isBusy else { return false }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard !isBusy, !isClosed else { return false }
+        cancelNotesAttachment()
         do {
-            var n = try EpisodeNotes.load(url)
-            let replacing = notes != nil
-            // page titles already fetched for the same links stay
-            if let old = notes {
-                let urls = Set(n.topics.flatMap { $0.links.map(\.url) })
-                func keep(_ d: [String: String]?) -> [String: String]? {
-                    let kept = (d ?? [:]).filter { urls.contains($0.key) }
-                    return kept.isEmpty ? nil : kept
-                }
-                n.articleTitles = keep(old.articleTitles)
-                n.articleDescriptions = keep(old.articleDescriptions)
-                n.articleShortTitles = keep(old.articleShortTitles)
-                n.headingShortTitles = old.headingShortTitles
-            }
-            notes = n
-            makeShortTitles()
-            notesError = nil
-            if var p = plan {
-                // choices that point at topics of the old notes no longer apply
-                let ids = Set(n.topics.map(\.id))
-                for i in p.chapters.indices {
-                    if let t = p.chapters[i].topicID, !ids.contains(t) { p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil }
-                    if let t = p.chapters[i].matchedTopicID, !ids.contains(t) { p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil }
-                    if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
-                }
-                plan = p
-            }
-            lastMatchKey = nil
-            spokenOptions = [:]
-            let links = n.topics.reduce(0) { $0 + $1.links.count }
-            showsNotesPanel = true
-            note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
-            scheduleReviewSave()
-            if matchesTopicsAutomatically { matchTopicsNow() }
-            if fetchesArticleTitlesOnAttach { fetchArticleTitles() }
+            let data = try PickedEpisodeNotes.read(url)
+            installNotes(try EpisodeNotes.load(data, fileName: url.lastPathComponent))
             return true
+        } catch EpisodeNotes.LoadError.googleDoc(let link) {
+            let transport = googleDocTransport
+            startNotesAttachment("Fetching Google Doc…") {
+                try await GoogleDocNotes.fetch(link, fileName: url.lastPathComponent, transport: transport)
+            }
+            return false
         } catch {
-            notesError = error.localizedDescription
-            note(error.localizedDescription)
+            reportNotesError(error)
             return false
         }
     }
 
+    func attachPickedNotes(from url: URL) {
+        guard !isBusy, !isClosed else { return }
+        let transport = googleDocTransport
+        startNotesAttachment("Reading notes…") { [weak self] in
+            try await PickedEpisodeNotes.load(url, transport: transport) {
+                self?.notesProgress = "Fetching Google Doc…"
+            }
+        }
+    }
+
+    private func startNotesAttachment(_ progress: String, load: @escaping @MainActor () async throws -> EpisodeNotes) {
+        cancelNotesAttachment()
+        notesError = nil
+        notesProgress = progress
+        notesAttachmentTask = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.notesAttachmentTask = nil
+                    self?.notesProgress = nil
+                }
+            }
+            do {
+                let parsed = try await load()
+                try Task.checkCancellation()
+                if self?.isBusy == true {
+                    self?.notesProgress = "Waiting for the edit…"
+                    while self?.isBusy == true { try await Task.sleep(for: .milliseconds(100)) }
+                }
+                guard !Task.isCancelled, let self, !self.isClosed else { return }
+                self.installNotes(parsed)
+            } catch {
+                if !Task.isCancelled { self?.reportNotesError(error) }
+            }
+        }
+    }
+
+    private func cancelNotesAttachment() {
+        notesAttachmentTask?.cancel()
+        notesAttachmentTask = nil
+        notesProgress = nil
+    }
+
+    private func reportNotesError(_ error: Error) {
+        notesError = error.localizedDescription
+        note(error.localizedDescription)
+    }
+
+    private func installNotes(_ parsed: EpisodeNotes) {
+        var n = parsed
+        let replacing = notes != nil
+        // page titles already fetched for the same links stay
+        if let old = notes {
+            let urls = Set(n.topics.flatMap { $0.links.map(\.url) })
+            func keep(_ d: [String: String]?) -> [String: String]? {
+                let kept = (d ?? [:]).filter { urls.contains($0.key) }
+                return kept.isEmpty ? nil : kept
+            }
+            n.articleTitles = keep(old.articleTitles)
+            n.articleDescriptions = keep(old.articleDescriptions)
+            n.articleShortTitles = keep(old.articleShortTitles)
+            n.headingShortTitles = old.headingShortTitles
+        }
+        notes = n
+        makeShortTitles()
+        notesError = nil
+        if var p = plan {
+            // choices that point at topics of the old notes no longer apply
+            let ids = Set(n.topics.map(\.id))
+            for i in p.chapters.indices {
+                if let t = p.chapters[i].topicID, !ids.contains(t) { p.chapters[i].topicID = nil; p.chapters[i].topicSource = nil }
+                if let t = p.chapters[i].matchedTopicID, !ids.contains(t) { p.chapters[i].matchedTopicID = nil; p.chapters[i].matchConfidence = nil }
+                if p.chapters[i].urlEdited != true { p.chapters[i].url = nil }
+            }
+            plan = p
+        }
+        lastMatchKey = nil
+        cancelSpokenOptions()
+        titleEditRevision += 1
+        let links = n.topics.reduce(0) { $0 + $1.links.count }
+        showsNotesPanel = true
+        note("\(replacing ? "Replaced" : "Attached") notes \(n.fileName): \(n.topics.count) topics, \(links) links.")
+        scheduleReviewSave()
+        if matchesTopicsAutomatically { matchTopicsNow() }
+        if fetchesArticleTitlesOnAttach { fetchArticleTitles() }
+    }
+
     /// Detach the notes (the file is untouched). Titles stay; links that came from a topic go.
     func removeNotes() {
-        guard !isBusy, notes != nil else { return }
+        guard !isBusy else { return }
+        cancelNotesAttachment()
+        notesError = nil
+        guard notes != nil else { return }
         notes = nil
         showsNotesPanel = false
         if var p = plan {
@@ -2051,18 +2580,18 @@ final class MultitrackEditorModel {
     func chooseNotesFile() {
         guard !isBusy else { return }
         #if os(iOS)
-        PlatformFilePicker.open(types: Self.notesContentTypes) { [weak self] urls in
-            if let url = urls.first { self?.attachNotes(from: url) }
+        PlatformFilePicker.openNotes { [weak self] urls in
+            if let url = urls.first { self?.attachPickedNotes(from: url) }
         }
         #else
         let panel = NSOpenPanel()
         panel.allowedContentTypes = Self.notesContentTypes
         panel.allowsMultipleSelection = false
         panel.title = notes == nil ? "Attach Episode Notes" : "Replace Episode Notes"
-        panel.message = "Choose the show notes: a Google Doc downloaded as Markdown, Word (.docx), Web Page (.html), Rich Text or Plain Text."
+        panel.message = "Choose a Google Docs link (.gdoc) or notes downloaded as Markdown, Word, Web Page, Rich Text or Plain Text."
         panel.prompt = notes == nil ? "Attach" : "Replace"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        attachNotes(from: url)
+        attachPickedNotes(from: url)
         #endif
     }
 
@@ -2093,19 +2622,17 @@ final class MultitrackEditorModel {
     /// Map the two-track transcript onto the current edit.
     private func editedTranscript() -> ChapterTranscript? {
         guard let plan else { return nil }
-        let key = editKey
-        if let c = editedTranscriptCache, c.key == key { return c.transcript }
+        if let c = editedTranscriptCache, c.revision == titleEditRevision { return c.transcript }
         guard let t = transcript ?? Self.savedTranscript(for: plan.sources) else { return nil }
         if transcript == nil { transcript = t }
         let edited = ChapterTranscript(edited: t, plan: plan)
-        editedTranscriptCache = (key, edited)
+        editedTranscriptCache = (titleEditRevision, edited)
         return edited
     }
 
     /// Test hook: use this transcript (as if transcribed).
     func useTranscriptForTesting(_ t: Transcript) {
         transcript = t
-        editedTranscriptCache = nil
         autoFlagIfNeeded()
     }
 
@@ -2114,20 +2641,32 @@ final class MultitrackEditorModel {
         matchTask?.cancel()
         matchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
-            if !Task.isCancelled { self.matchTopicsNow() }
+            guard !Task.isCancelled else { return }
+            if let preparation = self.titlePreparationTask {
+                await preparation.value
+                guard !Task.isCancelled, self.titleProjection?.revision == self.titleEditRevision else { return }
+            }
+            self.matchTopicsNow()
         }
     }
 
     /// Match the notes' topics to the chapters (accepted and pending), in order, by what
     /// is said in each chapter. Fills each chapter's suggested topic and confidence; a
-    /// topic the user chose stays. Links follow the topic unless typed. Not an undo step.
+    /// topic the user chose stays. Links follow the topic unless typed; when several chapters
+    /// match one topic, only the best match gets its link. Not an undo step.
     func matchTopicsNow(force: Bool = false) {
         guard !isBusy, let notes, var p = plan, let edited = editedTranscript() else { return }
         let ranges = liveChapterRanges
-        let key = editKey + "|" + notes.sha256 + "|" + ranges.map { "\($0.mark.id)@\(Int($0.start * 10))" }.joined(separator: ",")
+        let key = editKey + "|" + notes.sha256 + "|" + ranges.map {
+            "\($0.mark.id)@\(Int($0.start * 10))@\($0.mark.topicSource == "user")"
+        }.joined(separator: ",")
         guard force || key != lastMatchKey else { return }
         lastMatchKey = key
         let matches = ChapterTitleOptionsBuilder.matchTopics(notes: notes, transcript: edited, starts: ranges.map(\.start))
+        var best: [UUID: (chapter: UUID, score: Double)] = [:]   // each topic's best match
+        for (r, m) in zip(ranges, matches) where r.mark.topicSource != "user" {
+            if let t = m.topicID, m.score > (best[t]?.score ?? 0) { best[t] = (r.mark.id, m.score) }
+        }
         for (r, m) in zip(ranges, matches) {
             guard let i = p.chapters.firstIndex(where: { $0.id == r.mark.id }) else { continue }
             var c = p.chapters[i]
@@ -2137,7 +2676,10 @@ final class MultitrackEditorModel {
                 c.topicID = c.matchedTopicID
                 c.topicSource = c.topicID == nil ? nil : "match"
             }
-            if c.urlEdited != true { c.url = notes.topic(c.topicID)?.links.first?.url }
+            if c.urlEdited != true {
+                let takesLink = c.topicSource == "user" || c.topicID.flatMap { best[$0]?.chapter } == c.id
+                c.url = takesLink ? notes.topic(c.topicID)?.links.first?.url : nil
+            }
             p.chapters[i] = c
         }
         if p.chapters != plan?.chapters {
@@ -2155,7 +2697,6 @@ final class MultitrackEditorModel {
             m.topicSource = "user"
             if m.urlEdited != true { m.url = link }
         }
-        spokenOptions[id] = nil
     }
 
     /// Type the chapter's link ("" = no link). Undoable.
@@ -2185,28 +2726,150 @@ final class MultitrackEditorModel {
         updateChapter(id, actionName: "Change Chapter Link") { m, _ in m.url = url; m.urlEdited = true }
     }
 
-    /// One-click title options for a chapter (the shared `ChapterTitleOptionsBuilder`): the
-    /// article's short title, its full page title (when different), the topic's heading, then
-    /// phrases said in the chapter (once computed; see `computeSpokenOptions`). Title case.
-    func titleOptions(for m: ChapterMark) -> [ChapterTitleOption] {
-        ChapterTitleOptionsBuilder.options(url: m.url, topic: topic(for: m), articles: notes.map(ChapterTitleArticles.init(notes:)),
-                                           spoken: spokenOptions[m.id]?.options ?? [])
+    private func spokenKey(for range: (mark: ChapterMark, start: Double, end: Double)) -> String {
+        "\(range.start)-\(range.end)|\(range.mark.topicID?.uuidString ?? "")|\(spellingContext(for: range.mark))"
     }
 
-    /// Work out the phrases said inside a chapter that would make episode-style titles
-    /// (needs the transcript; never starts transcribing).
-    func computeSpokenOptions(_ id: UUID) {
-        guard let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return }
-        let key = editKey + "@\(Int(r.start * 10))-\(Int(r.end * 10))"
-        guard spokenOptions[id]?.key != key, spokenTasks[id] == nil, let edited = editedTranscript() else { return }
-        spokenTasks[id] = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) {
-                ChapterTitleOptionsBuilder.spokenOptions(in: edited, from: r.start, to: r.end)
-            }.value
-            guard let self else { return }
-            self.spokenTasks[id] = nil
-            self.spokenOptions[id] = (key, found)
+    private func spellingContext(for mark: ChapterMark) -> String {
+        topic(for: mark).map {
+            ChapterTitleOptionsBuilder.spellingContext(topic: $0, articles: notes.map(ChapterTitleArticles.init(notes:)))
+        } ?? ""
+    }
+
+    private func invalidateTitleTranscript() {
+        titleEditRevision += 1
+        editedTranscriptCache = nil
+        titlePreparationTask?.cancel()
+        titlePreparationTask = nil
+    }
+
+    private func cancelSpokenOptions() {
+        titlePreparationTask?.cancel()
+        titlePreparationTask = nil
+        titlePreparationRequests = [:]
+        titleProjection = nil
+        chapterTitleWork.retain([:])
+    }
+
+    private func retainSpokenOptions() {
+        guard chapterTitleWork.hasWork || !titlePreparationRequests.isEmpty else { return }
+        let current = Dictionary(uniqueKeysWithValues: liveChapterRanges.map { ($0.mark.id, spokenKey(for: $0)) })
+        chapterTitleWork.retain(current)
+        titlePreparationRequests = titlePreparationRequests.filter { current[$0.key] == $0.value }
+        if chapterTitleWork.hasWork || !titlePreparationRequests.isEmpty {
+            prepareTitleTranscript()
+        } else {
+            titlePreparationTask?.cancel()
+            titlePreparationTask = nil
         }
+    }
+
+    /// Changes when the displayed chapter needs its title options refreshed.
+    func titleRequestKey(for id: UUID) -> String? {
+        liveChapterRanges.first { $0.mark.id == id }.map { "\(id)|\(titleEditRevision)|" + spokenKey(for: $0) }
+    }
+
+    func isGeneratingTitles(for id: UUID) -> Bool {
+        guard let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return false }
+        return titlePreparationRequests[id] == spokenKey(for: r) || chapterTitleWork.isPending(id, key: spokenKey(for: r))
+    }
+
+    private func otherChapterTitles(for id: UUID) -> [String] {
+        chapters.filter { $0.id != id && $0.status != .rejected }.map { $0.title }
+    }
+
+    /// One-click titles from the edited transcript, the article and the notes topic.
+    func titleOptions(for m: ChapterMark) -> [ChapterTitleOption] {
+        let spoken = titleProjection?.revision == titleEditRevision
+            ? liveChapterRanges.first { $0.mark.id == m.id }.map { chapterTitleWork.options(for: m.id, key: spokenKey(for: $0)) } ?? []
+            : []
+        return ChapterTitleOptionsBuilder.options(url: m.url, topic: topic(for: m), articles: notes.map(ChapterTitleArticles.init(notes:)),
+                                                  spoken: spoken, excluding: otherChapterTitles(for: m.id) + [m.title])
+    }
+
+    /// Suggest titles from the chapter's edited transcript (never starts transcribing).
+    func computeSpokenOptions(_ id: UUID) {
+        guard !isClosed, let r = liveChapterRanges.first(where: { $0.mark.id == id }) else { return }
+        if let projection = titleProjection, projection.revision == titleEditRevision {
+            computeSpokenOptions(r, transcript: projection.transcript)
+        } else {
+            titlePreparationRequests[id] = spokenKey(for: r)
+            prepareTitleTranscript()
+        }
+    }
+
+    private func computeSpokenOptions(_ r: (mark: ChapterMark, start: Double, end: Double), transcript: ChapterTranscript) {
+        chapterTitleWork.compute(r.mark.id, key: spokenKey(for: r), transcript: transcript, start: r.start, end: r.end,
+                                 context: spellingContext(for: r.mark), excluding: otherChapterTitles(for: r.mark.id) + [r.mark.title], generate: chapterTitleGenerator)
+    }
+
+    /// Reproject once for the current edit, comparing the timed words in each cached range.
+    /// Keep old requests alive until the comparison establishes which ranges changed.
+    private func prepareTitleTranscript() {
+        guard titlePreparationTask == nil, titleProjection?.revision != titleEditRevision,
+              !isClosed, let plan else { return }
+        let revision = titleEditRevision
+        let source = transcript
+        let cached = editedTranscriptCache.flatMap { $0.revision == revision ? $0.transcript : nil }
+        let previous = titleProjection?.transcript
+        let ranges = liveChapterRanges.filter { chapterTitleWork.hasWork(for: $0.mark.id, key: spokenKey(for: $0)) }
+            .map { (id: $0.mark.id, start: $0.start, end: $0.end) }
+        titlePreparationTask = Task { [weak self] in
+            let result = try? await Self.prepareTitleTranscript(source: source, plan: plan, cached: cached,
+                                                               previous: previous, ranges: ranges)
+            guard !Task.isCancelled, let self, self.titleEditRevision == revision else { return }
+            self.titlePreparationTask = nil
+            let requests = self.titlePreparationRequests
+            self.titlePreparationRequests = [:]
+            guard let result else {
+                self.titleProjection = nil
+                self.chapterTitleWork.retain([:])
+                return
+            }
+            self.editedTranscriptCache = (revision, result.transcript)
+            self.titleProjection = (revision, result.transcript)
+            let current = self.liveChapterRanges
+            self.chapterTitleWork.retain(Dictionary(uniqueKeysWithValues: current.filter { !result.changed.contains($0.mark.id) }
+                .map { ($0.mark.id, self.spokenKey(for: $0)) }))
+            for r in current where requests[r.mark.id] == self.spokenKey(for: r) {
+                self.computeSpokenOptions(r, transcript: result.transcript)
+            }
+        }
+    }
+
+    @concurrent
+    private nonisolated static func prepareTitleTranscript(source: Transcript?, plan: EditPlan, cached: ChapterTranscript?,
+                                                          previous: ChapterTranscript?, ranges: [(id: UUID, start: Double, end: Double)])
+        async throws -> (transcript: ChapterTranscript, changed: Set<UUID>)? {
+        try Task.checkCancellation()
+        let edited: ChapterTranscript
+        if let cached {
+            edited = cached
+        } else {
+            guard let source = source ?? savedTranscript(for: plan.sources) else { return nil }
+            edited = try ChapterTranscript(edited: source, plan: plan, checkCancellation: { try Task.checkCancellation() })
+        }
+        var changed: Set<UUID> = []
+        if let previous {
+            for r in ranges {
+                try Task.checkCancellation()
+                let (oldWords, oldPhrases) = ChapterTitleOptions.words(in: previous, from: r.start, to: r.end)
+                let (newWords, newPhrases) = ChapterTitleOptions.words(in: edited, from: r.start, to: r.end)
+                // Phrase numbers can shift when an earlier, unrelated phrase is removed.
+                let oldBoundaries = oldPhrases.map { $0 - (oldPhrases.first ?? 0) }
+                let newBoundaries = newPhrases.map { $0 - (newPhrases.first ?? 0) }
+                if oldWords != newWords || oldBoundaries != newBoundaries {
+                    changed.insert(r.id)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return (edited, changed)
+    }
+
+    func spokenWork() async {
+        while let task = titlePreparationTask { await task.value }
+        await chapterTitleWork.wait()
     }
 
     /// One click: use an option as the chapter's title (recorded as a label).
@@ -2259,8 +2922,9 @@ final class MultitrackEditorModel {
             guard let self else { return }
             self.fetchingArticleTitles = false
             guard var n = self.notes, n.sha256 == sha else { return }
-            ChapterTitleArticles.merge(found, into: &n)
+            ChapterTitleArticles.merge(found, into: &n, replacingFetchedDescriptions: true)
             self.notes = n
+            self.retainSpokenOptions()
             self.note("Fetched \(found.titles.count) of \(urls.count) article titles.")
             self.scheduleReviewSave()
             self.makeShortTitles()
@@ -2300,9 +2964,10 @@ final class MultitrackEditorModel {
         editsChanged(p, actionName: cut ? "Cut Edit" : p.edits[i].isEnabled ? "Apply Edit" : "Skip Edit")
     }
 
-    /// An explicit verdict (Y / N) sets the label, applies or skips the edit, and moves the selection.
+    /// An explicit verdict (Y / N) saves the decision, applies or skips the edit, and moves the selection.
     /// A rejection clears the selection if it cannot move to another edit.
-    /// For fillers Y = "filler"; for false starts and repeats Y = "remove it" (labels per kind).
+    /// For a suggested mute Y = "mute it" and the kind is only its label; for false starts and repeats
+    /// Y = "remove it".
     func judge(_ id: UUID, isFiller: Bool) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }) else { return }
         p.edits[i].isEnabled = isFiller
@@ -2327,7 +2992,9 @@ final class MultitrackEditorModel {
         }
         // Y on a mute whose other track is already muted cuts both tracks.
         if isFiller { p.cutIfOtherTrackMuted(at: i) }
-        let name = kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
+        let name = Self.isSuggestedMute(p.edits[i])
+            ? (!isFiller ? "Keep Audio" : p.edits[i].scope == .both ? "Cut Edit" : "Mute Audio")
+            : kind == .filler ? (isFiller ? "Mark Filler" : "Mark Not a Filler")
             : kind == .flaggedWord ? (isFiller ? "Mute Flagged Word" : "Mark Flagged Word Checked")
             : kind == .pop && p.edits[i].isDetectedClick ? (isFiller ? "Mute Click" : "Keep Audio")
             : (isFiller ? "Remove \(kind.title)" : "Keep (Not a \(kind.title))")
@@ -2364,7 +3031,7 @@ final class MultitrackEditorModel {
         let (anchor, offset) = p.anchor(forOutput: max(0, dest))
         p.moves[i].anchorFrame = anchor
         p.moves[i].offsetFrames = offset
-        if commit { editsChanged(p, actionName: "Move Audio") } else { plan = p; player?.update(p) }
+        if commit { editsChanged(p, actionName: "Move Audio") } else { updatePlaybackPlan(p) }
     }
 
     func endMoveDrag() {
@@ -2437,9 +3104,8 @@ final class MultitrackEditorModel {
         do {
             try player.play(fromOutput: frame(max(0, start)), untilOutput: end.map { frame($0) })
         } catch {
-            #if os(iOS)
-            if previewingPlan { player.pause() }
-            #endif
+            playbackError = "Playback failed: \(error.localizedDescription)"
+            stop()
             return
         }
         playbackDidStart(audition: audition)
@@ -2457,7 +3123,10 @@ final class MultitrackEditorModel {
     func setKind(_ id: UUID, _ kind: ReviewEdit.Kind) {
         guard !isBusy, var p = plan, let i = p.edits.firstIndex(where: { $0.id == id }), p.edits[i].kind != kind else { return }
         p.edits[i].kind = kind
-        editsChanged(p, actionName: "Change Edit Type")
+        // Retagging changes the review and its link notes, while preserving the audio plan.
+        p.linkFlaggedWords()
+        p.linkContentEdits()
+        setPlan(p, actionName: "Change Edit Type")
     }
 
     func delete(_ id: UUID) {
@@ -2495,12 +3164,17 @@ final class MultitrackEditorModel {
             editsChanged(p, actionName: "Adjust Edit", changedEditID: id)
         } else {
             p.updateSegments()
-            plan = p           // live while dragging; undo is registered on commit
-            player?.update(p)
+            updatePlaybackPlan(p)   // live while dragging; undo is registered on commit
         }
     }
 
     private var dragOrigin: EditPlan?
+    /// A drag in the lanes holds its undo snapshot until it ends.
+    var isDragInProgress: Bool { dragOrigin != nil }
+
+    /// Ends a finger drag in the lanes where it is, as its own undo step. Set by the iPad lanes only while
+    /// a finger drags, so a pass or export started meanwhile reads the plan with the drag committed.
+    @ObservationIgnored var endTouchDrag: (@MainActor () -> Void)?
 
     /// Capture the undo snapshot for a drag that starts while editing is available.
     @discardableResult
@@ -2536,9 +3210,8 @@ final class MultitrackEditorModel {
         p.silenceMutes[i] = adjusted
         sel.startFrame = adjusted.startFrame
         sel.endFrame = adjusted.endFrame
-        plan = p
+        updatePlaybackPlan(p)
         selectedSilence = sel
-        player?.update(p)
     }
 
     /// One undo step for a silence-edge drag. A click that did not move is not undoable.
@@ -2613,9 +3286,8 @@ final class MultitrackEditorModel {
             sel.endFrame = newEnd
         }
         guard sel != selectedAudible else { return }
-        plan = p
+        updatePlaybackPlan(p)
         selectedAudible = sel
-        player?.update(p)
     }
 
     /// One undo step for an audible-edge drag. A click that did not move is not undoable.
@@ -2629,11 +3301,12 @@ final class MultitrackEditorModel {
         selectedAudible = keep
     }
 
-    func endDrag(_ id: UUID) {
+    func endDrag(_ id: UUID, enableOnMove: Bool = true) {
         guard !isBusy, let origin = dragOrigin, var current = plan else { return }
         dragOrigin = nil
         if let i = current.edits.firstIndex(where: { $0.id == id }),
-           current.edits[i] != origin.edits.first(where: { $0.id == id }) {
+           current.edits[i] != origin.edits.first(where: { $0.id == id }),
+           enableOnMove || current.edits[i].isEnabled {
             current.edits[i].decision = .adjusted
             current.edits[i].isEnabled = true
         }
@@ -2646,8 +3319,18 @@ final class MultitrackEditorModel {
         ![.falseStart, .repeatPhrase, .flaggedWord, .restart, .editCue, .contentTrim].contains($0)
     }
 
+    /// A detector's suggestion reviewed as a mute, with its kind as the label. Includes one that became
+    /// a cut because the other track is muted there. A detected click has its own wording.
+    static func isSuggestedMute(_ e: ReviewEdit) -> Bool {
+        e.proposal != nil && muteAsKinds.contains(e.kind) && !(e.kind == .pop && e.isDetectedClick)
+    }
+
+    func acceptingSuggestedMuteWouldCut(_ e: ReviewEdit) -> Bool {
+        e.scope == .both || plan?.wouldPromoteMuteToCut(e) == true
+    }
+
     /// Letters that, with Option, choose a "Mute as…" kind (⌥F, ⌥N, ⌥C, ⌥P, ⌥M). Option keeps
-    /// them clear of the plain single-key shortcuts (P plays, N is "not a filler", …).
+    /// them clear of the plain single-key shortcuts (P plays, N keeps the audio, …).
     static let muteAsKeys: [ReviewEdit.Kind: String] = [.filler: "f", .noise: "n", .cough: "c", .pop: "p", .manual: "m"]
 
     /// The "Mute as…" kind for a key (case-insensitive), or nil.
@@ -2895,7 +3578,7 @@ final class MultitrackEditorModel {
     }
 
     /// Audition bounds in source seconds.
-    private func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
+    func auditionRange(for edit: ReviewEdit) -> ClosedRange<Double> {
         let context = auditionContext
         let start = min(duration, max(0, seconds(edit.startFrame) - context))
         let end = min(duration, max(start, seconds(edit.endFrame) + context))
@@ -2956,7 +3639,13 @@ final class MultitrackEditorModel {
             return
         }
         // An applied content edit already removes the covered audio, so P plays it with original context.
-        playSelectedInPlan(original: original || plan?.coveringContentEdit(of: e) != nil)
+        let covered = plan?.coveringContentEdit(of: e) != nil
+        // An unapplied edit plays as if applied, on a copy of the plan.
+        if !original, !covered, !e.isEnabled {
+            auditionAcrossCut(e.id)
+            return
+        }
+        playSelectedInPlan(original: original || covered)
     }
 
     /// Play the selected edit with context before and after, as the current plan has it
@@ -2980,21 +3669,19 @@ final class MultitrackEditorModel {
     }
 
     private func prepareForPlayback() {
-        #if os(iOS)
-        // Across the Cut installs its plan with the transport stopped. A new request
+        // A preview installs its plan with the transport stopped. A new request
         // during a running preview takes over on the committed timeline.
         if previewingPlan && isPlaying {
             stop()
             return
         }
-        #endif
         cancelPendingPreview()
     }
 
     func togglePlay() {
         if isPlaying { stop(); return }
         // paused inside an inserted gap: resume from there, not from the gap's end
-        if collapsed, let o = playheadOutput, o.source == playhead, let p = plan, p.gapSegment(atOutput: o.frame) != nil {
+        if let o = playheadOutput, o.source == playhead, let p = plan, p.gapSegment(atOutput: o.frame) != nil {
             playOutput(from: Double(o.frame) / p.sampleRate, until: nil)
         } else {
             play(from: playhead)
@@ -3011,6 +3698,7 @@ final class MultitrackEditorModel {
             try player.play(from: frame(start), until: end.map { frame($0) }, original: original)
         } catch {
             playbackError = "Playback failed: \(error.localizedDescription)"
+            stop()
             return
         }
         playbackDidStart(audition: audition, keepsView: keepsView)
@@ -3023,11 +3711,14 @@ final class MultitrackEditorModel {
         #endif
         playbackError = nil
         playbackAudition = audition
+        pendingTimelineSeekID = nil
         playbackKeepsView = keepsView
+        userHoldsView = false
         listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
         if passingEditID != nil { passingEditID = nil }
+        if previewingPlan, let player { syncPlaybackPosition(player) }
         isPlaying = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -3038,15 +3729,21 @@ final class MultitrackEditorModel {
     func stop() {
         cancelPendingPreview()
         player?.pause()
-        if previewingPlan, let plan {
+        if previewingPlan {
+            if isPlaying, let player {
+                syncPlaybackPosition(player)
+            } else {
+                playheadOutput = nil
+            }
             previewingPlan = false
-            player?.update(plan)
+            if let plan { player?.update(plan) }
         }
         isPlaying = false
         timer?.invalidate()
         timer = nil
         playbackAudition = nil
         playbackKeepsView = false
+        userHoldsView = false
         listAuditionViewSpan = nil
         playheadEditCountdown = 0
         if playheadEditID != nil { playheadEditID = nil }
@@ -3070,9 +3767,7 @@ final class MultitrackEditorModel {
         p.settings.levelTracks = s.levelTracks
         p.settings.levelTargetDB = s.levelTargetDB
         p.settings.levelMaxBoostDB = s.levelMaxBoostDB
-        let leveled = session.relevel(p)
-        plan = leveled
-        player?.update(leveled)
+        updatePlaybackPlan(session.relevel(p))
     }
 
     /// The gain a track plays at (leveling plus the user's offset), as the lane shows it.
@@ -3131,44 +3826,100 @@ final class MultitrackEditorModel {
         setPlan(p, actionName: "Nudge Track \(lane) \(direction)")
     }
 
+    private func syncPlaybackPosition(_ player: EditPlayer) {
+        let position = player.playbackPosition(on: previewingPlan ? plan : nil)
+        let source = seconds(position.source)
+        playheadOutput = position.output.map { ($0, source) }
+        playhead = source
+    }
+
     private func tick() {
         guard let player else { return }
-        let source = seconds(player.position)
-        playheadOutput = player.outputPosition.map { ($0, source) }
-        playhead = source
+        if isScrubbing || pencilHoldsTimeBar {
+            if !player.isPlaying { stop() }
+            return
+        }
+        syncPlaybackPosition(player)
         if !player.isPlaying { stop(); return }
         let displayedPlayhead = displayPlayhead
-        if let span = listAuditionViewSpan, displayedPlayhead < span.lowerBound - 1.0 / rate
-            || displayedPlayhead > span.upperBound || !viewContains(span) {
+        if pendingTimelineSeekID == nil, let span = listAuditionViewSpan,
+           displayedPlayhead < span.lowerBound - 1.0 / rate || displayedPlayhead > span.upperBound || !viewContains(span) {
             listAuditionViewSpan = nil
         }
-        if !playbackKeepsView && listAuditionViewSpan == nil {
-            viewStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
-                                               viewportDuration: viewDuration)
+        if !isViewportGestureActive {
+            let pagedStart = ViewportMath.pagedStart(currentStart: viewStart, playhead: displayedPlayhead,
+                                                     viewportDuration: viewDuration)
+            if pagedStart == viewStart { userHoldsView = false }
+            if !userHoldsView && !playbackKeepsView && listAuditionViewSpan == nil {
+                viewStart = pagedStart
+            }
         }
         // Check which edit to keep in view about four times per second.
         // The flash updates every tick, so it starts as the playhead enters the row.
-        if playheadEditCountdown > 0 {
-            playheadEditCountdown -= 1
-            refreshPassingEdit()
-        } else {
+        if playheadEditCountdown == 0, pendingTimelineSeekID == nil {
             playheadEditCountdown = 7
             updatePlayheadEdit()
+        } else {
+            if playheadEditCountdown > 0 { playheadEditCountdown -= 1 }
+            refreshPassingEdit()
         }
     }
 
-    func seek(to t: Double) {
+    /// Moves the playhead without seeking the player or scrolling the edits list. `seek(to:)` finishes the scrub.
+    func scrub(to t: Double) {
+        isScrubbing = true
+        placePlayhead(at: t)
+    }
+
+    func placePlayhead(at t: Double) {
         playhead = min(max(0, t), duration)
+    }
+
+    /// A finger can move the playing position before it commits to a timeline tap.
+    func seek(to t: Double, deferringEffectsFor landingID: UUID? = nil) {
+        isScrubbing = false
+        pendingTimelineSeekID = nil
+        placePlayhead(at: t)
+        let replacesPreview = previewingPlan
+        if replacesPreview {
+            let target = playhead
+            let wasPlaying = isPlaying
+            stop()
+            playhead = target
+            playheadOutput = nil
+            if wasPlaying { play(from: target) }
+        } else {
+            cancelPendingPreview()
+        }
         if isPlaying {
-            // A timeline click returns viewport paging to ordinary playback.
-            playbackKeepsView = false
-            listAuditionViewSpan = nil
-            player?.seek(to: frame(playhead))
-            let before = playheadEditID
-            updatePlayheadEdit()
-            timelineSeekJumpsList = playheadEditID != before
+            if !replacesPreview { player?.seek(to: frame(playhead)) }
+            if !replacesPreview, let landingID {
+                pendingTimelineSeekID = landingID
+            } else {
+                finishTimelineSeekDuringPlayback()
+            }
             return
         }
+        revealPausedPlayheadEdit()
+    }
+
+    func resolveTimelineSeek(_ landingID: UUID, tapped: Bool) {
+        guard pendingTimelineSeekID == landingID else { return }
+        pendingTimelineSeekID = nil
+        if tapped, isPlaying { finishTimelineSeekDuringPlayback() }
+    }
+
+    private func finishTimelineSeekDuringPlayback() {
+        // A timeline click returns viewport paging to ordinary playback.
+        playbackKeepsView = false
+        userHoldsView = false
+        listAuditionViewSpan = nil
+        let before = playheadEditID
+        updatePlayheadEdit()
+        timelineSeekJumpsList = playheadEditID != before
+    }
+
+    func revealPausedPlayheadEdit() {
         // Paused: a click on the ruler or an empty stretch still brings the edit
         // at that time into the list. A click inside the selected edit stays on
         // that row when another edit overlaps it.
@@ -3189,6 +3940,10 @@ final class MultitrackEditorModel {
 
     func pan(by seconds: Double) {
         viewStart = max(0, min(viewStart + seconds, max(0, displayDuration - viewDuration)))
+    }
+
+    func holdViewAfterPan() {
+        if isPlaying { userHoldsView = true }
     }
 
     func zoomToFit() {
@@ -3283,6 +4038,8 @@ final class MultitrackEditorModel {
     /// or when the final save sets `reviewSaveError`.
     func close() -> Bool {
         guard detachesOnClose else {
+            cancelSpokenOptions()
+            cancelNotesAttachment()
             saveReviewNow()
             stop()
             return true
@@ -3295,6 +4052,8 @@ final class MultitrackEditorModel {
         pendingChapterTitle = nil
         pendingChapterURL = nil
         isClosed = true
+        cancelSpokenOptions()
+        cancelNotesAttachment()
         #if os(iOS)
         interruptionResume.withLock { $0 = false }
         #endif
@@ -3359,6 +4118,10 @@ final class MultitrackEditorModel {
     /// Off in tests: nothing is written to the review folder.
     @ObservationIgnored var savesReviews = true
 
+    #if os(iOS)
+    @ObservationIgnored var didSaveReview: ((String, Int64?) -> Void)?
+    #endif
+
     /// Keeps a backup of an existing review log this session did not restore, including an unreadable log.
     @ObservationIgnored var keepsUnrestoredReviewLog: Bool = {
         #if os(iOS)
@@ -3406,6 +4169,8 @@ final class MultitrackEditorModel {
             var log = ReviewLog(plan: plan, app: "CastSnip", exported: exported)
             log.tightenApplied = tightenActive   // Tighten ran (and was not cleared), even with no cuts
             log.attach(notes)
+            let content = SavedContent(plan: plan, notesSHA256: notes?.sha256, tightenActive: tightenActive)
+            log.changed = content == savedContent ? savedContentChanged : log.updated
             log.view = .init(start: viewStart, duration: viewDuration, playhead: playhead, selectedEdit: selectedEditID)
             let marks = trackURLs.compactMap { try? $0.bookmarkData(options: SecurityScopedBookmarkStore.creationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) }
             log.trackBookmarks = marks.count == 2 ? marks : nil
@@ -3423,7 +4188,22 @@ final class MultitrackEditorModel {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             reviewLogURL = url
+            savedContent = content
+            savedContentChanged = log.changed
             reviewSaveError = nil
+            restoredChapterArtKnown = true
+            if let pendingMetadataReturn {
+                pendingMetadataReturn.request.commit(pendingMetadataReturn.baseline)
+                self.pendingMetadataReturn = nil
+            }
+            #if os(iOS)
+            let outputFrame = playheadOutput.flatMap { position -> Int64? in
+                guard position.source == playhead, let room = plan.gapSegment(atOutput: position.frame),
+                      seconds(room.sourceStart) == playhead else { return nil }
+                return position.frame
+            }
+            didSaveReview?(url.lastPathComponent, outputFrame)
+            #endif
         } catch {
             try? FileManager.default.removeItem(at: staged)
             reviewSaveError = "Could not save review labels: \(error.localizedDescription)"
@@ -3440,12 +4220,18 @@ final class MultitrackEditorModel {
 
     // MARK: Saved edits
 
-    struct SavedEdit: Identifiable {
+    struct SavedEdit: Identifiable, Sendable {
         var url: URL
         var log: ReviewLog
         var id: URL { url }
         var title: String { log.sources.map { URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent }.joined(separator: " + ") }
         var canReopen: Bool { log.trackBookmarks?.count == 2 }
+
+        /// When it was saved and how far the review got, for the start screens.
+        var summary: String {
+            let reviewed = log.records.filter { $0.decision != nil }.count
+            return "Saved \(log.updated.formatted(date: .abbreviated, time: .shortened)) · \(log.records.count.formatted()) edits · \(reviewed.formatted()) reviewed"
+        }
     }
 
     nonisolated static func savedEdit(for sources: [SourceInfo], in folder: URL = reviewsDirectory) -> SavedEdit? {
@@ -3455,25 +4241,67 @@ final class MultitrackEditorModel {
     }
 
     /// Saved edits, newest first (for the start screen).
-    nonisolated static func savedEdits() -> [SavedEdit] {
-        let files = (try? FileManager.default.contentsOfDirectory(at: reviewsDirectory, includingPropertiesForKeys: nil)) ?? []
+    nonisolated static func savedEdits(in folder: URL = reviewsDirectory) -> [SavedEdit] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         return files.filter { $0.lastPathComponent.hasPrefix("review-") && $0.pathExtension == "json" }
             .compactMap { url in (try? ReviewLog.read(url)).map { SavedEdit(url: url, log: $0) } }
             .sorted { $0.log.updated > $1.log.updated }
     }
 
-    /// Resolve a saved edit's track bookmarks (sandbox access for this run).
-    nonisolated static func reopenURLs(_ saved: SavedEdit) -> [URL]? {
-        guard let marks = saved.log.trackBookmarks, marks.count == 2 else { return nil }
+    /// Both tracks of a saved edit in track order, or nil when either can't be found.
+    nonisolated static func reopenURLs(_ saved: SavedEdit, importedFolder: URL? = nil) -> [URL]? {
+        resolveReopenTracks(saved, importedFolder: importedFolder)?.urls
+    }
+
+    struct ReopenedTracks: Sendable {
+        let urls: [URL]
+        let scopedURLs: [URL]
+
+        nonisolated func stopAccessing() {
+            for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    /// When there is an Imported folder, both a bookmark and a local copy must match the saved audio.
+    nonisolated static func resolveReopenTracks(_ saved: SavedEdit, importedFolder: URL?) -> ReopenedTracks? {
+        let marks = saved.log.trackBookmarks.flatMap { $0.count == 2 ? $0 : nil }
         var urls: [URL] = []
-        for m in marks {
+        var scopedURLs: [URL] = []
+        defer {
+            if urls.count != 2 {
+                for url in scopedURLs { url.stopAccessingSecurityScopedResource() }
+            }
+        }
+        for track in 0..<2 {
+            if importedFolder != nil && Task.isCancelled { return nil }
             var stale = false
-            guard let u = try? URL(resolvingBookmarkData: m, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
-                                   bookmarkDataIsStale: &stale) else { return nil }
-            _ = u.startAccessingSecurityScopedResource()
+            if let mark = marks?[track],
+               let u = try? URL(resolvingBookmarkData: mark, options: SecurityScopedBookmarkStore.resolutionOptions, relativeTo: nil,
+                                bookmarkDataIsStale: &stale) {
+                let scoped = u.startAccessingSecurityScopedResource()
+                if importedFolder == nil || matchesSavedTrack(u, track, of: saved.log) {
+                    if scoped { scopedURLs.append(u) }
+                    urls.append(u)
+                    continue
+                }
+                if scoped { u.stopAccessingSecurityScopedResource() }
+            }
+            guard let importedFolder, let u = importedTrack(track, of: saved.log, in: importedFolder) else { return nil }
             urls.append(u)
         }
-        return urls
+        return ReopenedTracks(urls: urls, scopedURLs: scopedURLs)
+    }
+
+    /// The file in `folder` with the saved track's name and contents. A saved edit restores only
+    /// onto the audio it was made from, so another recording with the same name doesn't count.
+    nonisolated private static func importedTrack(_ track: Int, of log: ReviewLog, in folder: URL) -> URL? {
+        guard log.sources.indices.contains(track) else { return nil }
+        let url = folder.appendingPathComponent(URL(fileURLWithPath: log.sources[track].path).lastPathComponent)
+        return matchesSavedTrack(url, track, of: log) ? url : nil
+    }
+
+    nonisolated private static func matchesSavedTrack(_ url: URL, _ track: Int, of log: ReviewLog) -> Bool {
+        log.sources.indices.contains(track) && (try? AudioDigest.sha256(url)) == log.sources[track].sha256
     }
 
     private static func askToContinue(_ log: ReviewLog) -> Bool {
@@ -3497,7 +4325,56 @@ final class MultitrackEditorModel {
 
     // MARK: Export
 
+    @ObservationIgnored private var pendingMixConfirmation: UUID?
+
+    /// Review chapter-less edits before mixing. The answer belongs to the session that asked.
+    func confirmMixAndFinish(ask: (@MainActor (DialogRequest) -> Void)? = nil,
+                             showInspector: @escaping () -> Void, mix: @escaping () -> Void) {
+        guard !isClosed, !isBusy, notesProgress == nil, let session, plan != nil,
+              autoEditRun == nil, chapterFindRun == nil, !showsShortcuts,
+              pendingMixConfirmation == nil else { return }
+        if chapters.contains(where: { $0.status == .accepted }) {
+            mix()
+            return
+        }
+
+        let pending = pendingChapterCount
+        let message = pending == 0
+            ? "Find chapters before mixing, or continue without chapters."
+            : "\(pending) chapter suggestion\(pending == 1 ? " is" : "s are") waiting for review."
+        let confirmation = UUID()
+        pendingMixConfirmation = confirmation
+        let request = DialogRequest(
+            title: "This edit has no chapters",
+            message: message + (notes == nil ? "" : " The attached notes’ titles, links and art need chapters."),
+            choices: [.init(title: pending == 0 ? "Find Chapters" : "Review Chapters", role: nil),
+                      .init(title: "Mix Without Chapters", role: nil),
+                      .init(title: "Cancel", role: .cancel)],
+            answer: { [weak self] choice in
+                guard let self, self.pendingMixConfirmation == confirmation else { return }
+                self.pendingMixConfirmation = nil
+                guard !self.isClosed, !self.isBusy, self.notesProgress == nil, self.session === session,
+                      self.plan != nil, self.autoEditRun == nil, self.chapterFindRun == nil,
+                      !self.showsShortcuts else { return }
+                switch choice {
+                case 0:
+                    self.inspectorTab = .chapters
+                    showInspector()
+                    if pending == 0 { self.detectChapters() }
+                case 1:
+                    mix()
+                default:
+                    break
+                }
+            }
+        )
+        if let ask { ask(request) }
+        else { PlatformDialog.ask(request.title, message: request.message, choices: request.choices, done: request.answer) }
+    }
+
     func export(_ output: AutoEditSession.Output, then: @escaping (AutoEditSession.RenderReport) -> Void) {
+        guard notesProgress == nil else { return }
+        endTouchDrag?()
         guard let session, let current = planWithPendingChapterEdits else { return }
         status = .busy("Rendering…")
         renderExport(current, session: session, tighten: exportTightenSettings, to: output, then: then)
@@ -3538,7 +4415,13 @@ final class MultitrackEditorModel {
                         // WAV markers carry only titles: links go in a sidecar the main editor reads on open
                         // with the notes and each chapter's topic, and the transcript on the mix's timeline,
                         // so the main window offers the same title options without notes or transcribing again
-                        try? ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes).write(to: ChapterSidecar.url(forMix: url))
+                        var sidecar = ChapterSidecar(plan: rendered, cues: rendered.chapterCues(), notes: sourceNotes)
+                        sidecar.editorChapters = editorPlan.chapters
+                        if (try? sidecar.write(to: ChapterSidecar.url(forMix: url))) != nil,
+                           let review = self.reviewFileName {
+                            MixOrigin.recordRenderedMix(file: url, review: review, sidecar: sidecar,
+                                                       defaults: self.settings.defaults)
+                        }
                         let transcriptURL = ChapterSidecar.transcriptURL(forMix: url)
                         try? FileManager.default.removeItem(at: transcriptURL)
                         if let source = sourceTranscript {

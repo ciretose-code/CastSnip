@@ -61,6 +61,27 @@ struct MetadataUndoTests {
         #expect(!u.canRedo)
     }
 
+    @Test func chapterLinkChoiceAndClearUndoAndRedo() throws {
+        let file = AudioFile()
+        let chapter = Chapter(title: "Solar Lamps", url: "https://example.org/a", startTime: 0, endTime: 10_000, podcastDuration: 10_000)
+        file.podcast.chapters = [chapter]
+        let u = undoManager()
+        try #require(chapter.url == "https://example.org/a" && !file.hasUnsavedChanges && !u.canUndo)
+        file.setChapterURL("https://example.org/a", for: chapter, undoManager: u)
+        #expect(!u.canUndo && !file.hasUnsavedChanges, "the same link is not a change")
+
+        click(u) { file.setChapterURL("https://example.org/b", for: chapter, undoManager: u) }
+        #expect(chapter.url == "https://example.org/b" && file.hasUnsavedChanges && u.undoActionName == "Chapter Link")
+        click(u) { file.setChapterURL("", for: chapter, undoManager: u) }
+        #expect(chapter.url.isEmpty)
+        u.undo()
+        #expect(chapter.url == "https://example.org/b")
+        u.undo()
+        #expect(chapter.url == "https://example.org/a" && !u.canUndo)
+        u.redo(); u.redo()
+        #expect(chapter.url.isEmpty)
+    }
+
     @Test func episodeTitleAndSummaryUndoAndRedo() {
         let file = AudioFile()
         file.podcast.episode = "Old Title"

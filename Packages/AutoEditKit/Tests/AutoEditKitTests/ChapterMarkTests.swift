@@ -61,6 +61,81 @@ final class ChapterMarkTests: XCTestCase {
         XCTAssertEqual(p.chapterCues().map(\.title), ["Bees", "Space"])   // no intro when one starts at 0
     }
 
+    func testSidecarTimelineMapsTheRenderedCutsAndRoom() throws {
+        var p = plan()
+        p.gaps = [Gap(atFrame: 5000, lengthFrames: 1000)]
+        p.edits = [ReviewEdit(kind: .manual, scope: .both, startFrame: 1000, endFrame: 3000, fadeFrames: 10, isEnabled: true)]
+        p.updateSegments()
+        XCTAssertEqual(p.outputFrames, 9000)
+        let sidecar = ChapterSidecar(plan: p, cues: [], notes: nil)
+        let decoded = try JSONDecoder().decode(ChapterSidecar.self, from: JSONEncoder().encode(sidecar))
+        let timeline = try XCTUnwrap(decoded.timeline)
+        let anchor = timeline.anchor(at: 3.25)
+        XCTAssertEqual(anchor.frame, 5000)
+        XCTAssertEqual(anchor.offset, -750)
+        XCTAssertEqual(timeline.anchor(at: 6).frame, 7000)
+        let old = ChapterSidecar(cues: [], sampleRate: p.sampleRate)
+        let older = try JSONDecoder().decode(ChapterSidecar.self, from: JSONEncoder().encode(old))
+        XCTAssertNil(older.timeline)
+    }
+
+    func testSidecarTimelineResolvesDisplacedRoomAfterCutIsUndone() throws {
+        var p = plan(20_000)
+        let gap = Gap(atFrame: 9000, lengthFrames: 2000)
+        p.gaps = [gap]
+        p.tightenCuts = [Cut(startFrame: 8000, endFrame: 10000)]
+        p.updateSegments()
+        let renderedRoom = try XCTUnwrap(p.segments.first { $0.isGap })
+        XCTAssertEqual(renderedRoom.sourceStart, 10000)
+        XCTAssertEqual(renderedRoom.outputStart, 8000)
+        XCTAssertNotEqual(renderedRoom.sourceStart, gap.atFrame)
+        let sidecar = ChapterSidecar(plan: p, cues: [], notes: nil)
+        let decoded = try JSONDecoder().decode(ChapterSidecar.self, from: JSONEncoder().encode(sidecar))
+        let timeline = try XCTUnwrap(decoded.timeline)
+        p.tightenCuts = []
+        p.updateSegments()
+        let anchor = timeline.anchor(at: 8.25, in: p)
+        let chapter = ChapterMark(anchorFrame: anchor.frame, offsetFrames: anchor.offset, status: .accepted)
+        XCTAssertEqual(anchor.frame, gap.atFrame)
+        XCTAssertEqual(p.outputFrame(of: chapter), 9250)
+    }
+
+    func testSidecarTimelineAnchorsRemovedRoomAtItsBoundary() throws {
+        var p = plan(20_000)
+        p.gaps = [Gap(atFrame: 9000, lengthFrames: 2000)]
+        p.updateSegments()
+        let timeline = ChapterSidecar.Timeline(plan: p)
+        let original = timeline.anchor(at: 9.25)
+        XCTAssertEqual(original.frame, 9000)
+        XCTAssertEqual(original.offset, -1750)
+        p.gaps = []
+        p.updateSegments()
+        XCTAssertFalse(p.segments.contains { $0.isGap })
+        let anchor = timeline.anchor(at: 9.25, in: p)
+        let chapter = ChapterMark(anchorFrame: anchor.frame, offsetFrames: anchor.offset, status: .accepted)
+        XCTAssertEqual(anchor.frame, 9000)
+        XCTAssertEqual(anchor.offset, 0)
+        XCTAssertEqual(p.outputFrame(of: chapter), 9000)
+    }
+
+    func testLegacySidecarTimelineKeepsAdjacentRoom() throws {
+        var p = plan(20_000)
+        p.gaps = [Gap(atFrame: 9000, lengthFrames: 1000), Gap(atFrame: 9000, lengthFrames: 1000)]
+        p.updateSegments()
+        var timeline = ChapterSidecar.Timeline(plan: p)
+        timeline.gapIDs = nil
+        let room = p.segments.filter { $0.isGap && $0.sourceStart == 9000 }
+        XCTAssertEqual(room.count, 2)
+        XCTAssertEqual(room.map { $0.outputStart }, [9000, 10000])
+        XCTAssertNil(timeline.gapIDs)
+        for seconds in [9.25, 10.25] {
+            let anchor = timeline.anchor(at: seconds, in: p)
+            let chapter = ChapterMark(anchorFrame: anchor.frame, offsetFrames: anchor.offset, status: .accepted)
+            XCTAssertEqual(anchor.frame, 9000)
+            XCTAssertEqual(p.outputFrame(of: chapter), Int64(seconds * p.sampleRate))
+        }
+    }
+
     func testWAVCueChunksRoundTrip() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -141,6 +216,53 @@ final class ChapterMarkTests: XCTestCase {
         let old = try ReviewLog.read(url)
         XCTAssertNil(old.chapters)
         XCTAssertEqual(try s.restore(old).chapters, [])
+    }
+
+    func testRestoringDuplicateChapterIDsPreservesBothChapters() throws {
+        var p = plan()
+        let first = ChapterMark(anchorFrame: 1000, title: "First", status: .accepted)
+        var duplicate = ChapterMark(id: first.id, anchorFrame: 2000, title: "Second", status: .pending, score: 0.8)
+        duplicate.url = "https://example.org/chapter"
+        let third = ChapterMark(anchorFrame: 3000, title: "Third", status: .accepted)
+        p.chapters = [first, duplicate, third]
+        let data = try JSONEncoder().encode(ReviewLog(plan: p, app: "test", exported: false))
+        let saved = try JSONDecoder().decode(ReviewLog.self, from: data)
+        let records = try XCTUnwrap(saved.chapters)
+        XCTAssertEqual(records.map { $0.id }, [first.id, first.id, third.id])
+
+        let restored = saved.restoredChapters()
+        XCTAssertEqual(restored.count, 3)
+        XCTAssertEqual(Set(restored.map { $0.id }).count, 3)
+        XCTAssertEqual(restored.first, first)
+        XCTAssertEqual(restored.last, third)
+        let second = try XCTUnwrap(restored.first { $0.title == duplicate.title })
+        XCTAssertNotEqual(second.id, first.id)
+        duplicate.id = second.id
+        XCTAssertEqual(second, duplicate)
+        XCTAssertEqual(saved.restoredChapters(), restored, "every read gives the same IDs")
+    }
+
+    func testChapterArtSurvivesReviewLogRoundTrip() throws {
+        var p = plan()
+        var mark = ChapterMark(anchorFrame: 1000, title: "Topic", status: .accepted)
+        mark.artPath = "/art/chapter.jpg"
+        mark.artSource = "file"
+        mark.artImageURL = "https://example.com/picture.jpg"
+        p.chapters = [mark]
+        XCTAssertNotNil(p.chapters.first?.artPath)
+        let data = try JSONEncoder().encode(ReviewLog(plan: p, app: "test", exported: true))
+        let log = try JSONDecoder().decode(ReviewLog.self, from: data)
+        XCTAssertEqual(log.restoredChapters(), [mark])
+        var older = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var records = try XCTUnwrap(older["chapters"] as? [[String: Any]])
+        records[0].removeValue(forKey: "artPath")
+        records[0].removeValue(forKey: "artSource")
+        records[0].removeValue(forKey: "artImageURL")
+        older["chapters"] = records
+        older.removeValue(forKey: "chapterArtSaved")
+        let old = try JSONDecoder().decode(ReviewLog.self, from: JSONSerialization.data(withJSONObject: older))
+        XCTAssertNil(old.restoredChapters().first?.artPath)
+        XCTAssertNil(old.chapterArtSaved)
     }
 
     func testPlanCopiesCarryChaptersForUndo() {

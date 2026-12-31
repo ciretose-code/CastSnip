@@ -7,8 +7,8 @@
 
 import SwiftUI
 
-/// The multitrack editor's keys, grouped for the ⌘K card. A row that names a `check` is also
-/// verified against `EditorKeyMap` in tests, so the card cannot drift from what the keys do.
+/// The multitrack editor's keys, grouped for the ⌘K card and the Help window. A row that names a
+/// `check` is also verified against `EditorKeyMap` in tests, so neither can drift from what the keys do.
 enum ShortcutCatalog {
     struct Row: Identifiable, Equatable {
         var label: String
@@ -18,6 +18,8 @@ enum ShortcutCatalog {
         var check: (stroke: EditorKeyStroke, action: EditorKeyAction)?
         /// A key only a menu command owns (the editor's key map never sees it), so there is nothing to check.
         var menuOnly = false
+        /// Key caps in multitrack Help: nil uses the card's keys, empty marks a single-track-only row.
+        var multitrackHelpKeys: [String]? = nil
         /// What the key does, in plain words (shown when the pointer is over the row).
         var detail: String
         var id: String { label }
@@ -48,7 +50,7 @@ enum ShortcutCatalog {
             Row(label: "Play / pause", keys: ["Space"], check: pos(.space, .togglePlay),
                 detail: "Starts or stops playback from the playhead. It works from anywhere in the editor, except while you are typing in a text field."),
             Row(label: "Play selection", keys: ["P"], check: ch("p", .playSelected),
-                detail: "Plays the selected edit with a few seconds before and after it, the way your current plan would sound: edits you have applied are cut or muted, the rest play as recorded. For a long cut it plays across the cut so you hear the join."),
+                detail: "Plays the selected edit with a few seconds before and after it, the way it would sound applied, even if you have not applied it. Listening does not apply it, and other edits play as your current plan has them. If an applied long edit already covers it, you hear the original audio. For a long cut it plays across the cut so you hear the join."),
             Row(label: "Play original", keys: ["O"], check: ch("o", .playOriginal),
                 detail: "Like Play selection, but plays the untouched recording. For a cut, that is the audio being removed, so you can judge whether the edit is right."),
             Row(label: "Previous edit", keys: ["K", "↑"], check: ch("k", .stepEdit(-1)),
@@ -73,10 +75,10 @@ enum ShortcutCatalog {
                 detail: "Fixes two people talking over each other. Drag across the interrupting phrase on its track, then press U. That phrase moves to play after the other host finishes, with room inserted so nothing overlaps. It does nothing if the other host isn't talking there, or keeps talking for more than 15 seconds."),
         ]),
         Group(title: "Review edits", rows: [
-            Row(label: "Yes, it's a filler", keys: ["Y"], check: ch("y", .judge(isFiller: true)),
-                detail: "Confirms the selected suggestion: it applies the edit, records your verdict, and moves to the next one. For false starts and repeats, Y means “remove it”."),
-            Row(label: "No, keep it", keys: ["N"], check: ch("n", .judge(isFiller: false)),
-                detail: "Rejects the selected suggestion: the audio stays as recorded, your verdict is saved, and the selection moves to the next edit."),
+            Row(label: "Mute or remove", keys: ["Y"], check: ch("y", .judge(isFiller: true)),
+                detail: "Applies the selected edit, saves your verdict, and moves to the next one. A suggested mute is muted, or cut if the other track is already muted there. A false start or repeat is removed. To correct the reason, change the edit's type: the audio stays the same."),
+            Row(label: "Keep the audio", keys: ["N"], check: ch("n", .judge(isFiller: false)),
+                detail: "Turns the selected edit off, so its audio stays as recorded. Your verdict is saved, and the selection moves to the next edit."),
             Row(label: "Enable / skip edit", keys: ["↩"], check: pos(.return, .toggleSelectedEdit),
                 detail: "Switches the selected edit between applied and skipped, the same as its checkbox in the list."),
             Row(label: "Delete selected", keys: ["⌫"], check: pos(.delete, .deleteSelected),
@@ -89,9 +91,9 @@ enum ShortcutCatalog {
                 detail: "Steps back through your changes, or forward again. A drag of a handle or clip counts as one step."),
         ]),
         Group(title: "View", rows: [
-            Row(label: "Zoom in", keys: ["=", "⌘="], check: ch("=", .zoom(2)),
+            Row(label: "Zoom in", keys: ["=", "⌘="], check: ch("=", .zoom(2)), multitrackHelpKeys: ["=", "+"],
                 detail: "Zooms the lanes in around the view. You can also pinch, or scroll with ⌘ held."),
-            Row(label: "Zoom out", keys: ["-", "⌘-"], check: ch("-", .zoom(0.5)),
+            Row(label: "Zoom out", keys: ["-", "⌘-"], check: ch("-", .zoom(0.5)), multitrackHelpKeys: ["-"],
                 detail: "Zooms the lanes out so you see more of the episode."),
             Row(label: "Zoom to fit", keys: ["⌘0"], check: cmd("0", .zoomToFit),
                 detail: "Fits the whole episode in the window."),
@@ -133,7 +135,7 @@ enum ShortcutCatalog {
                 detail: "Marks the selected suggestion as not a chapter start. It is kept as a label for the detector but not exported. Then moves to the next suggestion."),
             Row(label: "Nudge 0.5 s", keys: ["⌥⌘←", "⌥⌘→"], check: (EditorKeyStroke(key: .left, command: true, option: true), .nudgeChapter(-0.5)),
                 detail: "Moves the selected chapter half a second earlier or later."),
-            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil, menuOnly: true,
+            Row(label: "Previous / next chapter", keys: ["⌘[", "⌘]"], check: nil, menuOnly: true, multitrackHelpKeys: [],
                 detail: "Selects the previous or next chapter."),
             Row(label: "Previous / next, then play", keys: ["⌥⌘[", "⌥⌘]"], check: (EditorKeyStroke(key: nil, characters: "[", charactersIgnoringModifiers: "[", command: true, option: true), .stepChapter(-1)),
                 detail: "Selects the previous or next chapter and plays a few seconds around it."),

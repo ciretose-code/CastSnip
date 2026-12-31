@@ -6,6 +6,7 @@
 //  time is shown; each chapter ends where the next one begins.
 //
 
+import AutoEditKit
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -15,13 +16,31 @@ import UIKit
 
 struct ChapterListView: View {
     @Environment(AudioFile.self) private var audioFile
+    @Environment(Workspace.self) private var workspace
+    #if os(iOS)
+    @Environment(\.documentActions) private var documentActions
+    #endif
     @State private var pendingDelete: Chapter?
+    #if os(iOS)
+    private enum RowField: Hashable { case title(Chapter.ID), link(Chapter.ID) }
+    @FocusState private var editedField: RowField?
+    #endif
 
     var playheadMillis: UInt32
     var onAdd: () -> Void
     var onSeek: (Chapter) -> Void
+    var onShowDetails: () -> Void = {}
 
     private var showHours: Bool { audioFile.podcast.shouldShowHours }
+
+    static let iPadEmptyChapterHint = "Double-tap the waveform, or tap + to add a chapter. The first chapter starts at the beginning."
+
+    @MainActor static func emptyMixNotes(for url: URL, titles: ChapterTitlesModel,
+                                         savedNotes: EpisodeNotes?) -> EpisodeNotes? {
+        guard titles.audioURL?.standardizedFileURL == url.standardizedFileURL,
+              titles.audioSHA256 != nil else { return savedNotes }
+        return titles.notes
+    }
 
     var body: some View {
         let chapters = audioFile.podcast.chapters.sorted()
@@ -72,6 +91,10 @@ struct ChapterListView: View {
                             .clipShape(.rect(cornerRadius: 3))
                         TextField(Chapter.DEFAULT_TITLE, text: audioFile.titleBinding(for: chapter))
                             .textFieldStyle(.plain)
+                            #if os(iOS)
+                            .focused($editedField, equals: .title(chapter.id))
+                            .allowsHitTesting(audioFile.selectedChapter?.id == chapter.id)
+                            #endif
                     }
                 }
                 .width(min: 160, ideal: 260)
@@ -79,6 +102,10 @@ struct ChapterListView: View {
                 TableColumn("Link") { chapter in
                     TextField("Add link", text: audioFile.urlBinding(for: chapter))
                         .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .focused($editedField, equals: .link(chapter.id))
+                        .allowsHitTesting(audioFile.selectedChapter?.id == chapter.id)
+                        #endif
                         .foregroundStyle(chapter.validate().contains(.invalidURL) ? Color.red : Color.primary)
                 }
                 .width(min: 140, ideal: 240)
@@ -98,25 +125,34 @@ struct ChapterListView: View {
                 }
                 .width(64)
             }
-            .contextMenu(forSelectionType: Chapter.ID.self) { ids in
-                if let chapter = chapter(for: ids.first) {
-                    Button("Play From Start") { onSeek(chapter) }
-                    Divider()
-                    Button("Delete Chapter…") { pendingDelete = chapter }
+            #if os(iOS)
+            // No primary action: a tap would run it, with no chapter, instead of selecting the row.
+            .contextMenu(forSelectionType: Chapter.ID.self) { rowMenu($0) }
+            .onChange(of: audioFile.selectedChapter?.id) { _, id in
+                switch editedField {
+                case .title(let edited), .link(let edited): if edited != id { editedField = nil }   // hides the keyboard
+                case nil: break
                 }
-            } primaryAction: { ids in
+            }
+            .onChange(of: editedField) { _, field in
+                switch field {
+                case .title(let id), .link(let id):
+                    onShowDetails()
+                    if audioFile.selectedChapter?.id != id { audioFile.selectedChapter = chapter(for: id) }
+                case nil: break
+                }
+            }
+            #else
+            .contextMenu(forSelectionType: Chapter.ID.self) { rowMenu($0) } primaryAction: { ids in
                 if let chapter = chapter(for: ids.first) { onSeek(chapter) }
             }
+            #endif
             .platformDeleteCommand {
                 pendingDelete = audioFile.selectedChapter
             }
             .overlay {
                 if chapters.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Chapters", systemImage: "list.bullet.rectangle")
-                    } description: {
-                        Text("Double-click the waveform, or press ⌘N to add a chapter at the playhead.")
-                    }
+                    emptyChapters
                 }
             }
 
@@ -133,9 +169,8 @@ struct ChapterListView: View {
         ) {
             Button("Delete", role: .destructive) {
                 if let pendingDelete {
-                    ChapterTimeline.removeChapter(pendingDelete, from: &audioFile.podcast.chapters)
+                    audioFile.deleteChapter(pendingDelete)
                     audioFile.selectedChapter = nil
-                    audioFile.markAsModified()
                 }
                 pendingDelete = nil
             }
@@ -144,6 +179,52 @@ struct ChapterListView: View {
             }
         } message: {
             Text("The previous chapter will extend to cover its time.")
+        }
+    }
+
+    @ViewBuilder private var emptyChapters: some View {
+        if let url = audioFile.podcast.url, let saved = workspace.savedEdit(forFile: url) {
+            let titles = workspace.chapterTitles
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("This mix has no chapters", systemImage: "list.bullet.rectangle")
+                        .font(.headline)
+                    Text("You can return to the multitrack edit to find and accept chapters.")
+                        .foregroundStyle(.secondary)
+                    Button("Back to Multitrack Edit") {
+                        #if os(iOS)
+                        documentActions.continueMultitrack(saved)
+                        #else
+                        workspace.continueEdit(saved)
+                        #endif
+                    }
+                        .buttonStyle(.borderedProminent)
+                    if let notes = Self.emptyMixNotes(for: url, titles: titles, savedNotes: saved.log.notes),
+                       !notes.topics.isEmpty {
+                        Text("Topics in the attached notes").font(.headline)
+                        ForEach(notes.topics) { topic in
+                            Text(topic.heading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .onChange(of: titles.phase == .idle && titles.audioURL?.standardizedFileURL == url.standardizedFileURL,
+                      initial: true) { _, needsPreparation in
+                if needsPreparation { titles.prepare() }
+            }
+        } else {
+            ContentUnavailableView {
+                Label("No Chapters", systemImage: "list.bullet.rectangle")
+            } description: {
+                #if os(iOS)
+                Text(Self.iPadEmptyChapterHint)
+                #else
+                Text("Double-click the waveform, or press ⌘N to add a chapter at the playhead.")
+                #endif
+            }
         }
     }
 
@@ -180,10 +261,28 @@ struct ChapterListView: View {
         .padding(.vertical, 4)
     }
 
+    @ViewBuilder private func rowMenu(_ ids: Set<Chapter.ID>) -> some View {
+        if let chapter = chapter(for: ids.first) {
+            Button("Play From Start") { onSeek(chapter) }
+            Divider()
+            Button("Delete Chapter…") { pendingDelete = chapter }
+        }
+    }
+
     private var selection: Binding<Chapter.ID?> {
         Binding(
             get: { audioFile.selectedChapter?.id },
-            set: { id in audioFile.selectedChapter = chapter(for: id) }
+            set: { id in
+                #if os(iOS)
+                if id != nil { onShowDetails() }
+                // A tap on the selected row goes back to its start. A new selection seeks by itself.
+                if let id, id == audioFile.selectedChapter?.id, let chapter = chapter(for: id) {
+                    onSeek(chapter)
+                    return
+                }
+                #endif
+                audioFile.selectedChapter = chapter(for: id)
+            }
         )
     }
 
@@ -211,8 +310,8 @@ extension AudioFile {
             set: { newValue in
                 guard newValue != chapter.title else { return }
                 chapter.title = newValue
-                self.markAsModified()
                 ShowAutofillStore.shared.applyToChapterIfEmpty(chapter)
+                self.markAsModified()
             }
         )
     }
@@ -244,6 +343,31 @@ extension AudioFile {
         markAsModified()
         rememberChapterIfFilled(chapter)
     }
+
+    func addChapter(at millis: UInt32, durationMillis: UInt32) -> Chapter {
+        let chapter = ChapterTimeline.insertChapter(into: &podcast.chapters, atPlayhead: millis, durationMillis: durationMillis)
+        markAsModified()
+        return chapter
+    }
+
+    func deleteChapter(_ chapter: Chapter) {
+        ChapterTimeline.removeChapter(chapter, from: &podcast.chapters)
+        markAsModified()
+    }
+
+    #if os(iOS)
+    /// Checkpoint marker changes even while a touch drag is still in progress.
+    @discardableResult
+    func moveChapterStart(_ chapter: Chapter, to millis: UInt32, durationMillis: UInt32) -> UInt32 {
+        let old = chapter.startTime
+        let sorted = podcast.chapters.sorted()
+        let previous = sorted.firstIndex(of: chapter).flatMap { $0 > 0 ? sorted[$0 - 1] : nil }
+        let oldEnd = previous?.endTime
+        let applied = ChapterTimeline.moveStart(of: chapter, to: millis, in: podcast.chapters, durationMillis: durationMillis)
+        if applied != old || previous?.endTime != oldEnd { markAsModified() }
+        return applied
+    }
+    #endif
 
     private func rememberChapterIfFilled(_ chapter: Chapter) {
         guard !chapter.url.isEmpty || chapter.image != nil else { return }

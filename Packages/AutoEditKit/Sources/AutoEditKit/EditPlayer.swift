@@ -38,7 +38,7 @@ public final class EditPlayer: @unchecked Sendable {
     private var bypass = false
     private var gains: [Float] = [1, 1]
     private var planUpdateObserver: (@Sendable (EditPlan) -> Void)?
-    private var playbackRequestObserver: (@Sendable (PlaybackRequest) -> Void)?
+    private var playbackRequestObserver: (@Sendable (PlaybackRequest) throws -> Void)?
     #if os(iOS)
     private var observers: [NSObjectProtocol] = []
     private var resumeAfterInterruption = false
@@ -168,8 +168,12 @@ public final class EditPlayer: @unchecked Sendable {
         let installed = s
         let observer = lock.withLock {
             let source = sourcePosition()
+            if !bypass {
+                let gapOutput = playing ? snapshot.plan.flatMap { plan.outputFrame(inUnmovedGapAt: cursor, in: $0) } : nil
+                cursor = gapOutput ?? plan.outputFrame(ofSource: source)
+                segIndex = 0
+            }
             snapshot = installed
-            if !bypass { cursor = installed.plan?.outputFrame(ofSource: source) ?? 0; segIndex = 0 }
             return planUpdateObserver
         }
         observer?(plan)
@@ -188,8 +192,8 @@ public final class EditPlayer: @unchecked Sendable {
         public let plan: EditPlan?
     }
 
-    /// Observe the scheduled playback window and plan in place of starting the audio engine.
-    @_spi(Testing) public func setPlaybackRequestObserver(_ observer: (@Sendable (PlaybackRequest) -> Void)?) {
+    /// Observe a playback request in place of starting the engine, or throw to simulate a startup failure.
+    @_spi(Testing) public func setPlaybackRequestObserver(_ observer: (@Sendable (PlaybackRequest) throws -> Void)?) {
         lock.withLock { playbackRequestObserver = observer }
     }
 
@@ -199,6 +203,17 @@ public final class EditPlayer: @unchecked Sendable {
     /// it keeps moving through inserted gaps (where moved clips play).
     public var outputPosition: Int64? { lock.withLock { bypass ? nil : cursor } }
     public var isPlaying: Bool { lock.withLock { playing } }
+
+    /// Read both coordinates from one cursor position, optionally on the committed timeline.
+    public func playbackPosition(on committedPlan: EditPlan?) -> (source: Int64, output: Int64?) {
+        let (source, output, preview) = lock.withLock { (sourcePosition(), bypass ? nil : cursor, snapshot.plan) }
+        guard let output, let preview, let committedPlan else { return (source, output) }
+        let mappedOutput = committedPlan.outputFrame(matching: output, source: source, in: preview)
+        if !committedPlan.gaps.isEmpty, let gap = committedPlan.gapSegment(atOutput: mappedOutput) {
+            return (gap.sourceStart, mappedOutput)
+        }
+        return (source, mappedOutput)
+    }
 
     private func sourcePosition() -> Int64 {
         if bypass { return cursor }
@@ -249,10 +264,15 @@ public final class EditPlayer: @unchecked Sendable {
                 (observer, PlaybackRequest(startFrame: cursor, endFrame: stopAt, original: bypass, plan: snapshot.plan))
             }
         }
-        if let observed {
-            observed.0(observed.1)
-        } else {
-            try startEngine()
+        do {
+            if let observed {
+                try observed.0(observed.1)
+            } else {
+                try startEngine()
+            }
+        } catch {
+            pause()
+            throw error
         }
     }
 

@@ -48,7 +48,7 @@ public struct AutoEditSettings: Codable, Sendable, Equatable {
 
 /// A per-track gain region: 0 inside, linear fades of `fadeFrames` inside both ends
 /// (same law as AutoEditorCore.MuteRegion.gain).
-public struct Mute: Codable, Sendable, Equatable {
+public struct Mute: Codable, Sendable, Hashable {
     public var track: Int
     public var startFrame: Int64
     public var endFrame: Int64
@@ -209,7 +209,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         public var context: String?, role: String?, flags: [String]
         /// What the detector proposed it as (nil in filler-era files: filler).
         public var kind: String? = nil
-        /// The original track for a click proposal, even if the edit's scope changes.
+        /// The original detector track, even if the edit's scope changes.
         public var track: Int? = nil
     }
     public enum Decision: String, Codable, Sendable {
@@ -275,7 +275,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
 /// - `silenceMutes`: Remove Silence (bulk, per track)
 /// - `tightenCuts`: Tighten (bulk, shared)
 /// - `edits`: individual reviewable edits (fillers, false starts, repeats, manual)
-public struct EditPlan: Codable, Sendable {
+public struct EditPlan: Codable, Sendable, Equatable {
     public var sources: [SourceInfo]
     public var settings: AutoEditSettings
     public var modelID: String?
@@ -412,6 +412,26 @@ public struct EditPlan: Codable, Sendable {
         } + moves.map { Mute(track: $0.track, startFrame: $0.startFrame, endFrame: $0.endFrame, fadeFrames: $0.fadeFrames, kind: "moved") }
     }
 
+    /// Compare the audio and timeline inputs while ignoring review and chapter metadata.
+    public func hasSamePlayback(as other: EditPlan) -> Bool {
+        guard sources == other.sources, totalFrames == other.totalFrames, segments == other.segments,
+              moves == other.moves, trackGains == other.trackGains,
+              shiftFrames(0) == other.shiftFrames(0), shiftFrames(1) == other.shiftFrames(1),
+              settings.levelTracks == other.settings.levelTracks,
+              settings.seamFadeSeconds == other.settings.seamFadeSeconds else { return false }
+        let currentMutes = mutes, otherMutes = other.mutes
+        if currentMutes == otherMutes { return true }
+        func muteRegions(_ mutes: [Mute]) -> Set<Mute> {
+            Set(mutes.map { region in
+                var region = region
+                // Silence and moved audio are treated specially when a preview promotes mutes to cuts.
+                if region.kind != "silence" && region.kind != "moved" { region.kind = "" }
+                return region
+            })
+        }
+        return muteRegions(currentMutes) == muteRegions(otherMutes)
+    }
+
     /// Output frame where a move's clip starts.
     public func destination(_ m: Move) -> Int64 { outputFrame(ofSource: m.anchorFrame) + m.offsetFrames }
 
@@ -520,7 +540,7 @@ public struct EditPlan: Codable, Sendable {
         for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick && (ids?.contains(edits[i].id) ?? true) {
             guard case .track = edits[i].scope,
                   otherTrackMuted(for: edits[i], among: all, ignoringSameSpanMutes: true) else { continue }
-            edits[i].scope = .both
+            promoteMuteToCut(at: i)
             changed = true
         }
         return changed
@@ -543,11 +563,23 @@ public struct EditPlan: Codable, Sendable {
     /// muted over it. Returns whether it did.
     @discardableResult
     public mutating func cutIfOtherTrackMuted(at index: Int) -> Bool {
-        // A detected click keeps its single-track mute so it can be restored on its own track.
-        guard edits.indices.contains(index), edits[index].isEnabled, !edits[index].isDetectedClick,
-              otherTrackMuted(for: edits[index]) else { return false }
-        edits[index].scope = .both
+        guard edits.indices.contains(index), edits[index].isEnabled,
+              wouldPromoteMuteToCut(edits[index]) else { return false }
+        promoteMuteToCut(at: index)
         return true
+    }
+
+    /// Whether applying this mute would promote it, even if it is currently skipped.
+    public func wouldPromoteMuteToCut(_ edit: ReviewEdit) -> Bool {
+        // A detected click keeps its single-track mute so it can be restored on its own track.
+        !edit.isDetectedClick && otherTrackMuted(for: edit)
+    }
+
+    private mutating func promoteMuteToCut(at index: Int) {
+        if case .track(let track) = edits[index].scope, edits[index].proposal?.track == nil {
+            edits[index].proposal?.track = track
+        }
+        edits[index].scope = .both
     }
 
     /// Cuts that do not overlap a pause the user asked to keep.
@@ -572,18 +604,22 @@ public struct EditPlan: Codable, Sendable {
         return merged
     }
 
+    /// A gap inside a cut is played where the cut ends. Keep the gap ID for timeline mapping.
+    func orderedGaps(around cuts: [Cut]) -> [Gap] {
+        gaps.map { g -> Gap in
+            var g = g
+            if let c = cuts.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }
+            g.atFrame = min(max(0, g.atFrame), totalFrames)
+            return g
+        }.sorted { $0.atFrame < $1.atFrame }
+    }
+
     /// Recompute the source-to-output time map after any change to cuts.
     public mutating func updateSegments() {
         var segs: [Segment] = []
         var out: Int64 = 0
-        // a gap inside a cut is inserted where the cut ends
         let cutList = cuts
-        let gapList = gaps.map { g -> Gap in
-            var g = g
-            if let c = cutList.first(where: { g.atFrame > $0.startFrame && g.atFrame < $0.endFrame }) { g.atFrame = c.endFrame }
-            g.atFrame = min(max(0, g.atFrame), totalFrames)
-            return g
-        }.sorted { $0.atFrame < $1.atFrame }
+        let gapList = orderedGaps(around: cutList)
         var gi = 0
         func emit(_ a: Int64, _ b: Int64) {   // source span [a, b) with any gaps that fall in it
             var a = a
@@ -624,6 +660,33 @@ public struct EditPlan: Codable, Sendable {
     /// The inserted gap covering output frame `o`, if any.
     public func gapSegment(atOutput o: Int64) -> Segment? {
         segments.first { $0.isGap && o >= $0.outputStart && o < $0.outputEnd }
+    }
+
+    /// Map the player's position onto this timeline, keeping its offset within a shared gap.
+    func outputFrame(matching output: Int64, source: Int64, in preview: EditPlan) -> Int64 {
+        if segments == preview.segments { return output }
+        return outputFrame(inMatchingGapAt: output, in: preview, requiresSameSource: false) ?? outputFrame(ofSource: source)
+    }
+
+    /// Keep an output position inside the same gap if its source position is unchanged.
+    public func outputFrame(inUnmovedGapAt output: Int64, in previous: EditPlan) -> Int64? {
+        outputFrame(inMatchingGapAt: output, in: previous, requiresSameSource: true)
+    }
+
+    private func outputFrame(inMatchingGapAt output: Int64, in previous: EditPlan, requiresSameSource: Bool) -> Int64? {
+        guard !gaps.isEmpty, let segment = previous.gapSegment(atOutput: output) else { return nil }
+        let previousGaps = previous.orderedGaps(around: previous.cuts).lazy.filter { $0.lengthFrames > 0 }
+        let targetGaps = orderedGaps(around: cuts).lazy.filter { $0.lengthFrames > 0 }
+        guard let (gap, _) = zip(previousGaps, previous.segments.lazy.filter { $0.isGap })
+                  .first(where: { $0.1 == segment }),
+              let (_, target) = zip(targetGaps, segments.lazy.filter { $0.isGap })
+                  .first(where: { $0.0.id == gap.id }) else { return nil }
+        if requiresSameSource {
+            let previousAnchor = previous.gaps.first { $0.id == gap.id }?.atFrame
+            let targetAnchor = gaps.first { $0.id == gap.id }?.atFrame
+            guard segment.sourceStart == target.sourceStart, previousAnchor == targetAnchor else { return nil }
+        }
+        return target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
     }
 }
 
@@ -845,7 +908,13 @@ public final class AutoEditSession: @unchecked Sendable {
             : binRMS(other, mutes: plan.mutes)
         let threshold = pow(10, plan.settings.silenceThresholdDB[other] / 20)
         let quietBins = Int((0.15 * rate).rounded()) / Int(w)
-        let selection = Int(start / w)..<min(rms.count, Int(end / w) + 1)
+        // `end` is exclusive. Truncating division maps ends in -(w-1)...0 to bin 0
+        // even though those selections cover no recorded frame.
+        guard end > 0 else { return nil }
+        // Limit the search to the RMS bins available for the other track.
+        let firstBin = max(0, Int(start / w)), endBin = min(rms.count, Int(end / w) + 1)
+        guard firstBin < endBin else { return nil }
+        let selection = firstBin..<endBin
         // the other host must be talking during the selection; start looking for their
         // pause after the last moment they talk inside it
         guard let lastLoud = selection.last(where: { rms[$0] > threshold }) else { return nil }

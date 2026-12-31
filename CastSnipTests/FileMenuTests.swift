@@ -17,6 +17,25 @@ struct RecentFilesStoreTests {
         #expect(store.paths() == ["/tmp/a.mp3", "/tmp/b.mp3"])
     }
 
+    @Test func recentFilesDeduplicateMovedContainerPaths() throws {
+        let suite = "recent-restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("episode.wav")
+        try Data([1]).write(to: file)
+        let old = "/var/mobile/Containers/Data/Application/\(UUID().uuidString)/episode.wav"
+        try #require(old != file.path && !FileManager.default.fileExists(atPath: old))
+        defaults.set([old, file.path, "/external.wav"], forKey: RecentFilesStore.defaultsKey)
+        let store = RecentFilesStore(defaults: defaults, paths: ContainerPaths(home: root.path))
+        #expect(store.paths() == [file.path, "/external.wav"])
+        store.remember(file)
+        #expect(store.paths() == [file.path, "/external.wav"])
+        #expect(defaults.stringArray(forKey: RecentFilesStore.defaultsKey) == ["container:/episode.wav", "/external.wav"])
+    }
+
     @Test func rememberCapsTheListAtTen() {
         let suite = "CastSnip.RecentFilesStoreTests.cap.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

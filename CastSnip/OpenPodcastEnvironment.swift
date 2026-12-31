@@ -18,6 +18,12 @@ struct DocumentActions {
     var save: () -> Void = {}
     var encode: () -> Void = {}
     var exportAirchecks: () -> Void = {}
+    #if os(iOS)
+    var continueMultitrack: (MultitrackEditorModel.SavedEdit) -> Void = { _ in }
+    var backToMultitrack: (MultitrackEditorModel.SavedEdit) -> Void = { _ in }
+    /// The metadata editor's Share button. Nil while sharing is unavailable.
+    var share: (() -> Void)?
+    #endif
 }
 
 private struct DocumentActionsKey: EnvironmentKey {

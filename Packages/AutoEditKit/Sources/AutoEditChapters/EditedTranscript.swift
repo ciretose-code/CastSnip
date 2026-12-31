@@ -12,6 +12,12 @@ extension ChapterTranscript {
     /// - both tracks are merged in time order and split into phrases at pauses over
     ///   `pause` seconds
     public init(edited transcript: Transcript, plan: EditPlan, pause: Double = 1.2) {
+        self.init(edited: transcript, plan: plan, pause: pause, checkCancellation: {})
+    }
+
+    public init(edited transcript: Transcript, plan: EditPlan, pause: Double = 1.2,
+                checkCancellation: () throws -> Void) rethrows {
+        try checkCancellation()
         let rate = plan.sampleRate
         let cuts = plan.cuts
         let mutes = plan.silenceMutes + plan.edits.flatMap { e -> [Mute] in
@@ -25,6 +31,7 @@ extension ChapterTranscript {
             let trackMutes = mutes.filter { $0.track == t }
             let moves = plan.moves.filter { $0.track == t }
             for w in track {
+                try checkCancellation()
                 let shift = plan.shiftFrames(t)
                 let s = Int64((w.start * rate).rounded()) + shift
                 let e = max(s, Int64((w.end * rate).rounded()) + shift)
@@ -44,11 +51,14 @@ extension ChapterTranscript {
                 words.append(Word(text: text, start: Double(os) / rate, end: Double(oe) / rate))
             }
         }
+        try checkCancellation()
         words.sort { ($0.start, $0.end) < ($1.start, $1.end) }
+        try checkCancellation()
         var phrases: [Phrase] = []
         var group: [Word] = []
         var groupEnd = -Double.infinity
         for w in words {
+            try checkCancellation()
             if !group.isEmpty && w.start - groupEnd > pause {
                 phrases.append(Phrase(words: group)); group = []
             }

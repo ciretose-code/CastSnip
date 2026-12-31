@@ -99,6 +99,24 @@ struct ContentPassEditorTests {
         return requests
     }
 
+    /// Add an unchecked edit to the plan.
+    private func addUnchecked(_ kind: ReviewEdit.Kind, _ scope: ReviewEdit.Scope, _ start: Double, _ end: Double,
+                              to model: MultitrackEditorModel) throws -> ReviewEdit {
+        let edit = ReviewEdit(kind: kind, scope: scope, startFrame: model.frame(start), endFrame: model.frame(end),
+                              fadeFrames: 0, isEnabled: false)
+        return try addUnchecked(edit, to: model)
+    }
+
+    private func addUnchecked(_ edit: ReviewEdit, to model: MultitrackEditorModel) throws -> ReviewEdit {
+        var p = try #require(model.plan)
+        p.edits.append(edit)
+        p.edits.sort { $0.startFrame < $1.startFrame }
+        model.editsChanged(p, actionName: "Add Unchecked Edit")
+        let unchecked = try #require(model.plan?.edits.first { $0.id == edit.id })
+        try #require(!unchecked.isEnabled && unchecked.decision == nil && unchecked.scope == edit.scope)
+        return unchecked
+    }
+
     /// Check the playback window and confirm the unchecked edit stays audible in the committed plan.
     private func expectPlaysUncheckedInPlan(_ request: EditPlayer.PlaybackRequest, _ edit: ReviewEdit,
                                             context: Int64, committed: EditPlan) throws {
@@ -187,7 +205,7 @@ struct ContentPassEditorTests {
 
         // accept: mutes both tracks, saved as a positive label of its kind
         model.judge(cue.id, isFiller: true)
-        #expect(model.plan?.mutes.filter { $0.kind == "editCue" }.map(\.track).sorted() == [0, 1])
+        #expect(model.plan?.mutes.filter { $0.kind == "editCue" }.map { $0.track }.sorted() == [0, 1])
         let log = ReviewLog(plan: try #require(model.plan), app: "test", exported: false)
         let rec = try #require(log.records.first { $0.id == cue.id })
         #expect(rec.kind == "editCue" && rec.label == "positive" && rec.muteBoth == true && rec.track == nil)
@@ -333,14 +351,18 @@ struct ContentPassEditorTests {
         model.saveReviewNow()
         let url = try #require(model.reviewLogURL)
         model.clearContent()
+        model.viewDuration = 6
+        model.viewStart = 2
+        model.playhead = 4
         model.saveReviewNow()
         let cleared = try ReviewLog.read(url)
-        try #require(cleared.records.isEmpty && cleared.silenceApplied == false && cleared.tightenApplied == false)
+        try #require(cleared.userWork == 0 && cleared.records.isEmpty)
+        try #require(cleared.silenceApplied == false && cleared.tightenApplied == false)
+        try #require(cleared.view == .init(start: 2, duration: 6, playhead: 4, selectedEdit: nil))
         // Done with this model: a debounced autosave from it landing later would overwrite the
         // review log (same sources, same file) with the cleared state, under the models below.
         model.savesReviews = false
 
-        // The cleared review has no work to restore, so Continue starts a fresh session.
         let reopened = MultitrackEditorModel()
         reopened.reviewsFolder = model.reviewsFolder
         reopened.savesReviews = true
@@ -349,7 +371,11 @@ struct ContentPassEditorTests {
         reopened.playsAudio = false
         reopened.importTracks(model.trackURLs, restore: true)
         try await waitReady(reopened)
-        try #require(reopened.reviewLogURL == nil)
+        #expect(reopened.reviewLogURL == url)
+        #expect(!reopened.tightenActive)
+        #expect(reopened.viewStart == 2)
+        #expect(reopened.viewDuration == 6)
+        #expect(reopened.playhead == 4)
 
         if insertsRoom {
             reopened.playhead = 10
@@ -394,7 +420,7 @@ struct ContentPassEditorTests {
         p.edits.sort { $0.startFrame < $1.startFrame }
         model.editsChanged(p, actionName: "test")
         #expect(model.plan?.edits.first { $0.id == inside.id }?.note == "word said twice, inside a suggested content edit")
-        #expect(model.plan?.contentChildren(of: cue).map(\.id) == [inside.id])
+        #expect(model.plan?.contentChildren(of: cue).map { $0.id } == [inside.id])
         #expect(model.plan?.edits.first { $0.id == cue.id }?.note.contains("covers 1 shorter edit") == true)
     }
 
@@ -418,12 +444,13 @@ struct ContentPassEditorTests {
 
         model.toggle(cue.id)
         let at = MultitrackEditorModel.clock(model.displayTime(model.seconds(cue.startFrame)), tenths: true)
-        #expect(model.coveredNote(inside) == "covered by the edit cue at \(at)")
+        try #require(model.coveredNote(inside) == "covered by the edit cue at \(at)")
 
         let requests = try recordPlayback(model)
         defer { model.stop() }
         model.select(inside.id, audition: false)
         model.auditionSelected(original: false)
+        #expect(model.acrossCutTask == nil && !model.previewingPlan, "a covered edit builds no preview")
         let played = try #require(requests.withLock { $0.last })
         #expect(played.original, "P on a covered edit plays the original audio")
         #expect(played.startFrame < inside.startFrame && (played.endFrame ?? 0) > inside.endFrame, "with context either side")
@@ -439,10 +466,19 @@ struct ContentPassEditorTests {
         #expect(log.records.first { $0.id == inside.id }?.label == "unreviewed")
 
         model.setBounds(cue.id, end: model.seconds(inside.endFrame) - 0.05, commit: true)
-        #expect(model.coveredNote(inside) == nil)
+        try #require(model.coveredNote(inside) == nil)
+        try #require(model.plan?.edits.first { $0.id == inside.id }?.isEnabled == false)
+        let previousCount = requests.withLock { $0.count }
         model.select(inside.id, audition: false)
         model.auditionSelected(original: false)
-        #expect(requests.withLock { $0.last }?.original == false, "P plays the plan when coverage ends")
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        let playedAfterResize = requests.withLock { $0 }
+        try #require(playedAfterResize.count == previousCount + 1)
+        let uncovered = try #require(playedAfterResize.last)
+        #expect(!uncovered.original)
+        #expect(uncovered.plan?.edits.first { $0.id == inside.id }?.isEnabled == true,
+                "P previews the edit when coverage ends")
     }
 
     @Test func rerunDoesNotAddARestartBesideOneGivenAnotherType() async throws {
@@ -1222,13 +1258,18 @@ struct ContentPassEditorTests {
         try #require(!model.tightenActive)
         let edit = try #require(content(model).first)
         #expect(edit.scope == .muteBoth)
+        try #require(model.seconds(edit.endFrame - edit.startFrame) <= 5 && !edit.auditioned && !edit.isEnabled)
         #expect(model.gapStaysNote(edit) == nil, "nothing played or applied yet")
 
         // Build the preview before applying the edit.
         let preview = MultitrackEditorModel.acrossCutPlan(try #require(model.plan), enabling: edit.id)
         #expect(preview.tightenCuts == model.plan?.tightenCuts, "the preview keeps the editor's Tighten cuts")
         model.auditionAcrossCut(edit.id)
-        #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) != nil)
+        let auditioned = try #require(model.plan?.edits.first { $0.id == edit.id })
+        try #require(auditioned.auditioned && !auditioned.isEnabled)
+        let previewNote = try #require(model.gapStaysNote(auditioned))
+        #expect(previewNote.text == "The gap stays until you run Tighten.")
+        #expect(!previewNote.offersTimeCut)
 
         model.judge(edit.id, isFiller: true)
         let exported = model.exportPlan(try #require(model.plan))
@@ -1244,10 +1285,43 @@ struct ContentPassEditorTests {
         #expect(exported.outputFrame(ofSource: edit.endFrame) - exported.outputFrame(ofSource: edit.startFrame)
                 == edit.endFrame - edit.startFrame, "the muted time stays")
         let applied = try #require(model.plan?.edits.first { $0.id == edit.id })
-        #expect(model.gapStaysNote(applied) == "The gap stays until you run Tighten.")
+        #expect(model.gapStaysNote(applied)?.text == "The gap stays until you run Tighten.")
 
         model.setContentCut(edit.id, cut: true)
         #expect(model.gapStaysNote(try #require(model.plan?.edits.first { $0.id == edit.id })) == nil)
+    }
+
+    @Test func selectingALongMuteShowsTheGapAndTimeCutCanBeUndone() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.contentTrim, .muteBoth, 2, 12, to: model)
+        model.select(edit.id, audition: false)
+        let selected = try #require(model.selectedEdit)
+        try #require(selected.id == edit.id && selected.scope == .muteBoth && !selected.isEnabled && !selected.auditioned)
+        try #require(model.seconds(selected.endFrame - selected.startFrame) == 10 && model.plan?.cuts.isEmpty == true)
+
+        let note = try #require(model.gapStaysNote(selected))
+        #expect(note.text == "0:10 of silence stays until you run Tighten.")
+        #expect(note.offersTimeCut)
+
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        undo.beginUndoGrouping()
+        model.setContentCut(edit.id, cut: true)
+        undo.endUndoGrouping()
+
+        let cut = try #require(model.selectedEdit)
+        try #require(cut.scope == .both && undo.canUndo)
+        #expect(model.gapStaysNote(cut) == nil)
+
+        undo.undo()
+        let restored = try #require(model.selectedEdit)
+        #expect(restored == selected)
+        #expect(!undo.canUndo)
+        #expect(model.gapStaysNote(restored)?.text == note.text)
+        #expect(model.gapStaysNote(restored)?.offersTimeCut == true)
     }
 
     @Test func acrossTheCutKeepsTheEditorsTightenCuts() async throws {
@@ -1297,7 +1371,7 @@ struct ContentPassEditorTests {
         try await waitReady(model)
         try #require(model.tightenActive && !(try covered()))
         model.toggle(edit.id)
-        #expect(model.gapStaysNote(try current()) == note, "Tighten ran, but no cut shortens this mute")
+        #expect(model.gapStaysNote(try current())?.text == note, "Tighten ran, but no cut shortens this mute")
 
         model.tighten()
         try await waitReady(model)
@@ -1305,7 +1379,45 @@ struct ContentPassEditorTests {
         #expect(model.gapStaysNote(try current()) == nil, "a Tighten cut shortens the mute")
 
         model.clearTighten()
-        #expect(model.gapStaysNote(try current()) == note)
+        #expect(model.gapStaysNote(try current())?.text == note)
+    }
+
+    @Test func anExtendedMuteShowsTheGapLeftByOverlappingCuts() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.contentTrim, .muteBoth, 4, 7, to: model)
+        var plan = try #require(model.plan)
+        let oldCut = Cut(startFrame: model.frame(3), endFrame: edit.endFrame)
+        plan.tightenCuts = [oldCut]
+        plan.edits.append(ReviewEdit(kind: .manual, scope: .both, startFrame: model.frame(6), endFrame: model.frame(8),
+                                     fadeFrames: 0, isEnabled: true))
+        model.editsChanged(plan, actionName: "Seed Cuts")
+        model.select(edit.id, audition: false)
+
+        model.setBounds(edit.id, end: 14, commit: true)
+        let extended = try #require(model.selectedEdit)
+        try #require(extended.scope == .muteBoth && extended.isEnabled && extended.endFrame == model.frame(14))
+        plan = try #require(model.plan)
+        try #require(plan.tightenCuts == [oldCut] && oldCut.endFrame < extended.endFrame)
+        let remaining = plan.outputFrame(ofSource: extended.endFrame) - plan.outputFrame(ofSource: extended.startFrame)
+        try #require(remaining == model.frame(6), "the Tighten cut and time cut overlap and leave six seconds")
+        let note = try #require(model.gapStaysNote(extended))
+        #expect(note.text == "0:06 of silence stays until you run Tighten.")
+        #expect(note.offersTimeCut)
+
+        plan.tightenCuts[0].endFrame = model.frame(9)
+        model.editsChanged(plan, actionName: "Extend Tighten Cut")
+        let shortened = try #require(model.plan)
+        try #require(shortened.outputFrame(ofSource: extended.endFrame) - shortened.outputFrame(ofSource: extended.startFrame)
+                     == model.frame(5))
+        #expect(model.gapStaysNote(try #require(model.selectedEdit)) == nil)
+
+        plan.tightenCuts[0].endFrame = extended.endFrame
+        model.editsChanged(plan, actionName: "Cover Mute with Tighten Cut")
+        let covered = try #require(model.plan)
+        try #require(covered.outputFrame(ofSource: extended.endFrame) == covered.outputFrame(ofSource: extended.startFrame))
+        #expect(model.gapStaysNote(try #require(model.selectedEdit)) == nil)
     }
 
     @Test func pendingAcrossTheCutUsesTheCurrentTrackGain() async throws {
@@ -1341,6 +1453,65 @@ struct ContentPassEditorTests {
         #expect(preview.segments == expected.segments)
         #expect(preview.trackOffsetDB == [6, 0])
         #expect(preview.trackGains == model.plan?.trackGains)
+    }
+
+    enum PlaybackControl: CaseIterable { case gain, speed, solo, mute }
+
+    @Test(arguments: PlaybackControl.allCases)
+    func playbackControlChangesKeepThePreviewPlaying(control: PlaybackControl) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        let committed = try #require(model.plan)
+        let requests = try recordPlayback(model)
+        let player = try #require(model.player)
+        defer { model.stop() }
+
+        model.auditionAcrossCut(edit.id)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        try #require(model.previewingPlan && model.isPlaying && player.isPlaying)
+        let started = requests.withLock { $0 }
+        try #require(started.count == 1)
+        try #require(started[0].plan?.edits.first { $0.id == edit.id }?.isEnabled == true)
+        let preview = try #require(started[0].plan)
+        let source = edit.endFrame
+        let previewOutput = preview.outputFrame(ofSource: source)
+        try #require(previewOutput != committed.outputFrame(ofSource: source))
+        player.seek(to: source)
+        try #require(player.outputPosition == previewOutput)
+
+        let defaults = UserDefaults.standard
+        let key = "autoEditPlaybackRate"
+        let savedRate = defaults.object(forKey: key)
+        defer {
+            if case .speed = control { defaults.set(savedRate, forKey: key) }
+        }
+        switch control {
+        case .gain:
+            try #require(model.offsetDB(0) == 0)
+            model.setTrackGain(0, dB: 6)
+            #expect(model.offsetDB(0) == 6)
+        case .speed:
+            let rate = model.playbackRate == 1.25 ? 1.5 : 1.25
+            try #require(player.rate != Float(rate))
+            model.playbackRate = rate
+            #expect(player.rate == Float(rate))
+        case .solo:
+            try #require(model.trackGains == [1, 1])
+            #expect(model.perform(.toggleSolo(track: 0)))
+            #expect(model.trackGains == [1, 0])
+        case .mute:
+            try #require(model.trackGains == [1, 1])
+            #expect(model.perform(.toggleMute(track: 0)))
+            #expect(model.trackGains == [0, 1])
+        }
+
+        #expect(model.previewingPlan && model.isPlaying && player.isPlaying)
+        #expect(requests.withLock { $0.count } == 1)
+        player.seek(to: source)
+        #expect(player.outputPosition == previewOutput)
     }
 
     @Test(arguments: [false, true])
@@ -1500,7 +1671,8 @@ struct ContentPassEditorTests {
         model.replay(edit.id)
 
         #expect(model.selectedEditID == edit.id)
-        #expect(model.playhead == max(0, model.seconds(edit.startFrame) - settings.auditionSeconds),
+        let expectedStart = max(0, model.seconds(edit.startFrame) - settings.auditionSeconds)
+        #expect(model.frame(model.playhead) == model.frame(expectedStart),
                 "the playhead is back at the start of the audition window")
         #expect(model.acrossCutTask == nil, "replaying does not build an Across the Cut preview")
         #expect(!model.previewingPlan, "replaying stops the preview and plays the committed plan")
@@ -1649,6 +1821,606 @@ struct ContentPassEditorTests {
 
         model.toggle(edit.id)
         #expect(model.plan?.segments == preview.segments, "P plays what the editor plays once the edit is checked")
+    }
+
+    @Test(arguments: [ReviewEdit.Scope.track(0), .muteBoth, .both])
+    func playEditPreviewsAnUnappliedEditAsIfApplied(scope: ReviewEdit.Scope) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 1.5
+        let model = try await loadedModel(dir, settings: settings)
+        var detected = ReviewEdit(FillerProposal(track: 0, score: 0.9, detectedStartSec: 5, detectedEndSec: 7,
+                                                 coreStartSec: 5, coreEndSec: 7, startSec: 5, endSec: 7,
+                                                 startFrame: model.frame(5), endFrame: model.frame(7), fadeFrames: 0,
+                                                 sampleRate: model.rate, context: "isolated", role: "speaker",
+                                                 otherSpeechFraction: 0, flags: [], tier: .review, isEnabled: false))
+        detected.scope = scope
+        let edit = try addUnchecked(detected, to: model)
+        let other = try addUnchecked(.filler, .track(1), 10, 11, to: model)
+        let undo = UndoManager()
+        model.undoManager = undo
+        let committed = try #require(model.plan)
+        let context = model.frame(settings.auditionSeconds)
+        try #require(!edit.auditioned && committed.coveringContentEdit(of: edit) == nil)
+        try #require(committed.outputFrames == committed.totalFrames && edit.startFrame > context)
+        let beforeLog = ReviewLog(plan: committed, app: "test", exported: false)
+        let beforeRecord = try #require(beforeLog.records.first { $0.id == edit.id })
+        try #require(beforeRecord.label == "unreviewed" && beforeRecord.proposal != nil)
+        let installed = OSAllocatedUnfairLock(initialState: nil as EditPlan?)
+        try #require(model.player).setPlanUpdateObserver { plan in installed.withLock { $0 = plan } }
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: false)
+        #expect(model.perform(.playSelected))
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+
+        let played = requests.withLock { $0 }
+        try #require(played.count == 1)
+        #expect(!played[0].original)
+        let preview = try #require(played[0].plan)
+        let previewed = try #require(preview.edits.first { $0.id == edit.id })
+        #expect(previewed.isEnabled && previewed.scope == scope, "the player has the edit applied")
+        #expect(preview.edits.first { $0.id == other.id } == other)
+        let removed = scope == .both ? edit.endFrame - edit.startFrame : 0
+        #expect(preview.outputFrames == committed.outputFrames - removed)
+        #expect(played[0].startFrame == edit.startFrame - context)
+        #expect(played[0].endFrame == edit.endFrame - removed + context)
+
+        // Only the played mark changes in the committed plan.
+        var expected = committed.edits
+        let index = try #require(expected.firstIndex { $0.id == edit.id })
+        expected[index].auditioned = true
+        let after = try #require(model.plan)
+        #expect(after.edits == expected, "no verdict, and other edits are unchanged")
+        let afterEdit = try #require(after.edits.first { $0.id == edit.id })
+        #expect(afterEdit.decision == nil && !afterEdit.isEnabled)
+        let afterLog = ReviewLog(plan: after, app: "test", exported: false)
+        let afterRecord = try #require(afterLog.records.first { $0.id == edit.id })
+        #expect(afterRecord.label == "unreviewed" && afterRecord.auditioned)
+        #expect(after.segments == committed.segments)
+        #expect(!undo.canUndo, "previewing adds no undo step")
+
+        #expect(model.previewingPlan)
+        model.stop()
+        #expect(!model.previewingPlan)
+        let restored = try #require(installed.withLock { $0 })
+        #expect(restored.edits.first { $0.id == edit.id }?.isEnabled == false, "stopping restores the committed plan")
+        #expect(restored.segments == committed.segments)
+    }
+
+    @Test func playEditPreviewsTheCutThatApplyingMakesOverAMutedTrack() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        var p = try #require(model.plan)
+        p.silenceMutes = [Mute(track: 1, startFrame: model.frame(4), endFrame: model.frame(8), fadeFrames: 0, kind: "silence")]
+        p.tightenCuts = [Cut(startFrame: model.frame(1), endFrame: model.frame(2))]
+        model.editsChanged(p, actionName: "Test Silence")
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let committed = try #require(model.plan)
+        try #require(committed.otherTrackMuted(for: edit))
+        try #require(committed.cuts == p.tightenCuts, "the unchecked edit has not cut any time")
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+
+        let preview = try #require(requests.withLock { $0.last }?.plan)
+        #expect(preview.edits.first { $0.id == edit.id }?.scope == .both)
+        #expect(preview.tightenCuts == committed.tightenCuts, "the preview keeps the plan's Tighten cuts")
+        #expect(model.plan?.edits.first { $0.id == edit.id }?.scope == .track(0), "the edit itself is unchanged")
+        model.stop()
+        model.toggle(edit.id)
+        #expect(model.plan?.segments == preview.segments, "P plays what applying the edit gives")
+    }
+
+    @Test func aTimeCutPreviewStartsBeforeRoomInsideTheCut() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 1.5
+        let model = try await loadedModel(dir, settings: settings)
+        var plan = try #require(model.plan)
+        let room = Gap(atFrame: model.frame(6), lengthFrames: model.frame(4))
+        plan.gaps = [room]
+        model.editsChanged(plan, actionName: "Insert Room")
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        try #require(edit.startFrame < room.atFrame && room.atFrame < edit.endFrame)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.auditionAcrossCut(edit.id)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+
+        let request = try #require(requests.withLock { $0.first })
+        let preview = try #require(request.plan)
+        let roomSegment = try #require(preview.gapSegment(atOutput: model.frame(7.5)))
+        try #require(roomSegment.sourceStart == edit.endFrame && roomSegment.gapFrames == room.lengthFrames)
+        let oldStart = preview.outputFrame(ofSource: edit.startFrame) - model.frame(model.auditionContext)
+        try #require(oldStart == model.frame(7.5), "output-time context starts inside the room")
+        #expect(request.startFrame == model.frame(3.5))
+        #expect(request.endFrame == model.frame(10.5))
+        #expect(preview.tightenCuts == plan.tightenCuts)
+    }
+
+    @Test func playEditOnAnAppliedEditPlaysTheCommittedPlan() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 1.5
+        let model = try await loadedModel(dir, settings: settings)
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        model.toggle(edit.id)
+        try #require(model.plan?.edits.first { $0.id == edit.id }?.isEnabled == true)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+
+        #expect(model.acrossCutTask == nil && !model.previewingPlan)
+        let played = try #require(requests.withLock { $0.last })
+        #expect(!played.original)
+        #expect(played.plan?.edits.first { $0.id == edit.id }?.isEnabled == true)
+        #expect(played.startFrame == edit.startFrame - model.frame(1.5))
+        #expect(played.endFrame == edit.endFrame + model.frame(1.5))
+    }
+
+    @Test func selectingReplayingAndPlayOriginalDoNotPreviewAnUnappliedEdit() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.autoPlayOnJump = true
+        let model = try await loadedModel(dir, settings: settings)
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: true)
+        #expect(model.acrossCutTask == nil && !model.previewingPlan)
+        try #require(requests.withLock { $0.count } == 1)
+        model.replay(edit.id)
+        #expect(model.acrossCutTask == nil && !model.previewingPlan)
+        let played = requests.withLock { $0 }
+        try #require(played.count == 2)
+        for request in played {
+            #expect(!request.original)
+            #expect(request.plan?.edits.first { $0.id == edit.id }?.isEnabled == false, "the committed plan plays")
+        }
+
+        model.auditionSelected(original: true)
+        #expect(model.acrossCutTask == nil && !model.previewingPlan)
+        try #require(requests.withLock { $0.count } == 3)
+        #expect(requests.withLock { $0.last }?.original == true)
+    }
+
+    @Test(arguments: [false, true])
+    func playingFromTheTimelineReplacesAPreviewWithTheCommittedPlan(seeks: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        try #require(model.previewingPlan && model.isPlaying)
+        try #require(requests.withLock { $0.count } == 1)
+        let preview = try #require(requests.withLock { $0.first })
+        try #require(preview.endFrame != nil && preview.plan?.edits.first { $0.id == edit.id }?.isEnabled == true)
+
+        if seeks { model.seek(to: 4.5) } else { model.play(from: 4.5) }
+
+        #expect(!model.previewingPlan)
+        #expect(model.isPlaying)
+        try #require(requests.withLock { $0.count } == 2)
+        let played = try #require(requests.withLock { $0.last })
+        #expect(played.startFrame == model.frame(4.5))
+        #expect(played.endFrame == nil)
+        #expect(played.plan?.edits.first { $0.id == edit.id }?.isEnabled == false)
+    }
+
+    @Test func seekingTheTimelineCancelsAPendingPreview() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        try #require(!model.previewingPlan && !model.isPlaying && !pending.isCancelled)
+
+        model.seek(to: 4.5)
+        await pending.value
+
+        #expect(pending.isCancelled)
+        #expect(model.acrossCutTask == nil && !model.previewingPlan && !model.isPlaying)
+        #expect(model.playhead == 4.5)
+        #expect(requests.withLock { $0.isEmpty })
+    }
+
+    @Test(arguments: [false, true])
+    func timeCutPreviewKeepsThePlayheadOnTheCommittedTimeline(finishes: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 1.5
+        let model = try await loadedModel(dir, settings: settings)
+        let previousShowTightened = model.showTightened
+        defer { model.showTightened = previousShowTightened }
+        model.showTightened = false
+        var plan = try #require(model.plan)
+        plan.tightenCuts = [Cut(startFrame: model.frame(1), endFrame: model.frame(2))]
+        model.editsChanged(plan, actionName: "Cut Pause")
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        let player = try #require(model.player)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        try #require(model.collapsed && model.previewingPlan && player.isPlaying)
+        let request = try #require(requests.withLock { $0.first })
+        try #require(request.endFrame == model.frame(5.5))
+
+        let sourceFrame = model.frame(8)
+        player.seek(to: sourceFrame)
+        try #require(player.outputPosition == model.frame(5))
+        for _ in 0..<100 where model.frame(model.playhead) != sourceFrame { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(model.isPlaying && model.frame(model.playhead) == sourceFrame)
+        #expect(model.displayPlayhead == 7)
+
+        player.seek(to: model.frame(8.5))
+        try #require(player.outputPosition == request.endFrame)
+        if finishes {
+            // The player has reached the scheduled end before the editor's next tick.
+            player.pause()
+            for _ in 0..<100 where model.isPlaying { try await Task.sleep(for: .milliseconds(20)) }
+        } else {
+            model.stop()
+        }
+
+        #expect(!model.previewingPlan && !model.isPlaying)
+        #expect(model.frame(model.playhead) == model.frame(8.5))
+        #expect(model.displayPlayhead == 7.5)
+        #expect(player.outputPosition == model.frame(7.5))
+    }
+
+    @Test func applyingATimeCutAfterItsPreviewRemapsTheDisplayedPlayhead() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 3
+        let model = try await loadedModel(dir, settings: settings)
+        let previousShowTightened = model.showTightened
+        defer { model.showTightened = previousShowTightened }
+        model.showTightened = false
+        model.seek(to: 12)
+        model.insertGap()
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        let player = try #require(model.player)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        try #require(model.collapsed && model.previewingPlan && model.isPlaying)
+        let request = try #require(requests.withLock { $0.first })
+        let preview = try #require(request.plan)
+        let sourceFrame = model.frame(10)
+        player.seek(to: sourceFrame)
+        try #require(player.outputPosition == request.endFrame && request.endFrame == model.frame(8))
+        model.stop()
+
+        try #require(!model.previewingPlan && !model.isPlaying)
+        try #require(model.acrossCutTask == nil)
+        try #require(model.frame(model.playhead) == sourceFrame)
+        let cached = try #require(model.playheadOutput)
+        try #require(cached.frame == sourceFrame && cached.source == model.playhead)
+        try #require(preview.gapSegment(atOutput: cached.frame) != nil)
+
+        model.toggle(edit.id)
+
+        try #require(model.plan?.segments == preview.segments)
+        #expect(model.frame(model.playhead) == sourceFrame)
+        #expect(model.displayPlayhead == model.displayTime(model.playhead))
+    }
+
+    @Test func stoppingATimeCutPreviewKeepsThePlayheadInsideAnInsertedGap() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let previousShowTightened = model.showTightened
+        defer { model.showTightened = previousShowTightened }
+        model.showTightened = false
+        var plan = try #require(model.plan)
+        plan.gaps = [Gap(atFrame: model.frame(6), lengthFrames: model.frame(0.5))]
+        model.editsChanged(plan, actionName: "Insert Room")
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        let player = try #require(model.player)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.seek(to: 4)
+        model.markSectionStart()
+        try #require(model.sectionMarkStart == 4 && model.sectionMarkOutputFrame == nil)
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        let request = try #require(requests.withLock { $0.first })
+        let previewGap = try #require(request.plan?.gapSegment(atOutput: model.frame(5.25)))
+        let committedGap = try #require(model.plan?.gapSegment(atOutput: model.frame(6.25)))
+        try #require(model.collapsed && model.previewingPlan && model.isPlaying)
+        try #require(previewGap.sourceStart == model.frame(7) && committedGap.sourceStart == model.frame(6))
+
+        try player.play(fromOutput: model.frame(5.25), untilOutput: request.endFrame)
+        try #require(player.position == previewGap.sourceStart && player.outputPosition == model.frame(5.25))
+        model.stop()
+
+        #expect(model.displayPlayhead == 6.25)
+        #expect(model.frame(model.playhead) == model.frame(6))
+        model.markSectionEnd()
+        #expect(model.rangeSelection == .init(track: nil, start: 4, end: 6))
+        model.togglePlay()
+        #expect(requests.withLock { $0.last }?.startFrame == model.frame(6.25))
+    }
+
+    @Test(arguments: [false, true])
+    func changingThePlanKeepsThePlayheadInsideTheSameRoom(previewing: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        var plan = try #require(model.plan)
+        let room = Gap(atFrame: model.frame(8), lengthFrames: model.frame(2))
+        plan.gaps = [room]
+        model.editsChanged(plan, actionName: "Insert Room")
+        let edit = try addUnchecked(.filler, .both, 4, 5, to: model)
+        let earlierCut = try addUnchecked(.filler, .both, 1, 2, to: model)
+        _ = try recordPlayback(model)
+        let player = try #require(model.player)
+        defer { model.stop() }
+
+        if previewing {
+            model.auditionAcrossCut(edit.id)
+            let pending = try #require(model.acrossCutTask)
+            await pending.value
+            try player.play(fromOutput: model.frame(8.5))
+        } else {
+            model.playOutput(from: 9.5, until: nil)
+        }
+        let before = model.frame(9.5)
+        for _ in 0..<100 where model.playheadOutput?.frame != before { try await Task.sleep(for: .milliseconds(20)) }
+        let previousShowTightened = model.showTightened
+        defer { model.showTightened = previousShowTightened }
+        model.showTightened = false
+        try #require(model.collapsed && model.isPlaying && model.previewingPlan == previewing)
+        try #require(model.playheadOutput?.frame == before && model.playhead == 8)
+        try #require(model.plan?.gapSegment(atOutput: before)?.sourceStart == room.atFrame)
+
+        model.toggle(earlierCut.id)
+
+        try #require(model.plan?.gapSegment(atOutput: model.frame(8.5))?.outputStart == model.frame(7))
+        #expect(!model.previewingPlan && model.isPlaying == !previewing)
+        #expect(model.playhead == 8 && model.displayPlayhead == 8.5)
+        if !previewing { #expect(player.outputPosition == model.frame(8.5)) }
+
+        model.stop()
+        model.setGapLength(room.id, seconds: 0.5)
+        let lastRoomFrame = model.frame(7.5) - 1
+        #expect(model.playheadOutput?.frame == lastRoomFrame)
+        #expect(model.displayPlayhead == model.seconds(lastRoomFrame))
+    }
+
+    @Test(arguments: [false, true])
+    func movingOrReplacingRoomClearsTheCachedPlayhead(moves: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        var plan = try #require(model.plan)
+        let room = Gap(atFrame: model.frame(5), lengthFrames: model.frame(1))
+        plan.gaps = [room]
+        plan.tightenCuts = [Cut(startFrame: model.frame(4), endFrame: model.frame(7))]
+        model.editsChanged(plan, actionName: "Insert Room Inside Cut")
+        let committed = try #require(model.plan)
+        let output = model.frame(4.5)
+        let segment = try #require(committed.gapSegment(atOutput: output))
+        try #require(segment.sourceStart == model.frame(7))
+        model.playhead = model.seconds(segment.sourceStart)
+        model.playheadOutput = (output, model.playhead)
+
+        var updated = committed
+        let replacement = moves ? Gap(id: room.id, atFrame: model.frame(6), lengthFrames: room.lengthFrames)
+            : Gap(atFrame: room.atFrame, lengthFrames: room.lengthFrames)
+        updated.gaps = [replacement]
+        updated.updateSegments()
+        try #require(updated.gaps != committed.gaps && updated.segments == committed.segments)
+        model.editsChanged(updated, actionName: "Change Room")
+
+        #expect(model.playheadOutput == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func metadataUpdatesKeepTheActivePreview(transcriptFinishes: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let committed = try #require(model.plan)
+        try #require(committed.chapters.isEmpty && committed.edits.allSatisfy { $0.kind != .flaggedWord })
+        let requests = try recordPlayback(model)
+        let player = try #require(model.player)
+        let installed = OSAllocatedUnfairLock(initialState: EditPlan?.none)
+        player.setPlanUpdateObserver { plan in installed.withLock { $0 = plan } }
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+        try #require(model.previewingPlan && model.isPlaying && player.isPlaying)
+        let preview = try #require(installed.withLock { $0 })
+        try #require(preview.mutes.contains { $0.track == 0 && $0.startFrame == edit.startFrame })
+        try #require(player.position < edit.startFrame)
+
+        if transcriptFinishes {
+            model.flaggedWords.terms = [FlaggedTerm(term: "release")]
+            model.useTranscriptForTesting(transcript())
+            let flag = try #require(model.plan?.edits.first { $0.kind == .flaggedWord })
+            try #require(!flag.isEnabled)
+        } else {
+            model.addChapterAtPlayhead()
+            try #require(model.plan?.chapters.count == 1)
+        }
+
+        let updated = try #require(model.plan)
+        try #require(updated.mutes == committed.mutes && updated.segments == committed.segments)
+        #expect(model.previewingPlan && model.isPlaying && player.isPlaying)
+        #expect(requests.withLock { $0.count } == 1)
+        #expect(installed.withLock { $0 }?.mutes == preview.mutes)
+        #expect(installed.withLock { $0 }?.edits.first { $0.id == edit.id }?.isEnabled == true)
+        model.stop()
+        let restored = try #require(installed.withLock { $0 })
+        #expect(restored.edits == updated.edits && restored.chapters == updated.chapters)
+    }
+
+    @Test(arguments: [false, true])
+    func applyingAnotherEditEndsThePreview(alreadyPlaying: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .track(0), 5, 7, to: model)
+        let other = try addUnchecked(.filler, .both, 10, 11, to: model)
+        let committed = try #require(model.plan)
+        let requests = try recordPlayback(model)
+        let player = try #require(model.player)
+        let installed = OSAllocatedUnfairLock(initialState: EditPlan?.none)
+        player.setPlanUpdateObserver { plan in installed.withLock { $0 = plan } }
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        if alreadyPlaying {
+            await pending.value
+            try #require(model.previewingPlan && model.isPlaying && player.isPlaying)
+        } else {
+            try #require(!model.previewingPlan && !pending.isCancelled)
+        }
+
+        model.toggle(other.id)
+        if !alreadyPlaying { #expect(pending.isCancelled) }
+        await pending.value
+
+        let updated = try #require(model.plan)
+        try #require(updated.outputFrames < committed.outputFrames)
+        #expect(!model.previewingPlan && !model.isPlaying && !player.isPlaying)
+        #expect(requests.withLock { $0.count } == (alreadyPlaying ? 1 : 0))
+        let restored = try #require(installed.withLock { $0 })
+        #expect(restored.edits == updated.edits && restored.segments == updated.segments)
+    }
+
+    @Test func aPreviewStartupFailureReportsTheErrorAndRestoresThePlan() async throws {
+        struct StartupFailure: LocalizedError {
+            var errorDescription: String? { "Output unavailable" }
+        }
+
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let edit = try addUnchecked(.filler, .both, 5, 7, to: model)
+        let committed = try #require(model.plan)
+        let player = try #require(model.player)
+        let installed = OSAllocatedUnfairLock(initialState: EditPlan?.none)
+        player.setPlanUpdateObserver { plan in installed.withLock { $0 = plan } }
+        let attempts = OSAllocatedUnfairLock(initialState: [EditPlayer.PlaybackRequest]())
+        player.setPlaybackRequestObserver { request in
+            attempts.withLock { $0.append(request) }
+            throw StartupFailure()
+        }
+        model.playsAudio = true
+        defer { model.stop() }
+        try #require(model.playbackError == nil && !player.isPlaying)
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+
+        let attempted = try #require(attempts.withLock { $0.first }?.plan)
+        try #require(attempted.outputFrames < committed.outputFrames)
+        #expect(model.playbackError == "Playback failed: Output unavailable")
+        #expect(!model.previewingPlan && !model.isPlaying && !player.isPlaying)
+        let restored = try #require(installed.withLock { $0 })
+        #expect(restored.segments == committed.segments)
+        #expect(restored.edits.first { $0.id == edit.id }?.isEnabled == false)
+        #if os(iOS)
+        #expect(!model.allowsInterruptionResume)
+        #endif
+    }
+
+    @Test(arguments: [false, true])
+    func aSourcePlaybackStartupFailureStopsPlayback(throughModel: Bool) async throws {
+        struct StartupFailure: LocalizedError {
+            var errorDescription: String? { "Output unavailable" }
+        }
+
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, settings: AutoEditSettingsStore(defaults: freshDefaults()))
+        let player = try #require(model.player)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.play(from: 1)
+        try #require(model.isPlaying && player.isPlaying && model.playbackError == nil)
+        try #require(requests.withLock { $0.count } == 1)
+
+        let attempts = OSAllocatedUnfairLock(initialState: [Int64]())
+        player.setPlaybackRequestObserver { request in
+            attempts.withLock { $0.append(request.startFrame) }
+            throw StartupFailure()
+        }
+        let start = model.frame(5)
+        if throughModel {
+            model.play(from: 5)
+            #expect(!model.isPlaying)
+            #expect(model.playbackError == "Playback failed: Output unavailable")
+        } else {
+            #expect(throws: StartupFailure.self) { try player.play(from: start) }
+        }
+        #expect(attempts.withLock { $0 } == [start])
+        #expect(!player.isPlaying)
+    }
+
+    @Test func aContentPreviewKeepsItsOwnContext() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        settings.auditionSeconds = 1.5
+        let model = try await loadedModel(dir, settings: settings)
+        let edit = try addUnchecked(.contentTrim, .muteBoth, 5, 7, to: model)
+        try #require(model.auditionContext != MultitrackEditorModel.acrossContext)
+        let requests = try recordPlayback(model)
+        defer { model.stop() }
+        model.select(edit.id, audition: false)
+        model.auditionSelected(original: false)
+        let pending = try #require(model.acrossCutTask)
+        await pending.value
+
+        let played = try #require(requests.withLock { $0.last })
+        let context = model.frame(MultitrackEditorModel.acrossContext)
+        #expect(played.startFrame == edit.startFrame - context)
+        #expect(played.endFrame == edit.endFrame + context)
     }
 
     @Test func nothingOnAsksForSettings() async throws {

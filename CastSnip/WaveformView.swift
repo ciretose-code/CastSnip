@@ -51,6 +51,11 @@ struct WaveformView: View {
     /// Called when the user double-clicks the waveform to add a chapter there.
     var onAddChapter: (TimeInterval) -> Void = { _ in }
 
+    #if os(iOS)
+    /// Called after the seek when the user taps the waveform (not while scrubbing).
+    var onTap: (TimeInterval) -> Void = { _ in }
+    #endif
+
     /// Called when the user clicks or drags in the overview strip; the window recenters on that time (no seek).
     var onOverviewSeek: (TimeInterval) -> Void = { _ in }
 
@@ -298,6 +303,9 @@ struct WaveformView: View {
             onAddChapter: onAddChapter,
             onZoom: onZoom
         )
+        #if os(iOS)
+        .onTap(onTap)
+        #endif
         .frame(height: detailHeight)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { canvasWidth = $0 }
         .help(Self.detailHelp)
@@ -379,6 +387,14 @@ extension WaveformView {
         copy.onAddChapter = action
         return copy
     }
+
+    #if os(iOS)
+    func onTap(_ action: @escaping (TimeInterval) -> Void) -> Self {
+        var copy = self
+        copy.onTap = action
+        return copy
+    }
+    #endif
 
     func onOverviewSeek(_ action: @escaping (TimeInterval) -> Void) -> Self {
         var copy = self

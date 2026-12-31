@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// A chapter start on the edited timeline, placed like a `Move`: at the output
 /// position of source frame `anchorFrame`, plus `offsetFrames` (so it can sit inside
@@ -101,18 +102,81 @@ public struct ChapterSidecar: Codable, Sendable, Equatable {
         public var topicID: UUID?
         /// The chapter's picture chosen in the editor (a JPEG path; nil in older files).
         public var image: String?
+        /// The kept picture's contents at render time, even if its file is later replaced.
+        public var imageHash: String?
         /// The editor's chapter mark id (nil for the synthetic Intro and in older files).
         public var markID: UUID?
         public init(start: Double, title: String, url: String?, topicID: UUID? = nil, image: String? = nil, markID: UUID? = nil) {
             self.start = start; self.title = title; self.url = url; self.topicID = topicID; self.image = image; self.markID = markID
+            imageHash = Self.hashImage(at: image)
+        }
+
+        public static func hashImage(at path: String?) -> String? {
+            path.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }.map { SHA256.hash(data: $0).description }
         }
     }
+    /// The timeline actually rendered, including export-only cuts and inserted room.
+    public struct Timeline: Codable, Sendable, Equatable {
+        public var sampleRate: Double
+        public var totalFrames: Int64
+        public var segments: [Segment]
+        /// Original gap IDs in rendered segment order, including gaps displaced by cuts.
+        public var gapIDs: [UUID]?
+
+        public init(plan: EditPlan) {
+            sampleRate = plan.sampleRate
+            totalFrames = plan.totalFrames
+            segments = plan.segments
+            gapIDs = plan.orderedGaps(around: plan.cuts).filter { $0.lengthFrames > 0 }.map { $0.id }
+        }
+
+        public var outputFrames: Int64 { segments.last?.outputEnd ?? 0 }
+
+        public func anchor(at seconds: Double, in plan: EditPlan? = nil) -> (frame: Int64, offset: Int64) {
+            let output = min(max(0, Int64((seconds * sampleRate).rounded())), outputFrames)
+            let segment = segments.first { output < $0.outputEnd }
+            if let plan, let segment, segment.isGap {
+                if let gapIDs,
+                   let (id, _) = zip(gapIDs, segments.filter { $0.isGap }).first(where: { $0.1 == segment }),
+                   let gap = plan.gaps.first(where: { $0.id == id }),
+                   let (_, target) = zip(plan.orderedGaps(around: plan.cuts).filter { $0.lengthFrames > 0 },
+                                         plan.segments.filter { $0.isGap }).first(where: { $0.0.id == id }) {
+                    let position = target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
+                    return (gap.atFrame, position - plan.outputFrame(ofSource: gap.atFrame))
+                }
+                // Older timelines did not record gap IDs. Match a surviving insertion by its boundary.
+                if gapIDs == nil {
+                    let originals = segments.filter { $0.isGap && $0.sourceStart == segment.sourceStart }
+                    let candidates = plan.segments.filter { $0.isGap && $0.sourceStart == segment.sourceStart }
+                    if originals.count == candidates.count,
+                       let index = originals.firstIndex(of: segment) {
+                        let target = candidates[index]
+                        let position = target.outputStart + min(output - segment.outputStart, target.gapFrames - 1)
+                        return (target.sourceStart, position - plan.outputFrame(ofSource: target.sourceStart))
+                    }
+                }
+                // Removed room has no remaining offset. Place the chapter at its source boundary.
+                return (segment.sourceStart, 0)
+            }
+            let source = segment.map { $0.sourceStart + ($0.isGap ? 0 : output - $0.outputStart) } ?? totalFrames
+            let mapped = segments.first { !$0.isGap && source < $0.sourceEnd }
+                .map { $0.outputStart + max(0, source - $0.sourceStart) } ?? outputFrames
+            return (source, output - mapped)
+        }
+    }
+
     public var format = "autoedit-chapters"
     public var formatVersion = 1
     public var chapters: [Entry]
     /// The edit's episode notes (with fetched article titles), so the main window can offer
     /// the same chapter title options without attaching them again (nil in older files).
     public var notes: EpisodeNotes?
+    public var timeline: Timeline?
+    /// Marks before export-only processing, for detecting concurrent changes to the edit.
+    public var editorChapters: [ChapterMark]?
+    public var mixID: UUID?
+    /// Original render duration retained when an older mix is encoded to MP3.
+    public var mixDuration: Double?
 
     public init(cues: [ChapterCue], sampleRate: Double) {
         chapters = cues.map { Entry(start: Double($0.frame) / sampleRate, title: $0.title, url: $0.url, image: $0.image, markID: $0.markID) }
@@ -122,6 +186,9 @@ public struct ChapterSidecar: Codable, Sendable, Equatable {
     public init(plan: EditPlan, cues: [ChapterCue], notes: EpisodeNotes?) {
         self.init(cues: cues, sampleRate: plan.sampleRate)
         self.notes = notes
+        timeline = Timeline(plan: plan)
+        editorChapters = plan.chapters
+        mixID = UUID()
         guard notes != nil else { return }
         var topics: [Int64: UUID] = [:]
         for m in plan.sortedChapters where m.status == .accepted {

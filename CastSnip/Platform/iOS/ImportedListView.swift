@@ -7,6 +7,7 @@
 //  mode, check two files as a multitrack edit's host tracks (in the order the names suggest,
 //  track A first). Long-press for Edit Metadata and Delete. A funnel above the list draws the
 //  Edit → Finish workflow; its lanes show the checked files.
+//  Saved multitrack edits are listed above the files. A tap reopens one in the editor where it was last changed.
 //
 
 import SwiftUI
@@ -21,8 +22,21 @@ struct ImportedListView: View {
     @State private var selection = Set<URL>()
     @State private var selecting = false
     @State private var isTargeted = false
+    /// Read when the screen appears because each read decodes every saved log.
+    @State private var savedEdits: [MultitrackEditorModel.SavedEdit] = []
+    /// Where each listed edit continues, by review file. Read with `savedEdits`.
+    @State private var continueTargets: [URL: PadNavigation.ContinueTarget] = [:]
 
     private var selected: [ImportedFile] { store.files.filter { selection.contains($0.url) } }
+    private var nothingImported: Bool { store.files.isEmpty && store.importing.isEmpty }
+    private var continuing: [MultitrackEditorModel.SavedEdit] {
+        Self.continueRows(savedEdits, selecting: selecting)
+    }
+
+    /// The saved edits offered above the files are the first three, hidden while choosing tracks.
+    static func continueRows(_ saved: [MultitrackEditorModel.SavedEdit], selecting: Bool) -> [MultitrackEditorModel.SavedEdit] {
+        selecting ? [] : Array(saved.prefix(3))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,6 +47,7 @@ struct ImportedListView: View {
                     Button(selecting ? "Done" : "Select") {
                         selecting.toggle()
                         selection = []
+                        if selecting { workspace.cancelTrackReopen() }
                     }
                     .accessibilityIdentifier("importedSelect")
                 }
@@ -45,16 +60,24 @@ struct ImportedListView: View {
             PadFunnelHeader(lanes: HostLanes(selection: selecting ? selection : []),
                             compact: PadFunnelLayout.isCompact(fileCount: store.files.count, narrow: sizeClass == .compact))
 
-            if store.files.isEmpty && store.importing.isEmpty {
-                ContentUnavailableView {
-                    Label("Nothing imported yet", systemImage: "tray")
-                } description: {
-                    Text("In Google Drive or Files, use Open in… or Share › CastSnip. Or tap Import… to pick files.")
-                }
-                .frame(maxHeight: .infinity)
+            if nothingImported && continuing.isEmpty {
+                nothingImportedNotice
+                    .frame(maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     List {
+                        if !continuing.isEmpty {
+                            Section {
+                                ForEach(continuing) { saved in continueRow(saved) }
+                            } header: {
+                                Text(WorkflowCopy.continueHeading).textCase(nil)
+                            }
+                        }
+                        if nothingImported {
+                            nothingImportedNotice
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
                         ForEach(store.importing) { item in importingRow(item) }
                         ForEach(store.files) { f in
                             row(f)
@@ -74,12 +97,75 @@ struct ImportedListView: View {
             DraftDeletionErrors(store: store).padding(.horizontal, 20)
             actions
         }
-        .onAppear { store.reload() }
+        .onAppear {
+            store.reload()
+            reloadContinue()
+        }
+        .onChange(of: store.encodesFinished) { reloadContinue() }
+        .onChange(of: store.files.isEmpty) { _, empty in
+            if empty {
+                selecting = false
+                selection = []
+            }
+        }
         .onDrop(of: [.audio, .fileURL], isTargeted: $isTargeted) { providers in
             PadDrop.receiveAudioBatch(providers) { await store.importBatch($0) }
         }
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 3).padding(8)
             .opacity(isTargeted ? 0.7 : 0).allowsHitTesting(false))
+    }
+
+    private var nothingImportedNotice: some View {
+        ContentUnavailableView {
+            Label("Nothing imported yet", systemImage: "tray")
+        } description: {
+            Text("In Google Drive or Files, use Open in… or Share › CastSnip. Or tap Import… to pick files.")
+        }
+    }
+
+    private func reloadContinue() {
+        savedEdits = MultitrackEditorModel.savedEdits()
+        continueTargets = Dictionary(uniqueKeysWithValues: Self.continueRows(savedEdits, selecting: false).map {
+            ($0.url, PadNavigation.continueTarget(for: $0, drafts: store.drafts))
+        })
+    }
+
+    /// Opens the mix if the edit still continues there, otherwise the multitrack editor.
+    private func continueInMetadata(_ saved: MultitrackEditorModel.SavedEdit, shown: PadNavigation.ContinueTarget,
+                                    fromMenu: Bool = false) {
+        if let mix = PadNavigation.continueMix(for: saved, shown: shown, fromMenu: fromMenu, drafts: store.drafts) {
+            openPodcast(mix)
+        } else {
+            workspace.continueEdit(saved)
+        }
+    }
+
+    /// The padding is inside the button label so the whole row takes the tap.
+    private func continueRow(_ saved: MultitrackEditorModel.SavedEdit) -> some View {
+        let target = continueTargets[saved.url] ?? .init()
+        return Button { continueInMetadata(saved, shown: target) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "slider.horizontal.below.rectangle").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(saved.title).lineLimit(1).truncationMode(.middle)
+                    Text(target.detail(saved.summary)).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets())
+        .accessibilityIdentifier("continue-\(saved.title)")
+        .contextMenu {
+            if target.mix != nil {
+                Button("Metadata") { continueInMetadata(saved, shown: target, fromMenu: true) }
+                Button("Multitrack Edit") { workspace.continueEdit(saved) }
+            }
+        }
     }
 
     private func row(_ f: ImportedFile) -> some View {
@@ -121,7 +207,12 @@ struct ImportedListView: View {
     private func importingRow(_ item: ImportedFilesStore.Importing) -> some View {
         HStack(spacing: 10) {
             ProgressView()
-            Text(item.name).lineLimit(1).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                if item.waitingCount > 0 {
+                    Text("\(item.waitingCount) more waiting").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Spacer()
             Button("Cancel") { store.cancelImport(item.id) }
                 .buttonStyle(.borderless)
@@ -223,7 +314,9 @@ private struct DraftDeletionErrors: View {
             if let error = store.draftDeletionErrors[url] {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(error.localizedDescription).font(.caption).foregroundStyle(.red)
-                    Button("Retry Draft Deletion") { store.retryDraftDeletion(for: url) }
+                    if error.canRetry {
+                        Button("Retry Draft Deletion") { store.retryDraftDeletion(for: url) }
+                    }
                 }
             }
         }

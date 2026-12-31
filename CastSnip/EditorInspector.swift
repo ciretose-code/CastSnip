@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import AutoEditKit
 #if os(macOS)
 import AppKit
 #else
@@ -20,6 +21,12 @@ struct EditorInspector: View {
         case chapter = "Chapter"
         var id: Self { self }
     }
+
+    #if os(iOS)
+    static let noChapterHint = "Tap a chapter in the list or on the waveform."
+    #else
+    static let noChapterHint = "Select a chapter in the list, or click inside a region on the waveform."
+    #endif
 
     @Environment(AudioFile.self) private var audioFile
     @Binding var pane: Pane
@@ -46,7 +53,7 @@ struct EditorInspector: View {
                     ContentUnavailableView(
                         "No Chapter Selected",
                         systemImage: "list.bullet.rectangle",
-                        description: Text("Select a chapter in the list, or click inside a region on the waveform.")
+                        description: Text(Self.noChapterHint)
                     )
                 }
             case .episode:
@@ -70,6 +77,10 @@ private struct ChapterInspector: View {
 
     private var isLocked: Bool { ChapterTimeline.isStartLocked(chapter, in: audioFile.podcast.chapters) }
 
+    private var artRequest: ChapterArtRequest {
+        ChapterArtSection.request(for: chapter, in: audioFile, titles: workspace.chapterTitles)
+    }
+
     private var endMillis: UInt32 {
         let sorted = audioFile.podcast.chapters.sorted()
         guard let index = sorted.firstIndex(of: chapter) else { return chapter.endTime }
@@ -87,9 +98,20 @@ private struct ChapterInspector: View {
                         caption: nil,
                         prompt: "Select a chapter image"
                     ) { image in
+                        chapterArt.clearPasteHelp(artRequest)
                         ChapterArtSection.setArt(.init(image: image, pick: nil), for: chapter, in: audioFile,
                                                  model: chapterArt, undoManager: undoManager)
                     }
+                    #if os(iOS)
+                    .contextMenu {
+                        Button("Paste Image", systemImage: "doc.on.clipboard") {
+                            Task {
+                                await ChapterArtSection.pasteImage(for: chapter, in: audioFile, titles: workspace.chapterTitles,
+                                                                   model: chapterArt, undoManager: undoManager)
+                            }
+                        }
+                    }
+                    #endif
                     Spacer()
                 }
                 .listRowBackground(Color.clear)
@@ -97,7 +119,11 @@ private struct ChapterInspector: View {
 
             Section {
                 InspectorPromptField(hint: "Title", text: audioFile.titleBinding(for: chapter))
+                #if os(iOS)
+                ChapterLinkRow(chapter: chapter, titles: workspace.chapterTitles)
+                #else
                 InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
+                #endif
                 if chapter.validate().contains(.invalidURL) {
                     Label("Links need a scheme and host, like https://example.com", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -112,7 +138,7 @@ private struct ChapterInspector: View {
 
             Section {
                 LabeledContent("Start") {
-                    ChapterTimeField(millis: chapter.startTime, showHours: showHours) { proposed in
+                    ChapterTimeField(chapter: chapter, showHours: showHours) { proposed in
                         onRetime(chapter, proposed)
                     }
                     .disabled(isLocked)
@@ -133,16 +159,41 @@ private struct ChapterInspector: View {
 
 /// Start-time field that commits on Return or when focus leaves, and shows the clamped result.
 private struct ChapterTimeField: View {
-    let millis: UInt32
+    let chapter: Chapter
+    private var millis: UInt32 { chapter.startTime }
     let showHours: Bool
     let onCommit: (UInt32) -> UInt32
 
     @State private var text = ""
     @State private var isInvalid = false
     @FocusState private var isFocused: Bool
+    #if os(iOS)
+    @Environment(AudioFile.self) private var audioFile
+    @State private var editID = UUID()
+    #endif
+
+    private var editingText: Binding<String> {
+        #if os(iOS)
+        Binding(get: { text }, set: { value in
+            guard !audioFile.isLoading, audioFile.readOnlyReason == nil,
+                  audioFile.podcast.chapters.contains(where: { $0 === chapter }) else { return }
+            if audioFile.pendingChapterTimeEdit?.id != editID {
+                audioFile.commitPendingChapterTime()
+            }
+            text = value
+            audioFile.pendingChapterTimeEdit = (editID, {
+                guard !audioFile.isLoading, audioFile.readOnlyReason == nil,
+                      audioFile.podcast.chapters.contains(where: { $0 === chapter }) else { return }
+                commit(value)
+            })
+        })
+        #else
+        $text
+        #endif
+    }
 
     var body: some View {
-        TextField("Start", text: $text)
+        TextField("Start", text: editingText)
             .labelsHidden()
             .monospacedDigit()
             .multilineTextAlignment(.trailing)
@@ -156,11 +207,22 @@ private struct ChapterTimeField: View {
             .onChange(of: isFocused) { if !isFocused { commit() } }
             .onChange(of: millis) { if !isFocused { sync(millis) } }
             .onAppear { sync(millis) }
+            #if os(iOS)
+            .onDisappear { audioFile.commitPendingChapterTime(for: editID) }
+            #endif
             .help("Type a time like 1:23.500")
     }
 
     private func commit() {
-        guard let parsed = ID3Parser.parseTrackTime(text) else {
+        #if os(iOS)
+        audioFile.commitPendingChapterTime(for: editID)
+        #else
+        commit(text)
+        #endif
+    }
+
+    private func commit(_ value: String) {
+        guard let parsed = ID3Parser.parseTrackTime(value) else {
             isInvalid = true
             return
         }
@@ -195,8 +257,7 @@ private struct EpisodeInspector: View {
                 HStack {
                     Spacer()
                     ArtworkWell(image: audioFile.podcast.logo, size: ArtworkWell.inspectorSize, caption: nil, prompt: "Select a cover art image") { image in
-                        audioFile.podcast.logo = image
-                        audioFile.markAsModified()
+                        audioFile.setCoverArt(image)
                     }
                     .accessibilityLabel(EditorAccessibility.coverArt)
                     .accessibilityHint(EditorAccessibility.coverArtHint)
@@ -325,6 +386,78 @@ private struct InspectorPromptField: View {
             .accessibilityLabel(hint)
     }
 }
+
+#if os(iOS)
+/// The chapter's link field and notes choices, refreshed as its timeline range changes.
+struct ChapterLinkRow: View {
+    @Environment(AudioFile.self) private var audioFile
+    @Environment(\.undoManager) private var undoManager
+    let chapter: Chapter
+    let titles: ChapterTitlesModel
+
+    private var ranges: [ChapterTitlesModel.ChapterRange] {
+        ChapterTitlesModel.ranges(audioFile.podcast.chapters, durationMillis: audioFile.podcast.durationInMillis)
+    }
+
+    private func loadNotes() {
+        titles.prepare()
+        titles.matchTopics(ranges)
+    }
+
+    var body: some View {
+        let groups = ranges.first { $0.id == chapter.id }.map(titles.linkGroups) ?? []
+        HStack(spacing: 4) {
+            InspectorPromptField(hint: "Link", text: audioFile.urlBinding(for: chapter))
+            if ChapterLinkMenu.isAvailable(hasNotes: titles.notes != nil, groups: groups, current: chapter.url) {
+                ChapterLinkMenu(groups: groups, current: chapter.url) {
+                    audioFile.setChapterURL($0, for: chapter, undoManager: undoManager)
+                }
+            }
+        }
+        .onAppear(perform: loadNotes)
+        .onChange(of: titles.phase) { loadNotes() }
+        .onChange(of: titles.notes?.sha256) { loadNotes() }
+        .onChange(of: ranges.map(\.start)) { loadNotes() }
+    }
+}
+
+/// The links in the attached notes, to use as the chapter's link.
+struct ChapterLinkMenu: View {
+    let groups: [ChapterTitlesModel.LinkGroup]
+    let current: String
+    let choose: (String) -> Void
+
+    static func isAvailable(hasNotes: Bool, groups: [ChapterTitlesModel.LinkGroup], current: String) -> Bool {
+        hasNotes && (!groups.isEmpty || !current.isEmpty)
+    }
+
+    var body: some View {
+        Menu {
+            ForEach(groups) { group in
+                Section(group.heading) {
+                    ForEach(group.choices) { choice in
+                        Button { choose(choice.url) } label: {
+                            Text(choice.title)
+                            Text(choice.url)
+                            if choice.url == current { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+            if !current.isEmpty {
+                Section {
+                    Button("Clear Link", systemImage: "xmark", role: .destructive) { choose("") }
+                }
+            }
+        } label: {
+            Image(systemName: "link").font(.system(size: 20)).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .menuOrder(.fixed)
+        .borderlessMenuStyle().menuIndicator(.hidden)
+        .accessibilityLabel("Choose chapter link")
+    }
+}
+#endif
 
 // MARK: - Artwork
 

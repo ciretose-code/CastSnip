@@ -84,6 +84,28 @@ final class PromoteMutesPlanTests: XCTestCase {
         XCTAssertFalse(p.promotingMutesOverMutedTracks())                      // idempotent
     }
 
+    func testPromotingARetaggedSuggestionPreservesItsDetectorTrack() throws {
+        var p = plan()
+        p.silenceMutes = [Mute(track: 0, startFrame: 32000, endFrame: 64000, fadeFrames: 0, kind: "silence")]
+        var suggestion = edit(.track(1), 40000, 41000, kind: .cough)
+        suggestion.proposal = ReviewEdit.Proposal(modelID: nil, startFrame: 40000, endFrame: 41000,
+                                                 coreStartFrame: nil, coreEndFrame: nil, enabled: true,
+                                                 context: nil, role: nil, flags: [])
+        suggestion.decision = .accepted
+        p.edits = [suggestion]
+        XCTAssertNil(suggestion.proposal?.track)
+        XCTAssertTrue(p.otherTrackMuted(for: suggestion))
+        XCTAssertTrue(p.promotingMutesOverMutedTracks())
+
+        let log = ReviewLog(plan: p, app: "CastSnip", exported: true)
+        let record = try XCTUnwrap(log.records.first)
+        XCTAssertEqual(record.label, "retagged")
+        XCTAssertNil(record.track)
+        XCTAssertEqual(record.proposal?.track, 1)
+        XCTAssertEqual(log.restoredEdits(sampleRate: rate).edits, p.edits)
+        XCTAssertEqual(p.edits[0].scope, .both)
+    }
+
     func testRemoveSilenceLaterPromotesAnExistingMute() {
         var p = plan()
         p.edits = [edit(.track(0), 40000, 41000)]

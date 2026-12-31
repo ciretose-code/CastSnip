@@ -169,6 +169,93 @@ final class FlaggedWordTests: XCTestCase {
         XCTAssertNotNil(FlaggedWordDetector.matchedTerm(for: again.edits[0], rate: rate, transcript: t, terms: [zorblax]))
     }
 
+    func testPreservingADecidedMergedFlagDoesNotRedetectPartOfIt() throws {
+        let quib = FlaggedTerm(term: "Quib")
+        let t = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax Quib"), []])
+        var p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax, quib])
+        let merged = try XCTUnwrap(p.edits.first)
+        XCTAssertEqual(p.edits.count, 1)
+        p.edits[0].scope = .both
+        p.edits[0].isEnabled = true
+        p.edits[0].decision = .accepted
+        p.edits[0].note = "Flagged word, inside a suggested repeat"
+        p.updateSegments()
+        let decided = p.edits[0]
+
+        let explicit = p.applyingFlaggedWords(transcript: t, terms: [quib])
+        let quibOnly = try XCTUnwrap(explicit.edits.first)
+        XCTAssertEqual(explicit.edits.count, 1)
+        XCTAssertGreaterThan(quibOnly.startFrame, merged.startFrame)
+        XCTAssertEqual(quibOnly.endFrame, merged.endFrame)
+        XCTAssertFalse(p.hasSamePlayback(as: explicit))
+
+        let automatic = p.applyingFlaggedWords(transcript: t, terms: [quib], preservesDecidedEdits: true)
+        XCTAssertEqual(automatic.edits, [decided])
+        XCTAssertTrue(automatic.hasSamePlayback(as: p))
+    }
+
+    func testAutomaticRefreshKeepsARetaggedDecidedFlag() throws {
+        let quib = FlaggedTerm(term: "Quib")
+        let t = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax Quib"), []])
+        var p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax, quib])
+        var retagged = try XCTUnwrap(p.edits.first)
+        XCTAssertEqual(p.edits.count, 1)
+        retagged.kind = .manual
+        retagged.decision = .accepted
+        retagged.isEnabled = true
+        XCTAssertTrue(retagged.isDetectedFlag)
+        p.edits = [retagged]
+        p.updateSegments()
+
+        let refreshed = p.applyingFlaggedWords(transcript: t, terms: [quib], preservesDecidedEdits: true)
+        XCTAssertEqual(refreshed.edits, [retagged])
+        XCTAssertTrue(refreshed.hasSamePlayback(as: p))
+    }
+
+    func testAutomaticRefreshKeepsADeletedFlagWhenItsTermReturns() throws {
+        let t = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax"), []])
+        var p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])
+        var deleted = try XCTUnwrap(p.edits.first)
+        XCTAssertEqual(p.edits.count, 1)
+        XCTAssertTrue(deleted.isDetectedFlag)
+        deleted.decision = .rejected
+        p.edits = []
+        p.deletedEdits = [deleted]
+
+        let otherTerms = [FlaggedTerm(term: "Quib")]
+        let removed = p.applyingFlaggedWords(transcript: t, terms: otherTerms, preservesDecidedEdits: true)
+        XCTAssertEqual(removed.deletedEdits, [deleted])
+        let restored = removed.applyingFlaggedWords(transcript: t, terms: otherTerms + [zorblax], preservesDecidedEdits: true)
+        XCTAssertTrue(restored.edits.isEmpty)
+        XCTAssertEqual(restored.deletedEdits, [deleted])
+        XCTAssertTrue(p.applyingFlaggedWords(transcript: t, terms: otherTerms).deletedEdits.isEmpty)
+    }
+
+    func testAutomaticRefreshDoesNotMergeAdjacentDeletedFlags() throws {
+        let terms = [zorblax, FlaggedTerm(term: "Quib")]
+        let transcript = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax Quib"), []])
+        var p = plan()
+        p.deletedEdits = try terms.map { term in
+            let edits = plan().applyingFlaggedWords(transcript: transcript, terms: [term]).edits
+            XCTAssertEqual(edits.count, 1)
+            var deleted = try XCTUnwrap(edits.first)
+            XCTAssertTrue(deleted.isDetectedFlag)
+            deleted.decision = .rejected
+            return deleted
+        }
+
+        let explicit = p.applyingFlaggedWords(transcript: transcript, terms: terms)
+        let merged = try XCTUnwrap(explicit.edits.first)
+        XCTAssertEqual(explicit.edits.count, 1)
+        XCTAssertEqual(merged.startFrame, p.deletedEdits[0].startFrame)
+        XCTAssertEqual(merged.endFrame, p.deletedEdits[1].endFrame)
+        XCTAssertTrue(explicit.deletedEdits.isEmpty)
+
+        let automatic = p.applyingFlaggedWords(transcript: transcript, terms: terms, preservesDecidedEdits: true)
+        XCTAssertTrue(automatic.edits.isEmpty)
+        XCTAssertEqual(automatic.deletedEdits, p.deletedEdits)
+    }
+
     func testAdjacentFlagsOnOneTrackMerge() {
         let t = Transcript(engine: "test", locale: "en-US", tracks: [words("Zorblax Zorblax hi")])
         let p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])
