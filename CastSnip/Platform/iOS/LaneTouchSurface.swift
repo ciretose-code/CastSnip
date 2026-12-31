@@ -632,6 +632,7 @@ final class LaneTouchSurface: UIView {
             model.selectChapter(id, audition: count >= 2)
         case .clip(let id):
             guard let clip = plan.moves.first(where: { $0.id == id }) else { return }
+            model.rangeSelection = nil
             model.selectedEditID = nil
             model.selectedMoveID = id
             if count >= 2 { model.auditionMove(clip) }

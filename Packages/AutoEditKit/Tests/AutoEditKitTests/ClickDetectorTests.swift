@@ -367,6 +367,20 @@ final class ClickDetectorTests: XCTestCase {
         }
     }
 
+    func testOnlyAMuteAtTheDelayedPositionSilencesADelayedClick() throws {
+        var samples = [Float](repeating: 0, count: Int(rate))
+        samples[spikeFrame] = 1
+        let session = try session([Float](repeating: 0, count: samples.count), samples)
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.setTrackShift(1, 4800)
+        let heard = spikeFrame + 4800
+        XCTAssertGreaterThan(abs(session.renderTrack(1, plan: plan)[heard]), 0.5)
+        let unshifted = plan.applyingClicks(session.clickProposals())
+        XCTAssertGreaterThan(abs(session.renderTrack(1, plan: unshifted)[heard]), 0.5)
+        let shifted = plan.applyingClicks(session.clickProposals(on: plan))
+        XCTAssertEqual(session.renderTrack(1, plan: shifted)[heard], 0)
+    }
+
     func testProposalsOnThePlanFollowADelayedTrack() throws {
         var samples = [Float](repeating: 0, count: Int(rate))
         samples[spikeFrame] = 1
@@ -407,6 +421,41 @@ final class ClickDetectorTests: XCTestCase {
         let delayedBounds = plan.clickTrackBounds(for: delayedEdit, track: 1)
         XCTAssertEqual(delayedBounds.start, 4800)
         XCTAssertEqual(delayedBounds.end, fileEnd + 4800)
+    }
+
+    func testRefreshingClicksDistinguishesLegacyAndTimelinePositions() throws {
+        var samples = [Float](repeating: 0, count: Int(3 * rate))
+        samples[Int(2 * rate)] = 1
+        samples[Int(2.5 * rate)] = 1
+        let session = try session(samples, [Float](repeating: 0, count: samples.count))
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.setTrackShift(0, Int64(0.5 * rate))
+        let older = session.clickProposals()
+        let timeline = session.clickProposals(on: plan)
+        XCTAssertEqual(older.count, 2)
+        XCTAssertEqual(timeline.count, 2)
+        var collision = try XCTUnwrap(older.last)
+        let shifted = try XCTUnwrap(timeline.first)
+        XCTAssertEqual(collision.startFrame, shifted.startFrame)
+        XCTAssertEqual(collision.endFrame, shifted.endFrame)
+        XCTAssertNotEqual(plan.clickTrackBounds(for: collision, track: 0).start,
+                          plan.clickTrackBounds(for: shifted, track: 0).start)
+
+        let scope = PassScope(frames: Int64(rate * 1.8)..<Int64(rate * 3.3), track: 0)
+        for decided in [false, true] {
+            collision.decision = decided ? .rejected : nil
+            collision.isEnabled = !decided
+            plan.edits = [older[0], collision]
+            let refreshed = plan.applyingClicks(timeline)
+            let scoped = plan.merging(refreshed, in: scope)
+            for result in [refreshed, scoped] {
+                XCTAssertEqual(Set(result.edits.map(\.id)), Set(timeline.map(\.id) + (decided ? [collision.id] : [])))
+                XCTAssertEqual(result.edits.first { $0.id == collision.id }, decided ? collision : nil)
+                XCTAssertEqual(result.matchingDetections(timeline, in: scope), timeline)
+                XCTAssertEqual(session.renderTrack(0, plan: result)[Int(2.5 * rate)], 0)
+                XCTAssertEqual(session.renderTrack(0, plan: result)[Int(3 * rate)], 0)
+            }
+        }
     }
 
     func testScopedClickIsNotAnsweredByAManualMuteOverItsPadding() throws {

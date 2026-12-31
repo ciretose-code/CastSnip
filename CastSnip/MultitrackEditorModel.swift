@@ -337,6 +337,8 @@ final class MultitrackEditorModel {
     @ObservationIgnored private var autoFlagged = false
     /// A scoped pass defers whole-episode automatic flagging until a whole-episode pass runs.
     @ObservationIgnored private var defersAutomaticFlagging = false
+    /// Flags added by scoped passes while the automatic run is pending.
+    @ObservationIgnored private var scopedFlagIDs: Set<UUID> = []
     /// Shown quietly in the footer while the background transcription runs.
     var backgroundTranscribing = false
 
@@ -1015,6 +1017,7 @@ final class MultitrackEditorModel {
         backgroundTranscribing = false
         autoFlagged = false
         defersAutomaticFlagging = false
+        scopedFlagIDs.removeAll()
         selectedChapterID = nil
         chapterFindProgress = nil
         chapterFindStarted = nil
@@ -1298,6 +1301,12 @@ final class MultitrackEditorModel {
                         var next = apply(current, result)
                         if let scope {
                             next = current.merging(next, in: scope)
+                            if !self.autoFlagged {
+                                let listed = Set(current.edits.map(\.id))
+                                self.scopedFlagIDs.formUnion(next.edits.filter {
+                                    $0.isDetectedFlag && !listed.contains($0.id)
+                                }.map(\.id))
+                            }
                         } else if next.promotingMutesOverMutedTracks() { next.updateSegments() }
                         self.setPlan(next, actionName: actionName)
                     }
@@ -1718,8 +1727,8 @@ final class MultitrackEditorModel {
         guard autoEditRun == nil, chapterFindRun == nil, !isBusy, let session, let plan else { return }
         let scope = passScope
         runPass("Finding clicks…", actionName: passTitle("Find Clicks"), scope: scope, work: {
-            // Without a selection the proposals keep their positions in each file.
-            scope == nil ? session.clickProposals() : session.clickProposals(on: plan)
+            // A delayed track's clicks are muted where they play.
+            session.clickProposals(on: plan)
         }) { current, proposals in
             current.applyingClicks(proposals)
         } after: { model, proposals in
@@ -1765,7 +1774,8 @@ final class MultitrackEditorModel {
             let result = plan.applyingFlaggedWords(transcript: t, terms: terms, swearWords: swears) { fresh = $0 }
             return (result, fresh)
         } after: { model, fresh in
-            model.autoFlagged = true
+            // A run in a selection leaves the rest of the episode for the automatic run.
+            if scope == nil { model.autoFlagged = true }
             model.afterFlagging(announceNone: true, in: scope, matching: fresh)
         }
     }
@@ -1784,7 +1794,9 @@ final class MultitrackEditorModel {
         guard flaggedWords.hasAnything else { return }
         autoFlagged = true
         let p = plan.applyingFlaggedWords(transcript: transcript, terms: flaggedWords.activeTerms,
-                                          swearWords: flaggedWords.flagsSwearWords, preservesDecidedEdits: true)
+                                          swearWords: flaggedWords.flagsSwearWords, preservesDecidedEdits: true,
+                                          preservingEditIDs: scopedFlagIDs)
+        scopedFlagIDs.removeAll()
         guard p.edits != plan.edits || p.deletedEdits != plan.deletedEdits else { return }
         setPlan(p, undoable: false)
         afterFlagging(announceNone: false)
@@ -3327,6 +3339,15 @@ final class MultitrackEditorModel {
 
     func acceptingSuggestedMuteWouldCut(_ e: ReviewEdit) -> Bool {
         e.scope == .both || plan?.wouldPromoteMuteToCut(e) == true
+    }
+
+    /// The verbs of the Y and N verdicts for this edit, shown on the panel's buttons and a row's swipe hint.
+    func verdictVerbs(for e: ReviewEdit) -> (yes: String, no: String) {
+        if e.kind == .flaggedWord { return ("Mute", "Fine") }
+        if [.falseStart, .repeatPhrase, .restart, .editCue, .contentTrim].contains(e.kind) { return ("Remove", "Keep") }
+        if e.kind == .pop && e.isDetectedClick { return ("Mute Click", "Keep Audio") }
+        if Self.isSuggestedMute(e) { return (acceptingSuggestedMuteWouldCut(e) ? "Cut" : "Mute", "Keep Audio") }
+        return ("Filler", "Not a Filler")
     }
 
     /// Letters that, with Option, choose a "Mute as…" kind (⌥F, ⌥N, ⌥C, ⌥P, ⌥M). Option keeps

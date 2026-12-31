@@ -61,8 +61,8 @@ struct ShortcutsOverlayTests {
         U      Untangle
 
         Multitrack editor: review edits
-        Y      Yes, it's a filler
-        N      No, keep it
+        Y      Mute or remove
+        N      Keep the audio
         ↩      Enable / skip edit
         ⌫      Delete selected
         Z      Reveal selected

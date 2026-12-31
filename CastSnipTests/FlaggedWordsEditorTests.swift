@@ -234,6 +234,77 @@ struct FlaggedWordsEditorTests {
         #expect(flags(model).count == 2)
     }
 
+    @Test(arguments: [false, true])
+    func flaggingASelectionLeavesTheRestForTheAutomaticRun(decided: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [])
+        model.useTranscriptForTesting(transcript())
+        let terms = [FlaggedTerm(term: "Zorblax")]
+        model.flaggedWords.terms = terms
+        let before = try #require(model.plan)
+        try #require(flags(model).isEmpty)
+        try #require(before.applyingFlaggedWords(transcript: transcript(), terms: terms).edits.count == 2)
+        model.rangeSelection = .init(track: 0, start: 1.5, end: 2.5)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        try #require(flags(model).count == 1)
+        if decided { model.judge(flags(model)[0].id, isFiller: false) }
+        let kept = try #require(flags(model).first)
+        try #require(kept.decision == (decided ? .rejected : nil))
+
+        model.rangeSelection = nil
+        model.detectClicks()
+        try await waitReady(model)
+        #expect(flags(model).count == 2)
+        #expect(flags(model).first { $0.id == kept.id } == kept)
+
+        // The automatic run happens once.
+        model.clearFlaggedWords()
+        model.detectClicks()
+        try await waitReady(model)
+        #expect(flags(model).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func automaticFlaggingKeepsAnUndecidedScopedFlagWhenAnAdjacentTermIsAdded(retyped: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, terms: [])
+        let t = Transcript(engine: "test", locale: "en-US", tracks: [
+            words("Zorblax Quib", from: 2), words("Zorblax", from: 7)
+        ])
+        model.useTranscriptForTesting(t)
+        let zorblax = FlaggedTerm(term: "Zorblax"), quib = FlaggedTerm(term: "Quib")
+        model.flaggedWords.terms = [zorblax]
+        try #require(flags(model).isEmpty)
+        model.rangeSelection = .init(track: 0, start: 1.5, end: 3)
+        model.detectFlaggedWords()
+        try await waitReady(model)
+        try #require(flags(model).count == 1)
+        let id = try #require(flags(model).first).id
+        if retyped { model.setKind(id, .noise) }
+        let before = try #require(model.plan)
+        let kept = try #require(before.edits.first { $0.id == id })
+        try #require(kept.decision == nil && kept.kind == (retyped ? .noise : .flaggedWord))
+
+        model.flaggedWords.terms = [zorblax, quib]
+        let merged = before.applyingFlaggedWords(transcript: t, terms: [zorblax, quib])
+        try #require(merged.edits.count == 2)
+        try #require(merged.edits[0].startFrame == kept.startFrame && merged.edits[0].endFrame > kept.endFrame)
+        try #require(!merged.edits.contains { $0.id == id })
+        let adjacent = try #require(before.applyingFlaggedWords(transcript: t, terms: [quib]).edits.first)
+
+        model.rangeSelection = nil
+        model.detectClicks()
+        try await waitReady(model)
+        let refreshed = try #require(model.plan).edits
+        #expect(refreshed.count == 3)
+        #expect(refreshed.first { $0.id == id } == kept)
+        #expect(refreshed.contains { $0.kind == .flaggedWord && $0.proposal == adjacent.proposal })
+        #expect(refreshed.contains { $0.kind == .flaggedWord && $0.scope == .track(1) })
+    }
+
     @Test func transcriptArrivingAfterAScopedPassDefersAutomaticFlagging() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

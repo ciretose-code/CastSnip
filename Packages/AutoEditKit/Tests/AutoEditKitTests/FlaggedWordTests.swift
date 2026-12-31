@@ -194,6 +194,29 @@ final class FlaggedWordTests: XCTestCase {
         XCTAssertTrue(automatic.hasSamePlayback(as: p))
     }
 
+    func testPreservingAnUndecidedFlagKeepsAdjacentMatchesSeparate() throws {
+        let quib = FlaggedTerm(term: "Quib")
+        let t = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax Quib"), []])
+        var p = plan().applyingFlaggedWords(transcript: t, terms: [zorblax])
+        var kept = try XCTUnwrap(p.edits.first)
+        XCTAssertEqual(p.edits.count, 1)
+        kept.kind = .noise
+        XCTAssertNil(kept.decision)
+        p.edits = [kept]
+        let unprotected = p.applyingFlaggedWords(transcript: t, terms: [zorblax, quib], preservesDecidedEdits: true)
+        XCTAssertEqual(unprotected.edits.count, 1)
+        XCTAssertEqual(unprotected.edits.first?.startFrame, kept.startFrame)
+        XCTAssertGreaterThan(try XCTUnwrap(unprotected.edits.first?.endFrame), kept.endFrame)
+        XCTAssertFalse(unprotected.edits.contains { $0.id == kept.id })
+
+        let adjacent = try XCTUnwrap(plan().applyingFlaggedWords(transcript: t, terms: [quib]).edits.first)
+        let refreshed = p.applyingFlaggedWords(transcript: t, terms: [zorblax, quib], preservesDecidedEdits: true,
+                                               preservingEditIDs: [kept.id])
+        XCTAssertEqual(refreshed.edits.count, 2)
+        XCTAssertEqual(refreshed.edits.first, kept)
+        XCTAssertEqual(refreshed.edits.last?.proposal, adjacent.proposal)
+    }
+
     func testAutomaticRefreshKeepsARetaggedDecidedFlag() throws {
         let quib = FlaggedTerm(term: "Quib")
         let t = Transcript(engine: "test", locale: "en", tracks: [words("Zorblax Quib"), []])

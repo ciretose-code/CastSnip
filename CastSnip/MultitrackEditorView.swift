@@ -685,14 +685,6 @@ enum EditRowSwipe: Equatable {
         model.judge(id, isFiller: isFiller)
         return isFiller
     }
-
-    /// The verbs of the detail panel's Y and N buttons for this edit.
-    static func verbs(for edit: ReviewEdit) -> (yes: String, no: String) {
-        if edit.kind == .flaggedWord { return ("Mute", "Fine") }
-        if [.falseStart, .repeatPhrase, .restart, .editCue, .contentTrim].contains(edit.kind) { return ("Remove", "Keep") }
-        if edit.kind == .pop && edit.isDetectedClick { return ("Mute Click", "Keep Audio") }
-        return ("Filler", "Not a Filler")
-    }
 }
 
 #if os(iOS)
@@ -1246,12 +1238,12 @@ struct EditListView: View {
         let moved = rowSwipe?.id == edit.id ? rowSwipe?.translation ?? .zero : .zero
         let dx = moved.width
         let yes = dx > 0
-        let verbs = EditRowSwipe.verbs(for: edit)
         let tint: Color = yes ? .green : .orange
         return row
             .offset(x: dx)
             .background {
                 if dx != 0 {
+                    let verbs = model.verdictVerbs(for: edit)
                     HStack(spacing: 0) {
                         if !yes { Spacer(minLength: 0) }
                         EditRowSwipeHint(verb: yes ? verbs.yes : verbs.no, yes: yes, width: abs(dx))
@@ -1457,34 +1449,35 @@ struct EditListView: View {
                 Text(String(format: "%.2f s", model.seconds(e.endFrame - e.startFrame))).foregroundStyle(.secondary)
             }
             HStack {
+                let verbs = model.verdictVerbs(for: e)
                 if e.kind == .flaggedWord {
-                    Button { model.judge(e.id, isFiller: true) } label: { Label("Mute (Y)", systemImage: "speaker.slash") }
+                    Button { model.judge(e.id, isFiller: true) } label: { Label(verbs.yes + " (Y)", systemImage: "speaker.slash") }
                         .help("Mute this on its track (or use a false start or repeat that covers it), then go to the next edit")
-                    Button { model.judge(e.id, isFiller: false) } label: { Label("Fine (N)", systemImage: "checkmark.circle") }
+                    Button { model.judge(e.id, isFiller: false) } label: { Label(verbs.no + " (N)", systemImage: "checkmark.circle") }
                         .help("Checked: nothing to remove here. Keep the audio and go to the next edit")
                 } else if [.falseStart, .repeatPhrase, .restart, .editCue, .contentTrim].contains(e.kind) {
-                    Button { model.judge(e.id, isFiller: true) } label: { Label("Remove (Y)", systemImage: "checkmark.circle") }
+                    Button { model.judge(e.id, isFiller: true) } label: { Label(verbs.yes + " (Y)", systemImage: "checkmark.circle") }
                         .help("Yes, a \(e.kind.title.lowercased()) to remove: apply it, save as a label, go to the next edit")
-                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep (N)", systemImage: "xmark.circle") }
+                    Button { model.judge(e.id, isFiller: false) } label: { Label(verbs.no + " (N)", systemImage: "xmark.circle") }
                         .help("Keep the audio (not a \(e.kind.title.lowercased()) to remove): skip it, save as a label, go to the next edit")
                 } else if e.kind == .pop && e.isDetectedClick {
-                    Button { model.judge(e.id, isFiller: true) } label: { Label("Mute Click (Y)", systemImage: "speaker.slash") }
+                    Button { model.judge(e.id, isFiller: true) } label: { Label(verbs.yes + " (Y)", systemImage: "speaker.slash") }
                         .help("Yes, a digital click: keep it muted on this track (about 10 ms; no time is removed), save the decision, go to the next edit")
-                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep Audio (N)", systemImage: "speaker.wave.2") }
+                    Button { model.judge(e.id, isFiller: false) } label: { Label(verbs.no + " (N)", systemImage: "speaker.wave.2") }
                         .help("Not a click to remove: play this audio unmuted, save the decision, go to the next edit")
                 } else if MultitrackEditorModel.isSuggestedMute(e) {
                     let cuts = model.acceptingSuggestedMuteWouldCut(e)
                     Button { model.judge(e.id, isFiller: true) } label: {
-                        Label(cuts ? "Cut (Y)" : "Mute (Y)", systemImage: cuts ? "scissors" : "speaker.slash")
+                        Label(verbs.yes + " (Y)", systemImage: cuts ? "scissors" : "speaker.slash")
                     }
                     .help(cuts ? "Accept: cut this from both tracks, save the decision with its type, go to the next edit"
                           : "Accept: mute this audio, save the decision with its type, go to the next edit")
-                    Button { model.judge(e.id, isFiller: false) } label: { Label("Keep Audio (N)", systemImage: "speaker.wave.2") }
+                    Button { model.judge(e.id, isFiller: false) } label: { Label(verbs.no + " (N)", systemImage: "speaker.wave.2") }
                         .help("Dismiss: leave this audio in, save the decision, go to the next edit")
                 } else {
-                    Button { model.judge(e.id, isFiller: true) } label: { Label("Filler (Y)", systemImage: "checkmark.circle") }
+                    Button { model.judge(e.id, isFiller: true) } label: { Label(verbs.yes + " (Y)", systemImage: "checkmark.circle") }
                         .help("Yes, this is a filler: remove it, save as a filler label, go to the next edit")
-                    Button { model.judge(e.id, isFiller: false) } label: { Label("Not a Filler (N)", systemImage: "xmark.circle") }
+                    Button { model.judge(e.id, isFiller: false) } label: { Label(verbs.no + " (N)", systemImage: "xmark.circle") }
                         .help("Not a filler: keep the audio, save as a 'not a filler' label, go to the next edit")
                 }
             }

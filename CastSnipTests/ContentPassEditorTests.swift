@@ -888,6 +888,51 @@ struct ContentPassEditorTests {
         #expect(model.contentCount > 0)
     }
 
+    @Test func contentInASelectionRefreshesJoinWarningsOfEditsThatStay() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        let restart = try #require(content(model).first { $0.kind == .restart })
+        let scope = PassScope(frames: model.frame(8)..<model.frame(16))
+        try #require(scope.contains(cue) && !scope.contains(restart))
+
+        model.judge(cue.id, isFiller: false)
+        let rejected = try #require(content(model).first { $0.id == cue.id })
+        try #require(rejected.decision == .rejected)
+        let real = rejected.joinWarnings
+        let stale = try #require(JoinCheck.Warning.allCases.first {
+            !real.contains($0) && !restart.joinWarnings.contains($0)
+        })
+        var plan = try #require(model.plan)
+        for i in plan.edits.indices where plan.edits[i].id == cue.id || plan.edits[i].id == restart.id {
+            plan.edits[i].clearJoinWarnings()
+            plan.edits[i].proposal?.flags.append("join:" + stale.rawValue)
+            plan.edits[i].note += ", " + stale.text
+        }
+        model.editsChanged(plan, actionName: "Seed Join Warnings")
+        let seededCue = try #require(content(model).first { $0.id == cue.id })
+        let seededRestart = try #require(content(model).first { $0.id == restart.id })
+        try #require(seededCue.joinWarnings == [stale] && seededRestart.joinWarnings == [stale])
+        try #require(seededCue.note.contains(stale.text) && seededRestart.note.contains(stale.text))
+
+        model.rangeSelection = .init(track: nil, start: 8, end: 16)
+        model.detectContent()
+        try await waitReady(model)
+        var refreshed = try #require(content(model).first { $0.id == cue.id })
+        #expect(refreshed.joinWarnings == real)
+        #expect(refreshed.decision == .rejected)
+        #expect(real.allSatisfy { refreshed.note.contains($0.text) })
+        #expect(!refreshed.note.contains(stale.text))
+        var original = seededCue
+        refreshed.clearJoinWarnings()
+        original.clearJoinWarnings()
+        #expect(refreshed == original)
+        #expect(content(model).first { $0.id == restart.id } == seededRestart)
+    }
+
     @Test func scopedContentStatusesExcludeObsoleteDecisions() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

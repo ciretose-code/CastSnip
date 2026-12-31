@@ -616,6 +616,28 @@ struct LaneInteractionTests {
         #expect(model.selectedMoveID == clip.id)
     }
 
+    @Test(.timeLimit(.minutes(1))) func clickingAMovedClipClearsTheRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        let before = try #require(model.plan)
+        let lanes = controller(model)
+        let point = CGPoint(x: lanes.xFor(model.displayTime(ofOutput: before.destination(clip))) + 10, y: 150)
+        model.selectedMoveID = nil
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        try #require(model.passScope != nil)
+
+        lanes.begin(at: point, bothTracks: false)
+        lanes.end(at: point, count: 1)
+        #expect(model.selectedMoveID == clip.id)
+        #expect(model.rangeSelection == nil)
+        #expect(model.passScope == nil, "the next pass covers the whole episode")
+        #expect(model.plan?.moves == before.moves)
+    }
+
     @Test(.timeLimit(.minutes(1))) func whileAPassRunsOnlySelectionDragsChangeAnything() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1357,6 +1379,27 @@ struct LaneInteractionTests {
     /// A tap at `p` with no wait: the press is read and acted on at once.
     private func tap(_ touch: LaneTouchSurface, at p: CGPoint, count: Int = 1) {
         if let press = touch.capturePress(at: p) { touch.press(press, count: count) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func tappingAMovedClipClearsTheRange() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 1, start: 2, end: 3)
+        model.moveSelection(toOutput: model.frame(14))
+        let clip = try #require(model.selectedMove)
+        let before = try #require(model.plan)
+        let lanes = controller(model)
+        let point = CGPoint(x: lanes.xFor(model.displayTime(ofOutput: before.destination(clip))) + 10, y: 150)
+        model.selectedMoveID = nil
+        model.rangeSelection = .init(track: 0, start: 4, end: 6)
+        try #require(model.passScope != nil)
+
+        tap(surface(model), at: point)
+        #expect(model.selectedMoveID == clip.id)
+        #expect(model.rangeSelection == nil)
+        #expect(model.passScope == nil, "the next pass covers the whole episode")
+        #expect(model.plan?.moves == before.moves)
     }
 
     /// Lets the model play without starting the audio engine. The player's position moves only when sought.

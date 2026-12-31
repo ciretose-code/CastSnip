@@ -159,6 +159,7 @@ extension EditPlan {
             let track: Int
             let startFrame: Int64
             let endFrame: Int64
+            let trackStart: Int64
         }
         func key(_ edit: ReviewEdit) -> Key? {
             guard let proposal = edit.proposal else { return nil }
@@ -177,7 +178,10 @@ extension EditPlan {
                 guard tracks.count == 1, let matchingTrack = tracks.first else { return nil }
                 track = matchingTrack
             }
-            return Key(track: track, startFrame: proposal.startFrame, endFrame: proposal.endFrame)
+            guard sources.indices.contains(track) else { return nil }
+            // File-relative and timeline proposals at the same frame can refer to different spikes.
+            return Key(track: track, startFrame: proposal.startFrame, endFrame: proposal.endFrame,
+                       trackStart: clickTrackBounds(for: edit, track: track).start)
         }
         let freshKeys = Set(fresh.compactMap(key))
         var plan = self

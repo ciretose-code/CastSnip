@@ -158,6 +158,7 @@ struct EditRowSwipeTests {
     }
 
     @Test func swipeHintUsesThePanelButtonVerbs() throws {
+        let model = MultitrackEditorModel()
         let cases: [(ReviewEdit.Kind, String, String)] = [
             (.filler, "Filler", "Not a Filler"),
             (.flaggedWord, "Mute", "Fine"),
@@ -171,19 +172,34 @@ struct EditRowSwipeTests {
         for (kind, yes, no) in cases {
             let edit = ReviewEdit(kind: kind, scope: .track(0), startFrame: 100, endFrame: 200, fadeFrames: 0, isEnabled: true)
             try #require(!edit.isDetectedClick)
-            let verbs = EditRowSwipe.verbs(for: edit)
+            let verbs = model.verdictVerbs(for: edit)
             #expect(verbs.yes == yes)
             #expect(verbs.no == no)
         }
 
-        var click = proposed(MultitrackEditorModel(), at: 1)
+        var click = proposed(model, at: 1)
         click.kind = .pop
         click.proposal?.kind = ReviewEdit.Kind.pop.rawValue
         click.proposal?.modelID = ClickDetector.modelID
         try #require(click.isDetectedClick)
-        let verbs = EditRowSwipe.verbs(for: click)
+        let verbs = model.verdictVerbs(for: click)
         #expect(verbs.yes == "Mute Click")
         #expect(verbs.no == "Keep Audio")
+
+        for kind in [ReviewEdit.Kind.filler, .noise, .cough, .pop, .manual] {
+            var suggestion = proposed(model, at: 1)
+            suggestion.kind = kind
+            try #require(MultitrackEditorModel.isSuggestedMute(suggestion))
+            let verbs = model.verdictVerbs(for: suggestion)
+            #expect(verbs.yes == "Mute")
+            #expect(verbs.no == "Keep Audio")
+        }
+        var cut = proposed(model, at: 1)
+        cut.scope = .both
+        try #require(model.acceptingSuggestedMuteWouldCut(cut))
+        let cutVerbs = model.verdictVerbs(for: cut)
+        #expect(cutVerbs.yes == "Cut")
+        #expect(cutVerbs.no == "Keep Audio")
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
@@ -209,13 +225,20 @@ struct EditRowSwipeTests {
         #expect(judged.decision == (isFiller ? .accepted : .rejected))
         #expect(judged.isEnabled == isFiller)
         #expect(label(model, first.id) == (isFiller ? "positive" : "negative"))
-        #expect(undo.undoActionName == (isFiller ? "Mark Filler" : "Mark Not a Filler"))
+        #expect(undo.undoActionName == (isFiller ? "Mute Audio" : "Keep Audio"))
+        let swiped = model.plan?.edits
         #expect(model.selectedEditID == second.id) // Advances as Y and N do.
 
         undo.undo()
         #expect(model.plan?.edits == before.edits)
         #expect(label(model, first.id) == "unreviewed")
         #expect(!undo.canUndo) // One verdict took one undo step.
+
+        model.select(first.id, audition: false)
+        step(undo) { #expect(model.perform(.judge(isFiller: isFiller))) }
+        #expect(undo.undoActionName == (isFiller ? "Mute Audio" : "Keep Audio"))
+        #expect(model.plan?.edits == swiped)
+        #expect(model.selectedEditID == second.id)
     }
 
     @Test(.timeLimit(.minutes(1))) func swipeOnAnUnselectedRowMovesOnAsTheKeyDoesWithItSelected() async throws {
@@ -364,12 +387,54 @@ struct EditRowSwipeTests {
         #expect(judged.decision == .accepted)
         #expect(judged.isEnabled)
         #expect(label(model, first.id) == "positive")
-        #expect(undo.undoActionName == "Mark Filler")
+        #expect(undo.undoActionName == "Mute Audio")
+        let tapped = model.plan?.edits
         #expect(model.selectedEditID == second.id)
 
         undo.undo()
         #expect(model.plan?.edits == before.edits)
         #expect(!undo.canUndo)
+
+        model.select(first.id, audition: false)
+        step(undo) { #expect(model.perform(.judge(isFiller: true))) }
+        #expect(undo.undoActionName == "Mute Audio")
+        #expect(model.plan?.edits == tapped)
+        #expect(model.selectedEditID == second.id)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func swipeAndDoubleTapCutOverAMutedTrackAsYDoes() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let (model, undo, edits) = try await editor(dir) { [proposed($0, at: 1), proposed($0, at: 5)] }
+        let first = edits[0], second = edits[1]
+        var plan = try #require(model.plan)
+        plan.silenceMutes = [Mute(track: 1, startFrame: 0, endFrame: model.frame(10), fadeFrames: 0, kind: "silence")]
+        step(undo) { model.editsChanged(plan, actionName: "Seed Silence") }
+        undo.removeAllActions()
+        let before = try #require(model.plan).edits
+        try #require(before == edits && model.acceptingSuggestedMuteWouldCut(first))
+        let verbs = model.verdictVerbs(for: first)
+        try #require(verbs.yes == "Cut" && verbs.no == "Keep Audio")
+
+        let actions: [() -> Void] = [
+            { #expect(EditRowSwipe.swipe.commit(.init(width: 150, height: 0), velocity: .zero, edit: first.id, in: model) == true) },
+            { #expect(model.pencilDoubleTapped()) },
+            { #expect(model.perform(.judge(isFiller: true))) },
+        ]
+        var swiped: [ReviewEdit]?
+        for action in actions {
+            model.select(first.id, audition: false)
+            step(undo, action)
+            #expect(undo.undoActionName == "Cut Edit")
+            let judged = try #require(model.plan?.edits.first { $0.id == first.id })
+            #expect(judged.scope == .both && judged.decision == .accepted && judged.isEnabled)
+            #expect(model.selectedEditID == second.id)
+            if let swiped { #expect(model.plan?.edits == swiped) }
+            else { swiped = try #require(model.plan).edits }
+            undo.undo()
+            #expect(model.plan?.edits == before)
+            #expect(!undo.canUndo)
+        }
     }
 
     @Test(.timeLimit(.minutes(1))) func pencilDoubleTapDoesNothingWithoutASelectionOrWhileBusy() async throws {

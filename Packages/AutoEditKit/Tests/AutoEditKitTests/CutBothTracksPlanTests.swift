@@ -150,6 +150,48 @@ final class PromoteMutesPlanTests: XCTestCase {
         return f
     }
 
+    func testARangeRerunTakesOverOnlyJoinWarnings() {
+        func content(_ start: Double, _ end: Double) -> ReviewEdit {
+            ReviewEdit(content: ContentProposal(kind: .restart, track: 0, start: start, end: end, score: 1,
+                                                reason: "restart"), rate: rate)
+        }
+        func warned(_ e: ReviewEdit, _ warnings: [JoinCheck.Warning]) -> ReviewEdit {
+            var e = e
+            e.proposal?.flags += warnings.map { "join:" + $0.rawValue }
+            e.note = ([e.note] + warnings.map(\.text)).joined(separator: ", ")
+            return e
+        }
+        let outside = content(0.5, 1.5), undecided = content(3, 3.5), crossing = content(7, 8)
+        var decided = content(4, 4.5)
+        decided.decision = .rejected
+        decided.note += ", covers 1 shorter edit"
+        var manual = edit(.muteBoth, 80000, 88000, kind: .restart)
+        manual.note = "added by you"
+        let clean = content(6, 6.4)
+        var same = warned(content(6.5, 6.9), [.gapStays])
+        same.note += ", covers 1 shorter edit"
+
+        var p = plan()
+        p.edits = [outside, undecided, decided, manual].map { warned($0, [.gapStays]) }
+            + [warned(clean, [.gapStays]), same, warned(crossing, [.gapStays])]
+        var result = p
+        let new: [JoinCheck.Warning] = [.clipsWord, .levelJump]
+        result.edits = [outside, undecided, decided, manual].map { warned($0, new) }
+            + [clean, same, warned(crossing, new)]
+        // Other differences in the result are not taken over.
+        result.edits[2].decision = nil
+        result.edits[2].note = result.edits[2].note.replacingOccurrences(of: "covers 1 shorter edit", with: "covers 9 shorter edits")
+        result.edits[5].note = "restart, covers 1 shorter edit, " + JoinCheck.Warning.gapStays.text
+
+        let scope = PassScope(frames: 40000..<120000)
+        XCTAssertEqual(p.edits.filter { scope.contains($0) }.count, 5)
+        XCTAssertEqual(p.edits[1].joinWarnings, [.gapStays])
+        XCTAssertEqual(result.edits[1].joinWarnings, new)
+        let merged = p.merging(result, in: scope)
+        XCTAssertEqual(merged.edits, [p.edits[0], warned(undecided, new), warned(decided, new), warned(manual, new),
+                                      clean, same, p.edits[6]])
+    }
+
     func testARangeRerunLeavesTheRestAlone() {
         let scope = PassScope(frames: 40000..<80000)
         var p = plan()

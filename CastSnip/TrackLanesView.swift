@@ -931,6 +931,7 @@ final class LaneInteractionController {
             }
             drag = .chapter(id: id, moved: false)
         case .clip(let id, let offset)?:
+            model.rangeSelection = nil
             model.selectedEditID = nil
             model.selectedMoveID = id
             guard model.beginDrag() else { return }

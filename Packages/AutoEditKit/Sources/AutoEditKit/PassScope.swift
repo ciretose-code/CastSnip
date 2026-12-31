@@ -43,7 +43,7 @@ extension ReviewEdit {
 
     /// `fresh` suggests what this edit already covers: the same proposed span or, for an edit
     /// added by hand, one of its type whose core it covers (any overlap if there is no core).
-    func answers(_ fresh: ReviewEdit) -> Bool {
+    func answers(_ fresh: ReviewEdit, in plan: EditPlan) -> Bool {
         guard detectedKind == fresh.detectedKind else { return false }
         if let a = detectedTrack, let b = fresh.detectedTrack, a != b { return false }
         guard let proposal else {
@@ -52,6 +52,11 @@ extension ReviewEdit {
                 return startFrame <= coreStart && coreEnd <= endFrame
             }
             return startFrame < fresh.endFrame && fresh.startFrame < endFrame
+        }
+        if isDetectedClick, fresh.isDetectedClick, let track = fresh.detectedTrack ?? detectedTrack,
+           plan.sources.indices.contains(track),
+           plan.clickTrackBounds(for: self, track: track).start != plan.clickTrackBounds(for: fresh, track: track).start {
+            return false
         }
         return proposal.startFrame == fresh.startFrame && proposal.endFrame == fresh.endFrame
     }
@@ -68,13 +73,14 @@ extension EditPlan {
     public func matchingDetections(_ fresh: [ReviewEdit], in scope: PassScope) -> [ReviewEdit] {
         let listed = edits.filter { $0.proposal != nil }
         return fresh.filter { scope.contains($0) }.compactMap { suggestion in
-            listed.first { $0.proposal?.modelID == suggestion.proposal?.modelID && $0.answers(suggestion) }
+            listed.first { $0.proposal?.modelID == suggestion.proposal?.modelID && $0.answers(suggestion, in: self) }
         }
     }
 
     /// This plan with the suggestions of a whole-episode `result` taken over inside `scope` only.
     /// Suggestions there that `result` no longer has are removed, and its new ones are inserted
-    /// by start time. Every other edit, and every other layer, stays as it is.
+    /// by start time. Edits inside that stay take over only the join warnings of `result`.
+    /// Every edit outside, and every other layer, stays as it is.
     public func merging(_ result: EditPlan, in scope: PassScope) -> EditPlan {
         let found = Set(result.edits.map(\.id))
         let listed = Set(edits.map(\.id))
@@ -82,10 +88,14 @@ extension EditPlan {
         p.edits.removeAll { scope.contains($0) && !$0.isUserEdited && !found.contains($0.id) }
         let answered = p.edits + deletedEdits
         let fresh = result.edits.filter { e in
-            !listed.contains(e.id) && scope.contains(e) && !answered.contains(where: { $0.answers(e) })
+            !listed.contains(e.id) && scope.contains(e) && !answered.contains(where: { $0.answers(e, in: self) })
         }
         for e in fresh {
             p.edits.insert(e, at: p.edits.firstIndex(where: { $0.startFrame > e.startFrame }) ?? p.edits.endIndex)
+        }
+        let checked = Dictionary(result.edits.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for i in p.edits.indices where listed.contains(p.edits[i].id) && scope.contains(p.edits[i]) {
+            if let edit = checked[p.edits[i].id] { p.edits[i].adoptJoinWarnings(from: edit) }
         }
         let added = Set(fresh.map(\.id))
         p.promotingMutesOverMutedTracks(only: added)

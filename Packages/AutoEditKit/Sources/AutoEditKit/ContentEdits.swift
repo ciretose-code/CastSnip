@@ -89,6 +89,20 @@ extension ReviewEdit {
         let texts = JoinCheck.Warning.allCases.map(\.text)
         note = note.components(separatedBy: ", ").filter { !texts.contains($0) }.joined(separator: ", ")
     }
+
+    /// Take over the join-check warnings of `checked`, the same edit after a join check.
+    /// Every other proposal flag and part of the note stays as it is.
+    mutating func adoptJoinWarnings(from checked: ReviewEdit) {
+        let texts = JoinCheck.Warning.allCases.map(\.text)
+        func flags(_ e: ReviewEdit) -> [String] { (e.proposal?.flags ?? []).filter { $0.hasPrefix("join:") } }
+        // An edit added by hand has no proposal, so its warnings are only in the note.
+        func parts(_ e: ReviewEdit) -> [String] { e.note.components(separatedBy: ", ").filter { texts.contains($0) } }
+        let newFlags = flags(checked), newParts = parts(checked)
+        guard newFlags != flags(self) || newParts != parts(self) else { return }
+        clearJoinWarnings()
+        proposal?.flags += newFlags
+        note = ([note] + newParts).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 }
 
 extension EditPlan {

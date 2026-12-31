@@ -1009,21 +1009,98 @@ struct ClickPassEditorTests {
         let (model, undo) = try await editor(dir, samples: samples)
         step(undo) { model.setTrackShift(0, seconds: 0.5) }
         try #require(model.plan?.shiftFrames(0) == 8000)
+        let session = try #require(model.session)
+        let delayed = try #require(model.plan)
+        try #require(session.renderTrack(0, plan: delayed)[24_000] != 0)
         try await runClicks(model, undo)
-        let first = try #require(model.plan?.edits.first)
-        try #require(first.isDetectedClick && first.startFrame == 15_936)
+        let muted = try #require(model.plan)
+        try #require(muted.edits.count == 1)
+        let first = muted.edits[0]
+        #expect(first.isDetectedClick && first.startFrame == 23_936)
+        #expect(first.proposal?.startFrame == 23_936)
+        #expect(session.renderTrack(0, plan: muted)[24_000] == 0)
 
         model.rangeSelection = .init(track: 0, start: 1.2, end: 1.8)
         try await runClicks(model, undo)
-        let clicks = try #require(model.plan).edits
-        try #require(clicks.count == 2)
-        #expect(clicks[0] == first)
-        #expect(clicks[1].startFrame == 23_936)
-        #expect(clicks[1].proposal?.startFrame == 23_936)
-
-        try await runClicks(model, undo)
-        #expect(model.plan?.edits.map { $0.id } == clicks.map { $0.id })
+        #expect(model.plan?.edits == [first])
         #expect(model.lastAction == "1 click found in selection, 0 newly muted")
+
+        model.rangeSelection = nil
+        try await runClicks(model, undo)
+        #expect(model.plan?.edits == [first])
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aWholeRunReplacesUndecidedClicksLeftBeforeADelayedTracksSpike(decided: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        samples[16_000] = 1
+        let (model, undo) = try await editor(dir, samples: samples)
+        step(undo) { model.setTrackShift(0, seconds: 0.5) }
+        try #require(model.plan?.shiftFrames(0) == 8000)
+        let session = try #require(model.session)
+        let older = try #require(model.plan).applyingClicks(session.clickProposals())
+        step(undo) { model.editsChanged(older, actionName: "Seed Older Click") }
+        let seeded = try #require(model.plan).edits
+        try #require(seeded.count == 1)
+        try #require(seeded[0].isDetectedClick && seeded[0].startFrame == 15_936)
+        if decided { step(undo) { model.judge(seeded[0].id, isFiller: false) } }
+        let old = try #require(model.plan?.edits.first)
+        try #require(old.decision == (decided ? .rejected : nil))
+
+        model.rangeSelection = nil
+        try await runClicks(model, undo)
+        let edits = try #require(model.plan).edits
+        if decided {
+            try #require(edits.count == 2)
+            #expect(edits[0] == old)
+            #expect(edits[1].startFrame == 23_936)
+        } else {
+            #expect(edits.map { $0.startFrame } == [23_936])
+            #expect(!edits.contains { $0.id == old.id })
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func refreshingClicksDistinguishesCoincidentLegacyAndTimelineProposals(decided: Bool, scoped: Bool) async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var samples = [Float](repeating: 0, count: 48_000)
+        samples[32_000] = 1
+        samples[40_000] = 1
+        let (model, undo) = try await editor(dir, samples: samples)
+        step(undo) { model.setTrackShift(0, seconds: 0.5) }
+        let session = try #require(model.session)
+        let delayed = try #require(model.plan)
+        try #require(delayed.shiftFrames(0) == 8_000)
+        let older = delayed.applyingClicks(session.clickProposals())
+        try #require(older.edits.count == 2)
+        let collision = older.edits[1]
+        let timeline = session.clickProposals(on: delayed)
+        try #require(timeline.count == 2)
+        try #require(collision.startFrame == timeline[0].startFrame && collision.endFrame == timeline[0].endFrame)
+        try #require(older.clickTrackBounds(for: collision, track: 0).end == 48_000)
+        try #require(delayed.clickTrackBounds(for: timeline[0], track: 0).end == 56_000)
+        step(undo) { model.editsChanged(older, actionName: "Seed Older Clicks") }
+        if decided { step(undo) { model.judge(collision.id, isFiller: false) } }
+        let old = try #require(model.plan?.edits.first { $0.id == collision.id })
+        try #require(old.decision == (decided ? .rejected : nil))
+
+        model.rangeSelection = scoped ? .init(track: 0, start: 1.8, end: 3.3) : nil
+        try await runClicks(model, undo)
+        let refreshed = try #require(model.plan)
+        #expect(refreshed.edits.count == (decided ? 3 : 2))
+        #expect(refreshed.edits.first { $0.id == old.id } == (decided ? old : nil))
+        let current = try #require(refreshed.edits.first {
+            $0.proposal?.coreStartFrame == 40_000 && $0.decision == nil
+        })
+        #expect(current.id != old.id)
+        #expect(refreshed.clickTrackBounds(for: current, track: 0).end == 56_000)
+        #expect(session.renderTrack(0, plan: refreshed)[40_000] == 0)
+        #expect(session.renderTrack(0, plan: refreshed)[48_000] == 0)
+        step(undo) { model.setBounds(current.id, end: 3.15, commit: true) }
+        #expect(model.plan?.edits.first { $0.id == current.id }?.endFrame == model.frame(3.15))
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -1058,7 +1135,10 @@ struct ClickPassEditorTests {
             undo.undo()
             try #require(model.plan?.edits.isEmpty == true)
             model.rangeSelection = nil
-            try await runClicks(model, undo)
+            // Reviews saved earlier can hold a delayed track's click at its position in the file.
+            let session = try #require(model.session)
+            let older = try #require(model.plan).applyingClicks(session.clickProposals())
+            step(undo) { model.editsChanged(older, actionName: "Seed Older Click") }
             let raw = try #require(model.plan?.edits.first)
             try #require(raw.startFrame < fileEnd)
             try #require(model.frame(3.15) > fileEnd && model.frame(3.15) < (model.plan?.totalFrames ?? 0))
