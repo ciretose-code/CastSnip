@@ -366,4 +366,124 @@ final class ClickDetectorTests: XCTestCase {
             XCTAssertEqual(afterDeletion.deletedEdits, [edit])
         }
     }
+
+    func testOnlyAMuteAtTheDelayedPositionSilencesADelayedClick() throws {
+        var samples = [Float](repeating: 0, count: Int(rate))
+        samples[spikeFrame] = 1
+        let session = try session([Float](repeating: 0, count: samples.count), samples)
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.setTrackShift(1, 4800)
+        let heard = spikeFrame + 4800
+        XCTAssertGreaterThan(abs(session.renderTrack(1, plan: plan)[heard]), 0.5)
+        let unshifted = plan.applyingClicks(session.clickProposals())
+        XCTAssertGreaterThan(abs(session.renderTrack(1, plan: unshifted)[heard]), 0.5)
+        let shifted = plan.applyingClicks(session.clickProposals(on: plan))
+        XCTAssertEqual(session.renderTrack(1, plan: shifted)[heard], 0)
+    }
+
+    func testProposalsOnThePlanFollowADelayedTrack() throws {
+        var samples = [Float](repeating: 0, count: Int(rate))
+        samples[spikeFrame] = 1
+        let session = try session([Float](repeating: 0, count: samples.count), samples)
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.setTrackShift(1, 4800)
+        let raw = session.clickProposals()
+        XCTAssertEqual(raw.count, 1)
+        let click = try XCTUnwrap(raw.first)
+        XCTAssertEqual(click.scope, .track(1))
+        XCTAssertEqual(click.proposal?.coreStartFrame, Int64(spikeFrame))
+        let shifted = session.clickProposals(on: plan)
+        XCTAssertEqual(shifted.count, 1)
+        let delayed = try XCTUnwrap(shifted.first)
+        XCTAssertEqual(delayed.startFrame, click.startFrame + 4800)
+        XCTAssertEqual(delayed.endFrame, click.endFrame + 4800)
+        XCTAssertEqual(delayed.proposal?.startFrame, click.startFrame + 4800)
+        XCTAssertEqual(delayed.proposal?.endFrame, click.endFrame + 4800)
+        XCTAssertEqual(delayed.proposal?.coreStartFrame, Int64(spikeFrame) + 4800)
+        func keys(_ edit: ReviewEdit) throws -> Set<String> {
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(edit.proposal)))
+            return Set(try XCTUnwrap(json as? [String: Any]).keys)
+        }
+        XCTAssertEqual(try keys(delayed), try keys(click), "a delayed click saves no extra field")
+        let saved = plan.applyingClicks(shifted + raw)
+        let log = ReviewLog(plan: saved, app: "test", exported: false)
+        let restored = try JSONDecoder().decode(ReviewLog.self, from: JSONEncoder().encode(log))
+        let restoredEdits = restored.restoredEdits(sampleRate: rate).edits
+        XCTAssertEqual(restoredEdits, saved.edits)
+        let rawEdit = try XCTUnwrap(restoredEdits.first { $0.id == click.id })
+        let delayedEdit = try XCTUnwrap(restoredEdits.first { $0.id == delayed.id })
+        let fileEnd = Int64(samples.count)
+        XCTAssertGreaterThan(rawEdit.startFrame, plan.shiftFrames(1))
+        XCTAssertLessThan(delayedEdit.endFrame, fileEnd)
+        let rawBounds = plan.clickTrackBounds(for: rawEdit, track: 1)
+        XCTAssertEqual(rawBounds.start, 0)
+        XCTAssertEqual(rawBounds.end, fileEnd)
+        let delayedBounds = plan.clickTrackBounds(for: delayedEdit, track: 1)
+        XCTAssertEqual(delayedBounds.start, 4800)
+        XCTAssertEqual(delayedBounds.end, fileEnd + 4800)
+    }
+
+    func testRefreshingClicksDistinguishesLegacyAndTimelinePositions() throws {
+        var samples = [Float](repeating: 0, count: Int(3 * rate))
+        samples[Int(2 * rate)] = 1
+        samples[Int(2.5 * rate)] = 1
+        let session = try session(samples, [Float](repeating: 0, count: samples.count))
+        var plan = session.rawPlan(AutoEditSettings())
+        plan.setTrackShift(0, Int64(0.5 * rate))
+        let older = session.clickProposals()
+        let timeline = session.clickProposals(on: plan)
+        XCTAssertEqual(older.count, 2)
+        XCTAssertEqual(timeline.count, 2)
+        var collision = try XCTUnwrap(older.last)
+        let shifted = try XCTUnwrap(timeline.first)
+        XCTAssertEqual(collision.startFrame, shifted.startFrame)
+        XCTAssertEqual(collision.endFrame, shifted.endFrame)
+        XCTAssertNotEqual(plan.clickTrackBounds(for: collision, track: 0).start,
+                          plan.clickTrackBounds(for: shifted, track: 0).start)
+
+        let scope = PassScope(frames: Int64(rate * 1.8)..<Int64(rate * 3.3), track: 0)
+        for decided in [false, true] {
+            collision.decision = decided ? .rejected : nil
+            collision.isEnabled = !decided
+            plan.edits = [older[0], collision]
+            let refreshed = plan.applyingClicks(timeline)
+            let scoped = plan.merging(refreshed, in: scope)
+            for result in [refreshed, scoped] {
+                XCTAssertEqual(Set(result.edits.map(\.id)), Set(timeline.map(\.id) + (decided ? [collision.id] : [])))
+                XCTAssertEqual(result.edits.first { $0.id == collision.id }, decided ? collision : nil)
+                XCTAssertEqual(result.matchingDetections(timeline, in: scope), timeline)
+                XCTAssertEqual(session.renderTrack(0, plan: result)[Int(2.5 * rate)], 0)
+                XCTAssertEqual(session.renderTrack(0, plan: result)[Int(3 * rate)], 0)
+            }
+        }
+    }
+
+    func testScopedClickIsNotAnsweredByAManualMuteOverItsPadding() throws {
+        var samples = [Float](repeating: 0, count: Int(rate * 2))
+        let spike = Int64(rate * 1.002)
+        samples[Int(spike)] = 1
+        let session = try session(samples, [Float](repeating: 0, count: samples.count))
+        var plan = session.rawPlan(AutoEditSettings())
+        let mute = ReviewEdit(kind: .pop, scope: .track(0), startFrame: Int64(rate * 0.95),
+                              endFrame: Int64(rate), fadeFrames: 0, isEnabled: true)
+        plan.edits = [mute]
+        plan.updateSegments()
+        let scope = PassScope(frames: Int64(rate * 0.9)..<Int64(rate * 1.1), track: 0)
+        let proposals = session.clickProposals()
+        XCTAssertEqual(proposals.count, 1)
+        let click = try XCTUnwrap(proposals.first)
+        XCTAssertTrue(scope.contains(click))
+        XCTAssertLessThan(click.startFrame, mute.endFrame)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(click.proposal?.coreStartFrame), mute.endFrame)
+
+        let merged = plan.merging(plan.applyingClicks(proposals), in: scope)
+        XCTAssertEqual(merged.edits, [mute, click])
+        XCTAssertEqual(session.renderTrack(0, plan: merged)[Int(spike)], 0)
+
+        var covering = mute
+        covering.endFrame = try XCTUnwrap(click.proposal?.coreEndFrame)
+        plan.edits = [covering]
+        plan.updateSegments()
+        XCTAssertEqual(plan.merging(plan.applyingClicks(proposals), in: scope).edits, [covering])
+    }
 }

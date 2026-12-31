@@ -85,16 +85,19 @@ extension MultitrackEditorModel {
             return
         }
         let label = transcriptLabel("Finding content edits…", sources: plan.sources)
-        run(label, actionName: "Find Content Edits") { session, plan in
+        let scope = passScope
+        runReportingDetections(label, actionName: passTitle("Find Content Edits"), scope: scope) { session, plan in
             let t = try await self.ensureTranscript(session: session, sources: plan.sources)
-            return session.detectContent(plan, transcript: t, options: options)
-        } after: { model in
+            var fresh: [ReviewEdit] = []
+            let result = session.detectContent(plan, transcript: t, options: options) { fresh = $0 }
+            return (result, fresh)
+        } after: { model, fresh in
             model.kindFilter.formUnion(Self.contentKinds)
-            let found = model.plan?.edits.filter(\.isDetectedContent) ?? []
+            let found = model.detections(in: scope, matching: fresh) { $0.isDetectedContent }
             let warn = found.filter { !$0.joinWarnings.isEmpty }.count
-            model.lastAction = found.isEmpty ? "No content edits found"
-                : "\(found.count) content edit\(found.count == 1 ? "" : "s") to review" + (warn > 0 ? " (\(warn) with join warnings, marked in the list)" : "")
-            model.selectFirstVisibleEditIfNeeded(kinds: Self.contentKinds)
+            model.lastAction = found.isEmpty ? "No content edits found\(Self.place(scope))"
+                : "\(found.count) content edit\(found.count == 1 ? "" : "s")\(Self.place(scope)) to review" + (warn > 0 ? " (\(warn) with join warnings, marked in the list)" : "")
+            model.selectFirstVisibleEditIfNeeded(kinds: Self.contentKinds, in: scope)
         }
     }
 

@@ -209,7 +209,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         public var context: String?, role: String?, flags: [String]
         /// What the detector proposed it as (nil in filler-era files: filler).
         public var kind: String? = nil
-        /// The original track for a click proposal, even if the edit's scope changes.
+        /// The original detector track, even if the edit's scope changes.
         public var track: Int? = nil
     }
     public enum Decision: String, Codable, Sendable {
@@ -532,14 +532,15 @@ public struct EditPlan: Codable, Sendable, Equatable {
     /// that Auto Edit finds on A over B's silence is a cut like one you filter yourself, and
     /// Remove Silence or an adjusted silence promotes mutes it now covers. One way: a cut stays
     /// a cut. Returns whether anything changed.
+    /// With `only`, no other edit changes.
     @discardableResult
-    public mutating func promotingMutesOverMutedTracks() -> Bool {
+    public mutating func promotingMutesOverMutedTracks(only ids: Set<UUID>? = nil) -> Bool {
         let all = mutes
         var changed = false
-        for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick {
+        for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick && (ids?.contains(edits[i].id) ?? true) {
             guard case .track = edits[i].scope,
                   otherTrackMuted(for: edits[i], among: all, ignoringSameSpanMutes: true) else { continue }
-            edits[i].scope = .both
+            promoteMuteToCut(at: i)
             changed = true
         }
         return changed
@@ -547,11 +548,12 @@ public struct EditPlan: Codable, Sendable, Equatable {
 
     /// The plan with its filler edits replaced by `fresh` (a new detection). A filler already cut
     /// from both tracks stays, and a fresh one over it is dropped, so a rerun can't bring it back.
-    public func replacingFillers(with fresh: [ReviewEdit]) -> EditPlan {
+    /// For a scoped merge, retain overlapping suggestions so the merge can check their cores.
+    public func replacingFillers(with fresh: [ReviewEdit], forScopedMerge: Bool = false) -> EditPlan {
         var p = self
         let kept = edits.filter { $0.kind == .filler && $0.scope == .both && $0.isEnabled }
         p.edits = edits.filter { $0.kind != .filler || kept.contains($0) }
-            + fresh.filter { f in !kept.contains { $0.startFrame < f.endFrame && f.startFrame < $0.endFrame } }
+            + fresh.filter { f in forScopedMerge || !kept.contains { $0.startFrame < f.endFrame && f.startFrame < $0.endFrame } }
         p.deletedEdits.removeAll { $0.kind == .filler }
         p.edits.sort { $0.startFrame < $1.startFrame }
         return p
@@ -561,11 +563,23 @@ public struct EditPlan: Codable, Sendable, Equatable {
     /// muted over it. Returns whether it did.
     @discardableResult
     public mutating func cutIfOtherTrackMuted(at index: Int) -> Bool {
-        // A detected click keeps its single-track mute so it can be restored on its own track.
-        guard edits.indices.contains(index), edits[index].isEnabled, !edits[index].isDetectedClick,
-              otherTrackMuted(for: edits[index]) else { return false }
-        edits[index].scope = .both
+        guard edits.indices.contains(index), edits[index].isEnabled,
+              wouldPromoteMuteToCut(edits[index]) else { return false }
+        promoteMuteToCut(at: index)
         return true
+    }
+
+    /// Whether applying this mute would promote it, even if it is currently skipped.
+    public func wouldPromoteMuteToCut(_ edit: ReviewEdit) -> Bool {
+        // A detected click keeps its single-track mute so it can be restored on its own track.
+        !edit.isDetectedClick && otherTrackMuted(for: edit)
+    }
+
+    private mutating func promoteMuteToCut(at index: Int) {
+        if case .track(let track) = edits[index].scope, edits[index].proposal?.track == nil {
+            edits[index].proposal?.track = track
+        }
+        edits[index].scope = .both
     }
 
     /// Cuts that do not overlap a pause the user asked to keep.
@@ -801,10 +815,15 @@ public final class AutoEditSession: @unchecked Sendable {
         return p
     }
 
+    /// The part of `detectFillers`' progress given to preparing the audio; the model gets the rest.
+    /// Measured: on a real episode nearly all the time goes to resampling.
+    static let extractionShare = 0.95
+
     /// Detect fillers with `model`; replaces filler edits (keeps other kinds).
     /// Confident fillers start enabled, the rest start disabled for review.
     /// Stops with `CancellationError` when the calling task is cancelled; `progress` gets 0...1.
-    public func detectFillers(_ plan: EditPlan, model: FillerModel, cancel: () throws -> Void = {},
+    /// `progress` can be called from a worker thread, one call at a time, and never goes down.
+    public func detectFillers(_ plan: EditPlan, model: FillerModel, forScopedMerge: Bool = false, cancel: () throws -> Void = {},
                               progress: (Double) -> Void = { _ in }) throws -> EditPlan {
         var t0 = Date()
         let decoded = audio
@@ -815,22 +834,27 @@ public final class AutoEditSession: @unchecked Sendable {
             // the workers have no task of their own: they check the caller's (alive until this returns)
             nonisolated(unsafe) let task = current
             // resampling dominates; each track streams into its featurizer (no 16 kHz copy)
-            DispatchQueue.concurrentPerform(iterations: 2) { t in
-                (results.baseAddress! + t).initialize(to: Result { try FillerFeatures.extract(decoded[t],
-                    cancel: { if task?.isCancelled == true { throw CancellationError() } }) })
+            withoutActuallyEscaping(progress) { progress in
+                nonisolated(unsafe) let report = progress   // `overall` makes one call at a time
+                let overall = CombinedProgress(count: 2, report: { report($0 * Self.extractionShare) })
+                DispatchQueue.concurrentPerform(iterations: 2) { t in
+                    (results.baseAddress! + t).initialize(to: Result { try FillerFeatures.extract(decoded[t],
+                        cancel: { if task?.isCancelled == true { throw CancellationError() } },
+                        progress: { overall.update(t, $0) }) })
+                }
             }
         }
         // both slots are initialized above; release their features with the buffer
         defer { results.deinitialize() }
         let features = try (0..<2).map { try results[$0].get() }
-        progress(0.4)
+        progress(Self.extractionShare)
         timing.features = Date().timeIntervalSince(t0); t0 = Date()
         let m = model.manifest
         var events: [FillerEvent] = []
         classes = []
         for track in 0..<2 {
             let p = try model.probabilities(track: track, features: features, cancel: cancel,
-                                            progress: { progress(0.4 + 0.25 * (Double(track) + $0)) })
+                                            progress: { progress(Self.extractionShare + (1 - Self.extractionShare) / 2 * (Double(track) + $0)) })
             classes.append((0..<features[track].frames).map { f in
                 var best = 0
                 for k in 1..<p.count where p[k][f] > p[best][f] { best = k }
@@ -863,7 +887,7 @@ public final class AutoEditSession: @unchecked Sendable {
         progress(1)
         var p = plan.replacingFillers(with: fillers.map { f in
             var e = ReviewEdit(f); e.proposal?.modelID = m.modelID; return e
-        })
+        }, forScopedMerge: forScopedMerge)
         p.modelID = m.modelID
         p.updateSegments()
         return p

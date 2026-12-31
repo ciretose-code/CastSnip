@@ -17,19 +17,22 @@ extension AutoEditSession {
     /// stay). Confident repeats start enabled; everything else starts off for review.
     public func detectRestarts(_ plan: EditPlan, transcript: Transcript,
                                kinds: Set<ReviewEdit.Kind> = [.falseStart, .repeatPhrase],
-                               detector: RestartDetector = .init(), peaks: [[Float]]? = nil) -> EditPlan {
+                               detector: RestartDetector = .init(), peaks: [[Float]]? = nil,
+                               reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
         let proposals = detector.detect(tracks: transcript.aligned(to: plan).tracks,
                                         peaks: peaks ?? restartPeaks(alignedTo: plan))
-        return Self.applyRestarts(proposals, to: plan, kinds: kinds)
+        return Self.applyRestarts(proposals, to: plan, kinds: kinds, reporting: reporting)
     }
 
     static func applyRestarts(_ proposals: [RestartDetector.Proposal], to plan: EditPlan,
-                              kinds: Set<ReviewEdit.Kind>) -> EditPlan {
+                              kinds: Set<ReviewEdit.Kind>, reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
         var p = plan
         func isDetected(_ e: ReviewEdit) -> Bool { kinds.contains(e.kind) && e.proposal?.modelID == RestartDetector.modelID }
         p.edits.removeAll(where: isDetected)
         p.deletedEdits.removeAll(where: isDetected)
-        p.edits += proposals.filter { kinds.contains($0.kind) }.map { ReviewEdit($0, rate: plan.sampleRate) }
+        let fresh = proposals.filter { kinds.contains($0.kind) }.map { ReviewEdit($0, rate: plan.sampleRate) }
+        reporting(fresh)
+        p.edits += fresh
         p.edits.sort { $0.startFrame < $1.startFrame }
         p.linkFlaggedWords()   // tie suggestions to flagged words they contain
         p.updateSegments()

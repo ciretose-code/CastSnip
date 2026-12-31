@@ -21,11 +21,12 @@ extension AutoEditSession {
     /// start off), each with a join check. Replaces earlier detector content edits; an edit
     /// whose range comes back keeps your decision.
     public func detectContent(_ plan: EditPlan, transcript: Transcript, options: ContentPassOptions = .init(),
-                              peaks: [[Float]]? = nil) -> EditPlan {
+                              peaks: [[Float]]? = nil, reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
         let proposals = ContentPass.proposals(transcript: transcript.aligned(to: plan),
                                              peaks: peaks ?? restartPeaks(alignedTo: plan), options: options)
         let duration = Double(plan.totalFrames) / plan.sampleRate
         let fresh = proposals.compactMap { $0.clamped(to: duration) }.map { ReviewEdit(content: $0, rate: plan.sampleRate) }
+        reporting(fresh)
         var kinds: Set<ReviewEdit.Kind> = []
         if options.longRestarts { kinds.insert(.restart) }
         if options.editCues { kinds.insert(.editCue) }

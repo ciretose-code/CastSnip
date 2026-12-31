@@ -218,7 +218,7 @@ public enum FlaggedWordDetector {
     }
 
     /// Edit distance, giving up (returning `limit + 1`) once every path exceeds `limit`.
-    static func levenshtein(_ a: String, _ b: String, limit: Int) -> Int {
+    public static func levenshtein(_ a: String, _ b: String, limit: Int) -> Int {
         let x = Array(a), y = Array(b)
         if x.isEmpty || y.isEmpty { return max(x.count, y.count) }
         var prev = Array(0...y.count), cur = [Int](repeating: 0, count: y.count + 1)
@@ -326,18 +326,22 @@ extension EditPlan {
     /// kept as it was (your decision, adjustment or deletion stays). Edits you added stay.
     /// `swearWords`: also flag the built-in common swear words.
     /// `preservesDecidedEdits`: keep decisions and deletion records even if the flagged words no longer match.
+    /// `preservingEditIDs`: keep specific earlier flags and exclude their matches before merging.
     public func applyingFlaggedWords(transcript: Transcript, terms: [FlaggedTerm], swearWords: Bool = false,
-                                     preservesDecidedEdits: Bool = false) -> EditPlan {
+                                     preservesDecidedEdits: Bool = false,
+                                     preservingEditIDs: Set<UUID> = [],
+                                     reporting: ([ReviewEdit]) -> Void = { _ in }) -> EditPlan {
         func detectedTrack(_ proposal: ReviewEdit.Proposal) -> String? {
             proposal.flags.first { $0.hasPrefix("track") }
         }
-        let decidedFlags = preservesDecidedEdits ? edits.filter {
-            $0.decision != nil && ($0.isDetectedFlag || $0.kind == .flaggedWord)
-        } : []
-        let decidedIDs = Set(decidedFlags.map(\.id))
+        let preservedFlags = edits.filter {
+            ($0.isDetectedFlag || $0.kind == .flaggedWord)
+                && (preservingEditIDs.contains($0.id) || (preservesDecidedEdits && $0.decision != nil))
+        }
+        let preservedIDs = Set(preservedFlags.map(\.id))
         let decidedDeletions = preservesDecidedEdits ? deletedEdits.filter { $0.decision != nil } : []
-        let decidedProposals = Dictionary(
-            grouping: (decidedFlags + decidedDeletions).filter(\.isDetectedFlag).compactMap(\.proposal),
+        let preservedProposals = Dictionary(
+            grouping: (preservedFlags + decidedDeletions).filter(\.isDetectedFlag).compactMap(\.proposal),
             by: detectedTrack
         )
         let rate = sampleRate
@@ -347,8 +351,8 @@ extension EditPlan {
             let s = Int64((max(0, m.start - FlaggedWordDetector.pad) * rate).rounded())
             let e = min(totalFrames, Int64(((m.end + FlaggedWordDetector.pad) * rate).rounded()))
             guard e > s else { continue }
-            // Skip decided matches before merging so they cannot become part of a new suggestion.
-            if decidedProposals["track\(m.track)"]?.contains(where: { $0.startFrame <= s && e <= $0.endFrame }) == true {
+            // Skip preserved matches before merging so they cannot become part of a new suggestion.
+            if preservedProposals["track\(m.track)"]?.contains(where: { $0.startFrame <= s && e <= $0.endFrame }) == true {
                 continue
             }
             // padded spans that touch on one track become one edit
@@ -367,6 +371,7 @@ extension EditPlan {
             }
             fresh.append(ReviewEdit(flagged: m, start: s, end: e))
         }
+        reporting(fresh)
         // Keyed by the speaker the detector found (kept in the proposal), not the edit's scope: an
         // edit turned into a both-track cut is still the same flag, and must not be replaced by
         // a fresh, disabled suggestion that would bring the audio back.
@@ -378,13 +383,13 @@ extension EditPlan {
         let oldDeleted = Set(deletedEdits.filter(\.isDetectedFlag).map(key))
         let freshKeys = Set(fresh.map(key))
         var p = self
-        p.edits.removeAll { $0.isDetectedFlag && !decidedIDs.contains($0.id) && !freshKeys.contains(key($0)) }
+        p.edits.removeAll { $0.isDetectedFlag && !preservedIDs.contains($0.id) && !freshKeys.contains(key($0)) }
         p.deletedEdits.removeAll {
             $0.isDetectedFlag && !(preservesDecidedEdits && $0.decision != nil) && !freshKeys.contains(key($0))
         }
         p.edits += fresh.filter { oldLive[key($0)] == nil && !oldDeleted.contains(key($0)) }
         p.edits.sort { $0.startFrame < $1.startFrame }
-        p.linkFlaggedWords(preserving: decidedIDs)
+        p.linkFlaggedWords(preserving: preservedIDs)
         p.updateSegments()
         return p
     }

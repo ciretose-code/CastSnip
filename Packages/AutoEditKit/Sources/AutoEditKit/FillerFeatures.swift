@@ -34,10 +34,12 @@ public struct FillerFeatures: Sendable {
     /// Resamples `audio` to 16 kHz and featurizes it block by block, without holding the
     /// resampled track: same converter, same blocks, same frames as
     /// `compute(AudioIO.resample(audio, to: rate))`, bit for bit.
-    public static func extract(_ audio: MonoAudio, cancel: () throws -> Void = {}) throws -> FillerFeatures {
+    /// `progress` gets 0...1, once per block.
+    public static func extract(_ audio: MonoAudio, cancel: () throws -> Void = {},
+                               progress: (Double) -> Void = { _ in }) throws -> FillerFeatures {
         let expected = Int(Double(audio.samples.count) * rate / audio.sampleRate) + 1024
         var f = Featurizer(expectedSamples: expected)
-        try AudioIO.resample(audio, to: rate, cancel: cancel) { f.append($0) }
+        try AudioIO.resample(audio, to: rate, cancel: cancel, progress: progress) { f.append($0) }
         return f.finish()
     }
 

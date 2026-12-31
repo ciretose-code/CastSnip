@@ -709,6 +709,53 @@ struct ContentPassEditorTests {
         #expect(model.cleanUpCount > 0)
     }
 
+    @Test func silenceAndTightenIgnoreTheSelection() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = AutoEditSettingsStore(defaults: freshDefaults())
+        let model = try await loadedModel(dir, quiet: 6.0..<9.0, settings: settings)
+        let before = try #require(model.plan)
+        let session = try #require(model.session)
+        let expected = session.removeSilence(before).silenceMutes
+        try #require(!expected.isEmpty)
+        model.rangeSelection = .init(track: nil, start: 0, end: 1)
+        model.removeSilence()
+        try await waitReady(model)
+        #expect(model.plan?.silenceMutes == expected)
+        model.tighten()
+        try await waitReady(model)
+        #expect(model.plan?.tightenCuts.isEmpty == false)
+    }
+
+    @Test func fillersInASelectionKeepAFillerOutsideIt() async throws {
+        _ = try #require(AutoEditModelStore.shared.currentURL)
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir)
+        model.rangeSelection = .init(track: 0, start: 2, end: 2.5)
+        model.addManual(cut: false, kind: .filler)
+        let manual = try #require(model.plan?.edits.first)
+        try #require(manual.kind == .filler && manual.scope == .track(0) && manual.proposal == nil)
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+
+        model.rangeSelection = .init(track: nil, start: 8, end: 16)
+        undo.beginUndoGrouping()
+        model.detectFillers()
+        try await waitReady(model)
+        undo.endUndoGrouping()
+        #expect(model.plan?.edits.first { $0.id == manual.id } == manual)
+        #expect(undo.undoActionName == "Remove Fillers in Selection")
+
+        model.rangeSelection = nil
+        undo.beginUndoGrouping()
+        model.detectFillers()
+        try await waitReady(model)
+        undo.endUndoGrouping()
+        #expect(model.plan?.edits.contains { $0.id == manual.id } == false)
+    }
+
     @Test func findCountSumsTranscriptPasses() async throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -772,6 +819,152 @@ struct ContentPassEditorTests {
         for flag in nested {
             #expect(flag.note.contains("inside a suggested content edit"), "Run All relinks nesting after flagging")
         }
+    }
+
+    @Test func runAllFindInASelectionMatchesAWholeRunInside() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.flaggedWordsStore?.terms = [FlaggedTerm(term: "release"), FlaggedTerm(term: "start")]
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        var plan = try #require(model.plan)
+        let scope = PassScope(frames: model.frame(8)..<model.frame(16))
+        let inside = plan.edits(in: scope)
+        let outside = plan.edits.filter { !scope.contains($0) }
+        try #require(inside.contains { $0.kind == .editCue })
+        try #require(outside.count >= 2)
+
+        plan.edits = [outside[0]]
+        model.editsChanged(plan, actionName: "Keep One Edit")
+        let before = try #require(model.plan).edits
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.undoManager = undo
+        model.rangeSelection = .init(track: nil, start: 8, end: 16)
+        undo.beginUndoGrouping()
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        undo.endUndoGrouping()
+
+        let merged = try #require(model.plan)
+        #expect(merged.edits.filter { !scope.contains($0) } == before)
+        let found = merged.edits(in: scope)
+        try #require(found.count == inside.count)
+        for (actual, expected) in zip(found, inside) {
+            #expect(actual.kind == expected.kind)
+            #expect(actual.scope == expected.scope)
+            #expect(actual.startFrame == expected.startFrame && actual.endFrame == expected.endFrame)
+            #expect(actual.isEnabled == expected.isEnabled)
+            #expect(actual.note == expected.note)
+        }
+        #expect(model.lastAction == "\(inside.count) found in selection")
+        #expect(undo.undoActionName == "Find All in Selection")
+        undo.undo()
+        #expect(model.plan?.edits == before)
+    }
+
+    @Test func nothingFoundInASelectionSaysSo() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.rangeSelection = .init(track: nil, start: 14.5, end: 15.5)
+        model.detectRestarts(.repeatPhrase)
+        try await waitReady(model)
+        #expect(model.lastAction == "No repeats found in selection")
+        #expect(model.plan?.edits.isEmpty == true)
+        model.detectContent()
+        try await waitReady(model)
+        #expect(model.lastAction == "No content edits found in selection")
+        #expect(model.plan?.edits.isEmpty == true)
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        #expect(model.lastAction == "Nothing found in selection")
+        #expect(model.plan?.edits.isEmpty == true)
+
+        model.rangeSelection = nil
+        model.detectContent()
+        try await waitReady(model)
+        #expect(model.contentCount > 0)
+    }
+
+    @Test func contentInASelectionRefreshesJoinWarningsOfEditsThatStay() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first { $0.kind == .editCue })
+        let restart = try #require(content(model).first { $0.kind == .restart })
+        let scope = PassScope(frames: model.frame(8)..<model.frame(16))
+        try #require(scope.contains(cue) && !scope.contains(restart))
+
+        model.judge(cue.id, isFiller: false)
+        let rejected = try #require(content(model).first { $0.id == cue.id })
+        try #require(rejected.decision == .rejected)
+        let real = rejected.joinWarnings
+        let stale = try #require(JoinCheck.Warning.allCases.first {
+            !real.contains($0) && !restart.joinWarnings.contains($0)
+        })
+        var plan = try #require(model.plan)
+        for i in plan.edits.indices where plan.edits[i].id == cue.id || plan.edits[i].id == restart.id {
+            plan.edits[i].clearJoinWarnings()
+            plan.edits[i].proposal?.flags.append("join:" + stale.rawValue)
+            plan.edits[i].note += ", " + stale.text
+        }
+        model.editsChanged(plan, actionName: "Seed Join Warnings")
+        let seededCue = try #require(content(model).first { $0.id == cue.id })
+        let seededRestart = try #require(content(model).first { $0.id == restart.id })
+        try #require(seededCue.joinWarnings == [stale] && seededRestart.joinWarnings == [stale])
+        try #require(seededCue.note.contains(stale.text) && seededRestart.note.contains(stale.text))
+
+        model.rangeSelection = .init(track: nil, start: 8, end: 16)
+        model.detectContent()
+        try await waitReady(model)
+        var refreshed = try #require(content(model).first { $0.id == cue.id })
+        #expect(refreshed.joinWarnings == real)
+        #expect(refreshed.decision == .rejected)
+        #expect(real.allSatisfy { refreshed.note.contains($0.text) })
+        #expect(!refreshed.note.contains(stale.text))
+        var original = seededCue
+        refreshed.clearJoinWarnings()
+        original.clearJoinWarnings()
+        #expect(refreshed == original)
+        #expect(content(model).first { $0.id == restart.id } == seededRestart)
+    }
+
+    @Test func scopedContentStatusesExcludeObsoleteDecisions() async throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loadedModel(dir, cues: ["let me start over"])
+        model.contentPass.longRestarts = false
+        model.contentPass.sections = false
+        model.contentPass.crosstalk = false
+        model.rangeSelection = .init(track: nil, start: 8, end: 16)
+        model.detectContent()
+        try await waitReady(model)
+        let cue = try #require(content(model).first)
+        try #require(cue.kind == .editCue)
+        model.judge(cue.id, isFiller: false)
+        model.detectContent()
+        try await waitReady(model)
+        let rejected = try #require(content(model).first)
+        try #require(rejected.id == cue.id && rejected.decision == .rejected)
+        #expect(model.lastAction?.hasPrefix("1 content edit in selection to review") == true)
+
+        model.contentPass.cuePhrases = ["unrelated phrase"]
+        let session = try #require(model.session)
+        let before = try #require(model.plan)
+        let whole = session.detectContent(before, transcript: transcript(), options: model.contentPass.options)
+        try #require(whole.edits.isEmpty)
+        model.detectContent()
+        try await waitReady(model)
+        #expect(content(model) == [rejected])
+        #expect(model.lastAction == "No content edits found in selection")
+        model.detectAllFindPasses()
+        try await waitReady(model)
+        #expect(content(model) == [rejected])
+        #expect(model.lastAction == "Nothing found in selection")
     }
 
     @Test(arguments: ["Remove Silence", "False Starts", "Repeats", "Content"])

@@ -218,7 +218,9 @@ public enum SpeechTranscription {
 }
 #endif
 
-/// The mean of several parts' progress (each 0...1), reported as it changes. Thread-safe.
+/// The mean of several parts' progress (each 0...1), reported as it changes. Thread-safe:
+/// `report` runs under the lock, one call at a time and never with a smaller value.
+/// It must not call `update`.
 final class CombinedProgress: Sendable {
     private let parts: OSAllocatedUnfairLock<[Double]>
     private let report: @Sendable (Double) -> Void
@@ -227,10 +229,9 @@ final class CombinedProgress: Sendable {
         self.report = report
     }
     func update(_ part: Int, _ value: Double) {
-        let total = parts.withLock { p -> Double in
+        parts.withLock { p in
             p[part] = max(p[part], min(1, max(0, value)))
-            return p.reduce(0, +) / Double(p.count)
+            report(p.reduce(0, +) / Double(p.count))
         }
-        report(total)
     }
 }

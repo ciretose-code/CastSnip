@@ -61,8 +61,8 @@ struct ShortcutsOverlayTests {
         U      Untangle
 
         Multitrack editor: review edits
-        Y      Yes, it's a filler
-        N      No, keep it
+        Y      Mute or remove
+        N      Keep the audio
         ↩      Enable / skip edit
         ⌫      Delete selected
         Z      Reveal selected
@@ -112,6 +112,14 @@ struct ShortcutsOverlayTests {
                 #expect(row.detail.count > 20 && row.detail.hasSuffix("."), "\(group.title) · \(row.label)")
             }
         }
+    }
+
+    @Test func reviewKeysSayWhatHappensToTheAudio() throws {
+        let rows = try #require(ShortcutCatalog.groups.first { $0.title == "Review edits" }).rows
+        let yes = try #require(rows.first { $0.keys == ["Y"] }), no = try #require(rows.first { $0.keys == ["N"] })
+        #expect(yes.label == "Mute or remove")
+        #expect(no.label == "Keep the audio")
+        #expect(yes.detail.contains("the audio stays the same"), "a new type alone does not change the audio")
     }
 
     @Test func commandKTogglesAndEscapeCloses() {
