@@ -209,7 +209,7 @@ public struct ReviewEdit: Codable, Sendable, Identifiable, Equatable {
         public var context: String?, role: String?, flags: [String]
         /// What the detector proposed it as (nil in filler-era files: filler).
         public var kind: String? = nil
-        /// The original track for a click proposal, even if the edit's scope changes.
+        /// The original detector track, even if the edit's scope changes.
         public var track: Int? = nil
     }
     public enum Decision: String, Codable, Sendable {
@@ -539,7 +539,7 @@ public struct EditPlan: Codable, Sendable, Equatable {
         for i in edits.indices where edits[i].isEnabled && !edits[i].isDetectedClick {
             guard case .track = edits[i].scope,
                   otherTrackMuted(for: edits[i], among: all, ignoringSameSpanMutes: true) else { continue }
-            edits[i].scope = .both
+            promoteMuteToCut(at: i)
             changed = true
         }
         return changed
@@ -561,11 +561,23 @@ public struct EditPlan: Codable, Sendable, Equatable {
     /// muted over it. Returns whether it did.
     @discardableResult
     public mutating func cutIfOtherTrackMuted(at index: Int) -> Bool {
-        // A detected click keeps its single-track mute so it can be restored on its own track.
-        guard edits.indices.contains(index), edits[index].isEnabled, !edits[index].isDetectedClick,
-              otherTrackMuted(for: edits[index]) else { return false }
-        edits[index].scope = .both
+        guard edits.indices.contains(index), edits[index].isEnabled,
+              wouldPromoteMuteToCut(edits[index]) else { return false }
+        promoteMuteToCut(at: index)
         return true
+    }
+
+    /// Whether applying this mute would promote it, even if it is currently skipped.
+    public func wouldPromoteMuteToCut(_ edit: ReviewEdit) -> Bool {
+        // A detected click keeps its single-track mute so it can be restored on its own track.
+        !edit.isDetectedClick && otherTrackMuted(for: edit)
+    }
+
+    private mutating func promoteMuteToCut(at index: Int) {
+        if case .track(let track) = edits[index].scope, edits[index].proposal?.track == nil {
+            edits[index].proposal?.track = track
+        }
+        edits[index].scope = .both
     }
 
     /// Cuts that do not overlap a pause the user asked to keep.
