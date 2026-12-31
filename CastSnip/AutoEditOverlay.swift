@@ -41,9 +41,11 @@ struct AutoEditOverlayCard: View {
                     .textSelection(.enabled)
             default:
                 rail
+                #if os(macOS)
                 if case .working(let stage, let fraction) = run.phase {
                     progress(stage: stage, fraction: fraction)
                 }
+                #endif
                 if case .finished(let report) = run.phase {
                     Text(report.totalStat)
                         .font(.headline)
@@ -255,6 +257,8 @@ struct AutoEditOverlayCard: View {
         .frame(maxWidth: 140)
     }
 
+    #if os(macOS)
+    /// The bar under the steps. The iPad has the ring around the running step's icon instead.
     private func progress(stage: AutoEditRun.Stage, fraction: Double?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let fraction {
@@ -270,6 +274,7 @@ struct AutoEditOverlayCard: View {
             }
         }
     }
+    #endif
 
     private func color(_ stage: AutoEditRun.Stage) -> Color {
         switch stage {
