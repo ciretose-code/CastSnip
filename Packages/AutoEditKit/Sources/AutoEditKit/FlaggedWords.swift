@@ -218,7 +218,7 @@ public enum FlaggedWordDetector {
     }
 
     /// Edit distance, giving up (returning `limit + 1`) once every path exceeds `limit`.
-    static func levenshtein(_ a: String, _ b: String, limit: Int) -> Int {
+    public static func levenshtein(_ a: String, _ b: String, limit: Int) -> Int {
         let x = Array(a), y = Array(b)
         if x.isEmpty || y.isEmpty { return max(x.count, y.count) }
         var prev = Array(0...y.count), cur = [Int](repeating: 0, count: y.count + 1)
