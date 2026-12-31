@@ -40,6 +40,32 @@ struct AutoEditOverlayTests {
         #expect(rings(run) == [nil, nil, nil, nil])
     }
 
+    @Test func theReportedPortionNeverGoesDownWithinAPass() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("auto-edit-portion-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let model = try await loaded(dir)
+        model.autoEditAll(fillerModelURL: nil)
+
+        // No await until the last check: the running pass needs the main actor to change the card.
+        model.noteAutoEditStage(.fillers)
+        #expect(model.autoEditRun?.phase == .working(.fillers, fraction: nil))
+        model.noteAutoEditFraction(.fillers, 0.6)
+        #expect(model.autoEditRun?.phase == .working(.fillers, fraction: 0.6))
+        model.noteAutoEditFraction(.fillers, 0.4)
+        #expect(model.autoEditRun?.phase == .working(.fillers, fraction: 0.6), "a smaller value that arrives late is ignored")
+        model.noteAutoEditFraction(.fillers, 0.7)
+        #expect(model.autoEditRun?.phase == .working(.fillers, fraction: 0.7))
+
+        model.noteAutoEditStage(.find)
+        model.noteAutoEditFraction(.fillers, 0.9)
+        #expect(model.autoEditRun?.phase == .working(.find, fraction: nil), "the next pass starts without a portion")
+        model.noteAutoEditFraction(.find, 0.1)
+        #expect(model.autoEditRun?.phase == .working(.find, fraction: 0.1), "the last pass's portion does not carry over")
+
+        _ = try await finishedReport(model)
+    }
+
     @Test func finishedCardUsesTheFooterWords() {
         let report = AutoEditRun.Report.make(
             silenceCount: 4, fillersRemoved: 2, fillersFound: 5, pausesTightened: 3,

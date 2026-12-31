@@ -72,7 +72,9 @@ public enum AudioIO {
     /// Streaming form: hands each converted block (up to 65,536 frames) to `sink` instead of
     /// collecting the track. The blocks join into exactly what `resample` returns. At the
     /// same rate the samples pass straight through, in blocks of the same size.
+    /// `progress` gets the share of `audio` read so far (0...1) after each block.
     public static func resample(_ audio: MonoAudio, to rate: Double, cancel: () throws -> Void = {},
+                                progress: (Double) -> Void = { _ in },
                                 sink: (UnsafeBufferPointer<Float>) throws -> Void) throws {
         let block = 1 << 16
         if audio.sampleRate == rate {
@@ -84,6 +86,7 @@ public enum AudioIO {
                     let n = min(block, p.count - i)
                     try sink(UnsafeBufferPointer(rebasing: p[i..<(i + n)]))
                     i += n
+                    progress(Double(i) / Double(p.count))
                 }
             }
             return
@@ -118,6 +121,7 @@ public enum AudioIO {
             }
             if let error { throw AudioError.conversion(error.localizedDescription) }
             try sink(UnsafeBufferPointer(start: outBuf.floatChannelData![0], count: Int(outBuf.frameLength)))
+            progress(Double(offset) / Double(max(1, audio.samples.count)))
             if status == .endOfStream || status == .error { finished = true }
         }
     }

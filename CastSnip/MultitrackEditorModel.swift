@@ -1550,16 +1550,17 @@ final class MultitrackEditorModel {
     }
 
     /// Move the Auto Edit card to a pass. Ignored once the card is gone or already showing results.
-    private func noteAutoEditStage(_ stage: AutoEditRun.Stage) {
+    func noteAutoEditStage(_ stage: AutoEditRun.Stage) {
         guard var run = autoEditRun, case .working = run.phase else { return }
         run.phase = .working(stage, fraction: nil)
         autoEditRun = run
     }
 
     /// Remove Fillers reports 0...1. A late callback after Tighten has started is dropped.
-    private func noteAutoEditFraction(_ stage: AutoEditRun.Stage, _ fraction: Double) {
-        guard var run = autoEditRun, case .working(let current, _) = run.phase, current == stage else { return }
-        run.phase = .working(stage, fraction: min(1, max(0, fraction)))
+    /// Callbacks can arrive out of order, so a pass keeps its largest value.
+    func noteAutoEditFraction(_ stage: AutoEditRun.Stage, _ fraction: Double) {
+        guard var run = autoEditRun, case .working(let current, let shown) = run.phase, current == stage else { return }
+        run.phase = .working(stage, fraction: max(shown ?? 0, min(1, max(0, fraction))))
         autoEditRun = run
     }
 

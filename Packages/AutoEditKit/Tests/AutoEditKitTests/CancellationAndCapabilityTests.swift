@@ -60,6 +60,52 @@ final class CancellationTests: XCTestCase {
         XCTAssertThrowsError(try AudioIO.resample(audio, to: 16_000, cancel: { throw AutoEditError.cancelled }))
     }
 
+    /// The app's filler model, read from the repository.
+    static let builtInModel = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        .appendingPathComponent("Models/pu-all23.autoeditmodel")
+
+    func testResampleReportsOncePerBlock() throws {
+        for source in [48_000.0, 16_000.0] {   // converted, and passed straight through
+            let audio = MonoAudio(samples: [Float](repeating: 0.1, count: Int(20 * source)), sampleRate: source)
+            var blocks = 0
+            var reports: [Double] = []
+            try AudioIO.resample(audio, to: 16_000, progress: { reports.append($0) }) { _ in blocks += 1 }
+            XCTAssertGreaterThan(blocks, 3)
+            XCTAssertEqual(reports.count, blocks)
+            XCTAssertEqual(reports, reports.sorted())
+            XCTAssertEqual(reports.last, 1)
+        }
+    }
+
+    /// Preparing either track moves the progress, one call at a time, before the model starts.
+    func testDetectFillersReportsWhilePreparingBothTracks() throws {
+        let model = try FillerModel(bundle: Self.builtInModel)
+        let share = AutoEditSession.extractionShare
+        for (i, seconds) in [(30.0, 30.0), (30.0, 14.0), (14.0, 30.0)].enumerated() {
+            let a = try wav("a\(i).wav", seconds: seconds.0), b = try wav("b\(i).wav", seconds: seconds.1)
+            let session = try AutoEditSession.forTesting(tracks: [a, b])
+            for track in session.audio {
+                XCTAssertGreaterThan(track.duration * FillerFeatures.rate / 65_536, 3, "the signal spans several converted blocks")
+            }
+            let reports = Box<[Double]>([]), overlaps = Box(0), busy = NSLock()
+            _ = try session.detectFillers(session.rawPlan(AutoEditSettings()), model: model, progress: { p in
+                let alone = busy.try()
+                if !alone { overlaps.mutate { $0 += 1 } }
+                reports.mutate { $0.append(p) }
+                Thread.sleep(forTimeInterval: 0.02)   // long enough for the other worker to finish a block
+                if alone { busy.unlock() }
+            })
+            let values = reports.value
+            XCTAssertGreaterThan(values.filter { $0 < share }.count, 4, "\(seconds)")
+            XCTAssertEqual(values, values.sorted(), "\(seconds)")
+            XCTAssertEqual(values.last, 1, "\(seconds)")
+            XCTAssertEqual(overlaps.value, 0, "\(seconds)")
+            // with one track unreported, the progress would jump by half the share
+            let steps = zip([0] + values, values).map { $1 - $0 }
+            XCTAssertLessThan(steps.max() ?? 1, share / 3, "\(seconds)")
+        }
+    }
+
     func testSessionLoadStopsWhenCancelled() async throws {
         let a = try wav("a.wav", seconds: 6), b = try wav("b.wav", seconds: 6)
         let session = try AutoEditSession(tracks: [a, b])
