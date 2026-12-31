@@ -20,6 +20,26 @@ struct AutoEditOverlayTests {
         #expect(stages.map(\.symbolName) == ["speaker.slash", "waveform.badge.minus", "magnifyingglass", "arrow.right.and.line.vertical.and.arrow.left"])
     }
 
+    @Test func onlyTheRunningPassHasARing() {
+        func rings(_ run: AutoEditRun) -> [AutoEditRun.Ring?] {
+            AutoEditRun.Stage.allCases.map { run.ring(around: $0) }
+        }
+        var run = AutoEditRun(phase: .working(.fillers, fraction: nil), fillersSkipped: false)
+        #expect(rings(run) == [nil, .activity, nil, nil], "no portion reported yet")
+        run.phase = .working(.fillers, fraction: 0.4)
+        #expect(rings(run) == [nil, .portion(0.4), nil, nil], "the reported portion, unchanged")
+
+        run.phase = .working(.find, fraction: nil)
+        #expect(rings(run) == [nil, nil, .activity, nil], "the next pass starts without the last one's portion")
+        run.findFailure = "No speech"
+        #expect(rings(run) == [nil, nil, nil, nil], "a skipped Find has no ring")
+
+        run.phase = .working(.tighten, fraction: nil)
+        #expect(rings(run) == [nil, nil, nil, .activity])
+        run.phase = .failed("Stopped")
+        #expect(rings(run) == [nil, nil, nil, nil])
+    }
+
     @Test func finishedCardUsesTheFooterWords() {
         let report = AutoEditRun.Report.make(
             silenceCount: 4, fillersRemoved: 2, fillersFound: 5, pausesTightened: 3,

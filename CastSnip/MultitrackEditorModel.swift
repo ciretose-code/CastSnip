@@ -115,6 +115,21 @@ struct AutoEditRun: Equatable {
     var fillersSkipped: Bool
     /// Why Find was skipped (for example, on-device speech is unavailable). The other passes still ran.
     var findFailure: String? = nil
+
+    /// The ring around the running pass's icon.
+    enum Ring: Equatable {
+        /// Filled to the 0...1 the pass reported.
+        case portion(Double)
+        /// Running, with no portion to report.
+        case activity
+    }
+
+    /// Only the running pass has a ring. A skipped Find loses it before the next pass starts.
+    func ring(around stage: Stage) -> Ring? {
+        guard case .working(let current, let fraction) = phase, current == stage else { return nil }
+        if stage == .find && findFailure != nil { return nil }
+        return fraction.map(Ring.portion) ?? .activity
+    }
 }
 
 /// Find Chapters progress and result, presented in the card or the Chapters tab.
